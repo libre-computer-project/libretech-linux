@@ -43,11 +43,18 @@ enum panfrost_drv_comp_bits {
  * @GPU_PM_VREG_OFF: Allow turning off regulators during system suspend
  * @GPU_PM_RT: Allow disabling clocks and asserting the reset control during
  *  system runtime suspend
+ * @GPU_PM_RT_CLK_UNPREPARE: Disable and unprepare the clocks in runtime
+ *  suspend, and prepare and enable them in runtime resume, while the GPU
+ *  power domains are still on. For SoCs whose GPU clock gates sit inside
+ *  the GPU power domains, so the clocks cannot be touched once the domains
+ *  are off. System sleep goes through runtime suspend, so it needs no
+ *  separate clock step (use instead of GPU_PM_CLK_DIS).
  */
 enum panfrost_gpu_pm {
 	GPU_PM_CLK_DIS,
 	GPU_PM_VREG_OFF,
-	GPU_PM_RT
+	GPU_PM_RT,
+	GPU_PM_RT_CLK_UNPREPARE,
 };
 
 /**

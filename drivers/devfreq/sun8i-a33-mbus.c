@@ -24,6 +24,11 @@
 #define MBUS_TMR			0x000c
 #define MBUS_TMR_PERIOD(x)		((x) - 1)
 
+#define MBUS_PORT_CFG0(n)		(0x0010 + 0x08 * (n))
+#define MBUS_PORT_CFG0_QOS		(0x3 << 2)
+#define MBUS_PORT_CFG0_QOS_HIGH		(0x2 << 2)
+#define MBUS_PORT_CFG0_QOS_HIGHEST	(0x3 << 2)
+
 #define MBUS_PMU_CFG			0x009c
 #define MBUS_PMU_CFG_PERIOD(x)		(((x) - 1) << 16)
 #define MBUS_PMU_CFG_UNIT		(0x3 << 1)
@@ -73,6 +78,9 @@ struct sun8i_a33_mbus_variant {
 	u32					min_dram_divider;
 	u32					max_dram_divider;
 	u32					odt_freq_mhz;
+	/* MBUS ports, and the display engine's (0 ports: leave QoS alone) */
+	u32					num_ports;
+	u32					scanout_port;
 };
 
 struct sun8i_a33_mbus {
@@ -257,6 +265,30 @@ static int sun8i_a33_mbus_get_dram_status(struct device *dev,
 	return 0;
 }
 
+/*
+ * Scanout gets the top arbitration priority: a display FIFO that runs dry
+ * shows on screen, while every other master can wait. Put the display
+ * engine's port alone at QoS HIGHEST and any other port the bootloader left
+ * there at HIGH; bandwidth limits and the rest of each port stay as set.
+ */
+static void sun8i_a33_mbus_set_scanout_priority(struct sun8i_a33_mbus *priv)
+{
+	const struct sun8i_a33_mbus_variant *variant = priv->variant;
+	u32 port, cfg, qos;
+
+	for (port = 0; port < variant->num_ports; ++port) {
+		void __iomem *reg = priv->reg_mbus + MBUS_PORT_CFG0(port);
+
+		cfg = readl_relaxed(reg);
+		qos = cfg & MBUS_PORT_CFG0_QOS;
+		if (port == variant->scanout_port)
+			qos = MBUS_PORT_CFG0_QOS_HIGHEST;
+		else if (qos == MBUS_PORT_CFG0_QOS_HIGHEST)
+			qos = MBUS_PORT_CFG0_QOS_HIGH;
+		writel_relaxed((cfg & ~MBUS_PORT_CFG0_QOS) | qos, reg);
+	}
+}
+
 static int sun8i_a33_mbus_hw_init(struct device *dev,
 				  struct sun8i_a33_mbus *priv,
 				  unsigned long ddr_freq)
@@ -306,6 +338,7 @@ static int sun8i_a33_mbus_hw_init(struct device *dev,
 	/* "Master Ready Mask Register" bits must be set or MDFS will block. */
 	writel_relaxed(0xffffffff, priv->reg_mbus + MBUS_MDFSMRMR);
 
+	sun8i_a33_mbus_set_scanout_priority(priv);
 	sun8i_a33_mbus_restart_pmu_counters(priv);
 	sun8i_a33_mbus_update_nominal_bw(priv, ddr_freq / USEC_PER_SEC);
 
@@ -324,8 +357,16 @@ static int __maybe_unused sun8i_a33_mbus_suspend(struct device *dev)
 static int __maybe_unused sun8i_a33_mbus_resume(struct device *dev)
 {
 	struct sun8i_a33_mbus *priv = dev_get_drvdata(dev);
+	int ret;
 
-	return clk_prepare_enable(priv->clk_bus);
+	ret = clk_prepare_enable(priv->clk_bus);
+	if (ret)
+		return ret;
+
+	/* The MBUS may have been reset while the system slept. */
+	sun8i_a33_mbus_set_scanout_priority(priv);
+
+	return 0;
 }
 
 static int sun8i_a33_mbus_probe(struct platform_device *pdev)
@@ -463,9 +504,17 @@ static const struct sun8i_a33_mbus_variant sun50i_a64_mbus = {
 	.odt_freq_mhz		= 400,
 };
 
+static const struct sun8i_a33_mbus_variant sun50i_h5_mbus = {
+	.min_dram_divider	= 1,
+	.max_dram_divider	= 4,
+	.odt_freq_mhz		= 400,
+	.num_ports		= 12,
+	.scanout_port		= 10,	/* DE */
+};
+
 static const struct of_device_id sun8i_a33_mbus_of_match[] = {
 	{ .compatible = "allwinner,sun50i-a64-mbus", .data = &sun50i_a64_mbus },
-	{ .compatible = "allwinner,sun50i-h5-mbus", .data = &sun50i_a64_mbus },
+	{ .compatible = "allwinner,sun50i-h5-mbus", .data = &sun50i_h5_mbus },
 	{ },
 };
 MODULE_DEVICE_TABLE(of, sun8i_a33_mbus_of_match);

@@ -26,6 +26,7 @@ obj-$(CONFIG_DRM_KUNIT_TEST) += \
 	drm_rect_test.o \
 	drm_sysfb_modeset_test.o \
 	drm_fixp_test.o \
+	drm_freesync_range_test.o \
 	drm_kunit_edid.o
 
 CFLAGS_drm_mm_test.o := $(DISABLE_STRUCTLEAK_PLUGIN)

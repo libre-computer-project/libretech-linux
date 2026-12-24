@@ -364,7 +364,7 @@ static int mtk_hdmi_register_audio_driver(struct device *dev)
 	struct hdmi_audio_param *aud_param = &hdmi->aud_param;
 	struct hdmi_codec_pdata codec_data = {
 		.ops = hdmi->conf->ver_conf->codec_ops,
-		.max_i2s_channels = 2,
+		.max_i2s_channels = 8,
 		.i2s = 1,
 		.data = hdmi,
 		.no_capture_mute = 1,
@@ -445,6 +445,15 @@ struct mtk_hdmi *mtk_hdmi_common_probe(struct platform_device *pdev)
 	    ver_conf->bridge_funcs->hdmi_clear_avi_infoframe)
 		hdmi->bridge.ops |= DRM_BRIDGE_OP_HDMI |
 				    DRM_BRIDGE_OP_HDMI_SPD_INFOFRAME;
+
+	/*
+	 * Without an MT8173-style CEC module, a standalone CEC controller
+	 * (MT8188) learns the sink's physical address through the CEC notifier.
+	 */
+	if (!hdmi->cec_dev && IS_ENABLED(CONFIG_DRM_DISPLAY_HDMI_CEC_NOTIFIER_HELPER)) {
+		hdmi->bridge.ops |= DRM_BRIDGE_OP_HDMI_CEC_NOTIFIER;
+		hdmi->bridge.hdmi_cec_dev = dev;
+	}
 
 	hdmi->bridge.type = DRM_MODE_CONNECTOR_HDMIA;
 	hdmi->bridge.ddc = hdmi->ddc_adpt;

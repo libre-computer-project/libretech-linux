@@ -67,6 +67,22 @@ static void rtc_hctosys(struct rtc_device *rtc)
 	if (err) {
 		dev_err(rtc->dev.parent,
 			"hctosys: unable to read the hardware clock\n");
+#ifdef CONFIG_RTC_BUILD_FLOOR
+		/*
+		 * A lost or unreadable clock: start the system clock at this
+		 * build, never before it, with or without a userspace floor.
+		 * Only forward; the error stays, so nothing takes the clock
+		 * for the RTC's.
+		 */
+		if (ktime_get_real_seconds() < RTC_BUILD_EPOCH) {
+			tv64.tv_sec = RTC_BUILD_EPOCH;
+			tv64.tv_nsec = 0;
+			if (!do_settimeofday64(&tv64))
+				dev_info(rtc->dev.parent,
+					 "hctosys: setting system clock to the build time (%lld)\n",
+					 (long long)tv64.tv_sec);
+		}
+#endif
 		goto err_read;
 	}
 
@@ -98,6 +114,27 @@ err_read:
  */
 
 static struct timespec64 old_rtc, old_system, old_delta;
+static bool old_read;	/* the last suspend read the RTC */
+
+/**
+ * rtc_suspend_diff - how far the RTC was ahead of the system clock at suspend
+ * @diff: seconds, as the last rtc_suspend() of CONFIG_RTC_HCTOSYS_DEVICE noted
+ *	the two, rounded to the nearest
+ *
+ * In a restored kernel the last suspend is the freeze of its image.
+ *
+ * Return: true, or false if that suspend did not read the RTC.
+ */
+bool rtc_suspend_diff(time64_t *diff)
+{
+	struct timespec64 ts;
+
+	if (!old_read)
+		return false;
+	ts = timespec64_sub(old_rtc, old_system);
+	*diff = ts.tv_sec + (ts.tv_nsec >= NSEC_PER_SEC / 2);
+	return true;
+}
 
 static int rtc_suspend(struct device *dev)
 {
@@ -111,6 +148,8 @@ static int rtc_suspend(struct device *dev)
 
 	if (strcmp(dev_name(&rtc->dev), CONFIG_RTC_HCTOSYS_DEVICE) != 0)
 		return 0;
+
+	old_read = false;
 
 	/* snapshot the current RTC and system time at suspend*/
 	err = rtc_read_time(rtc, &tm);
@@ -140,8 +179,21 @@ static int rtc_suspend(struct device *dev)
 		/* Otherwise try to adjust old_system to compensate */
 		old_system = timespec64_sub(old_system, delta_delta);
 	}
+	old_read = true;
 
 	return 0;
+}
+
+/*
+ * The sleep could not be measured, so the system clock lacks it. Leave it
+ * unsynced, so that NTP's 11-minute write does not store it in the RTC as the
+ * time, until NTP or a set corrects it. A hibernate restored across a power loss
+ * is the case that matters: its image was synced, and the RTC lost the time.
+ */
+static void rtc_resume_unmeasured(struct rtc_device *rtc, const char *why)
+{
+	dev_info(&rtc->dev, "sleep not measured (%s): clock not NTP-synced\n", why);
+	timekeeping_mark_unsynced();
 }
 
 static int rtc_resume(struct device *dev)
@@ -159,11 +211,18 @@ static int rtc_resume(struct device *dev)
 	if (strcmp(dev_name(&rtc->dev), CONFIG_RTC_HCTOSYS_DEVICE) != 0)
 		return 0;
 
+	/* Nothing to measure the sleep from: an older suspend's is no start. */
+	if (!old_read) {
+		rtc_resume_unmeasured(rtc, "no reading at suspend");
+		return 0;
+	}
+
 	/* snapshot the current rtc and system time at resume */
 	ktime_get_real_ts64(&new_system);
 	err = rtc_read_time(rtc, &tm);
 	if (err < 0) {
 		pr_debug("%s:  fail to read rtc time\n", dev_name(&rtc->dev));
+		rtc_resume_unmeasured(rtc, "read failed");
 		return 0;
 	}
 
@@ -172,6 +231,7 @@ static int rtc_resume(struct device *dev)
 
 	if (new_rtc.tv_sec < old_rtc.tv_sec) {
 		pr_debug("%s:  time travel!\n", dev_name(&rtc->dev));
+		rtc_resume_unmeasured(rtc, "RTC behind its suspend reading");
 		return 0;
 	}
 
@@ -190,6 +250,9 @@ static int rtc_resume(struct device *dev)
 
 	if (sleep_time.tv_sec >= 0)
 		timekeeping_inject_sleeptime64(&sleep_time);
+	/* Beyond the RTC's one-second resolution, a negative sleep is a time lost. */
+	else if (sleep_time.tv_sec < -1)
+		rtc_resume_unmeasured(rtc, "negative sleep");
 	rtc_hctosys_ret = 0;
 	return 0;
 }

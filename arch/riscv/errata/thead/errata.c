@@ -24,13 +24,21 @@
 #define CSR_TH_SXSTATUS		0x5c0
 #define SXSTATUS_MAEE		_AC(0x200000, UL)
 
+/* The Rockchip RK1828's T-Head core (mvendorid 0x5b7, mimpid 0x100c000). */
+#define THEAD_MARCHID_RK1828	0x8000000009140d00UL
+
 static bool errata_probe_mae(unsigned int stage,
 			     unsigned long arch_id, unsigned long impid)
 {
 	if (!IS_ENABLED(CONFIG_ERRATA_THEAD_MAE))
 		return false;
 
-	if (arch_id != 0 || impid != 0)
+	/*
+	 * The C906/C910 report 0/0; the RK1828's core reports a non-zero marchid
+	 * and comes out of its boot chain with MAEE set. Other cores are left as
+	 * they were: whether they read PTE bits 63:59 is not measured here.
+	 */
+	if ((arch_id != 0 || impid != 0) && arch_id != THEAD_MARCHID_RK1828)
 		return false;
 
 	if (stage != RISCV_ALTERNATIVES_EARLY_BOOT &&
@@ -112,7 +120,8 @@ static bool errata_probe_cmo(unsigned int stage,
 	if (!IS_ENABLED(CONFIG_ERRATA_THEAD_CMO))
 		return false;
 
-	if (arch_id != 0 || impid != 0)
+	/* the C906/C910 report 0/0; the RK1828's core has the same th.dcache ops */
+	if ((arch_id != 0 || impid != 0) && arch_id != THEAD_MARCHID_RK1828)
 		return false;
 
 	if (stage == RISCV_ALTERNATIVES_EARLY_BOOT)
@@ -168,10 +177,28 @@ static bool errata_probe_ghostwrite(unsigned int stage,
 	return true;
 }
 
+/*
+ * The RK1828's T-Head core: with the L1 D-cache on, fence.i leaves the hart's
+ * own dirty D-cache lines invisible to its instruction fetch, so code the
+ * kernel has just patched runs stale (measured: an unpatched runtime-constant
+ * placeholder executed in futex_init).
+ */
+static bool errata_probe_fencei(unsigned int stage,
+				unsigned long arch_id, unsigned long impid)
+{
+	if (!IS_ENABLED(CONFIG_ERRATA_THEAD_FENCEI))
+		return false;
+
+	return arch_id == THEAD_MARCHID_RK1828;
+}
+
 static u32 thead_errata_probe(unsigned int stage,
 			      unsigned long archid, unsigned long impid)
 {
 	u32 cpu_req_errata = 0;
+
+	if (errata_probe_fencei(stage, archid, impid))
+		cpu_req_errata |= BIT(ERRATA_THEAD_FENCEI);
 
 	if (errata_probe_mae(stage, archid, impid))
 		cpu_req_errata |= BIT(ERRATA_THEAD_MAE);
@@ -218,6 +245,14 @@ void thead_errata_patch_func(struct alt_entry *begin, struct alt_entry *end,
 			}
 		}
 	}
+
+	/*
+	 * The patched local_flush_icache_all() is not yet visible to the fetch
+	 * that would run it: write the D-cache back by hand (th.dcache.call,
+	 * th.sync.is) so that this patch pass, and the flushes after it, take.
+	 */
+	if (cpu_req_errata & BIT(ERRATA_THEAD_FENCEI))
+		asm volatile (".long 0x0010000b\n\t.long 0x01b0000b" ::: "memory");
 
 	if (stage == RISCV_ALTERNATIVES_EARLY_BOOT)
 		local_flush_icache_all();

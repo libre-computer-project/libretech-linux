@@ -201,6 +201,25 @@ void v4l2_m2m_job_finish(struct v4l2_m2m_dev *m2m_dev,
 			 struct v4l2_m2m_ctx *m2m_ctx);
 
 /**
+ * v4l2_m2m_job_finish_capture_later() - finish a job whose CAPTURE buffer is
+ * returned by a later stage of the driver's own pipeline
+ *
+ * @m2m_dev: opaque pointer to the internal data to handle M2M context
+ * @m2m_ctx: m2m context assigned to the instance given by struct &v4l2_m2m_ctx
+ *
+ * As v4l2_m2m_job_finish(), for a driver that supports holding capture
+ * buffers but does not return the CAPTURE buffer when the job ends: a
+ * two-stage decoder whose second stage writes the frame after the job that
+ * fed its first stage has finished. That stage returns the CAPTURE buffer,
+ * or keeps it queued for the next request when the OUTPUT buffer carried
+ * %V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF. The driver has already returned the
+ * OUTPUT buffer. v4l2_m2m_buf_done_and_job_finish() would return CAPTURE
+ * before it is written.
+ */
+void v4l2_m2m_job_finish_capture_later(struct v4l2_m2m_dev *m2m_dev,
+				       struct v4l2_m2m_ctx *m2m_ctx);
+
+/**
  * v4l2_m2m_buf_done_and_job_finish() - return source/destination buffers with
  * state and inform the framework that a job has been finished and have it
  * clean up

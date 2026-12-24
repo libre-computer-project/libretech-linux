@@ -200,6 +200,8 @@ panfrost_lookup_bos(struct drm_device *dev,
 	int ret;
 
 	job->bo_count = args->bo_handle_count;
+	/* SUBMIT has no read-only list: every BO may be written */
+	job->bo_write_count = job->bo_count;
 
 	if (!job->bo_count)
 		return 0;
@@ -331,7 +333,7 @@ static int panfrost_ioctl_submit(struct drm_device *dev, void *data,
 	job->jc = args->jc;
 	job->requirements = args->requirements;
 	job->flush_id = panfrost_gpu_get_latest_flush_id(pfdev);
-	job->mmu = file_priv->mmu;
+	job->mmu = panfrost_mmu_ctx_get(file_priv->mmu);
 	job->ctx = panfrost_jm_ctx_get(jm_ctx);
 	job->engine_usage = &file_priv->engine_usage;
 
@@ -370,6 +372,235 @@ out_put_syncout:
 	if (sync_out)
 		drm_syncobj_put(sync_out);
 
+	return ret;
+}
+
+static int
+panfrost_lookup_bos_batch(struct drm_device *dev,
+			  struct drm_file *file_priv,
+			  u64 bo_handles_ptr, u32 bo_handle_count,
+			  struct panfrost_job *job)
+{
+	struct panfrost_file_priv *priv = file_priv->driver_priv;
+	unsigned int i;
+	int ret;
+
+	job->bo_count = bo_handle_count;
+	if (!job->bo_count)
+		return 0;
+
+	ret = drm_gem_objects_lookup(file_priv,
+				     (void __user *)(uintptr_t)bo_handles_ptr,
+				     job->bo_count, &job->bos);
+	if (ret)
+		return ret;
+
+	job->mappings = kvmalloc_array(job->bo_count,
+				       sizeof(struct panfrost_gem_mapping *),
+				       GFP_KERNEL | __GFP_ZERO);
+	if (!job->mappings)
+		return -ENOMEM;
+
+	for (i = 0; i < job->bo_count; i++) {
+		struct panfrost_gem_object *bo = to_panfrost_bo(job->bos[i]);
+		struct panfrost_gem_mapping *mapping;
+
+		mapping = panfrost_gem_mapping_get(bo, priv);
+		if (!mapping) {
+			dev_dbg(bo->base.base.dev->dev,
+				"lookup_bos EINVAL: bo[%d] has no mapping\n", i);
+			ret = -EINVAL;
+			break;
+		}
+		atomic_inc(&bo->gpu_usecount);
+		job->mappings[i] = mapping;
+	}
+
+	return ret;
+}
+
+static int panfrost_ioctl_submit_batch(struct drm_device *dev, void *data,
+				       struct drm_file *file)
+{
+	struct panfrost_device *pfdev = to_panfrost_device(dev);
+	struct panfrost_file_priv *file_priv = file->driver_priv;
+	struct drm_panfrost_submit_batch *args = data;
+	struct drm_panfrost_batch_job user_jobs[3];
+	struct panfrost_job *jobs[3] = {};
+	struct drm_syncobj *sync_outs[3] = {};
+	struct panfrost_jm_ctx *jm_ctx;
+	int ret = 0, i;
+
+	if (!args->job_count || args->job_count > 3)
+		return -EINVAL;
+	if (args->job_stride != sizeof(struct drm_panfrost_batch_job))
+		return -EINVAL;
+	if (args->flags || args->pad)
+		return -EINVAL;
+	if (args->bo_read_only_count > args->bo_handle_count)
+		return -EINVAL;
+
+	/* Copy job descriptors from userspace */
+	if (copy_from_user(user_jobs, (void __user *)(uintptr_t)args->jobs,
+			   args->job_count * sizeof(struct drm_panfrost_batch_job)))
+		return -EFAULT;
+
+	/* Validate jobs and resolve sync objects */
+	for (i = 0; i < args->job_count; i++) {
+		if (!user_jobs[i].jc)
+			return -EINVAL;
+		if (user_jobs[i].requirements & ~JOB_REQUIREMENTS)
+			return -EINVAL;
+
+		if (user_jobs[i].out_sync) {
+			sync_outs[i] = drm_syncobj_find(file, user_jobs[i].out_sync);
+			if (!sync_outs[i]) {
+				ret = -ENODEV;
+				goto out_put_syncs;
+			}
+		}
+	}
+
+	/*
+	 * The batch runs on the JM context it names, as a SUBMIT does; handle
+	 * 0 is the file's default context, created at open and never
+	 * destroyable, which every caller written for the handle-less batch
+	 * passes (the field was a must-be-zero pad).
+	 */
+	jm_ctx = panfrost_jm_ctx_from_handle(file, args->jm_ctx_handle);
+	if (!jm_ctx) {
+		ret = -EINVAL;
+		goto out_put_syncs;
+	}
+
+	/* Heap-allocate jobs -- scheduler runs them asynchronously after
+	 * this ioctl returns, so stack allocation would be use-after-free. */
+	for (i = 0; i < args->job_count; i++) {
+		jobs[i] = kzalloc_obj(*jobs[i]);
+		if (!jobs[i]) {
+			ret = -ENOMEM;
+			goto out_put_jobs;
+		}
+
+		kref_init(&jobs[i]->refcount);
+		jobs[i]->pfdev = pfdev;
+		jobs[i]->jc = user_jobs[i].jc;
+		jobs[i]->requirements = user_jobs[i].requirements;
+		jobs[i]->flush_id = panfrost_gpu_get_latest_flush_id(pfdev);
+		jobs[i]->mmu = panfrost_mmu_ctx_get(file_priv->mmu);
+		jobs[i]->ctx = panfrost_jm_ctx_get(jm_ctx);
+		jobs[i]->engine_usage = &file_priv->engine_usage;
+	}
+
+	/* Single BO lookup shared across all jobs */
+	ret = panfrost_lookup_bos_batch(dev, file, args->bo_handles,
+					args->bo_handle_count, jobs[0]);
+	if (ret)
+		goto out_put_jobs;
+	/* the last bo_read_only_count handles are only read by the batch */
+	jobs[0]->bo_write_count = jobs[0]->bo_count - args->bo_read_only_count;
+
+	/* Share BO arrays: secondary jobs reference first job's arrays */
+	for (i = 1; i < args->job_count; i++) {
+		jobs[i]->bos = jobs[0]->bos;
+		jobs[i]->mappings = jobs[0]->mappings;
+		jobs[i]->bo_count = jobs[0]->bo_count;
+		jobs[i]->bo_write_count = jobs[0]->bo_write_count;
+		jobs[i]->shared_bos = true;
+		/*
+		 * Pin the owner (and thus the shared bos/mappings arrays) for
+		 * the lifetime of this secondary.  The jobs run asynchronously
+		 * on the scheduler and may complete out of order, so without
+		 * this ref jobs[0] can be cleaned up (freeing the arrays) while
+		 * a secondary is still live -> use-after-free (the GPU-timeout
+		 * core_dump walking job->bos[] is the observed crash). Released
+		 * in panfrost_job_cleanup.
+		 */
+		jobs[i]->shared_owner = jobs[0];
+		kref_get(&jobs[0]->refcount);
+	}
+
+	/* Init scheduler jobs and copy in-syncs (only for first job) */
+	for (i = 0; i < args->job_count; i++) {
+		int slot = panfrost_job_get_slot(jobs[i]);
+
+		ret = drm_sched_job_init(&jobs[i]->base,
+					 &jm_ctx->slot_entity[slot],
+					 1, NULL, file->client_id);
+		if (ret) {
+			/*
+			 * jobs[i] was not armed (drm_sched_job_init failed).
+			 * On 6.18 drm_sched_job_cleanup() dereferences s_fence
+			 * with no NULL guard, so it must NOT run on jobs[i]
+			 * (s_fence is still NULL from kzalloc). Clean only the
+			 * armed 0..i-1; out_put_jobs frees jobs[i]. Mirrors the
+			 * single-submit out_put_job path.
+			 */
+			while (i > 0)
+				drm_sched_job_cleanup(&jobs[--i]->base);
+			goto out_put_jobs;
+		}
+
+		/* Only first job waits on in_syncs */
+		if (i == 0 && args->in_sync_count) {
+			u32 *in_syncs;
+
+			in_syncs = kvmalloc_array(args->in_sync_count,
+						  sizeof(u32), GFP_KERNEL);
+			if (!in_syncs) {
+				ret = -ENOMEM;
+				goto out_cleanup_jobs;
+			}
+			if (copy_from_user(in_syncs,
+					   (void __user *)(uintptr_t)args->in_syncs,
+					   args->in_sync_count * sizeof(u32))) {
+				kvfree(in_syncs);
+				ret = -EFAULT;
+				goto out_cleanup_jobs;
+			}
+			for (unsigned j = 0; j < args->in_sync_count; j++) {
+				ret = drm_sched_job_add_syncobj_dependency(
+					&jobs[i]->base, file, in_syncs[j], 0);
+				if (ret) {
+					kvfree(in_syncs);
+					goto out_cleanup_jobs;
+				}
+			}
+			kvfree(in_syncs);
+		}
+	}
+
+	/*
+	 * Push all jobs, or none: on failure no job reached the scheduler, so
+	 * every one of them (all initialised here) is cleaned up below.
+	 */
+	ret = panfrost_job_push_batch(jobs, args->job_count);
+	if (ret) {
+		i = args->job_count - 1;
+		goto out_cleanup_jobs;
+	}
+
+	for (i = 0; i < args->job_count; i++)
+		if (sync_outs[i])
+			drm_syncobj_replace_fence(sync_outs[i],
+						  jobs[i]->render_done_fence);
+
+	/* All jobs pushed successfully: drop the ioctl's references */
+	ret = 0;
+	goto out_put_jobs;
+
+out_cleanup_jobs:
+	for (int j = i; j >= 0; j--)
+		drm_sched_job_cleanup(&jobs[j]->base);
+out_put_jobs:
+	for (i = 0; i < args->job_count; i++)
+		if (jobs[i])
+			panfrost_job_put(jobs[i]);
+	panfrost_jm_ctx_put(jm_ctx);
+out_put_syncs:
+	for (i = 0; i < args->job_count; i++)
+		if (sync_outs[i])
+			drm_syncobj_put(sync_outs[i]);
 	return ret;
 }
 
@@ -743,6 +974,7 @@ static const struct drm_ioctl_desc panfrost_drm_driver_ioctls[] = {
 	PANFROST_IOCTL(JM_CTX_DESTROY,	jm_ctx_destroy,	DRM_RENDER_ALLOW),
 	PANFROST_IOCTL(SYNC_BO,		sync_bo,	DRM_RENDER_ALLOW),
 	PANFROST_IOCTL(QUERY_BO_INFO,	query_bo_info,	DRM_RENDER_ALLOW),
+	PANFROST_IOCTL(SUBMIT_BATCH,	submit_batch,	DRM_RENDER_ALLOW),
 };
 
 static void panfrost_gpu_show_fdinfo(struct panfrost_device *pfdev,
@@ -809,6 +1041,10 @@ static const struct file_operations panfrost_drm_driver_fops = {
  *	   PANFROST_IOCTL_QUERY_BO_INFO and
  *	   DRM_PANFROST_PARAM_SELECTED_COHERENCY
  * - 1.7 - adds PERFCNT_DUMP state field
+ *
+ * The version follows upstream's numbering only. SUBMIT_BATCH (ours,
+ * multi-job submission with a shared BO list, on the JM context it names)
+ * bumps none: userspace probes for it.
  */
 static const struct drm_driver panfrost_drm_driver = {
 	.driver_features	= DRIVER_RENDER | DRIVER_GEM | DRIVER_SYNCOBJ,
@@ -966,6 +1202,20 @@ static const struct panfrost_compatible mediatek_mt8192_data = {
 	.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
 };
 
+/*
+ * MT8189: the mfg_bg3d gate is in mfgcfg, inside the GPU's MFG power
+ * domains, so the clocks are turned off in runtime suspend while the domains
+ * are still on (a clock write after them faults: an SError in system suspend).
+ */
+static const struct panfrost_compatible mediatek_mt8189_data = {
+	.num_supplies = ARRAY_SIZE(default_supplies) - 1,
+	.supply_names = default_supplies,
+	.num_pm_domains = 2,
+	.pm_domain_names = mediatek_pm_domains,
+	.pm_features = BIT(GPU_PM_RT_CLK_UNPREPARE) | BIT(GPU_PM_VREG_OFF),
+	.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
+};
+
 static const struct panfrost_compatible mediatek_mt8370_data = {
 	.num_supplies = ARRAY_SIZE(default_supplies) - 1,
 	.supply_names = default_supplies,
@@ -998,6 +1248,7 @@ static const struct of_device_id dt_match[] = {
 	{ .compatible = "mediatek,mt8183b-mali", .data = &mediatek_mt8183_b_data },
 	{ .compatible = "mediatek,mt8186-mali", .data = &mediatek_mt8186_data },
 	{ .compatible = "mediatek,mt8188-mali", .data = &mediatek_mt8188_data },
+	{ .compatible = "mediatek,mt8189-mali", .data = &mediatek_mt8189_data },
 	{ .compatible = "mediatek,mt8192-mali", .data = &mediatek_mt8192_data },
 	{ .compatible = "mediatek,mt8370-mali", .data = &mediatek_mt8370_data },
 	{ .compatible = "allwinner,sun50i-h616-mali", .data = &default_pm_rt_data },

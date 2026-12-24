@@ -265,14 +265,10 @@ properties:
           - memsic,mmc5603
             # MEMSIC 3-axis magnetometer (Support I3C HDR)
           - memsic,mmc5633
-            # MEMSIC 3-axis accelerometer
-          - memsic,mxc4005
             # MEMSIC 2-axis 8-bit digital accelerometer
           - memsic,mxc6225
             # MEMSIC 2-axis 8-bit digital accelerometer
           - memsic,mxc6255
-            # MEMSIC 3-axis accelerometer
-          - memsic,mxc6655
             # Menlo on-board CPLD trivial SPI device
           - menlo,m53cpld
             # Microchip differential I2C ADC, 1 Channel, 18 bit

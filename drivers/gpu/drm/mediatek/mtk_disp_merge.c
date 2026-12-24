@@ -25,6 +25,13 @@
 #define FLD_SWAP_MODE				GENMASK(4, 0)
 #define DISP_REG_MERGE_CFG_12		0x040
 #define CFG_10_10_1PI_2PO_BUF_MODE		6
+/*
+ * Mode 7 sits between 6 (1 pixel in, 2 out) and 8 (2 in, 2 out). On MT8188
+ * VPP_MERGE0, fed 2 pixels at a time by the vdosys1 -> vdosys0 link and read
+ * 1 at a time by WDMA0, mode 7 passes every pixel, while 6 keeps every 4th
+ * and 8 every 2nd: 2 in, 1 out.
+ */
+#define CFG_10_10_2PI_1PO_BUF_MODE		7
 #define CFG_10_10_2PI_2PO_BUF_MODE		8
 #define CFG_11_10_1PI_2PO_MERGE			18
 #define FLD_CFG_MERGE_MODE			GENMASK(4, 0)
@@ -189,6 +196,21 @@ void mtk_merge_advance_config(struct device *dev, unsigned int l_w, unsigned int
 			   DISP_REG_MERGE_CFG_10, FLD_SWAP_MODE);
 	mtk_ddp_write_mask(cmdq_pkt, mode, &priv->cmdq_reg, priv->regs,
 			   DISP_REG_MERGE_CFG_12, FLD_CFG_MERGE_MODE);
+}
+
+/*
+ * Buffer mode at the frame size for an input that arrives 2 pixels at a time
+ * over a cross-system link and leaves 1 at a time (MT8188 VPP_MERGE0 between
+ * the vdosys1 link and WDMA0).
+ */
+void mtk_merge_link_config(struct device *dev, unsigned int w, unsigned int h,
+			   struct cmdq_pkt *cmdq_pkt)
+{
+	struct mtk_disp_merge *priv = dev_get_drvdata(dev);
+
+	mtk_merge_advance_config(dev, w, 0, h, 0, 0, cmdq_pkt);
+	mtk_ddp_write_mask(cmdq_pkt, CFG_10_10_2PI_1PO_BUF_MODE, &priv->cmdq_reg,
+			   priv->regs, DISP_REG_MERGE_CFG_12, FLD_CFG_MERGE_MODE);
 }
 
 int mtk_merge_clk_enable(struct device *dev)

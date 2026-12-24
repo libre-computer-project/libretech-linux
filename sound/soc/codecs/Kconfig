@@ -57,6 +57,7 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_AW87390
 	imply SND_SOC_AW88395
 	imply SND_SOC_AW88081
+	imply SND_SOC_AW881XX
 	imply SND_SOC_AW88166
 	imply SND_SOC_AW88261
 	imply SND_SOC_AW88399
@@ -719,6 +720,16 @@ config SND_SOC_AW88081
 	  The awinic AW88081 is an I2S/TDM input, high efficiency
 	  digital Smart K audio amplifier. Due to its 9uV noise
 	  floor and ultra-low distortion, clean listening is guaranteed.
+
+config SND_SOC_AW881XX
+	tristate "Soc Audio for awinic aw881xx"
+	depends on I2C
+	select REGMAP_I2C
+	select SND_SOC_AW88395_LIB
+	help
+	  This option enables support for the awinic AW881xx (chip ID
+	  0x1806) Smart PA with its speaker-protection DSP, configured
+	  from an ACF file (aw881xx_acf.bin).
 
 config SND_SOC_AW87390
 	tristate "Soc Audio for awinic aw87390"

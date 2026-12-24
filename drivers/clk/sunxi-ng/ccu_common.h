@@ -22,6 +22,8 @@
 #define CCU_FEATURE_DUAL_DIV		BIT(10)
 #define CCU_FEATURE_UPDATE_BIT		BIT(11)
 #define CCU_FEATURE_IOSC_CALIBRATION	BIT(12)
+/* set by ccu_pll_notifier_register: the notifier relocks after set_rate */
+#define CCU_FEATURE_PLL_NOTIFIER	BIT(13)
 
 /* MMC timing mode switch bit */
 #define CCU_MMC_NEW_TIMING_MODE		BIT(30)
@@ -43,6 +45,9 @@ struct ccu_common {
 	unsigned long	features;
 	spinlock_t	*lock;
 	struct clk_hw	hw;
+
+	/* set_rate left this notifier PLL locked on new N/K: skip the relock */
+	bool		pll_locked;
 };
 
 static inline struct ccu_common *hw_to_ccu_common(struct clk_hw *hw)
@@ -61,6 +66,7 @@ struct sunxi_ccu_desc {
 };
 
 void ccu_helper_wait_for_lock(struct ccu_common *common, u32 lock);
+void ccu_helper_wait_for_nk_lock(struct ccu_common *common, u32 lock);
 
 bool ccu_is_better_rate(struct ccu_common *common,
 			unsigned long target_rate,

@@ -105,6 +105,19 @@ config RTC_LIB_KUNIT_TEST
 
 	  If unsure, say N.
 
+config RTC_BUILD_FLOOR
+	bool "Treat an RTC reading earlier than this kernel's build as lost"
+	default y
+	help
+	  No clock can be behind a build made before it, so a reading earlier
+	  than this kernel's build time is a reset date or a stopped clock.
+	  rtc_read_time() refuses it with -EINVAL, as a driver that knows its
+	  time is lost does; RTC_VL_READ reports RTC_VL_DATA_INVALID for it;
+	  and HCTOSYS sets the system clock to the build time when the RTC's
+	  reading is refused and the clock is behind the build. The build time
+	  is SOURCE_DATE_EPOCH, else KBUILD_BUILD_TIMESTAMP, else the time of
+	  the build.
+
 config RTC_NVMEM
 	bool "RTC non volatile storage support"
 	select NVMEM
@@ -178,6 +191,22 @@ config RTC_DRV_TEST
 
 	  This driver can also be built as a module. If so, the module
 	  will be called rtc-test.
+
+config RTC_DRV_MODEL
+	tristate "Modelled battery-backed RTC (test only)"
+	depends on ARM_ARCH_TIMER
+	help
+	  A software RTC that keeps its own time, for the RTC gates a board
+	  with no battery chip cannot otherwise run: like the test driver it
+	  registers its own platform device, but it counts its time on the
+	  SoC's architectural counter instead of reading the system clock, so
+	  it runs on while the system clock is stopped and a set of it moves
+	  nothing else. It wakes nothing and keeps nothing over a power cut.
+	  Say N unless you are running those gates; read the source first, as
+	  what the model does over a suspend is the SoC's counter's doing.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called rtc-model.
 
 comment "I2C RTC drivers"
 
@@ -1520,15 +1549,26 @@ config RTC_DRV_MESON
 	   will be called "rtc-meson".
 
 config RTC_DRV_MESON_VRTC
-	tristate "Amlogic Meson Virtual RTC"
+	bool "Amlogic Meson Virtual RTC"
 	depends on ARCH_MESON || COMPILE_TEST
-	default m if ARCH_MESON
+	default y if ARCH_MESON
 	help
 	  If you say yes here you will get support for the
 	  Virtual RTC of Amlogic SoCs.
 
-	  This driver can also be built as a module. If so, the module
-	  will be called rtc-meson-vrtc.
+	  Built in only: it tells a hibernate's restore by a word of the
+	  kernel's own nosave section, which a module has none of.
+
+config RTC_DRV_MESON_VRTC_KUNIT_TEST
+	bool "KUnit tests for the Amlogic Meson Virtual RTC" if !KUNIT_ALL_TESTS
+	depends on RTC_DRV_MESON_VRTC
+	depends on KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Tests of the wake alarm across suspend and hibernate. They need no
+	  hardware: the firmware's alarm word is a word of memory.
+
+	  If unsure, say N.
 
 config RTC_DRV_OMAP
 	tristate "TI OMAP Real Time Clock"

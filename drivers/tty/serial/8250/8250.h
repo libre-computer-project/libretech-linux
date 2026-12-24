@@ -11,6 +11,9 @@
 #include <linux/serial_8250.h>
 #include <linux/serial_core.h>
 #include <linux/dmaengine.h>
+#include <linux/pm_wakeup.h>
+#include <linux/suspend.h>
+#include <linux/tty.h>
 
 #include "../serial_mctrl_gpio.h"
 
@@ -157,6 +160,20 @@ static inline u16 serial_lsr_in(struct uart_8250_port *up)
 	up->lsr_saved_flags = lsr & up->lsr_save_mask;
 
 	return lsr;
+}
+
+/*
+ * RX on a wake-enabled port is a wake request: during a system suspend it
+ * aborts the suspend, also before the port's own suspend callback has set the
+ * IRQ's wake. A port with a serdev child has no tty device (tty->dev is NULL).
+ * Called with the port lock held from each RX interrupt path.
+ */
+static inline void serial8250_rx_wake_request(struct uart_port *port)
+{
+	struct tty_struct *tty = READ_ONCE(port->state->port.tty);
+
+	if (tty && tty->dev && device_may_wakeup(tty->dev))
+		pm_suspend_wake_request();
 }
 
 /*

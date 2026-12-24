@@ -17,6 +17,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_encoder.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_gem.h>
@@ -159,6 +160,11 @@ static const unsigned int mt8183_mtk_ddp_ext[] = {
 	DDP_COMPONENT_DPI0,
 };
 
+/* Writeback tap on the main (DSI) CRTC: DISP_WDMA0 after the OVL0_2L blend */
+static const unsigned int mt8183_mtk_ddp_wb[] = {
+	DDP_COMPONENT_WDMA0,
+};
+
 static const unsigned int mt8186_mtk_ddp_main[] = {
 	DDP_COMPONENT_OVL0,
 	DDP_COMPONENT_RDMA0,
@@ -177,6 +183,29 @@ static const unsigned int mt8186_mtk_ddp_ext[] = {
 	DDP_COMPONENT_DPI0,
 };
 
+/*
+ * MT8189: eDP panel on DVO0, DP on DVO1. The output crossbars in front of a
+ * DVO are routed by mmsys as part of the connection into it. The main path
+ * runs the PQ chain, which is fixed in hardware between COLOR0 and DITHER0.
+ */
+static const unsigned int mt8189_mtk_ddp_main[] = {
+	DDP_COMPONENT_OVL0,
+	DDP_COMPONENT_RDMA0,
+	DDP_COMPONENT_COLOR0,
+	DDP_COMPONENT_CCORR,
+	DDP_COMPONENT_CCORR2,
+	DDP_COMPONENT_AAL0,
+	DDP_COMPONENT_GAMMA,
+	DDP_COMPONENT_DITHER0,
+	DDP_COMPONENT_DVO0,
+};
+
+static const unsigned int mt8189_mtk_ddp_ext[] = {
+	DDP_COMPONENT_OVL1,
+	DDP_COMPONENT_RDMA1,
+	DDP_COMPONENT_DVO1,
+};
+
 static const unsigned int mt8188_mtk_ddp_main[] = {
 	DDP_COMPONENT_OVL0,
 	DDP_COMPONENT_RDMA0,
@@ -186,6 +215,15 @@ static const unsigned int mt8188_mtk_ddp_main[] = {
 	DDP_COMPONENT_GAMMA,
 	DDP_COMPONENT_POSTMASK0,
 	DDP_COMPONENT_DITHER0,
+};
+
+/*
+ * Writeback tap: DISP_WDMA0 fans out from OVL0 on the vdosys0 main CRTC, and
+ * takes vdosys1's CRTC (HDMI) through VPP_MERGE0 over the cross-system link.
+ */
+static const unsigned int mt8188_mtk_ddp_wb[] = {
+	DDP_COMPONENT_WDMA0,
+	DDP_COMPONENT_MERGE0,
 };
 
 static const struct mtk_drm_route mt8188_mtk_ddp_main_routes[] = {
@@ -229,6 +267,16 @@ static const unsigned int mt8195_mtk_ddp_ext[] = {
 	DDP_COMPONENT_DRM_OVL_ADAPTOR,
 	DDP_COMPONENT_MERGE5,
 	DDP_COMPONENT_DP_INTF1,
+};
+
+/*
+ * Writeback tap on the vdosys0 main (eDP) CRTC: DISP_WDMA0 fans out from OVL0.
+ * Listed separately from main_path so it is owned by vdosys0 (its writeback
+ * connector binds to the main CRTC) without being spliced into the live
+ * OVL0->...->DP_INTF0 scanout pipe.
+ */
+static const unsigned int mt8195_mtk_ddp_wb[] = {
+	DDP_COMPONENT_WDMA0,
 };
 
 static const struct mtk_mmsys_driver_data mt2701_mmsys_driver_data = {
@@ -278,6 +326,12 @@ static const struct mtk_mmsys_driver_data mt8183_mmsys_driver_data = {
 	.main_len = ARRAY_SIZE(mt8183_mtk_ddp_main),
 	.ext_path = mt8183_mtk_ddp_ext,
 	.ext_len = ARRAY_SIZE(mt8183_mtk_ddp_ext),
+	.wb_path = mt8183_mtk_ddp_wb,
+	.wb_len = ARRAY_SIZE(mt8183_mtk_ddp_wb),
+	.wb_src = DDP_COMPONENT_OVL_2L0,
+	/* OVL_2L1 also fans out to DISP_WDMA0 (mt8183-mmsys.h OVL_2L1 -> WDMA0) */
+	.wb_on_ext = true,
+	.wb_src_ext = DDP_COMPONENT_OVL_2L1,
 	.mmsys_dev_num = 1,
 };
 
@@ -289,11 +343,27 @@ static const struct mtk_mmsys_driver_data mt8186_mmsys_driver_data = {
 	.mmsys_dev_num = 1,
 };
 
+static const struct mtk_mmsys_driver_data mt8189_mmsys_driver_data = {
+	.main_path = mt8189_mtk_ddp_main,
+	.main_len = ARRAY_SIZE(mt8189_mtk_ddp_main),
+	.ext_path = mt8189_mtk_ddp_ext,
+	.ext_len = ARRAY_SIZE(mt8189_mtk_ddp_ext),
+	.mmsys_dev_num = 1,
+	.default_sec_mode = true,
+};
+
 static const struct mtk_mmsys_driver_data mt8188_vdosys0_driver_data = {
 	.main_path = mt8188_mtk_ddp_main,
 	.main_len = ARRAY_SIZE(mt8188_mtk_ddp_main),
 	.conn_routes = mt8188_mtk_ddp_main_routes,
 	.num_conn_routes = ARRAY_SIZE(mt8188_mtk_ddp_main_routes),
+	.wb_path = mt8188_mtk_ddp_wb,
+	.wb_len = ARRAY_SIZE(mt8188_mtk_ddp_wb),
+	.wb_src = DDP_COMPONENT_OVL0,
+	.wb_cross = true,
+	.wb_cross_src = DDP_COMPONENT_MERGE5,
+	.wb_cross_merge = DDP_COMPONENT_MERGE0,
+	.wb_cross_skew = 214,
 	.mmsys_dev_num = 2,
 	.max_width = 8191,
 	.min_width = 1,
@@ -311,6 +381,9 @@ static const struct mtk_mmsys_driver_data mt8192_mmsys_driver_data = {
 static const struct mtk_mmsys_driver_data mt8195_vdosys0_driver_data = {
 	.main_path = mt8195_mtk_ddp_main,
 	.main_len = ARRAY_SIZE(mt8195_mtk_ddp_main),
+	.wb_path = mt8195_mtk_ddp_wb,
+	.wb_len = ARRAY_SIZE(mt8195_mtk_ddp_wb),
+	.wb_src = DDP_COMPONENT_OVL0,
 	.mmsys_dev_num = 2,
 	.max_width = 8191,
 	.min_width = 1,
@@ -348,6 +421,8 @@ static const struct of_device_id mtk_drm_of_ids[] = {
 	  .data = &mt8186_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8188-vdosys0",
 	  .data = &mt8188_vdosys0_driver_data},
+	{ .compatible = "mediatek,mt8189-mmsys",
+	  .data = &mt8189_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8188-vdosys1",
 	  .data = &mt8195_vdosys1_driver_data},
 	{ .compatible = "mediatek,mt8192-mmsys",
@@ -374,7 +449,7 @@ static int mtk_drm_match(struct device *dev, const void *data)
 static bool mtk_drm_get_all_drm_priv(struct device *dev)
 {
 	struct mtk_drm_private *drm_priv = dev_get_drvdata(dev);
-	struct mtk_drm_private *all_drm_priv[MAX_CRTC];
+	struct mtk_drm_private *all_drm_priv[MAX_CRTC] = { NULL };
 	struct mtk_drm_private *temp_drm_priv;
 	struct device_node *phandle = dev->parent->of_node;
 	const struct of_device_id *of_id;
@@ -421,6 +496,21 @@ static bool mtk_drm_get_all_drm_priv(struct device *dev)
 	}
 
 	if (drm_priv->data->mmsys_dev_num == cnt) {
+		/*
+		 * all_drm_priv[] above is indexed by CRTC role (MAIN/EXT/THIRD),
+		 * but the consolidation below -- and kms_init's all_drm_private[]
+		 * loop -- consume it as a contiguous 0..cnt-1 list of mmsys
+		 * devices. A single-mmsys SoC whose only pipeline is the EXT path
+		 * (e.g. mt8365 HDMI-only, DSI main path disabled) lands at
+		 * CRTC_EXT with the CRTC_MAIN slot left NULL; dereferencing that
+		 * empty slot faults (NULL + offsetof(all_drm_private)). Compact
+		 * the populated slots to the front -- a no-op when a MAIN path is
+		 * present (the common case), so existing configs are unaffected.
+		 */
+		for (i = 0, j = 0; i < MAX_CRTC; i++)
+			if (all_drm_priv[i])
+				all_drm_priv[j++] = all_drm_priv[i];
+
 		for (i = 0; i < cnt; i++)
 			for (j = 0; j < cnt; j++)
 				all_drm_priv[j]->all_drm_private[i] = all_drm_priv[i];
@@ -456,7 +546,38 @@ static bool mtk_drm_find_mmsys_comp(struct mtk_drm_private *private, int comp_id
 			if (drv_data->conn_routes[i].route_ddp == comp_id)
 				return true;
 
+	if (drv_data->wb_path)
+		for (i = 0; i < drv_data->wb_len; i++)
+			if (drv_data->wb_path[i] == comp_id)
+				return true;
+
 	return false;
+}
+
+/*
+ * A writeback connector taps a CRTC that already drives a real encoder (DSI,
+ * eDP, DP), so its virtual encoder and that encoder sit on one CRTC together.
+ * drm_atomic_helper_check_modeset() refuses such a CRTC unless every encoder
+ * on it lists the others in possible_clones, and an encoder left at 0 is
+ * given only itself; make each writeback encoder and the encoders sharing a
+ * CRTC with it clones of each other.
+ */
+static void mtk_drm_set_writeback_clones(struct drm_device *drm)
+{
+	struct drm_encoder *wb, *enc;
+
+	drm_for_each_encoder(wb, drm) {
+		if (wb->encoder_type != DRM_MODE_ENCODER_VIRTUAL)
+			continue;
+		drm_for_each_encoder(enc, drm) {
+			if (enc == wb || !(enc->possible_crtcs & wb->possible_crtcs))
+				continue;
+			enc->possible_clones |= drm_encoder_mask(enc) |
+						drm_encoder_mask(wb);
+			wb->possible_clones |= drm_encoder_mask(wb) |
+					       drm_encoder_mask(enc);
+		}
+	}
 }
 
 static int mtk_drm_kms_init(struct drm_device *drm)
@@ -551,6 +672,8 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 			}
 		}
 	}
+
+	mtk_drm_set_writeback_clones(drm);
 
 	/* IGT will check if the cursor size is configured */
 	drm->mode_config.cursor_width = 512;
@@ -753,6 +876,16 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt8188-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
+	{ .compatible = "mediatek,mt8189-disp-mutex",
+	  .data = (void *)MTK_DISP_MUTEX },
+	{ .compatible = "mediatek,mt8189-disp-ovl",
+	  .data = (void *)MTK_DISP_OVL },
+	{ .compatible = "mediatek,mt8189-disp-rdma",
+	  .data = (void *)MTK_DISP_RDMA },
+	{ .compatible = "mediatek,mt8189-dp-dvo",
+	  .data = (void *)MTK_DVO },
+	{ .compatible = "mediatek,mt8189-edp-dvo",
+	  .data = (void *)MTK_DVO },
 	{ .compatible = "mediatek,mt8192-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt8195-disp-mutex",
@@ -797,7 +930,13 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	  .data = (void *)MTK_DISP_RDMA },
 	{ .compatible = "mediatek,mt8173-disp-ufoe",
 	  .data = (void *)MTK_DISP_UFOE },
+	{ .compatible = "mediatek,mt6893-disp-wdma",
+	  .data = (void *)MTK_DISP_WDMA },
 	{ .compatible = "mediatek,mt8173-disp-wdma",
+	  .data = (void *)MTK_DISP_WDMA },
+	{ .compatible = "mediatek,mt8183-disp-wdma",
+	  .data = (void *)MTK_DISP_WDMA },
+	{ .compatible = "mediatek,mt8195-disp-wdma",
 	  .data = (void *)MTK_DISP_WDMA },
 	{ .compatible = "mediatek,mt2701-dpi",
 	  .data = (void *)MTK_DPI },
@@ -979,6 +1118,8 @@ static int mtk_drm_of_ddp_path_build_one(struct device *dev, enum mtk_crtc_path 
 	case DDP_COMPONENT_DSI1:
 	case DDP_COMPONENT_DSI2:
 	case DDP_COMPONENT_DSI3:
+	case DDP_COMPONENT_DVO0:
+	case DDP_COMPONENT_DVO1:
 		break;
 	default:
 		dev_err(dev, "Invalid display hw pipeline. Last component: %d (ret=%d)\n",
@@ -1161,22 +1302,27 @@ static int mtk_drm_probe(struct platform_device *pdev)
 		private->comp_node[comp_id] = of_node_get(node);
 
 		/*
-		 * Currently only the AAL, CCORR, COLOR, GAMMA, MERGE, OVL, RDMA, DSI, and DPI
-		 * blocks have separate component platform drivers and initialize their own
-		 * DDP component structure. The others are initialized here.
+		 * Currently only the AAL, CCORR, COLOR, DITHER, GAMMA, MERGE, OVL,
+		 * POSTMASK, RDMA, DSI, DPI and DVO blocks have separate component
+		 * platform drivers and initialize their own DDP component structure.
+		 * The others are initialized here.
 		 */
 		if (comp_type == MTK_DISP_AAL ||
 		    comp_type == MTK_DISP_CCORR ||
 		    comp_type == MTK_DISP_COLOR ||
+		    comp_type == MTK_DISP_DITHER ||
 		    comp_type == MTK_DISP_GAMMA ||
 		    comp_type == MTK_DISP_MERGE ||
 		    comp_type == MTK_DISP_OVL ||
 		    comp_type == MTK_DISP_OVL_2L ||
 		    comp_type == MTK_DISP_OVL_ADAPTOR ||
+		    comp_type == MTK_DISP_POSTMASK ||
 		    comp_type == MTK_DISP_RDMA ||
+		    comp_type == MTK_DISP_WDMA ||
 		    comp_type == MTK_DP_INTF ||
 		    comp_type == MTK_DPI ||
-		    comp_type == MTK_DSI) {
+		    comp_type == MTK_DSI ||
+		    comp_type == MTK_DVO) {
 			dev_info(dev, "Adding component match for %pOF\n",
 				 node);
 			drm_of_component_match_add(dev, &match, component_compare_of,
@@ -1284,14 +1430,18 @@ static struct platform_driver * const mtk_drm_drivers[] = {
 	&mtk_disp_aal_driver,
 	&mtk_disp_ccorr_driver,
 	&mtk_disp_color_driver,
+	&mtk_disp_dither_driver,
 	&mtk_disp_gamma_driver,
 	&mtk_disp_merge_driver,
 	&mtk_disp_ovl_adaptor_driver,
 	&mtk_disp_ovl_driver,
+	&mtk_disp_postmask_driver,
 	&mtk_disp_rdma_driver,
+	&mtk_disp_wdma_driver,
 	&mtk_dpi_driver,
 	&mtk_drm_platform_driver,
 	&mtk_dsi_driver,
+	&mtk_dvo_driver,
 	&mtk_ethdr_driver,
 	&mtk_mdp_rdma_driver,
 	&mtk_padding_driver,

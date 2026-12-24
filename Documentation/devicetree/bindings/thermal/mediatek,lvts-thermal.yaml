@@ -23,6 +23,8 @@ properties:
       - mediatek,mt8186-lvts
       - mediatek,mt8188-lvts-ap
       - mediatek,mt8188-lvts-mcu
+      - mediatek,mt8189-lvts-ap
+      - mediatek,mt8189-lvts-mcu
       - mediatek,mt8192-lvts-ap
       - mediatek,mt8192-lvts-mcu
       - mediatek,mt8195-lvts-ap
@@ -84,6 +86,8 @@ allOf:
           contains:
             enum:
               - mediatek,mt8186-lvts
+              - mediatek,mt8189-lvts-ap
+              - mediatek,mt8189-lvts-mcu
               - mediatek,mt8195-lvts-ap
               - mediatek,mt8195-lvts-mcu
     then:
@@ -94,12 +98,31 @@ allOf:
         nvmem-cell-names:
           minItems: 2
 
+  # On MT8189 the LVTS block has no software-controlled clock gate or reset:
+  # the boot firmware powers it up and it stays on.
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - mediatek,mt8189-lvts-ap
+              - mediatek,mt8189-lvts-mcu
+    then:
+      properties:
+        clocks: false
+        resets: false
+    else:
+      required:
+        - clocks
+
   - if:
       properties:
         compatible:
           not:
             contains:
               enum:
+                - mediatek,mt8189-lvts-ap
+                - mediatek,mt8189-lvts-mcu
                 - mediatek,mt8196-lvts-ap
                 - mediatek,mt8196-lvts-mcu
     then:
@@ -110,7 +133,6 @@ required:
   - compatible
   - reg
   - interrupts
-  - clocks
   - nvmem-cells
   - nvmem-cell-names
 

@@ -154,6 +154,37 @@ panfrost_gem_mapping_get(struct panfrost_gem_object *bo,
 			 struct panfrost_file_priv *priv);
 void panfrost_gem_mapping_put(struct panfrost_gem_mapping *mapping);
 void panfrost_gem_teardown_mappings_locked(struct panfrost_gem_object *bo);
+void panfrost_gem_heap_free_sgts(struct panfrost_gem_object *bo);
+
+/**
+ * panfrost_gem_is_purgeable() - Can the shrinker reclaim this BO now?
+ * @shmem: the BO, on the shrinker list.
+ *
+ * A heap BO never gets shmem->sgt -- its pages are faulted in 2 MiB at a time
+ * into bo->sgts[] -- so drm_gem_shmem_is_purgeable() never holds for one. A heap
+ * is purgeable once userspace marks it DONTNEED and it has pages to give back.
+ */
+static inline bool panfrost_gem_is_purgeable(struct drm_gem_shmem_object *shmem)
+{
+	struct panfrost_gem_object *bo =
+		container_of(shmem, struct panfrost_gem_object, base);
+
+	if (!bo->is_heap)
+		return drm_gem_shmem_is_purgeable(shmem);
+
+	return shmem->madv > 0 && shmem->pages &&
+	       !refcount_read(&shmem->pages_pin_count) &&
+	       !shmem->base.dma_buf && !drm_gem_is_imported(&shmem->base);
+}
+
+/* Pages the shrinker gets back by purging @shmem: a heap's resident chunks. */
+static inline unsigned long panfrost_gem_purgeable_pages(struct drm_gem_shmem_object *shmem)
+{
+	struct panfrost_gem_object *bo =
+		container_of(shmem, struct panfrost_gem_object, base);
+
+	return (bo->is_heap ? bo->heap_rss_size : shmem->base.size) >> PAGE_SHIFT;
+}
 
 int panfrost_gem_shrinker_init(struct panfrost_device *pfdev);
 void panfrost_gem_shrinker_fini(struct panfrost_device *pfdev);

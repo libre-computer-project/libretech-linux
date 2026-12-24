@@ -6,6 +6,7 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 #include <linux/debugfs.h>
 #include <linux/component.h>
 #include <linux/of_irq.h>
@@ -16,6 +17,7 @@
 #include <drm/display/drm_hdmi_audio_helper.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_panel.h>
+#include <drm/drm_probe_helper.h>
 
 #include "msm_drv.h"
 #include "msm_kms.h"
@@ -68,6 +70,9 @@ struct msm_dp_display_private {
 
 	/* wait for audio signaling */
 	struct completion audio_comp;
+
+	/* deferred connector re-probe after a failed link training */
+	struct work_struct modeset_retry_work;
 
 	/* HPD IRQ handling */
 	spinlock_t irq_thread_lock;
@@ -254,19 +259,43 @@ static const struct component_ops msm_dp_display_comp_ops = {
 
 static int msm_dp_display_lttpr_init(struct msm_dp_display_private *dp, u8 *dpcd)
 {
-	int rc, lttpr_count;
+	int lttpr_count, ret;
 
 	if (drm_dp_read_lttpr_common_caps(dp->aux, dpcd, dp->link->lttpr_common_caps))
 		return 0;
 
 	lttpr_count = drm_dp_lttpr_count(dp->link->lttpr_common_caps);
-	rc = drm_dp_lttpr_init(dp->aux, lttpr_count);
-	if (rc) {
-		DRM_ERROR("failed to set LTTPRs transparency mode, rc=%d\n", rc);
-		return 0;
+
+	/*
+	 * Only the X1E80100 USB-C DP-alt path has an LTTPR (the Parade PS8830
+	 * retimer). There, non-transparent per-segment link training does not
+	 * lock EQ through the retimer, and a marginal DP-alt AUX read of
+	 * DP_PHY_REPEATER_CNT can decode (via hweight8) to a bogus positive count
+	 * that slips the negative-only guard and poisons training -- the link
+	 * "trains" without a real sink lock and the DPU scans out to a black
+	 * sink. When a repeater is present, force it into transparent mode, drop
+	 * the (possibly garbled) caps so the dp_panel num_lanes/rate clamps
+	 * become no-ops, and report 0 LTTPRs so dp_ctrl trains the sink
+	 * end-to-end through the retimer.
+	 *
+	 * The eDP panel and the HDMI PS185 DP-to-HDMI bridge have NO repeater:
+	 * lttpr_count reads a clean 0 over their reliable AUX. Writing
+	 * DP_PHY_REPEATER_MODE to a repeater-less link is out of spec, and the
+	 * PS185 bridge then mis-forwards pixels (the sink locks to timing but the
+	 * active pixels are black). Leave those paths untouched, matching
+	 * mainline where drm_dp_lttpr_init(aux, 0) is a no-op. lttpr_count <= 0
+	 * (no repeater, or a malformed DP_PHY_REPEATER_CNT) falls through here.
+	 */
+	if (lttpr_count > 0) {
+		ret = drm_dp_lttpr_set_transparent_mode(dp->aux, true);
+		if (ret < 0)
+			drm_dbg_dp(dp->drm_dev,
+				   "failed to force LTTPR transparent mode: %d\n", ret);
+		memset(dp->link->lttpr_common_caps, 0,
+		       sizeof(dp->link->lttpr_common_caps));
 	}
 
-	return lttpr_count;
+	return 0;
 }
 
 static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
@@ -649,17 +678,53 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
 	if (dp->link->sink_count == 0)
 		return -ENOTCONN;
 
-	if (!msm_dp_display->power_on) {
+	/*
+	 * msm_dp_ctrl_on_link() below unconditionally (re)trains the main link,
+	 * so forcing a second re-train inside msm_dp_ctrl_prepare_stream_on()
+	 * from here is redundant -- and harmful on the X1E80100 PS185
+	 * DP-to-HDMI bridge: the forced re-train (push_idle + link training
+	 * patterns) drops the just-locked main link immediately before
+	 * SEND_VIDEO; the PS185 relocks the HDMI timing but never re-latches
+	 * the active pixels, so the sink shows clean studio black (Y=16) even
+	 * though the DPU INTF carries real content. Only (re)init the PHY here
+	 * and let on_link() do the single training; prepare_stream_on()'s own
+	 * channel-EQ check still re-trains if EQ was genuinely lost.
+	 */
+	if (!msm_dp_display->power_on)
 		msm_dp_display_host_phy_init(dp);
-		force_link_train = true;
-	}
 
 	rc = msm_dp_ctrl_on_link(dp->ctrl, dp->panel);
 	if (rc) {
 		DRM_ERROR("Failed link training (rc=%d)\n", rc);
-		// TODO: schedule drm_connector_set_link_status_property()
+		/*
+		 * Link training failed (e.g. a sink or cable that cannot reach
+		 * clock recovery even after the rate/lane fallback in
+		 * msm_dp_ctrl_on_link() has bottomed out at RBR). The connector
+		 * still advertises itself as connected, so the fbdev emulation
+		 * keeps re-committing this mode, and every retry re-enables the
+		 * DPU video interface, which then has no pixel clock and times
+		 * out waiting for commit-done. On X1E this retry storm hangs the
+		 * boot-time modeset long enough to trip the platform watchdog
+		 * when an external HDMI sink is attached at boot.
+		 *
+		 * Mark the external link as failed: the bridge's atomic_check()
+		 * then rejects further enables with -ENOTCONN before the DPU is
+		 * touched. The deferred work flags the link status BAD and sends
+		 * a hotplug event so clients drop the mode. The next HPD event
+		 * (msm_dp_bridge_hpd_notify()) clears the flag. detect() is left
+		 * alone: in 7.3 hpd_notify only runs on a detect status change,
+		 * so gating detect would leave the flag set forever.
+		 *
+		 * External DP/DP-alt/HDMI only: eDP has no HPD-driven re-probe,
+		 * so it keeps its prior behaviour (the error above).
+		 */
+		if (!msm_dp_display->is_edp) {
+			msm_dp_display->link_train_failed = true;
+			schedule_work(&dp->modeset_retry_work);
+		}
 		return rc;
 	}
+	msm_dp_display->link_train_failed = false;
 
 	return msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, force_link_train);
 }
@@ -1237,6 +1302,30 @@ static int msm_dp_display_get_io(struct msm_dp_display_private *display)
 	return 0;
 }
 
+/*
+ * Deferred work scheduled from the enable path when link training fails.
+ * Runs in process context (outside the atomic commit) so it can take the
+ * mode_config mutex to update the connector link-status property and send a
+ * hotplug uevent, prompting the fbdev emulation and any userspace client to
+ * re-probe and stop re-committing a mode that cannot be trained.
+ */
+static void msm_dp_display_modeset_retry_work_fn(struct work_struct *work)
+{
+	struct msm_dp_display_private *dp = container_of(work,
+			struct msm_dp_display_private, modeset_retry_work);
+	struct drm_connector *connector = dp->msm_dp_display.connector;
+
+	if (!connector)
+		return;
+
+	mutex_lock(&connector->dev->mode_config.mutex);
+	drm_connector_set_link_status_property(connector,
+					       DRM_MODE_LINK_STATUS_BAD);
+	mutex_unlock(&connector->dev->mode_config.mutex);
+
+	drm_kms_helper_hotplug_event(connector->dev);
+}
+
 static int msm_dp_display_probe(struct platform_device *pdev)
 {
 	int rc = 0;
@@ -1280,6 +1369,7 @@ static int msm_dp_display_probe(struct platform_device *pdev)
 	dp->msm_dp_display.msm_dp_audio = dp->audio;
 
 	init_completion(&dp->audio_comp);
+	INIT_WORK(&dp->modeset_retry_work, msm_dp_display_modeset_retry_work_fn);
 
 	platform_set_drvdata(pdev, &dp->msm_dp_display);
 
@@ -1314,6 +1404,7 @@ static void msm_dp_display_remove(struct platform_device *pdev)
 {
 	struct msm_dp_display_private *dp = dev_get_dp_display_private(&pdev->dev);
 
+	cancel_work_sync(&dp->modeset_retry_work);
 	component_del(&pdev->dev, &msm_dp_display_comp_ops);
 	msm_dp_display_deinit_sub_modules(dp);
 	platform_set_drvdata(pdev, NULL);
@@ -1616,6 +1707,9 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
 
 	drm_dbg_dp(dp->drm_dev, "type=%d link hpd_link_status=0x%x, status=%d\n",
 		   msm_dp_display->connector_type, hpd_link_status, status);
+
+	/* any HPD event (unplug, plug, IRQ_HPD) earns a fresh training attempt */
+	msm_dp_display->link_train_failed = false;
 
 	if (status == connector_status_connected) {
 		if (hpd_link_status == ISR_HPD_REPLUG_COUNT) {

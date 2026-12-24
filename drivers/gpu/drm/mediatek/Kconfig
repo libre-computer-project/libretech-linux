@@ -21,6 +21,19 @@ config DRM_MEDIATEK
 	  This driver provides kernel mode setting and
 	  buffer management to userspace.
 
+config DRM_MEDIATEK_WB_V4L2
+	tristate "MediaTek display writeback as a V4L2 capture device"
+	depends on DRM_MEDIATEK && VIDEO_DEV
+	select VIDEOBUF2_DMA_SG
+	default m
+	help
+	  A video capture node that delivers the display's output (every
+	  plane, after the blend) as XRGB8888 frames through DISP_WDMA's
+	  cross-system tap (MT8188: the HDMI CRTC), without DRM master. For a
+	  USB display or camera gadget, or a stream of the desktop under any
+	  compositor. If M is selected the module will be called
+	  mtk_wdma_wb_v4l2.
+
 config DRM_MEDIATEK_DP
 	tristate "DRM DPTX Support for MediaTek SoCs"
 	depends on DRM_MEDIATEK

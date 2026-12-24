@@ -46,6 +46,9 @@
 
 #define CE_OP_ECB	0
 #define CE_OP_CBC	(1 << 8)
+#define CE_OP_CTR	(2 << 8)
+/* CTR counter width, sym_ctl [3:2]: 3 is 128 bits, as the generic ctr template */
+#define CE_CTR_SIZE_128	(3 << 2)
 
 #define CE_ALG_AES		0
 #define CE_ALG_DES		1
@@ -77,7 +80,8 @@
 
 #define CE_ID_OP_ECB	0
 #define CE_ID_OP_CBC	1
-#define CE_ID_OP_MAX	2
+#define CE_ID_OP_CTR	2
+#define CE_ID_OP_MAX	3
 
 /* Used in CE registers */
 #define CE_ERR_ALGO_NOTSUP	BIT(0)
@@ -146,6 +150,7 @@ struct ce_variant {
 	struct ce_clock ce_clks[CE_MAX_CLOCKS];
 	int esr;
 	unsigned char trng;
+	int aes_prio;	/* the AES skciphers' cra_priority; 0: the templates' */
 };
 
 struct sginfo {
@@ -171,6 +176,14 @@ struct ce_task {
 	__le32 next;
 	__le32 reserved[3];
 } __packed __aligned(8);
+
+/*
+ * Each flow's coherent block: its task, then the AES block the engine writes
+ * the next CTR counter to (t_ctr; the BSP's ss_cnt_set()). With no t_ctr a
+ * CTR task never completes.
+ */
+#define CE_FLOW_CTR_OFFSET	sizeof(struct ce_task)
+#define CE_FLOW_ALLOC_SIZE	(CE_FLOW_CTR_OFFSET + AES_BLOCK_SIZE)
 
 /*
  * struct sun8i_ce_flow - Information used by each flow
@@ -354,6 +367,8 @@ int sun8i_ce_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
 			unsigned int keylen);
 int sun8i_ce_des3_setkey(struct crypto_skcipher *tfm, const u8 *key,
 			 unsigned int keylen);
+int sun8i_ce_des_setkey(struct crypto_skcipher *tfm, const u8 *key,
+			unsigned int keylen);
 int sun8i_ce_cipher_init(struct crypto_tfm *tfm);
 void sun8i_ce_cipher_exit(struct crypto_tfm *tfm);
 int sun8i_ce_cipher_do_one(struct crypto_engine *engine, void *areq);

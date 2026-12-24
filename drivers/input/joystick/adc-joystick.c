@@ -26,11 +26,12 @@ struct adc_joystick {
 	struct adc_joystick_axis axes[] __counted_by(num_chans);
 };
 
+/* @code is the axis's ABS_* event code, whose absinfo holds its DT range. */
 static int adc_joystick_invert(struct input_dev *dev,
-			       unsigned int axis, int val)
+			       unsigned int code, int val)
 {
-	int min = input_abs_get_min(dev, axis);
-	int max = input_abs_get_max(dev, axis);
+	int min = input_abs_get_min(dev, code);
+	int max = input_abs_get_max(dev, code);
 
 	return (max + min) - val;
 }
@@ -45,7 +46,7 @@ static void adc_joystick_poll(struct input_dev *input)
 		if (ret < 0)
 			return;
 		if (joy->axes[i].inverted)
-			val = adc_joystick_invert(input, i, val);
+			val = adc_joystick_invert(input, joy->axes[i].code, val);
 		input_report_abs(input, joy->axes[i].code, val);
 	}
 	input_sync(input);
@@ -95,7 +96,7 @@ static int adc_joystick_handle(const void *data, void *private)
 		else
 			val &= GENMASK(msb, 0);
 		if (joy->axes[i].inverted)
-			val = adc_joystick_invert(joy->input, i, val);
+			val = adc_joystick_invert(joy->input, joy->axes[i].code, val);
 		input_report_abs(joy->input, joy->axes[i].code, val);
 	}
 

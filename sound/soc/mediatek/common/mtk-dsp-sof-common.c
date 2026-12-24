@@ -227,6 +227,41 @@ int mtk_sof_card_late_probe(struct snd_soc_card *card)
 }
 EXPORT_SYMBOL_GPL(mtk_sof_card_late_probe);
 
+/*
+ * late_probe overwrites the BE fixups in the machine driver's dai_link
+ * array, which outlives the card. Put back what it saved (NULL where a link
+ * had none) so the next probe saves the machine driver's own fixups, not
+ * mtk_sof_check_tplg_be_dai_link_fixup, which would then call itself.
+ * Only links that still carry the hook are touched: a bind that failed
+ * before late_probe changed nothing.
+ */
+int mtk_sof_card_remove(struct snd_soc_card *card)
+{
+	struct mtk_soc_card_data *soc_card_data = snd_soc_card_get_drvdata(card);
+	struct snd_soc_dai_link *dai_link;
+	struct mtk_dai_link *saved;
+	int i;
+
+	for_each_card_prelinks(card, i, dai_link) {
+		if (dai_link->be_hw_params_fixup != mtk_sof_check_tplg_be_dai_link_fixup)
+			continue;
+
+		dai_link->be_hw_params_fixup = NULL;
+		list_for_each_entry(saved, &soc_card_data->sof_dai_link_list, list) {
+			if (saved->name && dai_link->name &&
+			    !strcmp(saved->name, dai_link->name)) {
+				dai_link->be_hw_params_fixup = saved->be_hw_params_fixup;
+				break;
+			}
+		}
+	}
+
+	INIT_LIST_HEAD(&soc_card_data->sof_dai_link_list);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_sof_card_remove);
+
 int mtk_sof_dailink_parse_of(struct device *dev, struct snd_soc_card *card,
 			     const char *propname)
 {

@@ -225,6 +225,19 @@ struct mali_c55_stats_buffer {
  * @MALI_C55_PARAM_BLOCK_CCM: Colour correction matrix
  * @MALI_C55_PARAM_BLOCK_GAMMA_FR: Gamma gain and offset for FR pipe
  * @MALI_C55_PARAM_BLOCK_GAMMA_DS: Gamma gain and offset for DS pipe
+ * @MALI_C55_PARAM_BLOCK_RAW_FRONTEND: Raw frontend green equalisation and
+ *				       dynamic defect pixel correction
+ * @MALI_C55_PARAM_BLOCK_SINTER: Sinter spatial noise reduction
+ * @MALI_C55_PARAM_BLOCK_DEMOSAIC_NP: Demosaic noise profile
+ * @MALI_C55_PARAM_BLOCK_IRIDIX: Iridix local tone mapping
+ * @MALI_C55_PARAM_BLOCK_CNR: Chroma noise reduction
+ * @MALI_C55_PARAM_BLOCK_NONEQU_GAMMA: Non-equally spaced gamma (Amlogic G12B)
+ * @MALI_C55_PARAM_BLOCK_PF_CORRECTION: Purple fringe correction (Amlogic G12B)
+ * @MALI_C55_PARAM_BLOCK_CA_CORRECTION: Chromatic aberration correction (Amlogic G12B)
+ * @MALI_C55_PARAM_BLOCK_LUT3D: 3D colour look-up table (Amlogic G12B)
+ * @MALI_C55_PARAM_BLOCK_FR_SHARPEN: Sharpening of the FR pipe
+ * @MALI_C55_PARAM_BLOCK_TEMPER: Temper temporal noise reduction
+ * @MALI_C55_PARAM_BLOCK_RADIAL_SHADING: Radial lens shading correction
  */
 enum mali_c55_param_block_type {
 	MALI_C55_PARAM_BLOCK_SENSOR_OFFS,
@@ -241,6 +254,24 @@ enum mali_c55_param_block_type {
 	MALI_C55_PARAM_BLOCK_CCM,
 	MALI_C55_PARAM_BLOCK_GAMMA_FR,
 	MALI_C55_PARAM_BLOCK_GAMMA_DS,
+
+	/*
+	 * Blocks this kernel adds beyond the upstream set start at 64, so that
+	 * the numbers upstream assigns next (14 onward) never collide with
+	 * them. The types in between are unassigned and rejected.
+	 */
+	MALI_C55_PARAM_BLOCK_RAW_FRONTEND = 64,
+	MALI_C55_PARAM_BLOCK_SINTER,
+	MALI_C55_PARAM_BLOCK_DEMOSAIC_NP,
+	MALI_C55_PARAM_BLOCK_IRIDIX,
+	MALI_C55_PARAM_BLOCK_CNR,
+	MALI_C55_PARAM_BLOCK_NONEQU_GAMMA,
+	MALI_C55_PARAM_BLOCK_PF_CORRECTION,
+	MALI_C55_PARAM_BLOCK_CA_CORRECTION,
+	MALI_C55_PARAM_BLOCK_LUT3D,
+	MALI_C55_PARAM_BLOCK_FR_SHARPEN,
+	MALI_C55_PARAM_BLOCK_TEMPER,
+	MALI_C55_PARAM_BLOCK_RADIAL_SHADING,
 };
 
 /**
@@ -841,6 +872,630 @@ struct mali_c55_params_gamma {
 };
 
 /**
+ * struct mali_c55_params_raw_frontend - Raw frontend configuration
+ *
+ * The raw frontend sits ahead of the static defect pixel block in the Bayer
+ * domain. Its dynamic defect pixel correction replaces a pixel that deviates
+ * from its same-colour neighbours by more than a threshold derived from
+ * @dp_threshold and @dp_slope; its green equalisation evens out the Gr and Gb
+ * channels. Both are usually tuned against the sensor gain.
+ *
+ * header.type should be set to MALI_C55_PARAM_BLOCK_RAW_FRONTEND from
+ * :c:type:`mali_c55_param_block_type`. A block with the
+ * V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag bypasses the raw frontend.
+ *
+ * @header:		The Mali-C55 parameters block header
+ * @ge_enable:		Enable green equalisation
+ * @dp_enable:		Enable dynamic defect pixel correction
+ * @show_dynamic_dp:	Debug: mark the pixels the dynamic correction replaces
+ * @dark_disable:	Do not correct pixels darker than their neighbours
+ * @bright_disable:	Do not correct pixels brighter than their neighbours
+ * @hp_blend:		High-pass blend for the defect detection
+ * @dp_slope:		Defect detection slope, 12 bits
+ * @dp_threshold:	Defect detection threshold, 12 bits
+ * @hpdev_threshold:	High-pass deviation threshold, 16 bits
+ * @ge_strength:	Green equalisation strength, 8 bits
+ * @ge_sens:		Green equalisation sensitivity, 8 bits
+ * @ge_threshold:	Green equalisation threshold, 16 bits
+ * @ge_slope:		Green equalisation slope, 12 bits
+ * @line_thresh:	Line detection threshold, 16 bits
+ * @sigma_in:		Noise sigma input, 16 bits
+ */
+struct mali_c55_params_raw_frontend {
+	struct v4l2_isp_params_block_header header;
+	__u8 ge_enable;
+	__u8 dp_enable;
+	__u8 show_dynamic_dp;
+	__u8 dark_disable;
+	__u8 bright_disable;
+	__u8 hp_blend;
+	__u16 dp_slope;
+	__u16 dp_threshold;
+	__u16 hpdev_threshold;
+	__u8 ge_strength;
+	__u8 ge_sens;
+	__u16 ge_threshold;
+	__u16 ge_slope;
+	__u16 line_thresh;
+	__u16 sigma_in;
+	__u16 __pad;
+};
+
+/* Number of entries in a noise profile LUT (sinter, temper, demosaic). */
+#define MALI_C55_NUM_NP_LUT_ELEMENTS 128
+
+/**
+ * struct mali_c55_params_sinter - Sinter spatial noise reduction
+ *
+ * Sinter filters the Bayer data with four filters (0, 1, 2 and 4) whose
+ * thresholds and strengths are set per filter, and scales its thresholds by a
+ * noise profile: a 128-entry LUT of the noise against the signal level,
+ * offset by @np_global_offset, the usual control of the overall strength.
+ * The strength is usually tuned against the sensor gain.
+ *
+ * header.type should be set to MALI_C55_PARAM_BLOCK_SINTER from
+ * :c:type:`mali_c55_param_block_type`. A block with the
+ * V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag disables sinter.
+ *
+ * @header:		The Mali-C55 parameters block header
+ * @view_filter:	Debug view of one filter's output, 2 bits; 0 for normal
+ * @scale_mode:		Threshold scaling mode, 2 bits
+ * @filter_select:	Filter selection, 1 bit
+ * @int_select:		Intensity selection, 1 bit
+ * @int_config:		Intensity blend configuration, 4 bits
+ * @nlm_en:		Enable the non-local-means stage
+ * @nonlinear_wkgen:	Enable the non-linear weight generation
+ * @sad_filt_thresh:	SAD filter threshold
+ * @thresh_h:		Horizontal thresholds of filters 0, 1, 2 and 4
+ * @thresh_v:		Vertical thresholds of filters 0, 1, 2 and 4
+ * @strength:		Strengths of filters 0, 1, 2 and 4
+ * @np_use_lut:		Scale the thresholds by @np_lut
+ * @np_use_exp_mask:	Use the exposure mask of a stitched frame
+ * @np_black_reflect:	Reflect the noise profile below the black level
+ * @np_global_offset:	Global noise offset: the overall strength
+ * @np_noise_level:	Noise levels for exposures 0-3 of a stitched frame
+ * @np_black_level:	Black level of the noise profile, 16 bits
+ * @np_thresh:		Exposure thresholds 1-3 of a stitched frame, 16 bits
+ * @__pad:		Reserved
+ * @np_lut:		The noise profile
+ */
+struct mali_c55_params_sinter {
+	struct v4l2_isp_params_block_header header;
+	__u8 view_filter;
+	__u8 scale_mode;
+	__u8 filter_select;
+	__u8 int_select;
+	__u8 int_config;
+	__u8 nlm_en;
+	__u8 nonlinear_wkgen;
+	__u8 sad_filt_thresh;
+	__u8 thresh_h[4];
+	__u8 thresh_v[4];
+	__u8 strength[4];
+	__u8 np_use_lut;
+	__u8 np_use_exp_mask;
+	__u8 np_black_reflect;
+	__u8 np_global_offset;
+	__u8 np_noise_level[4];
+	__u16 np_black_level;
+	__u16 np_thresh[3];
+	__u16 __pad[2];
+	__u8 np_lut[MALI_C55_NUM_NP_LUT_ELEMENTS];
+};
+
+/**
+ * struct mali_c55_params_demosaic_np - Demosaic noise profile
+ *
+ * The demosaic weighs its direction detection against a noise profile, a
+ * 128-entry LUT of the noise against the signal level, offset by @np_offset,
+ * which is usually tuned against the sensor gain.
+ *
+ * header.type should be set to MALI_C55_PARAM_BLOCK_DEMOSAIC_NP from
+ * :c:type:`mali_c55_param_block_type`.
+ *
+ * @header:		The Mali-C55 parameters block header
+ * @np_offset:		Noise profile offset
+ * @np_off:		Noise profile black offset, 7 bits
+ * @np_off_reflect:	Reflect the noise profile below @np_off
+ * @__pad:		Reserved
+ * @np_lut:		The noise profile
+ */
+struct mali_c55_params_demosaic_np {
+	struct v4l2_isp_params_block_header header;
+	__u8 np_offset;
+	__u8 np_off;
+	__u8 np_off_reflect;
+	__u8 __pad[5];
+	__u8 np_lut[MALI_C55_NUM_NP_LUT_ELEMENTS];
+};
+
+/* Number of entries in the Iridix asymmetry LUT. */
+#define MALI_C55_NUM_IRIDIX_ASYMMETRY_ELEMENTS 65
+
+/**
+ * struct mali_c55_params_iridix - Iridix local tone mapping
+ *
+ * Iridix brightens dark regions and holds bright ones by a local gain derived
+ * from the neighbourhood of each pixel. @strength_inroi (inside the region of
+ * interest, @roi_*) and @strength_outroi set how far it goes; @dark_enh lifts
+ * the darkest regions; the asymmetry LUT shapes its curve. Its gain stage,
+ * ahead of it, applies @iridix_gain and @iridix_gain_offset.
+ *
+ * header.type should be set to MALI_C55_PARAM_BLOCK_IRIDIX from
+ * :c:type:`mali_c55_param_block_type`. A block with the
+ * V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag bypasses Iridix and its gain stage.
+ *
+ * @header:			The Mali-C55 parameters block header
+ * @max_alg_type:		Maximum algorithm type, 1 bit
+ * @black_level_amp0:		Black level amplification off, 1 bit
+ * @postgamma_pos:		Post-gamma position, 1 bit
+ * @collect_ovl:		Statistics collection overlap, 1 bit
+ * @collect_rnd:		Statistics collection rounding, 1 bit
+ * @stat_norm:			Statistics normalisation, 1 bit
+ * @stat_mult:			Statistics multiplier, 2 bits
+ * @filter_mux:			Filter multiplexer, 1 bit
+ * @variance_space:		Spatial variance, 4 bits
+ * @variance_intensity:		Intensity variance, 4 bits
+ * @slope_max:			Maximum slope
+ * @slope_min:			Minimum slope
+ * @fwd_percept_control:	Forward perceptual curve select, 2 bits
+ * @rev_percept_control:	Reverse perceptual curve select, 2 bits
+ * @svariance:			Strength variance, 4 bits
+ * @bright_pr:			Bright preservation
+ * @contrast:			Contrast
+ * @context_no:			Context number, 2 bits
+ * @gtm_select:			Global tone map select, 1 bit
+ * @__pad0:			Reserved
+ * @strength_inroi:		Strength inside the region of interest, 10 bits
+ * @strength_outroi:		Strength outside the region of interest, 10 bits
+ * @collection_correction:	Statistics collection correction, 12 bits
+ * @dark_enh:			Dark enhancement, 16 bits
+ * @roi_hor_start:		Region of interest, first column
+ * @roi_hor_end:		Region of interest, last column
+ * @roi_ver_start:		Region of interest, first row
+ * @roi_ver_end:		Region of interest, last row
+ * @gain_r:			Red gain, 12 bits
+ * @gain_gr:			Green-on-red gain, 12 bits
+ * @gain_gb:			Green-on-blue gain, 12 bits
+ * @gain_b:			Blue gain, 12 bits
+ * @iridix_gain:		Gain stage multiplier, 12 bits
+ * @__pad1:			Reserved
+ * @black_level:		Black level, 20 bits
+ * @white_level:		White level, 20 bits
+ * @fwd_alpha:			Forward perceptual alpha, 18 bits
+ * @rev_alpha:			Reverse perceptual alpha, 18 bits
+ * @wb_offset:			White balance offset, 20 bits
+ * @iridix_gain_offset:		Gain stage offset, 20 bits
+ * @asymmetry:			The asymmetry LUT
+ * @__pad2:			Reserved
+ */
+struct mali_c55_params_iridix {
+	struct v4l2_isp_params_block_header header;
+	__u8 max_alg_type;
+	__u8 black_level_amp0;
+	__u8 postgamma_pos;
+	__u8 collect_ovl;
+	__u8 collect_rnd;
+	__u8 stat_norm;
+	__u8 stat_mult;
+	__u8 filter_mux;
+	__u8 variance_space;
+	__u8 variance_intensity;
+	__u8 slope_max;
+	__u8 slope_min;
+	__u8 fwd_percept_control;
+	__u8 rev_percept_control;
+	__u8 svariance;
+	__u8 bright_pr;
+	__u8 contrast;
+	__u8 context_no;
+	__u8 gtm_select;
+	__u8 __pad0;
+	__u16 strength_inroi;
+	__u16 strength_outroi;
+	__u16 collection_correction;
+	__u16 dark_enh;
+	__u16 roi_hor_start;
+	__u16 roi_hor_end;
+	__u16 roi_ver_start;
+	__u16 roi_ver_end;
+	__u16 gain_r;
+	__u16 gain_gr;
+	__u16 gain_gb;
+	__u16 gain_b;
+	__u16 iridix_gain;
+	__u16 __pad1;
+	__u32 black_level;
+	__u32 white_level;
+	__u32 fwd_alpha;
+	__u32 rev_alpha;
+	__u32 wb_offset;
+	__u32 iridix_gain_offset;
+	__u32 asymmetry[MALI_C55_NUM_IRIDIX_ASYMMETRY_ELEMENTS];
+	__u32 __pad2;
+};
+
+/**
+ * enum mali_c55_cnr_segment_id - The piecewise segments of chroma noise reduction
+ * @MALI_C55_CNR_UV_SEG1: Chroma level
+ * @MALI_C55_CNR_UMEAN1: U mean, first segment
+ * @MALI_C55_CNR_UMEAN2: U mean, second segment
+ * @MALI_C55_CNR_VMEAN1: V mean, first segment
+ * @MALI_C55_CNR_VMEAN2: V mean, second segment
+ * @MALI_C55_CNR_UV_VAR1: Chroma variance, first segment
+ * @MALI_C55_CNR_UV_VAR2: Chroma variance, second segment
+ * @MALI_C55_CNR_UV_DELTA1: Chroma difference, first segment
+ * @MALI_C55_CNR_UV_DELTA2: Chroma difference, second segment
+ * @MALI_C55_CNR_NUM_SEGMENTS: The number of segments
+ */
+enum mali_c55_cnr_segment_id {
+	MALI_C55_CNR_UV_SEG1,
+	MALI_C55_CNR_UMEAN1,
+	MALI_C55_CNR_UMEAN2,
+	MALI_C55_CNR_VMEAN1,
+	MALI_C55_CNR_VMEAN2,
+	MALI_C55_CNR_UV_VAR1,
+	MALI_C55_CNR_UV_VAR2,
+	MALI_C55_CNR_UV_DELTA1,
+	MALI_C55_CNR_UV_DELTA2,
+	MALI_C55_CNR_NUM_SEGMENTS,
+};
+
+/**
+ * struct mali_c55_cnr_segment - A piecewise-linear segment
+ * @threshold:	Threshold, 12 bits
+ * @offset:	Offset, 12 bits
+ * @slope:	Slope, 16 bits
+ */
+struct mali_c55_cnr_segment {
+	__u16 threshold;
+	__u16 offset;
+	__u16 slope;
+};
+
+/**
+ * struct mali_c55_params_cnr - Chroma noise reduction
+ *
+ * Chroma noise reduction smooths the chroma in the YUV domain with a kernel
+ * whose weight follows the chroma level, the U and V means, the chroma
+ * variance and the chroma difference, each through piecewise-linear segments.
+ * The chroma difference slopes are usually tuned against the sensor gain.
+ *
+ * header.type should be set to MALI_C55_PARAM_BLOCK_CNR from
+ * :c:type:`mali_c55_param_block_type`. A block with the
+ * V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag bypasses chroma noise reduction.
+ *
+ * @header:		The Mali-C55 parameters block header
+ * @square_root_enable:	Work on the square root of the data
+ * @mode:		Mode
+ * @effective_kernel:	Effective kernel, 7 bits
+ * @uv_var1_scale:	Scale of the first variance segment, 6 bits
+ * @uv_var2_scale:	Scale of the second variance segment, 6 bits
+ * @__pad:		Reserved
+ * @delta_factor:	Chroma difference factor, 12 bits
+ * @u_center:		U centre, 12 bits
+ * @v_center:		V centre, 12 bits
+ * @global_offset:	Global offset, 12 bits
+ * @global_slope:	Global slope, 16 bits
+ * @segments:		The segments, indexed by enum mali_c55_cnr_segment_id
+ */
+struct mali_c55_params_cnr {
+	struct v4l2_isp_params_block_header header;
+	__u8 square_root_enable;
+	__u8 mode;
+	__u8 effective_kernel;
+	__u8 uv_var1_scale;
+	__u8 uv_var2_scale;
+	__u8 __pad[3];
+	__u16 delta_factor;
+	__u16 u_center;
+	__u16 v_center;
+	__u16 global_offset;
+	__u16 global_slope;
+	struct mali_c55_cnr_segment segments[MALI_C55_CNR_NUM_SEGMENTS];
+};
+
+#define MALI_C55_NONEQU_GAMMA_NODES	65
+
+/**
+ * struct mali_c55_params_nonequ_gamma - Non-equally spaced gamma
+ *
+ * The Amlogic G12B's ISP has a second RGB transfer curve after chroma noise
+ * reduction, ahead of the FR and DS pipes: a 65-node look-up table whose nodes
+ * are not equally spaced over the input range. Each node is 14 bits. The block
+ * exists only on the G12B; other ISPs ignore it.
+ *
+ * header.type should be set to MALI_C55_PARAM_BLOCK_NONEQU_GAMMA from
+ * :c:type:`mali_c55_param_block_type`. A block with the
+ * V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag bypasses the curve.
+ *
+ * @header:	The Mali-C55 parameters block header
+ * @lut:	The curve's nodes, 14 bits each
+ * @__pad:	Reserved
+ */
+struct mali_c55_params_nonequ_gamma {
+	struct v4l2_isp_params_block_header header;
+	__u16 lut[MALI_C55_NONEQU_GAMMA_NODES];
+	__u16 __pad[3];
+};
+
+/**
+ * enum mali_c55_pf_segment_id - The detection segments of purple fringe correction
+ * @MALI_C55_PF_SAD: Sum of absolute differences, the edge measure
+ * @MALI_C55_PF_HUE_LOW: Hue, low side
+ * @MALI_C55_PF_HUE_HIGH: Hue, high side
+ * @MALI_C55_PF_SAT_LOW: Saturation, low side
+ * @MALI_C55_PF_SAT_HIGH: Saturation, high side
+ * @MALI_C55_PF_LUMA1_LOW: First luma band, low side
+ * @MALI_C55_PF_LUMA1_HIGH: First luma band, high side
+ * @MALI_C55_PF_LUMA2_LOW: Second luma band, low side
+ * @MALI_C55_PF_LUMA2_HIGH: Second luma band, high side
+ * @MALI_C55_PF_HSL: Combined hue, saturation and luma
+ * @MALI_C55_PF_NUM_SEGMENTS: The number of segments
+ */
+enum mali_c55_pf_segment_id {
+	MALI_C55_PF_SAD,
+	MALI_C55_PF_HUE_LOW,
+	MALI_C55_PF_HUE_HIGH,
+	MALI_C55_PF_SAT_LOW,
+	MALI_C55_PF_SAT_HIGH,
+	MALI_C55_PF_LUMA1_LOW,
+	MALI_C55_PF_LUMA1_HIGH,
+	MALI_C55_PF_LUMA2_LOW,
+	MALI_C55_PF_LUMA2_HIGH,
+	MALI_C55_PF_HSL,
+	MALI_C55_PF_NUM_SEGMENTS,
+};
+
+/**
+ * struct mali_c55_pf_segment - A purple fringe detection segment
+ * @slope:	Slope, 12 bits
+ * @offset:	Offset, 12 bits
+ * @threshold:	Threshold, 12 bits
+ */
+struct mali_c55_pf_segment {
+	__u16 slope;
+	__u16 offset;
+	__u16 threshold;
+};
+
+#define MALI_C55_PF_RADIAL_LUT_NODES	33
+
+/**
+ * struct mali_c55_params_pf_correction - Purple fringe correction
+ *
+ * The Amlogic G12B's ISP finds purple fringes, saturated purple next to high
+ * contrast edges, through a set of piecewise-linear detection segments on the
+ * edge measure, hue, saturation and luma, weighted by a radial curve from the
+ * optical centre, and desaturates what it finds. It works on the RGB from its
+ * own colour matrix.
+ *
+ * header.type should be set to MALI_C55_PARAM_BLOCK_PF_CORRECTION from
+ * :c:type:`mali_c55_param_block_type`. A block with the
+ * V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag bypasses the correction. The block
+ * exists only on the G12B; other ISPs ignore it.
+ *
+ * @header:			The Mali-C55 parameters block header
+ * @use_color_corrected_rgb:	Detect on the colour-corrected RGB
+ * @saturation_strength:	Saturation strength, 8 bits
+ * @hue_strength:		Hue strength, 12 bits
+ * @sat_strength:		Saturation detection strength, 12 bits
+ * @luma_strength:		Luma strength, 12 bits
+ * @purple_strength:		Purple strength, 12 bits
+ * @off_center_mult:		Radial distance multiplier
+ * @center_x:			Optical centre, horizontal, in pixels
+ * @center_y:			Optical centre, vertical, in pixels
+ * @ccm:			The detection's colour matrix, row-major, 13-bit
+ *				sign-magnitude (bit 12 the sign) Q4.8
+ * @segments:			The segments, indexed by enum mali_c55_pf_segment_id
+ * @radial_lut:			The radial weight from the centre outwards
+ * @__pad:			Reserved
+ */
+struct mali_c55_params_pf_correction {
+	struct v4l2_isp_params_block_header header;
+	__u8 use_color_corrected_rgb;
+	__u8 saturation_strength;
+	__u16 hue_strength;
+	__u16 sat_strength;
+	__u16 luma_strength;
+	__u16 purple_strength;
+	__u16 off_center_mult;
+	__u16 center_x;
+	__u16 center_y;
+	__u16 ccm[9];
+	struct mali_c55_pf_segment segments[MALI_C55_PF_NUM_SEGMENTS];
+	__u8 radial_lut[MALI_C55_PF_RADIAL_LUT_NODES];
+	__u8 __pad[9];
+};
+
+#define MALI_C55_CA_FILTER_NODES	32
+#define MALI_C55_CA_MESH_WORDS		4096
+
+/**
+ * struct mali_c55_params_ca_correction - Chromatic aberration correction
+ *
+ * The Amlogic G12B's ISP corrects lateral chromatic aberration by shifting the
+ * non-green colour planes through a mesh of displacements. Each mesh node is a
+ * 16-bit pair of signed 4.4 pixel shifts, one per byte, two nodes to a 32-bit
+ * word; a plane's nodes follow each other row by row. The block exists only
+ * on the G12B; other ISPs ignore it.
+ *
+ * header.type should be set to MALI_C55_PARAM_BLOCK_CA_CORRECTION from
+ * :c:type:`mali_c55_param_block_type`. A block with the
+ * V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag bypasses the correction.
+ *
+ * @header:		The Mali-C55 parameters block header
+ * @mesh_scale:		Mesh scale, 2 bits
+ * @mesh_width:		Mesh width in nodes, 7 bits
+ * @mesh_height:	Mesh height in nodes, 7 bits
+ * @__pad:		Reserved
+ * @line_offset:	Nodes from one mesh row to the next, 13 bits
+ * @plane_offset:	Nodes from one plane to the next, 13 bits
+ * @filter:		The interpolation filter's coefficients
+ * @mesh:		The mesh, two nodes a word
+ */
+struct mali_c55_params_ca_correction {
+	struct v4l2_isp_params_block_header header;
+	__u8 mesh_scale;
+	__u8 mesh_width;
+	__u8 mesh_height;
+	__u8 __pad;
+	__u16 line_offset;
+	__u16 plane_offset;
+	__u32 filter[MALI_C55_CA_FILTER_NODES];
+	__u32 mesh[MALI_C55_CA_MESH_WORDS];
+};
+
+#define MALI_C55_LUT3D_NODES	1000
+
+/**
+ * struct mali_c55_params_lut3d - 3D colour look-up table
+ *
+ * The Amlogic G12B's ISP maps each RGB pixel through a 3D look-up table of
+ * 1000 nodes, one 32-bit word each, after chroma noise reduction. The table
+ * is a memory outside the ISP's configuration space, written directly when the
+ * block is applied. The block exists only on the G12B; other ISPs ignore it.
+ *
+ * header.type should be set to MALI_C55_PARAM_BLOCK_LUT3D from
+ * :c:type:`mali_c55_param_block_type`. A block with the
+ * V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag bypasses the table.
+ *
+ * @header:	The Mali-C55 parameters block header
+ * @lut:	The table's nodes
+ */
+struct mali_c55_params_lut3d {
+	struct v4l2_isp_params_block_header header;
+	__u32 lut[MALI_C55_LUT3D_NODES];
+};
+
+/**
+ * struct mali_c55_params_sharpen - Sharpening of an output pipe
+ *
+ * The sharpener boosts edges in the luma by @strength, with the overshoot
+ * clipped to @clip_str_max and @clip_str_min and the undershoot scaled by
+ * @alpha_undershoot. The boost is faded out in the darkest and brightest
+ * luma: below @luma_thresh_low by @luma_slope_low from @luma_offset_low, above
+ * @luma_thresh_high by @luma_slope_high from @luma_offset_high. The strength
+ * is usually tuned against the sensor gain.
+ *
+ * header.type should be set to MALI_C55_PARAM_BLOCK_FR_SHARPEN from
+ * :c:type:`mali_c55_param_block_type`. A block with the
+ * V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag disables the sharpener.
+ *
+ * @header:		The Mali-C55 parameters block header
+ * @control_r:		Red control
+ * @control_b:		Blue control
+ * @alpha_undershoot:	Undershoot scale
+ * @luma_offset_low:	Low luma offset
+ * @luma_offset_high:	High luma offset
+ * @__pad:		Reserved
+ * @strength:		Strength, 9 bits
+ * @luma_thresh_low:	Low luma threshold, 10 bits
+ * @luma_slope_low:	Low luma slope, 16 bits
+ * @luma_thresh_high:	High luma threshold, 10 bits
+ * @luma_slope_high:	High luma slope, 16 bits
+ * @clip_str_max:	Overshoot clip, 14 bits
+ * @clip_str_min:	Undershoot clip, 14 bits
+ * @__pad2:		Reserved
+ */
+struct mali_c55_params_sharpen {
+	struct v4l2_isp_params_block_header header;
+	__u8 control_r;
+	__u8 control_b;
+	__u8 alpha_undershoot;
+	__u8 luma_offset_low;
+	__u8 luma_offset_high;
+	__u8 __pad[3];
+	__u16 strength;
+	__u16 luma_thresh_low;
+	__u16 luma_slope_low;
+	__u16 luma_thresh_high;
+	__u16 luma_slope_high;
+	__u16 clip_str_max;
+	__u16 clip_str_min;
+	__u16 __pad2;
+};
+
+/**
+ * struct mali_c55_params_temper - Temper temporal noise reduction
+ *
+ * Temper blends each frame with the previous output, kept in a frame buffer
+ * the driver allocates in memory, weighing the blend by a noise profile: a
+ * 128-entry LUT of the noise against the signal level, offset by
+ * @np_global_offset, the usual control of the overall strength, which is
+ * usually tuned against the sensor gain. Temper stays bypassed where the
+ * driver has no frame buffer for it.
+ *
+ * header.type should be set to MALI_C55_PARAM_BLOCK_TEMPER from
+ * :c:type:`mali_c55_param_block_type`. A block with the
+ * V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag bypasses temper.
+ *
+ * @header:		The Mali-C55 parameters block header
+ * @frame_delay:	Frame delay, 1 bit
+ * @log_enable:		Work in the log domain, 1 bit
+ * @mixer_select:	Mixer selection, 1 bit
+ * @recursion_limit:	Recursion limit, 4 bits
+ * @delta:		Delta
+ * @np_use_lut:		Weigh by @np_lut
+ * @np_use_exp_mask:	Use the exposure mask of a stitched frame
+ * @np_black_reflect:	Reflect the noise profile below the black level
+ * @np_global_offset:	Global noise offset: the overall strength
+ * @np_noise_level:	Noise levels for exposures 0-3 of a stitched frame
+ * @np_black_level:	Black level of the noise profile, 16 bits
+ * @np_thresh:		Exposure thresholds 1-3 of a stitched frame, 16 bits
+ * @__pad:		Reserved
+ * @np_lut:		The noise profile
+ */
+struct mali_c55_params_temper {
+	struct v4l2_isp_params_block_header header;
+	__u8 frame_delay;
+	__u8 log_enable;
+	__u8 mixer_select;
+	__u8 recursion_limit;
+	__u8 delta;
+	__u8 np_use_lut;
+	__u8 np_use_exp_mask;
+	__u8 np_black_reflect;
+	__u8 np_global_offset;
+	__u8 np_noise_level[4];
+	__u8 __pad;
+	__u16 np_black_level;
+	__u16 np_thresh[3];
+	__u16 __pad2;
+	__u8 np_lut[MALI_C55_NUM_NP_LUT_ELEMENTS];
+};
+
+/* Number of radius nodes in a radial shading gain curve. */
+#define MALI_C55_NUM_RADIAL_SHADING_ELEMENTS 129
+
+/**
+ * struct mali_c55_params_radial_shading - Radial lens shading correction
+ *
+ * Radial shading multiplies each colour channel by a gain that depends on the
+ * pixel's distance from the channel's optical centre, scaled per axis by the
+ * off-centre multipliers: a curve of 129 nodes from the centre outwards in
+ * which 4096 is a gain of 1.0. It suits a lens whose shading is round;
+ * the mesh shading blocks handle the rest.
+ *
+ * header.type should be set to MALI_C55_PARAM_BLOCK_RADIAL_SHADING from
+ * :c:type:`mali_c55_param_block_type`. A block with the
+ * V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag disables radial shading.
+ *
+ * @header:	The Mali-C55 parameters block header
+ * @center:	Optical centre x, y per channel (R, G, B, IR), 16 bits each
+ * @mult:	Off-centre multiplier x, y per channel (R, G, B, IR)
+ * @lut:	Gain curves for R, G and B
+ * @__pad:	Reserved
+ */
+struct mali_c55_params_radial_shading {
+	struct v4l2_isp_params_block_header header;
+	__u16 center[4][2];
+	__u16 mult[4][2];
+	__u16 lut[3][MALI_C55_NUM_RADIAL_SHADING_ELEMENTS];
+	__u16 __pad;
+};
+
+/**
  * define MALI_C55_PARAMS_MAX_SIZE - Maximum size of all Mali C55 Parameters
  *
  * Though the parameters for the Mali-C55 are passed as optional blocks, the
@@ -866,6 +1521,18 @@ struct mali_c55_params_gamma {
 	sizeof(struct mali_c55_params_mesh_shading_selection) +	\
 	sizeof(struct mali_c55_params_ccm) +			\
 	sizeof(struct mali_c55_params_gamma) +			\
-	sizeof(struct mali_c55_params_gamma))
+	sizeof(struct mali_c55_params_gamma) +			\
+	sizeof(struct mali_c55_params_raw_frontend) +		\
+	sizeof(struct mali_c55_params_sinter) +			\
+	sizeof(struct mali_c55_params_demosaic_np) +		\
+	sizeof(struct mali_c55_params_iridix) +			\
+	sizeof(struct mali_c55_params_cnr) +			\
+	sizeof(struct mali_c55_params_nonequ_gamma) +		\
+	sizeof(struct mali_c55_params_pf_correction) +		\
+	sizeof(struct mali_c55_params_ca_correction) +		\
+	sizeof(struct mali_c55_params_lut3d) +			\
+	sizeof(struct mali_c55_params_sharpen) +		\
+	sizeof(struct mali_c55_params_temper) +			\
+	sizeof(struct mali_c55_params_radial_shading))
 
 #endif /* __UAPI_MALI_C55_CONFIG_H */

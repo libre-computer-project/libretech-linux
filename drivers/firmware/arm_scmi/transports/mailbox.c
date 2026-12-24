@@ -401,7 +401,59 @@ MODULE_DEVICE_TABLE(of, scmi_of_match);
 
 DEFINE_SCMI_TRANSPORT_DRIVER(scmi_mailbox, scmi_mailbox_driver,
 			     scmi_mailbox_desc, scmi_of_match, core);
-module_platform_driver(scmi_mailbox_driver);
+
+/*
+ * An "arm,scmi-smc" node that also carries mailboxes: one SCMI instance
+ * offered two ways (rk3399-roc-pc). A kernel with only the SMC transport
+ * (upstream) rings the firmware by the SMC and polls the shared memory;
+ * this one takes the mailboxes on the same shared memory, which also carry
+ * the platform's notifications (lc-typec's P2A channel) that the SMC
+ * transport cannot. The SMC transport declines such a node (smc.c).
+ */
+static const struct of_device_id scmi_smc_mbox_of_match[] = {
+	{ .compatible = "arm,scmi-smc" },
+	{ /* Sentinel */ },
+};
+/*
+ * The module must load for an arm,scmi-smc node too: the SMC transport
+ * declines a node with mboxes, and without this alias a modular build would
+ * load only the SMC module and leave the node unbound.
+ */
+MODULE_DEVICE_TABLE(of, scmi_smc_mbox_of_match);
+
+static int scmi_smc_mbox_probe(struct platform_device *pdev)
+{
+	if (!of_property_present(pdev->dev.of_node, "mboxes"))
+		return -ENODEV;
+	return scmi_mailbox_probe(pdev);
+}
+
+static struct platform_driver scmi_smc_mbox_driver = {
+	.driver = {
+		.name = "scmi_smc_mbox_transport",
+		.of_match_table = scmi_smc_mbox_of_match,
+	},
+	.probe = scmi_smc_mbox_probe,
+};
+
+static struct platform_driver * const scmi_mailbox_drivers[] = {
+	&scmi_mailbox_driver,
+	&scmi_smc_mbox_driver,
+};
+
+static int __init scmi_mailbox_init(void)
+{
+	return platform_register_drivers(scmi_mailbox_drivers,
+					 ARRAY_SIZE(scmi_mailbox_drivers));
+}
+module_init(scmi_mailbox_init);
+
+static void __exit scmi_mailbox_exit(void)
+{
+	platform_unregister_drivers(scmi_mailbox_drivers,
+				    ARRAY_SIZE(scmi_mailbox_drivers));
+}
+module_exit(scmi_mailbox_exit);
 
 MODULE_AUTHOR("Sudeep Holla <sudeep.holla@arm.com>");
 MODULE_DESCRIPTION("SCMI Mailbox Transport driver");

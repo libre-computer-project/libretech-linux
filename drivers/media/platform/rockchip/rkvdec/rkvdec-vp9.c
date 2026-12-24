@@ -148,6 +148,7 @@ struct rkvdec_vp9_frame_info {
 	u32 reference_mode : 2;
 	u32 tx_mode : 3;
 	u32 interpolation_filter : 3;
+	u32 seg_en_since_intra : 1;
 	u32 flags;
 	u64 timestamp;
 	struct v4l2_vp9_segmentation seg;
@@ -366,13 +367,16 @@ get_ref_buf(struct rkvdec_ctx *ctx, struct vb2_v4l2_buffer *dst, u64 timestamp)
 	return vb2_to_rkvdec_decoded_buf(buf);
 }
 
+/*
+ * The co-located MVs follow the picture, which the hardware wrote at the
+ * CAPTURE format's strides: place them by the layout the frame was decoded
+ * with, not by its coded size, which is smaller after a resize.
+ */
 static dma_addr_t get_mv_base_addr(struct rkvdec_decoded_buffer *buf)
 {
-	unsigned int aligned_pitch, aligned_height, yuv_len;
+	unsigned int yuv_len;
 
-	aligned_height = round_up(buf->vp9.height, 64);
-	aligned_pitch = round_up(buf->vp9.width * buf->vp9.bit_depth, 512) / 8;
-	yuv_len = (aligned_height * aligned_pitch * 3) / 2;
+	yuv_len = (buf->vp9.aligned_height * buf->vp9.pitch * 3) / 2;
 
 	return vb2_dma_contig_plane_dma_addr(&buf->base.vb.vb2_buf, 0) +
 	       yuv_len;
@@ -387,7 +391,8 @@ static void config_ref_registers(struct rkvdec_ctx *ctx,
 	struct rkvdec_vp9_ctx *vp9_ctx = ctx->priv;
 	struct rkvdec_regs *regs = &vp9_ctx->regs;
 
-	aligned_height = round_up(ref_buf->vp9.height, 64);
+	/* the reference is read at the strides it was written with */
+	aligned_height = ref_buf->vp9.aligned_height;
 	regs->vp9.reg17_19[i].frameheight = ref_buf->vp9.height;
 	regs->vp9.reg17_19[i].framewidth = ref_buf->vp9.width;
 
@@ -396,7 +401,7 @@ static void config_ref_registers(struct rkvdec_ctx *ctx,
 	if (&ref_buf->base.vb == run->base.bufs.dst)
 		return;
 
-	aligned_pitch = round_up(ref_buf->vp9.width * ref_buf->vp9.bit_depth, 512) / 8;
+	aligned_pitch = ref_buf->vp9.pitch;
 	y_len = aligned_height * aligned_pitch;
 	yuv_len = (y_len * 3) / 2;
 
@@ -446,12 +451,18 @@ static void config_seg_registers(struct rkvdec_ctx *ctx, unsigned int segid)
 		(seg->flags & V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE);
 }
 
-static void update_dec_buf_info(struct rkvdec_decoded_buffer *buf,
+static void update_dec_buf_info(struct rkvdec_ctx *ctx,
+				struct rkvdec_decoded_buffer *buf,
 				const struct v4l2_ctrl_vp9_frame *dec_params)
 {
+	const struct v4l2_pix_format_mplane *fmt = &ctx->decoded_fmt.fmt.pix_mp;
+
 	buf->vp9.width = dec_params->frame_width_minus_1 + 1;
 	buf->vp9.height = dec_params->frame_height_minus_1 + 1;
 	buf->vp9.bit_depth = dec_params->bit_depth;
+	/* as config_registers() programs the output strides */
+	buf->vp9.pitch = round_up(fmt->width * dec_params->bit_depth, 512) / 8;
+	buf->vp9.aligned_height = round_up(fmt->height, 64);
 }
 
 static void update_ctx_cur_info(struct rkvdec_vp9_ctx *vp9_ctx,
@@ -498,7 +509,7 @@ static void config_registers(struct rkvdec_ctx *ctx,
 	else
 		last = dst;
 
-	update_dec_buf_info(dst, dec_params);
+	update_dec_buf_info(ctx, dst, dec_params);
 	update_ctx_cur_info(vp9_ctx, dst, dec_params);
 	seg = &dec_params->seg;
 
@@ -535,11 +546,19 @@ static void config_registers(struct rkvdec_ctx *ctx,
 	if (intra_only)
 		memset(vp9_ctx->count_tbl.cpu, 0, vp9_ctx->count_tbl.size);
 
+	/*
+	 * The hardware writes a segment map only on a frame that codes one
+	 * (segmentation on and update_map), and reads the previous map from
+	 * SEGIDLAST. So the two maps change places after such a frame, and
+	 * every frame until the next one reads the map it wrote, as Rockchip's
+	 * MPP does. Switching before a frame instead, and on a frame with
+	 * segmentation off, pointed a frame that keeps its map at the map
+	 * before the last update (vp90-2-09-aq2, -19-skip, -15-segkey_adpq).
+	 */
 	vp9_ctx->cur.segmapid = vp9_ctx->last.segmapid;
-	if (!intra_only &&
-	    !(dec_params->flags & V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) &&
-	    (!(seg->flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED) ||
-	     (seg->flags & V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP)))
+	if (vp9_ctx->last.valid &&
+	    (vp9_ctx->last.seg.flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED) &&
+	    (vp9_ctx->last.seg.flags & V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP))
 		vp9_ctx->cur.segmapid++;
 
 	for (i = 0; i < ARRAY_SIZE(ref_bufs); i++)
@@ -591,9 +610,23 @@ static void config_registers(struct rkvdec_ctx *ctx,
 		}
 	}
 
+	/*
+	 * SEG_EN_LASTFRAME says some frame since the last reset had
+	 * segmentation on, not only the previous one (MPP's
+	 * segmentation_enable_flag_last). A frame with segmentation off in
+	 * between leaves the map alone, and with the bit clear the next frame
+	 * that keeps its map decoded wrong (vp90-2-19-skip-02). An intra or
+	 * error-resilient frame resets the previous segment IDs (the spec's
+	 * setup_past_independence), so it clears the state too.
+	 */
+	vp9_ctx->cur.seg_en_since_intra =
+		!intra_only && vp9_ctx->last.valid &&
+		!(dec_params->flags & V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) &&
+		vp9_ctx->last.seg_en_since_intra;
 	regs->vp9.reg33.segmentation_enable_lstframe =
-		vp9_ctx->last.valid && !intra_only &&
-		vp9_ctx->last.seg.flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED;
+		vp9_ctx->cur.seg_en_since_intra;
+	if (seg->flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED)
+		vp9_ctx->cur.seg_en_since_intra = 1;
 
 	regs->vp9.reg33.last_show_frame =
 		vp9_ctx->last.valid &&
@@ -643,17 +676,27 @@ static void config_registers(struct rkvdec_ctx *ctx,
 		offsetof(struct rkvdec_vp9_priv_tbl, segmap) +
 		(RKVDEC_VP9_MAX_SEGMAP_SIZE * vp9_ctx->cur.segmapid);
 
+	/*
+	 * The previous frame's motion vectors are used only at the same size
+	 * (the spec's UsePrevFrameMvs). Its buffer may be a smaller one.
+	 */
 	if (!intra_only &&
 	    !(dec_params->flags & V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) &&
-	    vp9_ctx->last.valid)
+	    vp9_ctx->last.valid &&
+	    last->vp9.width == dst->vp9.width &&
+	    last->vp9.height == dst->vp9.height)
 		mv_ref = last;
 	else
 		mv_ref = dst;
 
 	regs->vp9.refcolmv_base = get_mv_base_addr(mv_ref);
 
-	regs->vp9.performance_cycle = ctx->decoded_fmt.fmt.pix_mp.width |
-		       (ctx->decoded_fmt.fmt.pix_mp.height << 16);
+	/*
+	 * The VP9 decoder takes the current frame's size from this register
+	 * (MPP: "reuse reg64"). It is the frame's own size, which is smaller
+	 * than the capture format after a resize.
+	 */
+	regs->vp9.performance_cycle = dst->vp9.width | (dst->vp9.height << 16);
 
 	regs->vp9.reg44.strmd_error_e = 0xe;
 
@@ -661,10 +704,31 @@ static void config_registers(struct rkvdec_ctx *ctx,
 			   MIN(sizeof(*regs), sizeof(u32) * rkvdec->variant->num_regs));
 }
 
+/*
+ * The RK3328 and the RK3399 decode the inter frames of a picture under 64
+ * pixels in either dimension wrong without reporting an error, and so does
+ * Rockchip's MPP on the RK3328.
+ */
+static bool frame_too_small(struct rkvdec_ctx *ctx,
+			    const struct v4l2_ctrl_vp9_frame *frame)
+{
+	u32 min_picture = ctx->coded_fmt_desc->min_picture;
+
+	return frame->frame_width_minus_1 + 1 < min_picture ||
+	       frame->frame_height_minus_1 + 1 < min_picture;
+}
+
 static int validate_dec_params(struct rkvdec_ctx *ctx,
 			       const struct v4l2_ctrl_vp9_frame *dec_params)
 {
 	unsigned int aligned_width, aligned_height;
+
+	/*
+	 * The frame control is refused when it is set, but a request queued
+	 * without one runs with the last or the default (1x1) control.
+	 */
+	if (frame_too_small(ctx, dec_params))
+		return -EINVAL;
 
 	/* We only support profile 0. */
 	if (dec_params->profile != 0) {
@@ -677,11 +741,15 @@ static int validate_dec_params(struct rkvdec_ctx *ctx,
 	aligned_height = round_up(dec_params->frame_height_minus_1 + 1, 64);
 
 	/*
-	 * Userspace should update the capture/decoded format when the
-	 * resolution changes.
+	 * A frame may be smaller than the capture format: a VP9 resize to a
+	 * smaller size predicts from the larger references, which must stay
+	 * in the buffers the client allocated, so the format cannot be
+	 * changed under them. The frame is written at the format's strides,
+	 * and each buffer records that layout for when it is a reference. A
+	 * larger frame does not fit: userspace must update the capture format.
 	 */
-	if (aligned_width != ctx->decoded_fmt.fmt.pix_mp.width ||
-	    aligned_height != ctx->decoded_fmt.fmt.pix_mp.height) {
+	if (aligned_width > ctx->decoded_fmt.fmt.pix_mp.width ||
+	    aligned_height > ctx->decoded_fmt.fmt.pix_mp.height) {
 		dev_err(ctx->dev->dev,
 			"unexpected bitstream resolution %dx%d\n",
 			dec_params->frame_width_minus_1 + 1,
@@ -714,6 +782,11 @@ static int rkvdec_vp9_run_preamble(struct rkvdec_ctx *ctx,
 	ret = validate_dec_params(ctx, dec_params);
 	if (ret)
 		return ret;
+
+	/* prepared before the capture format grew: too small for it */
+	if (vb2_plane_size(&run->base.bufs.dst->vb2_buf, 0) <
+	    ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].sizeimage)
+		return -EINVAL;
 
 	run->decode_params = dec_params;
 
@@ -1034,10 +1107,23 @@ static int rkvdec_vp9_adjust_fmt(struct rkvdec_ctx *ctx,
 	return 0;
 }
 
+static int rkvdec_vp9_try_ctrl(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl)
+{
+	if (ctrl->id != V4L2_CID_STATELESS_VP9_FRAME)
+		return 0;
+
+	/*
+	 * A smaller stream gets a 64x64 coded format, so the frame header is
+	 * the first place that shows its size.
+	 */
+	return frame_too_small(ctx, ctrl->p_new.p_vp9_frame) ? -EINVAL : 0;
+}
+
 const struct rkvdec_coded_fmt_ops rkvdec_vp9_fmt_ops = {
 	.adjust_fmt = rkvdec_vp9_adjust_fmt,
 	.start = rkvdec_vp9_start,
 	.stop = rkvdec_vp9_stop,
 	.run = rkvdec_vp9_run,
 	.done = rkvdec_vp9_done,
+	.try_ctrl = rkvdec_vp9_try_ctrl,
 };

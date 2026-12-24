@@ -12,6 +12,8 @@
  *	Jeffy Chen <jeffy.chen@rock-chips.com>
  */
 
+#include <linux/dma-buf.h>
+#include <linux/unaligned.h>
 #include <media/v4l2-hevc.h>
 #include <media/v4l2-mem2mem.h>
 
@@ -19,6 +21,7 @@
 #include "rkvdec-regs.h"
 #include "rkvdec-cabac.h"
 #include "rkvdec-hevc-common.h"
+#include "rkvdec-hevc-ext.h"
 #include "rkvdec-bitwriter.h"
 
 /* Size in u8/u32 units. */
@@ -115,6 +118,14 @@ struct rkvdec_hevc_ctx {
 	struct rkvdec_aux_buf priv_tbl;
 	struct v4l2_ctrl_hevc_scaling_matrix scaling_matrix_cache;
 	struct rkvdec_regs regs;
+	/* Bounce buffer for a stream with its slice header extensions stripped */
+	struct rkvdec_aux_buf strm;
+	/* This run decodes from strm, strm_len bytes long */
+	bool ext_stripped;
+	u32 strm_len;
+	/* Where the running frame's end marks are in the CAPTURE buffer */
+	unsigned int end_marks[2];
+	unsigned int num_end_marks;
 };
 
 static void assemble_hw_pps(struct rkvdec_ctx *ctx,
@@ -249,7 +260,9 @@ static void assemble_hw_pps(struct rkvdec_ctx *ctx,
 	WRITE_PPS(!!(pps->flags & V4L2_HEVC_PPS_FLAG_LISTS_MODIFICATION_PRESENT),
 		  LISTS_MODIFICATION_PRESENT_FLAG);
 	WRITE_PPS(pps->log2_parallel_merge_level_minus2 + 2, LOG2_PARALLEL_MERGE_LEVEL);
-	WRITE_PPS(!!(pps->flags & V4L2_HEVC_PPS_FLAG_SLICE_SEGMENT_HEADER_EXTENSION_PRESENT),
+	/* The hardware cannot parse the extension: rkvdec_hevc_strip_ext() took it out. */
+	WRITE_PPS(!!(pps->flags & V4L2_HEVC_PPS_FLAG_SLICE_SEGMENT_HEADER_EXTENSION_PRESENT) &&
+		  !hevc_ctx->ext_stripped,
 		  SLICE_SEGMENT_HEADER_EXTENSION_PRESENT_FLAG);
 	WRITE_PPS(pps->num_tile_columns_minus1 + 1, NUM_TILE_COLUMNS);
 	WRITE_PPS(pps->num_tile_rows_minus1 + 1, NUM_TILE_ROWS);
@@ -300,7 +313,7 @@ static void assemble_sw_rps(struct rkvdec_ctx *ctx,
 	struct rkvdec_hevc_ctx *hevc_ctx = ctx->priv;
 	struct rkvdec_hevc_priv_tbl *priv_tbl = hevc_ctx->priv_tbl.cpu;
 	struct rkvdec_rps_packet *hw_ps;
-	int i, j;
+	int i, j, k;
 	unsigned int lowdelay;
 
 #define WRITE_RPS(value, field) rkvdec_set_bw_field(hw_ps->info, field, value)
@@ -315,12 +328,21 @@ static void assemble_sw_rps(struct rkvdec_ctx *ctx,
 #define SHORT_TERM_RPS_BIT_OFFSET		BW_FIELD(193, 9)
 #define NUM_RPS_POC				BW_FIELD(202, 4)
 
-	for (j = 0; j < run->num_slices; j++) {
+	/*
+	 * One packet per slice, not per slice segment: the hardware indexes
+	 * the table by slice, and a dependent slice segment takes its
+	 * independent segment's header (Rockchip MPP writes it the same way,
+	 * hal_h265d_slice_output_rps()). A packet per segment shifts every
+	 * later slice onto another slice's references.
+	 */
+	for (j = 0, k = 0; j < run->num_slices; j++) {
 		uint st_bit_offset = 0;
 		uint num_l0_refs = 0;
 		uint num_l1_refs = 0;
 
 		sl_params = &run->slices_params[j];
+		if (sl_params->flags & V4L2_HEVC_SLICE_PARAMS_FLAG_DEPENDENT_SLICE_SEGMENT)
+			continue;
 		dpb = decode_params->dpb;
 
 		if (sl_params->slice_type != V4L2_HEVC_SLICE_TYPE_I) {
@@ -334,29 +356,37 @@ static void assemble_sw_rps(struct rkvdec_ctx *ctx,
 			lowdelay = 0;
 		}
 
-		hw_ps = &priv_tbl->rps[j];
+		hw_ps = &priv_tbl->rps[k++];
 		memset(hw_ps, 0, sizeof(*hw_ps));
 
 		for (i = 0; i < num_l0_refs; i++) {
-			const struct v4l2_hevc_dpb_entry dpb_l0 = dpb[sl_params->ref_idx_l0[i]];
+			u8 idx = sl_params->ref_idx_l0[i];
 
-			WRITE_RPS(!!(dpb_l0.flags & V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE),
+			WRITE_RPS(idx, REF_PIC_IDX_L0(i));
+
+			/* 0xff marks a missing reference */
+			if (idx >= ARRAY_SIZE(decode_params->dpb))
+				continue;
+
+			WRITE_RPS(!!(dpb[idx].flags & V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE),
 				  REF_PIC_LONG_TERM_L0(i));
-			WRITE_RPS(sl_params->ref_idx_l0[i], REF_PIC_IDX_L0(i));
 
-			if (dpb_l0.pic_order_cnt_val > sl_params->slice_pic_order_cnt)
+			if (dpb[idx].pic_order_cnt_val > sl_params->slice_pic_order_cnt)
 				lowdelay = 0;
 		}
 
 		for (i = 0; i < num_l1_refs; i++) {
-			const struct v4l2_hevc_dpb_entry dpb_l1 = dpb[sl_params->ref_idx_l1[i]];
-			int is_long_term =
-				!!(dpb_l1.flags & V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE);
+			u8 idx = sl_params->ref_idx_l1[i];
 
-			WRITE_RPS(is_long_term, REF_PIC_LONG_TERM_L1(i));
-			WRITE_RPS(sl_params->ref_idx_l1[i], REF_PIC_IDX_L1(i));
+			WRITE_RPS(idx, REF_PIC_IDX_L1(i));
 
-			if (dpb_l1.pic_order_cnt_val > sl_params->slice_pic_order_cnt)
+			if (idx >= ARRAY_SIZE(decode_params->dpb))
+				continue;
+
+			WRITE_RPS(!!(dpb[idx].flags & V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE),
+				  REF_PIC_LONG_TERM_L1(i));
+
+			if (dpb[idx].pic_order_cnt_val > sl_params->slice_pic_order_cnt)
 				lowdelay = 0;
 		}
 
@@ -429,10 +459,14 @@ static void config_registers(struct rkvdec_ctx *ctx,
 	regs->common.reg03.y_hor_virstride = hor_virstride / 16;
 
 	/* config rlc base address */
-	rlc_addr = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0);
+	if (hevc_ctx->ext_stripped) {
+		rlc_addr = hevc_ctx->strm.dma;
+		rlc_len = hevc_ctx->strm_len;
+	} else {
+		rlc_addr = vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, 0);
+		rlc_len = vb2_get_plane_payload(&src_buf->vb2_buf, 0);
+	}
 	regs->common.strm_rlc_base = rlc_addr;
-
-	rlc_len = vb2_get_plane_payload(&src_buf->vb2_buf, 0);
 	regs->common.stream_len = round_up(rlc_len, 16) + 64;
 
 	/* config cabac table */
@@ -537,7 +571,177 @@ static void rkvdec_hevc_stop(struct rkvdec_ctx *ctx)
 
 	dma_free_coherent(rkvdec->dev, hevc_ctx->priv_tbl.size,
 			  hevc_ctx->priv_tbl.cpu, hevc_ctx->priv_tbl.dma);
+	if (hevc_ctx->strm.cpu)
+		dma_free_coherent(rkvdec->dev, hevc_ctx->strm.size,
+				  hevc_ctx->strm.cpu, hevc_ctx->strm.dma);
 	kfree(hevc_ctx);
+}
+
+/*
+ * A PPS with slice_segment_header_extension_present_flag, on a variant that
+ * strips the extension: copy the stream to the bounce buffer with each
+ * slice's extension stripped (rkvdec-hevc-ext.c). If the copy cannot be
+ * made, the stream goes to the hardware as it came, which decodes it as
+ * before.
+ */
+static void rkvdec_hevc_strip_ext(struct rkvdec_ctx *ctx,
+				  struct rkvdec_hevc_run *run)
+{
+	struct rkvdec_hevc_ctx *hevc_ctx = ctx->priv;
+	struct vb2_buffer *src = &run->base.bufs.src->vb2_buf;
+	struct rkvdec_hevc_ext_params e = {
+		.sps = run->sps,
+		.pps = run->pps,
+		.decode_params = run->decode_params,
+		.slices = run->slices_params,
+		.num_slices = run->num_slices,
+	};
+	/* room for an emulation prevention byte per slice, and the tail */
+	size_t need = vb2_plane_size(src, 0) + 256;
+	const u8 *in;
+	int len;
+
+	hevc_ctx->ext_stripped = false;
+	if (!ctx->dev->variant->hevc_strip_header_ext)
+		return;
+	if (!(run->pps->flags & V4L2_HEVC_PPS_FLAG_SLICE_SEGMENT_HEADER_EXTENSION_PRESENT))
+		return;
+	in = vb2_plane_vaddr(src, 0);
+	if (!in || !run->slices_params) {
+		dev_warn_ratelimited(ctx->dev->dev,
+				     "HEVC: slice header extension not stripped (no %s)\n",
+				     in ? "slice parameters" : "kernel mapping");
+		return;
+	}
+
+	if (hevc_ctx->strm.size < need) {
+		if (hevc_ctx->strm.cpu)
+			dma_free_coherent(ctx->dev->dev, hevc_ctx->strm.size,
+					  hevc_ctx->strm.cpu, hevc_ctx->strm.dma);
+		hevc_ctx->strm.size = 0;
+		hevc_ctx->strm.cpu = dma_alloc_coherent(ctx->dev->dev, need,
+							&hevc_ctx->strm.dma,
+							GFP_KERNEL);
+		if (!hevc_ctx->strm.cpu)
+			return;
+		hevc_ctx->strm.size = need;
+	}
+
+	/*
+	 * The hardware reads up to round_up(len, 16) + 64 bytes (stream_len):
+	 * keep 80 bytes past the stream and zero them, as MPP zeroes its tail.
+	 */
+	len = rkvdec_hevc_strip_header_ext(hevc_ctx->strm.cpu,
+					   hevc_ctx->strm.size - 80, in,
+					   vb2_get_plane_payload(src, 0), &e);
+	if (len < 0) {
+		dev_warn_ratelimited(ctx->dev->dev,
+				     "HEVC: slice header extension not stripped (%d)\n",
+				     len);
+		return;
+	}
+	memset(hevc_ctx->strm.cpu + len, 0, 80);
+	hevc_ctx->strm_len = len;
+	hevc_ctx->ext_stripped = true;
+}
+
+/* A value the decoder does not write by chance */
+#define RKVDEC_HEVC_END_MARK	0x9e3779b97f4a7c15ULL
+
+/*
+ * A picture one 64x64 CTB wide with an even number of CTB rows decodes right,
+ * but the hardware never signals ready for it: it ends with its timeout, about
+ * 42 ms later. (With an odd number of rows, or more CTBs across, it signals
+ * ready.) A frame that hangs after the entropy decoding ends with the same
+ * status and no register tells the two apart, so the end of the picture is
+ * marked in the CAPTURE buffer: the marks are gone only when the decoder wrote
+ * the last luma and chroma rows. Without a CPU mapping of the buffer nothing
+ * is marked, and the frame stays an error.
+ */
+static void rkvdec_hevc_mark_end(struct rkvdec_ctx *ctx,
+				 const struct rkvdec_hevc_run *run)
+{
+	const struct v4l2_pix_format_mplane *fmt = &ctx->decoded_fmt.fmt.pix_mp;
+	struct vb2_buffer *vb = &run->base.bufs.dst->vb2_buf;
+	const struct v4l2_ctrl_hevc_sps *sps = run->sps;
+	struct rkvdec_hevc_ctx *hevc_ctx = ctx->priv;
+	unsigned int stride = fmt->plane_fmt[0].bytesperline;
+	unsigned int width = sps->pic_width_in_luma_samples;
+	unsigned int height = sps->pic_height_in_luma_samples;
+	unsigned int ctb_log2, row_end, i;
+	struct dma_buf *dbuf = NULL;
+	u8 *vaddr;
+
+	hevc_ctx->num_end_marks = 0;
+
+	ctb_log2 = sps->log2_min_luma_coding_block_size_minus3 + 3 +
+		   sps->log2_diff_max_min_luma_coding_block_size;
+	if (ctb_log2 != 6 || width > 64 || DIV_ROUND_UP(height, 64) & 1)
+		return;
+
+	row_end = width * (sps->bit_depth_luma_minus8 + 8) / 8;
+	if (row_end < sizeof(u64) || row_end > stride || height < 2 ||
+	    height > fmt->height)
+		return;
+
+	vaddr = vb2_plane_vaddr(vb, 0);
+	if (!vaddr)
+		return;
+
+	if (vb->memory == VB2_MEMORY_DMABUF) {
+		dbuf = vb->planes[0].dbuf;
+		if (dma_buf_begin_cpu_access(dbuf, DMA_BIDIRECTIONAL))
+			return;
+	}
+
+	hevc_ctx->end_marks[0] = (height - 1) * stride + row_end - sizeof(u64);
+	hevc_ctx->end_marks[1] = (fmt->height + height / 2 - 1) * stride +
+				 row_end - sizeof(u64);
+	hevc_ctx->num_end_marks = sps->chroma_format_idc ? 2 : 1;
+	for (i = 0; i < hevc_ctx->num_end_marks; i++)
+		put_unaligned_le64(RKVDEC_HEVC_END_MARK,
+				   vaddr + hevc_ctx->end_marks[i]);
+
+	if (dbuf && dma_buf_end_cpu_access(dbuf, DMA_BIDIRECTIONAL))
+		hevc_ctx->num_end_marks = 0;
+}
+
+static bool rkvdec_hevc_complete_without_rdy(struct rkvdec_ctx *ctx, u32 status)
+{
+	const u32 mask = RKVDEC_TIMEOUT_STA | RKVDEC_CABU_END_STA |
+			 RKVDEC_BUS_STA | RKVDEC_ERR_STA |
+			 RKVDEC_BUF_EMPTY_STA | RKVDEC_COLMV_REF_ERR_STA;
+	struct rkvdec_hevc_ctx *hevc_ctx = ctx->priv;
+	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	struct dma_buf *dbuf = NULL;
+	bool complete = true;
+	unsigned int i;
+	u8 *vaddr;
+
+	if (!hevc_ctx->num_end_marks || !dst ||
+	    (status & mask) != (RKVDEC_TIMEOUT_STA | RKVDEC_CABU_END_STA))
+		return false;
+
+	vaddr = vb2_plane_vaddr(&dst->vb2_buf, 0);
+	if (!vaddr)
+		return false;
+
+	if (dst->vb2_buf.memory == VB2_MEMORY_DMABUF) {
+		dbuf = dst->vb2_buf.planes[0].dbuf;
+		if (dma_buf_begin_cpu_access(dbuf, DMA_FROM_DEVICE))
+			return false;
+	}
+
+	dma_rmb();
+	for (i = 0; i < hevc_ctx->num_end_marks; i++)
+		if (get_unaligned_le64(vaddr + hevc_ctx->end_marks[i]) ==
+		    RKVDEC_HEVC_END_MARK)
+			complete = false;
+
+	if (dbuf)
+		dma_buf_end_cpu_access(dbuf, DMA_FROM_DEVICE);
+
+	return complete;
 }
 
 static int rkvdec_hevc_run(struct rkvdec_ctx *ctx)
@@ -549,12 +753,14 @@ static int rkvdec_hevc_run(struct rkvdec_ctx *ctx)
 	u32 reg;
 
 	rkvdec_hevc_run_preamble(ctx, &run);
+	rkvdec_hevc_strip_ext(ctx, &run);
 
 	rkvdec_hevc_assemble_hw_scaling_list(ctx, &run, &tbl->scaling_list,
 					     &hevc_ctx->scaling_matrix_cache);
 	assemble_hw_pps(ctx, &run);
 	assemble_sw_rps(ctx, &run);
 	config_registers(ctx, &run);
+	rkvdec_hevc_mark_end(ctx, &run);
 
 	rkvdec_run_postamble(ctx, &run.base);
 
@@ -589,6 +795,7 @@ const struct rkvdec_coded_fmt_ops rkvdec_hevc_fmt_ops = {
 	.start = rkvdec_hevc_start,
 	.stop = rkvdec_hevc_stop,
 	.run = rkvdec_hevc_run,
+	.complete_without_rdy = rkvdec_hevc_complete_without_rdy,
 	.try_ctrl = rkvdec_hevc_try_ctrl,
 	.get_image_fmt = rkvdec_hevc_get_image_fmt,
 };

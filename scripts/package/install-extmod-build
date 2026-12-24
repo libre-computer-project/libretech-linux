@@ -9,10 +9,13 @@ is_enabled() {
 	grep -q "^$1=y" include/config/auto.conf
 }
 
+# scripts/kernel-doc is a link to ../tools/docs/kernel-doc, which is not installed
+# (external module builds do not run it): installed, it would dangle.
 find_in_scripts() {
 	find scripts \
 		\( -name atomic -o -name dtc -o -name kconfig -o -name package \) -prune -o \
-		! -name unifdef -a ! -name mk_elfconfig -a \( -type f -o -type l \) -print
+		! -name unifdef -a ! -name mk_elfconfig -a ! -path scripts/kernel-doc -a \
+		\( -type f -o -type l \) -print
 }
 
 mkdir -p "${destdir}"
@@ -72,4 +75,7 @@ if [ "${CC}" != "${HOSTCC}" ]; then
 	rm -f "${destdir}/scripts/Kbuild"
 fi
 
-find "${destdir}" \( -name '.*.cmd' -o -name '*.o' \) -delete
+# Generated assembly (scripts/mod/devicetable-offsets.s) is an intermediate like the
+# objects: nothing builds from it once modpost exists, and its -fverbose-asm comments
+# carry the build machine's absolute source paths.
+find "${destdir}" \( -name '.*.cmd' -o -name '*.o' -o -name '*.s' \) -delete

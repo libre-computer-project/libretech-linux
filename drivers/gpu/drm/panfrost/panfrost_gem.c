@@ -101,21 +101,35 @@ static void panfrost_gem_free_object(struct drm_gem_object *obj)
 	panfrost_gem_debugfs_bo_rm(bo);
 	mutex_destroy(&bo->label.lock);
 
-	if (bo->sgts) {
-		int i;
-		int n_sgt = bo->base.base.size / SZ_2M;
-
-		for (i = 0; i < n_sgt; i++) {
-			if (bo->sgts[i].sgl) {
-				dma_unmap_sgtable(pfdev->base.dev, &bo->sgts[i],
-						  DMA_BIDIRECTIONAL, 0);
-				sg_free_table(&bo->sgts[i]);
-			}
-		}
-		kvfree(bo->sgts);
-	}
+	panfrost_gem_heap_free_sgts(bo);
 
 	drm_gem_shmem_free(&bo->base);
+}
+
+/**
+ * panfrost_gem_heap_free_sgts() - DMA-unmap and free a heap BO's chunk tables
+ * @bo: the BO; a no-op unless it has faulted in at least one chunk.
+ *
+ * The pages themselves stay in bo->base.pages; the caller puts them.
+ */
+void panfrost_gem_heap_free_sgts(struct panfrost_gem_object *bo)
+{
+	struct panfrost_device *pfdev = to_panfrost_device(bo->base.base.dev);
+	int i, n_sgt = bo->base.base.size / SZ_2M;
+
+	if (!bo->sgts)
+		return;
+
+	for (i = 0; i < n_sgt; i++) {
+		if (bo->sgts[i].sgl) {
+			dma_unmap_sgtable(pfdev->base.dev, &bo->sgts[i],
+					  DMA_BIDIRECTIONAL, 0);
+			sg_free_table(&bo->sgts[i]);
+		}
+	}
+	kvfree(bo->sgts);
+	bo->sgts = NULL;
+	bo->heap_rss_size = 0;
 }
 
 struct panfrost_gem_mapping *

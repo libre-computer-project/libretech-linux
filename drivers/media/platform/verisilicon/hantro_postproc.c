@@ -13,6 +13,7 @@
 #include "hantro_g1_regs.h"
 #include "hantro_g2_regs.h"
 #include "hantro_v4l2.h"
+#include "rockchip_vpu2_regs.h"
 
 #define HANTRO_PP_REG_WRITE(vpu, reg_name, val) \
 { \
@@ -52,6 +53,30 @@ static const struct hantro_postproc_regs hantro_g1_postproc_regs = {
 	.display_width = {G1_REG_PP_DISPLAY_WIDTH_IN_EXT, 0, 0xfff},
 	.input_width_ext = {G1_REG_PP_DISPLAY_WIDTH_IN_EXT, 26, 0x7},
 	.input_height_ext = {G1_REG_PP_DISPLAY_WIDTH_IN_EXT, 29, 0x7},
+};
+
+/*
+ * The same post-processor behind the Rockchip VDPU2 (RK3399), at its own
+ * offsets. Field layout from Rockchip MPP's VDPU2 register set; unlike G1
+ * the input height field is 8 bits wide, with a 3-bit extension.
+ */
+static const struct hantro_postproc_regs rockchip_vpu2_postproc_regs = {
+	.pipeline_en = {VDPU_REG_PP_CTRL, 4, 0x1},
+	.max_burst = {VDPU_REG_PP_AXI_CTRL, 0, 0x1f},
+	.clk_gate = {VDPU_REG_PP_CTRL, 3, 0x1},
+	.out_swap32 = {VDPU_REG_PP_DATA_ENDIAN, 11, 0x1},
+	.out_endian = {VDPU_REG_PP_DATA_ENDIAN, 3, 0x1},
+	.out_luma_base = {VDPU_REG_PP_OUT_LUMA_BASE, 0, 0xffffffff},
+	.input_width = {VDPU_REG_PP_IN_SIZE, 0, 0x1ff},
+	.input_height = {VDPU_REG_PP_IN_SIZE, 21, 0xff},
+	.output_width = {VDPU_REG_PP_OUT_SIZE, 0, 0x7ff},
+	.output_height = {VDPU_REG_PP_OUT_SIZE, 16, 0x7ff},
+	.input_fmt = {VDPU_REG_PP_FORMAT, 8, 0x7},
+	.output_fmt = {VDPU_REG_PP_FORMAT, 11, 0x7},
+	.orig_width = {VDPU_REG_PP_IN_SIZE, 12, 0x1ff},
+	.display_width = {VDPU_REG_PP_DISPLAY_WIDTH, 0, 0xfff},
+	.input_width_ext = {VDPU_REG_PP_IN_SIZE, 9, 0x7},
+	.input_height_ext = {VDPU_REG_PP_IN_SIZE, 29, 0x7},
 };
 
 bool hantro_needs_postproc(const struct hantro_ctx *ctx,
@@ -107,6 +132,57 @@ static void hantro_postproc_g1_enable(struct hantro_ctx *ctx)
 	HANTRO_PP_REG_WRITE(vpu, display_width, ctx->dst_fmt.width);
 	HANTRO_PP_REG_WRITE(vpu, input_width_ext, MB_WIDTH(ctx->dst_fmt.width) >> 9);
 	HANTRO_PP_REG_WRITE(vpu, input_height_ext, MB_HEIGHT(ctx->dst_fmt.height >> 8));
+}
+
+#define VPU2_PP_REG_WRITE(vpu, reg_name, val) \
+	hantro_reg_write(vpu, &rockchip_vpu2_postproc_regs.reg_name, val)
+
+static void hantro_postproc_vpu2_enable(struct hantro_ctx *ctx)
+{
+	struct hantro_dev *vpu = ctx->dev;
+	struct vb2_v4l2_buffer *dst_buf;
+	unsigned int mb_w = MB_WIDTH(ctx->dst_fmt.width);
+	unsigned int mb_h = MB_HEIGHT(ctx->dst_fmt.height);
+	u32 dst_pp_fmt;
+	dma_addr_t dst_dma;
+
+	/* Turn on pipeline mode. Must be done first. */
+	VPU2_PP_REG_WRITE(vpu, pipeline_en, 0x1);
+
+	switch (ctx->vpu_dst_fmt->fourcc) {
+	case V4L2_PIX_FMT_YUYV:
+		dst_pp_fmt = VPU_PP_OUT_YUYV;
+		break;
+	default:
+		WARN(1, "output format %d not supported by the post-processor, this wasn't expected.",
+		     ctx->vpu_dst_fmt->fourcc);
+		dst_pp_fmt = 0;
+		break;
+	}
+
+	dst_buf = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	dst_dma = vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0);
+
+	VPU2_PP_REG_WRITE(vpu, clk_gate, 0x1);
+	VPU2_PP_REG_WRITE(vpu, out_endian, 0x1);
+	VPU2_PP_REG_WRITE(vpu, out_swap32, 0x1);
+	VPU2_PP_REG_WRITE(vpu, max_burst, 16);
+	VPU2_PP_REG_WRITE(vpu, out_luma_base, dst_dma);
+	VPU2_PP_REG_WRITE(vpu, input_width, mb_w & 0x1ff);
+	VPU2_PP_REG_WRITE(vpu, input_width_ext, mb_w >> 9);
+	VPU2_PP_REG_WRITE(vpu, input_height, mb_h & 0xff);
+	VPU2_PP_REG_WRITE(vpu, input_height_ext, mb_h >> 8);
+	VPU2_PP_REG_WRITE(vpu, orig_width, mb_w);
+	VPU2_PP_REG_WRITE(vpu, input_fmt, VPU_PP_IN_NV12);
+	VPU2_PP_REG_WRITE(vpu, output_fmt, dst_pp_fmt);
+	VPU2_PP_REG_WRITE(vpu, output_width, ctx->dst_fmt.width);
+	VPU2_PP_REG_WRITE(vpu, output_height, ctx->dst_fmt.height);
+	VPU2_PP_REG_WRITE(vpu, display_width, ctx->dst_fmt.width);
+}
+
+static void hantro_postproc_vpu2_disable(struct hantro_ctx *ctx)
+{
+	VPU2_PP_REG_WRITE(ctx->dev, pipeline_en, 0x0);
 }
 
 static int down_scale_factor(struct hantro_ctx *ctx)
@@ -341,4 +417,15 @@ const struct hantro_postproc_ops hantro_g2_postproc_ops = {
 	.enable = hantro_postproc_g2_enable,
 	.disable = hantro_postproc_g2_disable,
 	.enum_framesizes = hantro_postproc_g2_enum_framesizes,
+};
+
+/*
+ * With the post-processor pipelined, the decoder does not finish MPEG-2 field
+ * pictures: the conformance streams that carry them time out in
+ * hantro_watchdog() when decoded to YUYV, and decode correctly to NV12.
+ */
+const struct hantro_postproc_ops rockchip_vpu2_postproc_ops = {
+	.enable = hantro_postproc_vpu2_enable,
+	.disable = hantro_postproc_vpu2_disable,
+	.frames_only = true,
 };

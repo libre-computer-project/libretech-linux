@@ -263,6 +263,11 @@ extern bool timekeeping_rtc_skipresume(void);
 
 extern void timekeeping_inject_sleeptime64(const struct timespec64 *delta);
 
+/* A sleep or an off time the kernel could not measure: the clock is not synced */
+extern void timekeeping_mark_unsynced(void);
+/* A hibernation image is being restored: a nonstop clocksource restarted with the boot */
+extern void timekeeping_hibernation_restored(void);
+
 /*
  * Auxiliary clock interfaces
  */

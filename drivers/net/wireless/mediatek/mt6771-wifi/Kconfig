@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MT6771_WIFI
+	tristate "MediaTek MT6771 CONSYS Wi-Fi (cfg80211)"
+	depends on CFG80211 && MTK_CONSYS
+	help
+	  The Wi-Fi side of the connectivity subsystem (CONSYS) inside
+	  MT6771 / MT8183-family SoCs, an MT6631 radio running the gen3
+	  WIFI_RAM_CODE_6759 firmware, as a cfg80211 FullMAC station
+	  interface. It binds to the auxiliary device of the CONSYS core
+	  driver. Scanning only so far: no association or data path.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mt6771-wifi.

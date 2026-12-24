@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/iio/accel/memsic,mxc4005.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MEMSIC MXC4005 / MXC6655 3-axis accelerometer
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description:
+  MEMSIC 3-axis thermal accelerometers with an I2C interface, driven by
+  drivers/iio/accel/mxc4005.c, which reads an optional mount matrix.
+
+properties:
+  compatible:
+    enum:
+      - memsic,mxc4005
+      - memsic,mxc6655
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  mount-matrix:
+    description: an optional 3x3 mounting rotation matrix.
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        accelerometer@15 {
+            compatible = "memsic,mxc6655";
+            reg = <0x15>;
+            mount-matrix = "0", "-1", "0",
+                           "1", "0", "0",
+                           "0", "0", "1";
+        };
+    };

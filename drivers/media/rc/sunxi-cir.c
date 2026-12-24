@@ -16,7 +16,10 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/reset.h>
+#include <linux/scmi_lc_wake_cfg.h>
+#include <linux/suspend.h>
 #include <media/rc-core.h>
 
 #define SUNXI_IR_DEV "sunxi-ir"
@@ -96,6 +99,8 @@ struct sunxi_ir {
 	struct clk      *apb_clk;
 	struct reset_control *rst;
 	const char      *map_name;
+	/* The wake arm the OS holds, under rc->lock once rc is registered */
+	struct scmi_lc_wake_cfg_ir_list wake;
 };
 
 static irqreturn_t sunxi_ir_irq(int irqno, void *dev_id)
@@ -236,8 +241,121 @@ static void sunxi_ir_hw_exit(struct device *dev)
 	reset_control_assert(ir->rst);
 }
 
+/*
+ * The wake filter of a board whose always-on firmware (crust) decodes IR while
+ * the board sleeps and takes its wake list over SCMI 0x81 lc-wake-cfg. A frame
+ * is an rc-core scancode of the one protocol crust is built for.
+ */
+static u64 sunxi_ir_wake_protocols(u32 encoding)
+{
+	switch (encoding) {
+	case SCMI_LC_WAKE_CFG_IR_NEC:
+		return RC_PROTO_BIT_NEC;
+	case SCMI_LC_WAKE_CFG_IR_NECX:
+		return RC_PROTO_BIT_NECX;
+	case SCMI_LC_WAKE_CFG_IR_RC6:
+		return RC_PROTO_BIT_RC6_0 | RC_PROTO_BIT_RC6_6A_32 |
+		       RC_PROTO_BIT_RC6_MCE;
+	default:
+		return 0;
+	}
+}
+
+static u32 sunxi_ir_scancode_bits(enum rc_proto proto)
+{
+	switch (proto) {
+	case RC_PROTO_NEC:
+	case RC_PROTO_RC6_0:
+		return 0xffff;
+	case RC_PROTO_NECX:
+		return 0xffffff;
+	case RC_PROTO_RC6_MCE:
+		return 0xffff7fff;
+	default:
+		return 0xffffffff;
+	}
+}
+
+static int sunxi_ir_s_wakeup_filter(struct rc_dev *dev,
+				    struct rc_scancode_filter *filter)
+{
+	struct scmi_lc_wake_cfg_ir_list list = { };
+	struct device *parent = dev->dev.parent;
+	struct sunxi_ir *ir = dev->priv;
+	int ret;
+
+	/* No protocol, or no mask: IR does not wake the board. */
+	if (dev->wakeup_protocol != RC_PROTO_UNKNOWN && filter->mask) {
+		list.count = 1;
+		list.code[0] = filter->data;
+		/*
+		 * A frame of another of crust's modes can be longer: the bits
+		 * this protocol does not have must be 0.
+		 */
+		list.mask[0] = filter->mask |
+			       ~sunxi_ir_scancode_bits(dev->wakeup_protocol);
+	}
+
+	ret = lc_scmi_ir_wake_set(&list);
+	if (ret)
+		return ret;
+
+	/*
+	 * power/wakeup follows the arm as it comes and goes; a veto stands while
+	 * one armed filter replaces another.
+	 */
+	if (!list.count != !ir->wake.count)
+		device_set_wakeup_enable(parent, list.count);
+	device_wakeup_mark_user(parent);
+	ir->wake = list;
+
+	return 0;
+}
+
+/*
+ * power/wakeup can only veto: the list is sent empty for this sleep, and comes
+ * back at resume. crust decodes IR in deep and off, nothing does in s2idle.
+ */
+static void sunxi_ir_wake_suspend(struct device *dev)
+{
+	static const struct scmi_lc_wake_cfg_ir_list none;
+	struct sunxi_ir *ir = dev_get_drvdata(dev);
+	int ret;
+
+	if (!ir->wake.count)
+		return;
+
+	if (!device_may_wakeup(dev)) {
+		ret = lc_scmi_ir_wake_set(&none);
+		if (ret)
+			dev_warn(dev, "IR wake veto not sent, IR still wakes: %d\n",
+				 ret);
+		else
+			dev_info(dev, "IR wake vetoed by power/wakeup\n");
+	} else if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		dev_info(dev, "IR wake dropped, IR does not wake s2idle\n");
+	} else {
+		dev_info(dev, "IR wake armed, list of %u\n", ir->wake.count);
+	}
+}
+
+/* Always sent: after a hibernation crust holds the list of a fresh boot. */
+static void sunxi_ir_wake_resume(struct device *dev)
+{
+	struct sunxi_ir *ir = dev_get_drvdata(dev);
+	int ret;
+
+	if (!ir->rc->s_wakeup_filter)
+		return;
+
+	ret = lc_scmi_ir_wake_set(&ir->wake);
+	if (ret)
+		dev_warn(dev, "IR wake list not restored: %d\n", ret);
+}
+
 static int __maybe_unused sunxi_ir_suspend(struct device *dev)
 {
+	sunxi_ir_wake_suspend(dev);
 	sunxi_ir_hw_exit(dev);
 
 	return 0;
@@ -245,10 +363,143 @@ static int __maybe_unused sunxi_ir_suspend(struct device *dev)
 
 static int __maybe_unused sunxi_ir_resume(struct device *dev)
 {
+	sunxi_ir_wake_resume(dev);
+
 	return sunxi_ir_hw_init(dev);
 }
 
 static SIMPLE_DEV_PM_OPS(sunxi_ir_pm_ops, sunxi_ir_suspend, sunxi_ir_resume);
+
+/* The whole list; rc-core's filter has room for one entry. */
+static ssize_t wakeup_list_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct sunxi_ir *ir = dev_get_drvdata(dev);
+	int i, len = 0;
+
+	guard(mutex)(&ir->rc->lock);
+	for (i = 0; i < ir->wake.count; i++)
+		len += sysfs_emit_at(buf, len, "%08x/%08x\n",
+				     ir->wake.code[i], ir->wake.mask[i]);
+
+	return len;
+}
+static DEVICE_ATTR_RO(wakeup_list);
+
+static struct attribute *sunxi_ir_attrs[] = {
+	&dev_attr_wakeup_list.attr,
+	NULL
+};
+
+static umode_t sunxi_ir_attr_visible(struct kobject *kobj,
+				     struct attribute *attr, int n)
+{
+	struct sunxi_ir *ir = dev_get_drvdata(kobj_to_dev(kobj));
+
+	return ir->rc->s_wakeup_filter ? attr->mode : 0;
+}
+
+static const struct attribute_group sunxi_ir_group = {
+	.attrs = sunxi_ir_attrs,
+	.is_visible = sunxi_ir_attr_visible,
+};
+__ATTRIBUTE_GROUPS(sunxi_ir);
+
+/* Does the DT describe an SCMI server with lc-wake-cfg? */
+static bool sunxi_ir_has_wake_cfg(void)
+{
+	struct device_node *scmi __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "arm,scmi");
+	u32 reg;
+
+	if (!scmi || !of_device_is_available(scmi))
+		return false;
+
+	for_each_available_child_of_node_scoped(scmi, child) {
+		if (!of_property_read_u32(child, "reg", &reg) &&
+		    reg == SCMI_PROTOCOL_LC_WAKE_CFG)
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * Start from the list crust holds, at boot the bootloader's ir_wake key.
+ * rc-core's filter shows the first entry.
+ */
+static void sunxi_ir_wake_start(struct device *dev, struct sunxi_ir *ir,
+				u32 encoding)
+{
+	struct rc_dev *rc = ir->rc;
+	u32 code = ir->wake.code[0];
+	u32 bits;
+
+	if (ir->wake.count) {
+		if (encoding == SCMI_LC_WAKE_CFG_IR_NEC)
+			rc->wakeup_protocol = RC_PROTO_NEC;
+		else if (encoding == SCMI_LC_WAKE_CFG_IR_NECX)
+			rc->wakeup_protocol = RC_PROTO_NECX;
+		else if (code <= 0xffff)
+			rc->wakeup_protocol = RC_PROTO_RC6_0;
+		else if (code >> 16 == 0x800f)
+			rc->wakeup_protocol = RC_PROTO_RC6_MCE;
+		else
+			rc->wakeup_protocol = RC_PROTO_RC6_6A_32;
+
+		bits = sunxi_ir_scancode_bits(rc->wakeup_protocol);
+		rc->scancode_wakeup_filter.data = code & bits;
+		rc->scancode_wakeup_filter.mask = ir->wake.mask[0] & bits;
+	}
+
+	device_set_wakeup_enable(dev, ir->wake.count);
+	/* A key the user set is the user's arm, its absent default is not. */
+	if (ir->wake.origin_set)
+		device_wakeup_mark_user(dev);
+}
+
+/*
+ * rc-core creates the wakeup attributes when the device is registered, so wait
+ * for the SC's answer -- but not for ever: the receiver works without it.
+ */
+static int sunxi_ir_wake_init(struct device *dev, struct sunxi_ir *ir)
+{
+	struct scmi_lc_wake_cfg_ir_info info;
+	u64 protocols;
+	int ret;
+
+	if (!IS_REACHABLE(CONFIG_LC_SCMI_WAKE_CFG) || !sunxi_ir_has_wake_cfg())
+		return 0;
+
+	if (lc_scmi_ir_wake_info(&info)) {
+		if (driver_deferred_probe_check_state(dev) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		dev_warn(dev, "no lc-wake-cfg answer, IR wake not available\n");
+		return 0;
+	}
+
+	protocols = sunxi_ir_wake_protocols(info.encoding);
+	if (!info.max || !protocols)
+		return 0;
+
+	ret = lc_scmi_ir_wake_get(&ir->wake);
+	if (ret) {
+		ir->wake.count = 0;
+		dev_warn(dev, "IR wake list not read, IR wake not available: %d\n",
+			 ret);
+		return 0;
+	}
+
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
+
+	ir->rc->allowed_wakeup_protocols = protocols;
+	ir->rc->s_wakeup_filter = sunxi_ir_s_wakeup_filter;
+	sunxi_ir_wake_start(dev, ir, info.encoding);
+
+	return 0;
+}
 
 static int sunxi_ir_probe(struct platform_device *pdev)
 {
@@ -332,6 +583,10 @@ static int sunxi_ir_probe(struct platform_device *pdev)
 	ir->rc->s_timeout = sunxi_ir_set_timeout;
 	ir->rc->driver_name = SUNXI_IR_DEV;
 
+	ret = sunxi_ir_wake_init(dev, ir);
+	if (ret)
+		goto exit_free_dev;
+
 	ret = rc_register_device(ir->rc);
 	if (ret) {
 		dev_err(dev, "failed to register rc device\n");
@@ -380,6 +635,10 @@ static void sunxi_ir_remove(struct platform_device *pdev)
 
 static void sunxi_ir_shutdown(struct platform_device *pdev)
 {
+	/* A restart needs none of this: U-Boot sends the list at every boot. */
+	if (system_state == SYSTEM_POWER_OFF)
+		sunxi_ir_wake_suspend(&pdev->dev);
+
 	sunxi_ir_hw_exit(&pdev->dev);
 }
 
@@ -423,6 +682,7 @@ static struct platform_driver sunxi_ir_driver = {
 		.name = SUNXI_IR_DEV,
 		.of_match_table = sunxi_ir_match,
 		.pm = &sunxi_ir_pm_ops,
+		.dev_groups = sunxi_ir_groups,
 	},
 };
 

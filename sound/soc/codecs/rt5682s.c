@@ -2517,7 +2517,7 @@ static int rt5682s_set_bias_level(struct snd_soc_component *component,
 static bool rt5682s_clk_check(struct rt5682s_priv *rt5682s)
 {
 	if (!rt5682s->master[RT5682S_AIF1]) {
-		dev_dbg(rt5682s->component->dev, "dai clk fmt not set correctly\n");
+		dev_dbg(rt5682s->dev, "dai clk fmt not set correctly\n");
 		return false;
 	}
 	return true;
@@ -2589,7 +2589,6 @@ static unsigned long rt5682s_wclk_recalc_rate(struct clk_hw *hw,
 {
 	struct rt5682s_priv *rt5682s =
 		container_of(hw, struct rt5682s_priv, dai_clks_hw[RT5682S_DAI_WCLK_IDX]);
-	struct snd_soc_component *component = rt5682s->component;
 	const char * const clk_name = clk_hw_get_name(hw);
 
 	if (!rt5682s_clk_check(rt5682s))
@@ -2599,7 +2598,7 @@ static unsigned long rt5682s_wclk_recalc_rate(struct clk_hw *hw,
 	 */
 	if (rt5682s->lrck[RT5682S_AIF1] != CLK_48 &&
 	    rt5682s->lrck[RT5682S_AIF1] != CLK_44) {
-		dev_warn(component->dev, "%s: clk %s only support %d or %d Hz output\n",
+		dev_warn(rt5682s->dev, "%s: clk %s only support %d or %d Hz output\n",
 			__func__, clk_name, CLK_44, CLK_48);
 		return 0;
 	}
@@ -2612,7 +2611,6 @@ static int rt5682s_wclk_determine_rate(struct clk_hw *hw,
 {
 	struct rt5682s_priv *rt5682s =
 		container_of(hw, struct rt5682s_priv, dai_clks_hw[RT5682S_DAI_WCLK_IDX]);
-	struct snd_soc_component *component = rt5682s->component;
 	const char * const clk_name = clk_hw_get_name(hw);
 
 	if (!rt5682s_clk_check(rt5682s))
@@ -2622,7 +2620,7 @@ static int rt5682s_wclk_determine_rate(struct clk_hw *hw,
 	 * It will force to 48kHz if not both.
 	 */
 	if (req->rate != CLK_48 && req->rate != CLK_44) {
-		dev_warn(component->dev, "%s: clk %s only support %d or %d Hz output\n",
+		dev_warn(rt5682s->dev, "%s: clk %s only support %d or %d Hz output\n",
 			__func__, clk_name, CLK_44, CLK_48);
 		req->rate = CLK_48;
 	}
@@ -2652,12 +2650,12 @@ static int rt5682s_wclk_set_rate(struct clk_hw *hw, unsigned long rate,
 	 */
 	parent_clk = clk_get_parent(hw->clk);
 	if (!parent_clk)
-		dev_warn(component->dev,
+		dev_warn(rt5682s->dev,
 			"Parent mclk of wclk not acquired in driver. Please ensure mclk was provided as %d Hz.\n",
 			CLK_PLL2_FIN);
 
 	if (parent_rate != CLK_PLL2_FIN)
-		dev_warn(component->dev, "clk %s only support %d Hz input\n",
+		dev_warn(rt5682s->dev, "clk %s only support %d Hz input\n",
 			clk_name, CLK_PLL2_FIN);
 
 	/*
@@ -2681,10 +2679,11 @@ static unsigned long rt5682s_bclk_recalc_rate(struct clk_hw *hw,
 {
 	struct rt5682s_priv *rt5682s =
 		container_of(hw, struct rt5682s_priv, dai_clks_hw[RT5682S_DAI_BCLK_IDX]);
-	struct snd_soc_component *component = rt5682s->component;
 	unsigned int bclks_per_wclk;
 
-	bclks_per_wclk = snd_soc_component_read(component, RT5682S_TDM_TCON_CTRL_1);
+	/* Called at registration too, before the component has probed */
+	if (regmap_read(rt5682s->regmap, RT5682S_TDM_TCON_CTRL_1, &bclks_per_wclk))
+		return 0;
 
 	switch (bclks_per_wclk & RT5682S_TDM_BCLK_MS1_MASK) {
 	case RT5682S_TDM_BCLK_MS1_256:
@@ -2758,7 +2757,7 @@ static int rt5682s_bclk_set_rate(struct clk_hw *hw, unsigned long rate,
 		if (dai->id == RT5682S_AIF1)
 			return rt5682s_set_bclk1_ratio(dai, factor);
 
-	dev_err(component->dev, "dai %d not found in component\n",
+	dev_err(rt5682s->dev, "dai %d not found in component\n",
 		RT5682S_AIF1);
 	return -ENODEV;
 }
@@ -2778,10 +2777,8 @@ static const struct clk_ops rt5682s_dai_clk_ops[RT5682S_DAI_NUM_CLKS] = {
 	},
 };
 
-static int rt5682s_register_dai_clks(struct snd_soc_component *component)
+static int rt5682s_register_dai_clks(struct rt5682s_priv *rt5682s, struct device *dev)
 {
-	struct device *dev = component->dev;
-	struct rt5682s_priv *rt5682s = snd_soc_component_get_drvdata(component);
 	struct rt5682s_platform_data *pdata = &rt5682s->pdata;
 	struct clk_hw *dai_clk_hw;
 	int i, ret;
@@ -2841,13 +2838,17 @@ static int rt5682s_register_dai_clks(struct snd_soc_component *component)
 	return 0;
 }
 
-static int rt5682s_dai_probe_clks(struct snd_soc_component *component)
+/*
+ * Called from the I2C probe: the clocks are devm resources of the I2C device, so
+ * registering them from the component probe registered them again whenever the
+ * card re-probed, and the card then failed with -EEXIST.
+ */
+static int rt5682s_dai_probe_clks(struct rt5682s_priv *rt5682s, struct device *dev)
 {
-	struct rt5682s_priv *rt5682s = snd_soc_component_get_drvdata(component);
 	int ret;
 
 	/* Register CCF DAI clock control */
-	ret = rt5682s_register_dai_clks(component);
+	ret = rt5682s_register_dai_clks(rt5682s, dev);
 	if (ret)
 		return ret;
 
@@ -2857,7 +2858,7 @@ static int rt5682s_dai_probe_clks(struct snd_soc_component *component)
 	return 0;
 }
 #else
-static inline int rt5682s_dai_probe_clks(struct snd_soc_component *component)
+static inline int rt5682s_dai_probe_clks(struct rt5682s_priv *rt5682s, struct device *dev)
 {
 	return 0;
 }
@@ -2869,7 +2870,7 @@ static int rt5682s_probe(struct snd_soc_component *component)
 
 	rt5682s->component = component;
 
-	return rt5682s_dai_probe_clks(component);
+	return 0;
 }
 
 static void rt5682s_remove(struct snd_soc_component *component)
@@ -3132,6 +3133,7 @@ static int rt5682s_i2c_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 
 	i2c_set_clientdata(i2c, rt5682s);
+	rt5682s->dev = &i2c->dev;
 
 	rt5682s->pdata = i2s_default_platform_data;
 
@@ -3308,6 +3310,10 @@ static int rt5682s_i2c_probe(struct i2c_client *i2c)
 		else
 			dev_err(&i2c->dev, "Failed to request IRQ: %d\n", ret);
 	}
+
+	ret = rt5682s_dai_probe_clks(rt5682s, &i2c->dev);
+	if (ret)
+		return ret;
 
 	return devm_snd_soc_register_component(&i2c->dev, &rt5682s_soc_component_dev,
 			rt5682s_dai, ARRAY_SIZE(rt5682s_dai));

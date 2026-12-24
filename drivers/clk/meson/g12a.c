@@ -15,6 +15,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/clk.h>
+#include <linux/clkdev.h>
 #include <linux/module.h>
 
 #include "clk-mpll.h"
@@ -53,7 +54,7 @@
 #define HHI_PCIE_PLL_CNTL3		0x0a4
 #define HHI_PCIE_PLL_CNTL4		0x0a8
 #define HHI_PCIE_PLL_CNTL5		0x0ac
-#define HHI_PCIE_PLL_STS		0x0b8
+#define HHI_PCIE_PLL_STS		0x0b0
 #define HHI_HIFI_PLL_CNTL0		0x0d8
 #define HHI_HIFI_PLL_CNTL1		0x0dc
 #define HHI_HIFI_PLL_CNTL2		0x0e0
@@ -87,6 +88,8 @@
 #define HHI_VDEC2_CLK_CNTL		0x1e4
 #define HHI_VDEC3_CLK_CNTL		0x1e8
 #define HHI_VDEC4_CLK_CNTL		0x1ec
+#define HHI_WAVE420L_CLK_CNTL		0x268 /* word 0x9A */
+#define HHI_WAVE420L_CLK_CNTL2		0x26c /* word 0x9B */
 #define HHI_HDCP22_CLK_CNTL		0x1f0
 #define HHI_VAPBCLK_CNTL		0x1f4
 #define HHI_SYS_CPUB_CLK_CNTL1		0x200
@@ -128,6 +131,8 @@
 #define HHI_HDMI_PLL_CNTL4		0x330
 #define HHI_HDMI_PLL_CNTL5		0x334
 #define HHI_HDMI_PLL_CNTL6		0x338
+#define HHI_MIPI_CSI_PHY_CLK_CNTL	0x340
+#define HHI_CSI2_ADAPT_CLK_CNTL		0x3c0
 #define HHI_SPICC_CLK_CNTL		0x3dc
 #define HHI_SYS1_PLL_CNTL0		0x380
 #define HHI_SYS1_PLL_CNTL1		0x384
@@ -397,7 +402,14 @@ static const struct pll_mult_range g12a_gp0_pll_mult_range = {
 static const struct reg_sequence g12a_gp0_pll_init_regs[] = {
 	{ .reg = HHI_GP0_PLL_CNTL1,	.def = 0x00000000 },
 	{ .reg = HHI_GP0_PLL_CNTL2,	.def = 0x00000000 },
-	{ .reg = HHI_GP0_PLL_CNTL3,	.def = 0x48681c00 },
+	/*
+	 * Bit 25 enables the fractional part (CNTL1[16:0]); without it the PLL
+	 * runs at the integer multiple and CCF reports a rate it does not
+	 * have. The HIFI PLL's init value carries the bit. Measured on S922X
+	 * (clk-msr): gp0_pll 343496875 Hz without it, 344973438 Hz with it,
+	 * for a requested 344976000 Hz.
+	 */
+	{ .reg = HHI_GP0_PLL_CNTL3,	.def = 0x4a681c00 },
 	{ .reg = HHI_GP0_PLL_CNTL4,	.def = 0x33771290 },
 	{ .reg = HHI_GP0_PLL_CNTL5,	.def = 0x39272000 },
 	{ .reg = HHI_GP0_PLL_CNTL6,	.def = 0x56540000 },
@@ -2926,6 +2938,94 @@ static struct clk_regmap g12a_vpu = {
 	},
 };
 
+/*
+ * VPU CLKB (HHI_VPU_CLKB_CNTL), the VIU-B clock: vpu_clkb_tmp is mux [21:20]
+ * (vpu, fclk_div4, fclk_div5, fclk_div7), div [19:16], gate [24]; vpu_clkb
+ * divides it by [7:0]+1 and gates at [8].  Layout from the vendor clock
+ * driver (t7.c vpu_clkb_*); its DI driver writes 0x01000100 here on G12
+ * (di_sys.c), i.e. vpu / 1 / 1, both gates on.  VDIN's TrustZone unlock
+ * writes its VIU-B words only with both gates on.
+ */
+static const struct clk_hw *g12a_vpu_clkb_tmp_parents[] = {
+	&g12a_vpu.hw,
+	&g12a_fclk_div4.hw,
+	&g12a_fclk_div5.hw,
+	&g12a_fclk_div7.hw,
+};
+
+static struct clk_regmap g12a_vpu_clkb_tmp_sel = {
+	.data = &(struct clk_regmap_mux_data){
+		.offset = HHI_VPU_CLKB_CNTL,
+		.mask = 0x3,
+		.shift = 20,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "vpu_clkb_tmp_sel",
+		.ops = &clk_regmap_mux_ops,
+		.parent_hws = g12a_vpu_clkb_tmp_parents,
+		.num_parents = ARRAY_SIZE(g12a_vpu_clkb_tmp_parents),
+		.flags = CLK_SET_RATE_NO_REPARENT,
+	},
+};
+
+static struct clk_regmap g12a_vpu_clkb_tmp_div = {
+	.data = &(struct clk_regmap_div_data){
+		.offset = HHI_VPU_CLKB_CNTL,
+		.shift = 16,
+		.width = 4,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "vpu_clkb_tmp_div",
+		.ops = &clk_regmap_divider_ops,
+		.parent_hws = (const struct clk_hw *[]) { &g12a_vpu_clkb_tmp_sel.hw },
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
+static struct clk_regmap g12a_vpu_clkb_tmp = {
+	.data = &(struct clk_regmap_gate_data){
+		.offset = HHI_VPU_CLKB_CNTL,
+		.bit_idx = 24,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "vpu_clkb_tmp",
+		.ops = &clk_regmap_gate_ops,
+		.parent_hws = (const struct clk_hw *[]) { &g12a_vpu_clkb_tmp_div.hw },
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
+static struct clk_regmap g12a_vpu_clkb_div = {
+	.data = &(struct clk_regmap_div_data){
+		.offset = HHI_VPU_CLKB_CNTL,
+		.shift = 0,
+		.width = 8,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "vpu_clkb_div",
+		.ops = &clk_regmap_divider_ops,
+		.parent_hws = (const struct clk_hw *[]) { &g12a_vpu_clkb_tmp.hw },
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
+static struct clk_regmap g12a_vpu_clkb = {
+	.data = &(struct clk_regmap_gate_data){
+		.offset = HHI_VPU_CLKB_CNTL,
+		.bit_idx = 8,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "vpu_clkb",
+		.ops = &clk_regmap_gate_ops,
+		.parent_hws = (const struct clk_hw *[]) { &g12a_vpu_clkb_div.hw },
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
 /* VDEC clocks */
 
 static const struct clk_hw *g12a_vdec_parents[] = {
@@ -2950,7 +3050,12 @@ static struct clk_regmap g12a_vdec_1_sel = {
 		.ops = &clk_regmap_mux_ops,
 		.parent_hws = g12a_vdec_parents,
 		.num_parents = ARRAY_SIZE(g12a_vdec_parents),
-		.flags = CLK_SET_RATE_PARENT,
+		/* No CLK_SET_RATE_PARENT: mux includes hifi_pll/gp0_pll
+		 * (shared with VPU/VCLK/GPU/NNA).  Rate propagation would
+		 * reprogram the shared PLL.  Parent set via DT or
+		 * clk_set_parent(); rate set on divider only.
+		 */
+		.flags = 0,
 	},
 };
 
@@ -2988,6 +3093,57 @@ static struct clk_regmap g12a_vdec_1 = {
 	},
 };
 
+static struct clk_regmap g12a_vdec_hcodec_sel = {
+	.data = &(struct clk_regmap_mux_data){
+		.offset = HHI_VDEC_CLK_CNTL,
+		.mask = 0x7,
+		.shift = 25,
+		.flags = CLK_MUX_ROUND_CLOSEST,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "vdec_hcodec_sel",
+		.ops = &clk_regmap_mux_retune_ops,
+		.parent_hws = g12a_vdec_parents,
+		.num_parents = ARRAY_SIZE(g12a_vdec_parents),
+		/* the encoder's levels above 800 MHz are made by a HiFi / GP0 PLL */
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
+static struct clk_regmap g12a_vdec_hcodec_div = {
+	.data = &(struct clk_regmap_div_data){
+		.offset = HHI_VDEC_CLK_CNTL,
+		.shift = 16,
+		.width = 7,
+		.flags = CLK_DIVIDER_ROUND_CLOSEST,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "vdec_hcodec_div",
+		.ops = &clk_regmap_divider_retune_ops,
+		.parent_hws = (const struct clk_hw *[]) {
+			&g12a_vdec_hcodec_sel.hw
+		},
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
+static struct clk_regmap g12a_vdec_hcodec = {
+	.data = &(struct clk_regmap_gate_data){
+		.offset = HHI_VDEC_CLK_CNTL,
+		.bit_idx = 24,
+	},
+	.hw.init = &(struct clk_init_data) {
+		.name = "vdec_hcodec",
+		.ops = &clk_regmap_gate_ops,
+		.parent_hws = (const struct clk_hw *[]) {
+			&g12a_vdec_hcodec_div.hw
+		},
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
 static struct clk_regmap g12a_vdec_hevcf_sel = {
 	.data = &(struct clk_regmap_mux_data){
 		.offset = HHI_VDEC2_CLK_CNTL,
@@ -3000,7 +3156,7 @@ static struct clk_regmap g12a_vdec_hevcf_sel = {
 		.ops = &clk_regmap_mux_ops,
 		.parent_hws = g12a_vdec_parents,
 		.num_parents = ARRAY_SIZE(g12a_vdec_parents),
-		.flags = CLK_SET_RATE_PARENT,
+		.flags = 0,
 	},
 };
 
@@ -3050,7 +3206,7 @@ static struct clk_regmap g12a_vdec_hevc_sel = {
 		.ops = &clk_regmap_mux_ops,
 		.parent_hws = g12a_vdec_parents,
 		.num_parents = ARRAY_SIZE(g12a_vdec_parents),
-		.flags = CLK_SET_RATE_PARENT,
+		.flags = 0,
 	},
 };
 
@@ -3088,6 +3244,173 @@ static struct clk_regmap g12a_vdec_hevc = {
 	},
 };
 
+
+/* Wave420L encoder clocks (HHI_WAVE420L_CLK_CNTL / CNTL2).
+ * Layout matches other dual-domain media clocks: low half = domain A,
+ * high half = domain B; CNTL2 holds domain C (low half only).
+ * Parent index 2 is fclk_div3 so the legacy WAVE420L_CLK_L6 mux field
+ * (sel=2, div=0) yields 667 MHz on both A and B.
+ */
+static const struct clk_hw *g12a_wave420l_parents[] = {
+	&g12a_fclk_div4.hw,
+	&g12a_fclk_div5.hw,
+	&g12a_fclk_div3.hw,
+	&g12a_fclk_div7.hw,
+	&g12a_fclk_div2p5.hw,
+	&g12a_hifi_pll.hw,
+	&g12a_gp0_pll.hw,
+};
+
+static struct clk_regmap g12a_wave420l_a_sel = {
+	.data = &(struct clk_regmap_mux_data){
+		.offset = HHI_WAVE420L_CLK_CNTL,
+		.mask = 0x7,
+		.shift = 9,
+		.flags = CLK_MUX_ROUND_CLOSEST,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "wave420l_a_sel",
+		.ops = &clk_regmap_mux_ops,
+		.parent_hws = g12a_wave420l_parents,
+		.num_parents = ARRAY_SIZE(g12a_wave420l_parents),
+		.flags = 0,
+	},
+};
+
+static struct clk_regmap g12a_wave420l_a_div = {
+	.data = &(struct clk_regmap_div_data){
+		.offset = HHI_WAVE420L_CLK_CNTL,
+		.shift = 0,
+		.width = 7,
+		.flags = CLK_DIVIDER_ROUND_CLOSEST,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "wave420l_a_div",
+		.ops = &clk_regmap_divider_ops,
+		.parent_hws = (const struct clk_hw *[]) {
+			&g12a_wave420l_a_sel.hw
+		},
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
+static struct clk_regmap g12a_wave420l_a = {
+	.data = &(struct clk_regmap_gate_data){
+		.offset = HHI_WAVE420L_CLK_CNTL,
+		.bit_idx = 8,
+	},
+	.hw.init = &(struct clk_init_data) {
+		.name = "wave420l_a",
+		.ops = &clk_regmap_gate_ops,
+		.parent_hws = (const struct clk_hw *[]) {
+			&g12a_wave420l_a_div.hw
+		},
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
+static struct clk_regmap g12a_wave420l_b_sel = {
+	.data = &(struct clk_regmap_mux_data){
+		.offset = HHI_WAVE420L_CLK_CNTL,
+		.mask = 0x7,
+		.shift = 25,
+		.flags = CLK_MUX_ROUND_CLOSEST,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "wave420l_b_sel",
+		.ops = &clk_regmap_mux_ops,
+		.parent_hws = g12a_wave420l_parents,
+		.num_parents = ARRAY_SIZE(g12a_wave420l_parents),
+		.flags = 0,
+	},
+};
+
+static struct clk_regmap g12a_wave420l_b_div = {
+	.data = &(struct clk_regmap_div_data){
+		.offset = HHI_WAVE420L_CLK_CNTL,
+		.shift = 16,
+		.width = 7,
+		.flags = CLK_DIVIDER_ROUND_CLOSEST,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "wave420l_b_div",
+		.ops = &clk_regmap_divider_ops,
+		.parent_hws = (const struct clk_hw *[]) {
+			&g12a_wave420l_b_sel.hw
+		},
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
+static struct clk_regmap g12a_wave420l_b = {
+	.data = &(struct clk_regmap_gate_data){
+		.offset = HHI_WAVE420L_CLK_CNTL,
+		.bit_idx = 24,
+	},
+	.hw.init = &(struct clk_init_data) {
+		.name = "wave420l_b",
+		.ops = &clk_regmap_gate_ops,
+		.parent_hws = (const struct clk_hw *[]) {
+			&g12a_wave420l_b_div.hw
+		},
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
+static struct clk_regmap g12a_wave420l_c_sel = {
+	.data = &(struct clk_regmap_mux_data){
+		.offset = HHI_WAVE420L_CLK_CNTL2,
+		.mask = 0x7,
+		.shift = 9,
+		.flags = CLK_MUX_ROUND_CLOSEST,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "wave420l_c_sel",
+		.ops = &clk_regmap_mux_ops,
+		.parent_hws = g12a_wave420l_parents,
+		.num_parents = ARRAY_SIZE(g12a_wave420l_parents),
+		.flags = 0,
+	},
+};
+
+static struct clk_regmap g12a_wave420l_c_div = {
+	.data = &(struct clk_regmap_div_data){
+		.offset = HHI_WAVE420L_CLK_CNTL2,
+		.shift = 0,
+		.width = 7,
+		.flags = CLK_DIVIDER_ROUND_CLOSEST,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "wave420l_c_div",
+		.ops = &clk_regmap_divider_ops,
+		.parent_hws = (const struct clk_hw *[]) {
+			&g12a_wave420l_c_sel.hw
+		},
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
+static struct clk_regmap g12a_wave420l_c = {
+	.data = &(struct clk_regmap_gate_data){
+		.offset = HHI_WAVE420L_CLK_CNTL2,
+		.bit_idx = 8,
+	},
+	.hw.init = &(struct clk_init_data) {
+		.name = "wave420l_c",
+		.ops = &clk_regmap_gate_ops,
+		.parent_hws = (const struct clk_hw *[]) {
+			&g12a_wave420l_c_div.hw
+		},
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
 /* VAPB Clock */
 
 static const struct clk_hw *g12a_vapb_parents[] = {
@@ -3112,7 +3435,7 @@ static struct clk_regmap g12a_vapb_0_sel = {
 		.ops = &clk_regmap_mux_ops,
 		.parent_hws = g12a_vapb_parents,
 		.num_parents = ARRAY_SIZE(g12a_vapb_parents),
-		.flags = CLK_SET_RATE_NO_REPARENT,
+		.flags = 0,
 	},
 };
 
@@ -3160,7 +3483,7 @@ static struct clk_regmap g12a_vapb_1_sel = {
 		.ops = &clk_regmap_mux_ops,
 		.parent_hws = g12a_vapb_parents,
 		.num_parents = ARRAY_SIZE(g12a_vapb_parents),
-		.flags = CLK_SET_RATE_NO_REPARENT,
+		.flags = 0,
 	},
 };
 
@@ -3215,7 +3538,7 @@ static struct clk_regmap g12a_vapb_sel = {
 			&g12a_vapb_1.hw,
 		},
 		.num_parents = 2,
-		.flags = CLK_SET_RATE_NO_REPARENT,
+		.flags = CLK_SET_RATE_PARENT,
 	},
 };
 
@@ -3344,7 +3667,7 @@ static struct clk_regmap g12a_vclk2_div = {
 			&g12a_vclk2_input.hw
 		},
 		.num_parents = 1,
-		.flags = CLK_SET_RATE_GATE,
+		.flags = CLK_SET_RATE_GATE | CLK_IGNORE_UNUSED,
 	},
 };
 
@@ -3380,7 +3703,7 @@ static struct clk_regmap g12a_vclk2 = {
 		.ops = &meson_vclk_gate_ops,
 		.parent_hws = (const struct clk_hw *[]) { &g12a_vclk2_div.hw },
 		.num_parents = 1,
-		.flags = CLK_SET_RATE_PARENT,
+		.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
 	},
 };
 
@@ -3464,7 +3787,7 @@ static struct clk_regmap g12a_vclk2_div1 = {
 		.ops = &clk_regmap_gate_ops,
 		.parent_hws = (const struct clk_hw *[]) { &g12a_vclk2.hw },
 		.num_parents = 1,
-		.flags = CLK_SET_RATE_PARENT,
+		.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
 	},
 };
 
@@ -3478,7 +3801,7 @@ static struct clk_regmap g12a_vclk2_div2_en = {
 		.ops = &clk_regmap_gate_ops,
 		.parent_hws = (const struct clk_hw *[]) { &g12a_vclk2.hw },
 		.num_parents = 1,
-		.flags = CLK_SET_RATE_PARENT,
+		.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
 	},
 };
 
@@ -3492,7 +3815,7 @@ static struct clk_regmap g12a_vclk2_div4_en = {
 		.ops = &clk_regmap_gate_ops,
 		.parent_hws = (const struct clk_hw *[]) { &g12a_vclk2.hw },
 		.num_parents = 1,
-		.flags = CLK_SET_RATE_PARENT,
+		.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
 	},
 };
 
@@ -3506,7 +3829,7 @@ static struct clk_regmap g12a_vclk2_div6_en = {
 		.ops = &clk_regmap_gate_ops,
 		.parent_hws = (const struct clk_hw *[]) { &g12a_vclk2.hw },
 		.num_parents = 1,
-		.flags = CLK_SET_RATE_PARENT,
+		.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
 	},
 };
 
@@ -4309,9 +4632,11 @@ static struct clk_regmap sm1_nna_axi_clk_sel = {
 	},
 	.hw.init = &(struct clk_init_data){
 		.name = "nna_axi_clk_sel",
-		.ops = &clk_regmap_mux_ops,
+		.ops = &clk_regmap_mux_retune_ops,
 		.parent_data = sm1_nna_clk_parents,
 		.num_parents = ARRAY_SIZE(sm1_nna_clk_parents),
+		/* a rate above the fixed dividers is made by a GP0 / HiFi PLL */
+		.flags = CLK_SET_RATE_PARENT,
 	},
 };
 
@@ -4323,7 +4648,7 @@ static struct clk_regmap sm1_nna_axi_clk_div = {
 	},
 	.hw.init = &(struct clk_init_data){
 		.name = "nna_axi_clk_div",
-		.ops = &clk_regmap_divider_ops,
+		.ops = &clk_regmap_divider_retune_ops,
 		.parent_hws = (const struct clk_hw *[]) {
 			&sm1_nna_axi_clk_sel.hw
 		},
@@ -4356,9 +4681,11 @@ static struct clk_regmap sm1_nna_core_clk_sel = {
 	},
 	.hw.init = &(struct clk_init_data){
 		.name = "nna_core_clk_sel",
-		.ops = &clk_regmap_mux_ops,
+		.ops = &clk_regmap_mux_retune_ops,
 		.parent_data = sm1_nna_clk_parents,
 		.num_parents = ARRAY_SIZE(sm1_nna_clk_parents),
+		/* a rate above the fixed dividers is made by a GP0 / HiFi PLL */
+		.flags = CLK_SET_RATE_PARENT,
 	},
 };
 
@@ -4370,7 +4697,7 @@ static struct clk_regmap sm1_nna_core_clk_div = {
 	},
 	.hw.init = &(struct clk_init_data){
 		.name = "nna_core_clk_div",
-		.ops = &clk_regmap_divider_ops,
+		.ops = &clk_regmap_divider_retune_ops,
 		.parent_hws = (const struct clk_hw *[]) {
 			&sm1_nna_core_clk_sel.hw
 		},
@@ -4491,6 +4818,136 @@ static G12A_PCLK_RO(g12a_rom_boot,		HHI_GCLK_OTHER2, 2, 0);
 static G12A_PCLK_RO(g12a_reset_sec,		HHI_GCLK_OTHER2, 3, 0);
 static G12A_PCLK_RO(g12a_sec_ahb_apb3,		HHI_GCLK_OTHER2, 4, 0);
 
+/*
+ * SM1 CSI-2 adapter clock (HHI_CSI2_ADAPT_CLK_CNTL): mux [11:9], gate [8],
+ * divider [6:0], with the vendor's parent order (sm1_media_parent_adapt_hws
+ * in its clock driver).  The vendor runs it at 666666667 Hz (fclk_div3).
+ */
+static const struct clk_parent_data sm1_csi2_adapt_parents[] = {
+	{ .fw_name = "xtal", },
+	{ .hw = &g12a_fclk_div4.hw },
+	{ .hw = &g12a_fclk_div3.hw },
+	{ .hw = &g12a_fclk_div5.hw },
+	{ .hw = &g12a_fclk_div7.hw },
+	{ .hw = &g12a_mpll2.hw },
+	{ .hw = &g12a_mpll3.hw },
+	{ .hw = &g12a_gp0_pll.hw },
+};
+
+static struct clk_regmap sm1_csi2_adapt_sel = {
+	.data = &(struct clk_regmap_mux_data){
+		.offset = HHI_CSI2_ADAPT_CLK_CNTL,
+		.mask = 0x7,
+		.shift = 9,
+		.flags = CLK_MUX_ROUND_CLOSEST,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "csi2_adapt_sel",
+		.ops = &clk_regmap_mux_ops,
+		.parent_data = sm1_csi2_adapt_parents,
+		.num_parents = ARRAY_SIZE(sm1_csi2_adapt_parents),
+	},
+};
+
+static struct clk_regmap sm1_csi2_adapt_div = {
+	.data = &(struct clk_regmap_div_data){
+		.offset = HHI_CSI2_ADAPT_CLK_CNTL,
+		.shift = 0,
+		.width = 7,
+		.flags = CLK_DIVIDER_ROUND_CLOSEST,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "csi2_adapt_div",
+		.ops = &clk_regmap_divider_ops,
+		.parent_hws = (const struct clk_hw *[]) {
+			&sm1_csi2_adapt_sel.hw
+		},
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
+static struct clk_regmap sm1_csi2_adapt = {
+	.data = &(struct clk_regmap_gate_data){
+		.offset = HHI_CSI2_ADAPT_CLK_CNTL,
+		.bit_idx = 8,
+	},
+	.hw.init = &(struct clk_init_data) {
+		.name = "csi2_adapt",
+		.ops = &clk_regmap_gate_ops,
+		.parent_hws = (const struct clk_hw *[]) {
+			&sm1_csi2_adapt_div.hw
+		},
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
+/*
+ * CSI PHY functional clock (HHI_MIPI_CSI_PHY_CLK_CNTL): mux [11:9], gate [8],
+ * divider [6:0], with the vendor's parent order (g12b_media_parent_mipi_hws
+ * in its clock driver).  Feeds the D-PHY block at 0xFF650000 and is the unit
+ * of its timing counters (THS_SETTLE and the rest count its cycles).
+ * Without this clock enabled, MMIO to the D-PHY registers causes a bus error.
+ */
+static const struct clk_parent_data g12b_mipi_csi_phy_parents[] = {
+	{ .fw_name = "xtal", },
+	{ .hw = &g12a_gp0_pll.hw },
+	{ .hw = &g12a_mpll1.hw },
+	{ .hw = &g12a_mpll2.hw },
+	{ .hw = &g12a_fclk_div3.hw },
+	{ .hw = &g12a_fclk_div4.hw },
+	{ .hw = &g12a_fclk_div5.hw },
+	{ .hw = &g12a_fclk_div7.hw },
+};
+
+static struct clk_regmap g12b_mipi_csi_phy_clk0_sel = {
+	.data = &(struct clk_regmap_mux_data){
+		.offset = HHI_MIPI_CSI_PHY_CLK_CNTL,
+		.mask = 7,
+		.shift = 9,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "mipi_csi_phy_clk0_sel",
+		.ops = &clk_regmap_mux_ops,
+		.parent_data = g12b_mipi_csi_phy_parents,
+		.num_parents = ARRAY_SIZE(g12b_mipi_csi_phy_parents),
+	},
+};
+
+static struct clk_regmap g12b_mipi_csi_phy_clk0_div = {
+	.data = &(struct clk_regmap_div_data){
+		.offset = HHI_MIPI_CSI_PHY_CLK_CNTL,
+		.shift = 0,
+		.width = 7,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "mipi_csi_phy_clk0_div",
+		.ops = &clk_regmap_divider_ops,
+		.parent_hws = (const struct clk_hw *[]) {
+			&g12b_mipi_csi_phy_clk0_sel.hw
+		},
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
+static struct clk_regmap g12b_mipi_csi_phy_clk0 = {
+	.data = &(struct clk_regmap_gate_data){
+		.offset = HHI_MIPI_CSI_PHY_CLK_CNTL,
+		.bit_idx = 8,
+	},
+	.hw.init = &(struct clk_init_data) {
+		.name = "mipi_csi_phy_clk0",
+		.ops = &clk_regmap_gate_ops,
+		.parent_hws = (const struct clk_hw *[]) {
+			&g12b_mipi_csi_phy_clk0_div.hw
+		},
+		.num_parents = 1,
+		.flags = CLK_SET_RATE_PARENT,
+	},
+};
+
 /* Array of all clocks provided by this provider */
 static struct clk_hw *g12a_hw_clks[] = {
 	[CLKID_SYS_PLL]			= &g12a_sys_pll.hw,
@@ -4610,6 +5067,11 @@ static struct clk_hw *g12a_hw_clks[] = {
 	[CLKID_VPU_1_DIV]		= &g12a_vpu_1_div.hw,
 	[CLKID_VPU_1]			= &g12a_vpu_1.hw,
 	[CLKID_VPU]			= &g12a_vpu.hw,
+	[CLKID_VPU_CLKB_TMP_SEL]	= &g12a_vpu_clkb_tmp_sel.hw,
+	[CLKID_VPU_CLKB_TMP_DIV]	= &g12a_vpu_clkb_tmp_div.hw,
+	[CLKID_VPU_CLKB_TMP]		= &g12a_vpu_clkb_tmp.hw,
+	[CLKID_VPU_CLKB_DIV]		= &g12a_vpu_clkb_div.hw,
+	[CLKID_VPU_CLKB]		= &g12a_vpu_clkb.hw,
 	[CLKID_VAPB_0_SEL]		= &g12a_vapb_0_sel.hw,
 	[CLKID_VAPB_0_DIV]		= &g12a_vapb_0_div.hw,
 	[CLKID_VAPB_0]			= &g12a_vapb_0.hw,
@@ -4706,6 +5168,18 @@ static struct clk_hw *g12a_hw_clks[] = {
 	[CLKID_VDEC_HEVCF_SEL]		= &g12a_vdec_hevcf_sel.hw,
 	[CLKID_VDEC_HEVCF_DIV]		= &g12a_vdec_hevcf_div.hw,
 	[CLKID_VDEC_HEVCF]		= &g12a_vdec_hevcf.hw,
+	[CLKID_VDEC_HCODEC_SEL]	= &g12a_vdec_hcodec_sel.hw,
+	[CLKID_VDEC_HCODEC_DIV]	= &g12a_vdec_hcodec_div.hw,
+	[CLKID_VDEC_HCODEC]		= &g12a_vdec_hcodec.hw,
+	[CLKID_WAVE420L_A_SEL]		= &g12a_wave420l_a_sel.hw,
+	[CLKID_WAVE420L_A_DIV]		= &g12a_wave420l_a_div.hw,
+	[CLKID_WAVE420L_A]		= &g12a_wave420l_a.hw,
+	[CLKID_WAVE420L_B_SEL]		= &g12a_wave420l_b_sel.hw,
+	[CLKID_WAVE420L_B_DIV]		= &g12a_wave420l_b_div.hw,
+	[CLKID_WAVE420L_B]		= &g12a_wave420l_b.hw,
+	[CLKID_WAVE420L_C_SEL]		= &g12a_wave420l_c_sel.hw,
+	[CLKID_WAVE420L_C_DIV]		= &g12a_wave420l_c_div.hw,
+	[CLKID_WAVE420L_C]		= &g12a_wave420l_c.hw,
 	[CLKID_TS_DIV]			= &g12a_ts_div.hw,
 	[CLKID_TS]			= &g12a_ts.hw,
 	[CLKID_SPICC0_SCLK_SEL]		= &g12a_spicc0_sclk_sel.hw,
@@ -4837,6 +5311,11 @@ static struct clk_hw *g12b_hw_clks[] = {
 	[CLKID_VPU_1_DIV]		= &g12a_vpu_1_div.hw,
 	[CLKID_VPU_1]			= &g12a_vpu_1.hw,
 	[CLKID_VPU]			= &g12a_vpu.hw,
+	[CLKID_VPU_CLKB_TMP_SEL]	= &g12a_vpu_clkb_tmp_sel.hw,
+	[CLKID_VPU_CLKB_TMP_DIV]	= &g12a_vpu_clkb_tmp_div.hw,
+	[CLKID_VPU_CLKB_TMP]		= &g12a_vpu_clkb_tmp.hw,
+	[CLKID_VPU_CLKB_DIV]		= &g12a_vpu_clkb_div.hw,
+	[CLKID_VPU_CLKB]		= &g12a_vpu_clkb.hw,
 	[CLKID_VAPB_0_SEL]		= &g12a_vapb_0_sel.hw,
 	[CLKID_VAPB_0_DIV]		= &g12a_vapb_0_div.hw,
 	[CLKID_VAPB_0]			= &g12a_vapb_0.hw,
@@ -4933,6 +5412,18 @@ static struct clk_hw *g12b_hw_clks[] = {
 	[CLKID_VDEC_HEVCF_SEL]		= &g12a_vdec_hevcf_sel.hw,
 	[CLKID_VDEC_HEVCF_DIV]		= &g12a_vdec_hevcf_div.hw,
 	[CLKID_VDEC_HEVCF]		= &g12a_vdec_hevcf.hw,
+	[CLKID_VDEC_HCODEC_SEL]	= &g12a_vdec_hcodec_sel.hw,
+	[CLKID_VDEC_HCODEC_DIV]	= &g12a_vdec_hcodec_div.hw,
+	[CLKID_VDEC_HCODEC]		= &g12a_vdec_hcodec.hw,
+	[CLKID_WAVE420L_A_SEL]		= &g12a_wave420l_a_sel.hw,
+	[CLKID_WAVE420L_A_DIV]		= &g12a_wave420l_a_div.hw,
+	[CLKID_WAVE420L_A]		= &g12a_wave420l_a.hw,
+	[CLKID_WAVE420L_B_SEL]		= &g12a_wave420l_b_sel.hw,
+	[CLKID_WAVE420L_B_DIV]		= &g12a_wave420l_b_div.hw,
+	[CLKID_WAVE420L_B]		= &g12a_wave420l_b.hw,
+	[CLKID_WAVE420L_C_SEL]		= &g12a_wave420l_c_sel.hw,
+	[CLKID_WAVE420L_C_DIV]		= &g12a_wave420l_c_div.hw,
+	[CLKID_WAVE420L_C]		= &g12a_wave420l_c.hw,
 	[CLKID_TS_DIV]			= &g12a_ts_div.hw,
 	[CLKID_TS]			= &g12a_ts.hw,
 	[CLKID_SYS1_PLL_DCO]		= &g12b_sys1_pll_dco.hw,
@@ -4985,6 +5476,9 @@ static struct clk_hw *g12b_hw_clks[] = {
 	[CLKID_MIPI_ISP_GATE]		= &g12b_mipi_isp_gate.hw,
 	[CLKID_MIPI_ISP_CSI_PHY0]	= &g12b_csi_phy0.hw,
 	[CLKID_MIPI_ISP_CSI_PHY1]	= &g12b_csi_phy1.hw,
+	[CLKID_MIPI_CSI_PHY_CLK0_SEL]	= &g12b_mipi_csi_phy_clk0_sel.hw,
+	[CLKID_MIPI_CSI_PHY_CLK0_DIV]	= &g12b_mipi_csi_phy_clk0_div.hw,
+	[CLKID_MIPI_CSI_PHY_CLK0]	= &g12b_mipi_csi_phy_clk0.hw,
 };
 
 static struct clk_hw *sm1_hw_clks[] = {
@@ -5105,6 +5599,11 @@ static struct clk_hw *sm1_hw_clks[] = {
 	[CLKID_VPU_1_DIV]		= &g12a_vpu_1_div.hw,
 	[CLKID_VPU_1]			= &g12a_vpu_1.hw,
 	[CLKID_VPU]			= &g12a_vpu.hw,
+	[CLKID_VPU_CLKB_TMP_SEL]	= &g12a_vpu_clkb_tmp_sel.hw,
+	[CLKID_VPU_CLKB_TMP_DIV]	= &g12a_vpu_clkb_tmp_div.hw,
+	[CLKID_VPU_CLKB_TMP]		= &g12a_vpu_clkb_tmp.hw,
+	[CLKID_VPU_CLKB_DIV]		= &g12a_vpu_clkb_div.hw,
+	[CLKID_VPU_CLKB]		= &g12a_vpu_clkb.hw,
 	[CLKID_VAPB_0_SEL]		= &g12a_vapb_0_sel.hw,
 	[CLKID_VAPB_0_DIV]		= &g12a_vapb_0_div.hw,
 	[CLKID_VAPB_0]			= &g12a_vapb_0.hw,
@@ -5201,6 +5700,18 @@ static struct clk_hw *sm1_hw_clks[] = {
 	[CLKID_VDEC_HEVCF_SEL]		= &g12a_vdec_hevcf_sel.hw,
 	[CLKID_VDEC_HEVCF_DIV]		= &g12a_vdec_hevcf_div.hw,
 	[CLKID_VDEC_HEVCF]		= &g12a_vdec_hevcf.hw,
+	[CLKID_VDEC_HCODEC_SEL]	= &g12a_vdec_hcodec_sel.hw,
+	[CLKID_VDEC_HCODEC_DIV]	= &g12a_vdec_hcodec_div.hw,
+	[CLKID_VDEC_HCODEC]		= &g12a_vdec_hcodec.hw,
+	[CLKID_WAVE420L_A_SEL]		= &g12a_wave420l_a_sel.hw,
+	[CLKID_WAVE420L_A_DIV]		= &g12a_wave420l_a_div.hw,
+	[CLKID_WAVE420L_A]		= &g12a_wave420l_a.hw,
+	[CLKID_WAVE420L_B_SEL]		= &g12a_wave420l_b_sel.hw,
+	[CLKID_WAVE420L_B_DIV]		= &g12a_wave420l_b_div.hw,
+	[CLKID_WAVE420L_B]		= &g12a_wave420l_b.hw,
+	[CLKID_WAVE420L_C_SEL]		= &g12a_wave420l_c_sel.hw,
+	[CLKID_WAVE420L_C_DIV]		= &g12a_wave420l_c_div.hw,
+	[CLKID_WAVE420L_C]		= &g12a_wave420l_c.hw,
 	[CLKID_TS_DIV]			= &g12a_ts_div.hw,
 	[CLKID_TS]			= &g12a_ts.hw,
 	[CLKID_GP1_PLL_DCO]		= &sm1_gp1_pll_dco.hw,
@@ -5232,6 +5743,17 @@ static struct clk_hw *sm1_hw_clks[] = {
 	[CLKID_MIPI_DSI_PXCLK_SEL]	= &g12a_mipi_dsi_pxclk_sel.hw,
 	[CLKID_MIPI_DSI_PXCLK_DIV]	= &g12a_mipi_dsi_pxclk_div.hw,
 	[CLKID_MIPI_DSI_PXCLK]		= &g12a_mipi_dsi_pxclk.hw,
+	[CLKID_MIPI_ISP_CSI_PHY0]	= &g12b_csi_phy0.hw,
+	[CLKID_MIPI_ISP_SEL]		= &g12b_mipi_isp_sel.hw,
+	[CLKID_MIPI_ISP_DIV]		= &g12b_mipi_isp_div.hw,
+	[CLKID_MIPI_ISP]		= &g12b_mipi_isp.hw,
+	[CLKID_MIPI_ISP_GATE]		= &g12b_mipi_isp_gate.hw,
+	[CLKID_CSI2_ADAPT_SEL]		= &sm1_csi2_adapt_sel.hw,
+	[CLKID_CSI2_ADAPT_DIV]		= &sm1_csi2_adapt_div.hw,
+	[CLKID_CSI2_ADAPT]		= &sm1_csi2_adapt.hw,
+	[CLKID_MIPI_CSI_PHY_CLK0_SEL]	= &g12b_mipi_csi_phy_clk0_sel.hw,
+	[CLKID_MIPI_CSI_PHY_CLK0_DIV]	= &g12b_mipi_csi_phy_clk0_div.hw,
+	[CLKID_MIPI_CSI_PHY_CLK0]	= &g12b_mipi_csi_phy_clk0.hw,
 };
 
 static const struct reg_sequence g12a_init_regs[] = {
@@ -5398,6 +5920,15 @@ static int g12a_clkc_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	ret = meson_clkc_syscon_probe(pdev);
+	if (ret)
+		return ret;
+
+	/*
+	 * VIU-B for VDIN's users by name: the VPU node's upstream binding has no
+	 * clocks, and meson-drm's writeback must hold it itself rather than rely
+	 * on the CSI-2 capture holding it (which takes it through its own node).
+	 */
+	ret = devm_clk_hw_register_clkdev(&pdev->dev, &g12a_vpu_clkb.hw, "vpu_clkb", NULL);
 	if (ret)
 		return ret;
 

@@ -28,6 +28,7 @@
 #include <linux/netdevice.h>
 #include <linux/phy.h>
 #include <linux/phylib_stubs.h>
+#include <linux/pm_wakekey.h>
 #include <linux/phy_led_triggers.h>
 #include <linux/phy_link_topology.h>
 #include <linux/phy_port.h>
@@ -39,6 +40,7 @@
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/uaccess.h>
 #include <linux/unistd.h>
 
@@ -1864,8 +1866,15 @@ static void phy_detach_internal(struct phy_device *phydev, bool notify_bus)
 		phydev->is_genphy_driven = 0;
 	}
 
-	/* Assert the reset signal */
-	phy_device_reset(phydev, 1);
+	/*
+	 * Assert the reset signal, unless the PHY holds a Wake-on-LAN arm: a
+	 * reset clears the PHY's WoL registers, so an interface down and up
+	 * would silently disarm it (Wake-on-LAN policy A2). phy_suspend() above
+	 * likewise leaves an armed PHY in its wake configuration instead of
+	 * powering it down.
+	 */
+	if (!phydev->wol_enabled)
+		phy_device_reset(phydev, 1);
 
 	/*
 	 * The phydev might go away on the put_device() below, so avoid
@@ -1909,6 +1918,50 @@ EXPORT_SYMBOL(phy_detach);
  *     change.  The phy_device is returned to the attaching driver.
  *     This function takes a reference on the phy device.
  */
+/*
+ * The board's Wake-on-LAN start arm, the boot key wol_wake (WoL policy P2),
+ * applied the first time this PHY attaches to its interface: "on" arms the
+ * PHY for magic packets, as `ethtool -s <if> wol g` would; anything else, or
+ * no key, leaves the PHY as its driver started it. Only the first attach
+ * looks: after it the OS's own writes rule, and a later attach (interface
+ * down and up) never re-applies the key over them. A key published after the
+ * first attach is not applied.
+ */
+static void phy_wol_start_from_key(struct phy_device *phydev)
+{
+	struct ethtool_wolinfo wol = {
+		.cmd = ETHTOOL_SWOL,
+		.wolopts = WAKE_MAGIC,
+	};
+	char value[PM_WAKEKEY_VALUE_MAX];
+	enum pm_wakekey_origin origin;
+	int ret;
+
+	if (phydev->wol_key_seen)
+		return;
+	phydev->wol_key_seen = 1;
+
+	if (pm_wakekey_get("wol_wake", value, sizeof(value), &origin) ||
+	    strcmp(value, "on"))
+		return;
+
+	if (!device_can_wakeup(&phydev->mdio.dev)) {
+		phydev_info(phydev, "wol_wake on, but this PHY cannot wake the system\n");
+		return;
+	}
+
+	ret = phy_ethtool_set_wol(phydev, &wol);
+	if (ret) {
+		phydev_warn(phydev, "wol_wake on, arming failed: %d\n", ret);
+		return;
+	}
+	/* a key the user set is the user's arm; an absent default is not (A4) */
+	if (origin == PM_WAKEKEY_SET)
+		device_wakeup_mark_user(&phydev->mdio.dev);
+	phydev_info(phydev, "WoL armed from wol_wake (%s)\n",
+		    origin == PM_WAKEKEY_SET ? "set" : "absent");
+}
+
 int phy_attach_direct(struct net_device *dev, struct phy_device *phydev,
 		      u32 flags, phy_interface_t interface)
 {
@@ -2055,6 +2108,8 @@ int phy_attach_direct(struct net_device *dev, struct phy_device *phydev,
 
 	phy_resume(phydev);
 
+	phy_wol_start_from_key(phydev);
+
 	/**
 	 * If the external phy used by current mac interface is managed by
 	 * another mac interface, so we should create a device link between
@@ -2085,6 +2140,41 @@ error_put_device:
 }
 EXPORT_SYMBOL(phy_attach_direct);
 
+static bool phy_sleep_armed;
+
+/**
+ * phy_sleep_wake_armed - whether phylib armed a PHY's wake for this system sleep
+ *
+ * True once phy_suspend() has left a PHY in its wake configuration during the
+ * current system sleep transition: WoL set, the PHY's own power/wakeup not
+ * vetoing it, and an attached interface (a PHY an interface-down already
+ * suspended is not suspended again, so it is not counted). Cleared when a PHY
+ * resumes. For always-on firmware that watches the PHY's wake pin in a sleep
+ * only when the OS confirms the arm (Wake-on-LAN policy F1): read it once
+ * every device's .suspend has run, from a .suspend_late callback.
+ */
+bool phy_sleep_wake_armed(void)
+{
+	return READ_ONCE(phy_sleep_armed);
+}
+EXPORT_SYMBOL_GPL(phy_sleep_wake_armed);
+
+static void phy_sleep_wake_note(struct phy_device *phydev, int ret)
+{
+#ifdef CONFIG_PM_SLEEP
+	if (pm_suspend_target_state == PM_SUSPEND_ON)
+		return;
+	if (!phydev->wol_enabled || !phydev->attached_dev)
+		return;
+	if (!device_may_wakeup(&phydev->mdio.dev))
+		return;
+	/* -EBUSY: a driver without PHY_ALWAYS_CALL_SUSPEND keeps set_wol's arm */
+	if (ret && ret != -EBUSY)
+		return;
+	WRITE_ONCE(phy_sleep_armed, true);
+#endif
+}
+
 int phy_suspend(struct phy_device *phydev)
 {
 	struct net_device *netdev = phydev->attached_dev;
@@ -2097,8 +2187,10 @@ int phy_suspend(struct phy_device *phydev)
 	phydev->wol_enabled = phy_may_wakeup(phydev) ||
 			      (netdev && netdev->ethtool->wol_enabled);
 	/* If the device has WOL enabled, we cannot suspend the PHY */
-	if (phydev->wol_enabled && !(phydrv->flags & PHY_ALWAYS_CALL_SUSPEND))
+	if (phydev->wol_enabled && !(phydrv->flags & PHY_ALWAYS_CALL_SUSPEND)) {
+		phy_sleep_wake_note(phydev, -EBUSY);
 		return -EBUSY;
+	}
 
 	if (!phydrv->suspend)
 		return 0;
@@ -2106,6 +2198,7 @@ int phy_suspend(struct phy_device *phydev)
 	ret = phydrv->suspend(phydev);
 	if (!ret)
 		phydev->suspended = true;
+	phy_sleep_wake_note(phydev, ret);
 
 	return ret;
 }
@@ -2117,6 +2210,8 @@ int __phy_resume(struct phy_device *phydev)
 	int ret;
 
 	lockdep_assert_held(&phydev->lock);
+
+	WRITE_ONCE(phy_sleep_armed, false);
 
 	if (!phydrv || !phydrv->resume)
 		return 0;
@@ -3985,6 +4080,70 @@ static int phy_remove(struct device *dev)
 	return 0;
 }
 
+/*
+ * phy_shutdown - leave an armed PHY watching for its wake packet at power-off
+ *
+ * A board whose always-on firmware keeps the PHY's supply and wake pin powered
+ * while off (the SM1 and G12B boards' SC holding TEST_N) can start on a packet,
+ * but only if the PHY was put into its wake configuration first; system
+ * suspend does that through phy_suspend(), and nothing did it at power-off.
+ *
+ * Only a power-off arms: on a restart or a halt the next boot would find the
+ * PHY in its sleep configuration (on the RTL8211F, RGMII pads isolated). The
+ * arm is the one suspend uses: WoL set (stored by the driver, or flagged on the
+ * netdev), the PHY's own power/wakeup not vetoing it, and an attached
+ * interface, since a wake is not kept for an interface that is down.
+ */
+static bool phy_poweroff_armed;
+
+/**
+ * phy_poweroff_wake_armed - whether phylib armed a PHY's wake for power-off
+ *
+ * True once phy_shutdown() has put a PHY into its wake configuration during
+ * this power-off. For always-on firmware that must keep the PHY's supply and
+ * wake pin powered while off, and so needs the OS to confirm the arm: read it
+ * from a SYS_OFF_MODE_POWER_OFF_PREPARE handler, which runs after every
+ * device's shutdown.
+ */
+bool phy_poweroff_wake_armed(void)
+{
+	return READ_ONCE(phy_poweroff_armed);
+}
+EXPORT_SYMBOL_GPL(phy_poweroff_wake_armed);
+
+static void phy_shutdown(struct device *dev)
+{
+	struct phy_device *phydev = to_phy_device(dev);
+	struct net_device *netdev = phydev->attached_dev;
+	int ret;
+
+	if (system_state != SYSTEM_POWER_OFF || !phydev->drv || !netdev ||
+	    phydev->suspended)
+		return;
+
+	if (!device_may_wakeup(dev))
+		return;
+
+	if (!phy_drv_wol_enabled(phydev) && !netdev->ethtool->wol_enabled)
+		return;
+
+	/* Nothing may touch the PHY after it is armed */
+	if (phy_uses_state_machine(phydev))
+		phy_stop_machine(phydev);
+
+	/*
+	 * -EBUSY: a driver without PHY_ALWAYS_CALL_SUSPEND keeps its WoL
+	 * configuration as set_wol left it, which is that driver's arm.
+	 */
+	ret = phy_suspend(phydev);
+	if (!ret || ret == -EBUSY)
+		WRITE_ONCE(phy_poweroff_armed, true);
+	if (!ret)
+		phydev_info(phydev, "WoL armed for power-off\n");
+	else if (ret != -EBUSY)
+		phydev_warn(phydev, "WoL arm at power-off failed: %d\n", ret);
+}
+
 /**
  * phy_driver_register - register a phy_driver with the PHY layer
  * @new_driver: new phy_driver to register
@@ -4019,6 +4178,7 @@ static int phy_driver_register(struct phy_driver *new_driver,
 	new_driver->mdiodrv.driver.bus = &mdio_bus_type;
 	new_driver->mdiodrv.driver.probe = phy_probe;
 	new_driver->mdiodrv.driver.remove = phy_remove;
+	new_driver->mdiodrv.driver.shutdown = phy_shutdown;
 	new_driver->mdiodrv.driver.owner = owner;
 	new_driver->mdiodrv.driver.probe_type = PROBE_FORCE_SYNCHRONOUS;
 

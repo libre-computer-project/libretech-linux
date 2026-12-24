@@ -63,6 +63,19 @@ struct musb_hdrc_eps_bits {
 struct musb_hdrc_config {
 	const struct musb_fifo_cfg	*fifo_cfg;	/* board fifo configuration */
 	unsigned		fifo_cfg_size;	/* size of the fifo configuration */
+	/*
+	 * An optional second map for a gadget whose functions use bulk
+	 * endpoints only, chosen by the gadget_fifo_map attribute ("bulk").
+	 * Same endpoints and directions as fifo_cfg; only sizes and double
+	 * buffering may differ.
+	 */
+	const struct musb_fifo_cfg	*fifo_cfg_bulk;
+	unsigned		fifo_cfg_bulk_size;
+	/*
+	 * fifo_cfg_bulk is safe to choose by itself: a gadget driver whose
+	 * endpoints are all bulk gets it when it binds (gadget_fifo_map "auto").
+	 */
+	unsigned		fifo_cfg_bulk_auto:1;
 
 	/* MUSB configuration-specific details */
 	unsigned	multipoint:1;	/* multipoint device */

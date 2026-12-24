@@ -14,6 +14,7 @@
 #include <linux/bcd.h>
 #include <linux/mfd/rk808.h>
 #include <linux/platform_device.h>
+#include <linux/uaccess.h>
 
 /* RTC_CTRL_REG bitfields */
 #define BIT_RTC_CTRL_REG_STOP_RTC_M		BIT(0)
@@ -27,6 +28,18 @@
 #define BIT_RTC_CTRL_REG_RTC_READSEL_M		BIT(7)
 #define BIT_RTC_INTERRUPTS_REG_IT_ALARM_M	BIT(3)
 #define RTC_STATUS_MASK		0xFE
+/*
+ * RK805 RTC_STATUS bit 7: set by a loss of the chip's supply and cleared by
+ * any write to the register, whatever is written to bit 7 (0xFE and 0x7E both
+ * clear it; a write of 0x80 cannot set it). The RTC_CTRL writes leave it. No
+ * datasheet names it; read on an RK3328-CC's RK805. Unread on the other chips.
+ * On the RK805 it stays set in the chip until a set of the time clears it, so
+ * the marker survives a reboot before the first set (our U-Boot leaves it set
+ * too): the probe skips its status write while the bit is set, and set_time
+ * clears it last. After a supply cut the interrupt enables read 0, so the
+ * latched bits the skipped write would have cleared raise nothing.
+ */
+#define RK805_RTC_STATUS_POWER_LOST	BIT(7)
 
 #define SECONDS_REG_MSK		0x7F
 #define MINUTES_REG_MAK		0x7F
@@ -54,10 +67,15 @@ struct rk808_rtc {
 	struct rtc_device *rtc;
 	struct rk_rtc_compat_reg *creg;
 	int irq;
+	bool nov31;	/* the chip's calendar counts November 31st */
+	bool lost_bit;	/* RK805: status bit 7 is the power-lost marker */
 };
 
 /*
- * The Rockchip calendar used by the RK808 counts November with 31 days. We use
+ * The Rockchip calendar used by the RK808 (and the RK818, as Rockchip's own
+ * kernel has it) counts November with 31 days; the RK805, RK809, RK816 and
+ * RK817 keep the Gregorian calendar (measured on an RK805: raw 2026-11-30
+ * 23:59:59 is followed by raw 2026-12-01). We use
  * these translation functions to convert its dates to/from the Gregorian
  * calendar used by the rest of the world. We arbitrarily define Jan 1st, 2016
  * as the day when both calendars were in sync, and treat all other dates
@@ -89,6 +107,15 @@ static void gregorian_to_rockchip(struct rtc_time *tm)
 			tm->tm_mday++;	/* This may result in 31! */
 		else
 			rtc_time64_to_tm(time - (extra_days - 1) * 86400, tm);
+	} else if (nov2dec_transitions(tm) > extra_days) {
+		/*
+		 * Before 2016 the shift is forward: compensate if we went
+		 * forward over Nov 31st. A result still in November is Nov 30th
+		 * in Gregorian counting, which is the Rockchip calendar's 31st.
+		 */
+		rtc_time64_to_tm(time - (extra_days + 1) * 86400, tm);
+		if (nov2dec_transitions(tm) != extra_days + 1)
+			tm->tm_mday++;	/* This results in 31 */
 	}
 }
 
@@ -136,7 +163,8 @@ static int rk808_rtc_readtime(struct device *dev, struct rtc_time *tm)
 	tm->tm_mon = (bcd2bin(rtc_data[4] & MONTHS_REG_MSK)) - 1;
 	tm->tm_year = (bcd2bin(rtc_data[5] & YEARS_REG_MSK)) + 100;
 	tm->tm_wday = bcd2bin(rtc_data[6] & WEEKS_REG_MSK);
-	rockchip_to_gregorian(tm);
+	if (rk808_rtc->nov31)
+		rockchip_to_gregorian(tm);
 	dev_dbg(dev, "RTC date/time %ptRd(%d) %ptRt\n", tm, tm->tm_wday, tm);
 
 	return ret;
@@ -150,7 +178,8 @@ static int rk808_rtc_set_time(struct device *dev, struct rtc_time *tm)
 	int ret;
 
 	dev_dbg(dev, "set RTC date/time %ptRd(%d) %ptRt\n", tm, tm->tm_wday, tm);
-	gregorian_to_rockchip(tm);
+	if (rk808_rtc->nov31)
+		gregorian_to_rockchip(tm);
 	rtc_data[0] = bin2bcd(tm->tm_sec);
 	rtc_data[1] = bin2bcd(tm->tm_min);
 	rtc_data[2] = bin2bcd(tm->tm_hour);
@@ -181,6 +210,17 @@ static int rk808_rtc_set_time(struct device *dev, struct rtc_time *tm)
 		dev_err(dev, "Failed to update RTC control: %d\n", ret);
 		return ret;
 	}
+	/* Last, once the time is written and running: the time is valid now. */
+	if (rk808_rtc->lost_bit) {
+		ret = regmap_write(rk808_rtc->regmap,
+				   rk808_rtc->creg->status_reg,
+				   RK805_RTC_STATUS_POWER_LOST);
+		if (ret) {
+			dev_err(dev, "Failed to clear RTC power-lost: %d\n",
+				ret);
+			return ret;
+		}
+	}
 	return 0;
 }
 
@@ -206,7 +246,8 @@ static int rk808_rtc_readalarm(struct device *dev, struct rtc_wkalrm *alrm)
 	alrm->time.tm_mday = bcd2bin(alrm_data[3] & DAYS_REG_MSK);
 	alrm->time.tm_mon = (bcd2bin(alrm_data[4] & MONTHS_REG_MSK)) - 1;
 	alrm->time.tm_year = (bcd2bin(alrm_data[5] & YEARS_REG_MSK)) + 100;
-	rockchip_to_gregorian(&alrm->time);
+	if (rk808_rtc->nov31)
+		rockchip_to_gregorian(&alrm->time);
 
 	ret = regmap_read(rk808_rtc->regmap, rk808_rtc->creg->int_reg, &int_reg);
 	if (ret) {
@@ -257,7 +298,8 @@ static int rk808_rtc_setalarm(struct device *dev, struct rtc_wkalrm *alrm)
 	dev_dbg(dev, "alrm set RTC date/time %ptRd(%d) %ptRt\n",
 		&alrm->time, alrm->time.tm_wday, &alrm->time);
 
-	gregorian_to_rockchip(&alrm->time);
+	if (rk808_rtc->nov31)
+		gregorian_to_rockchip(&alrm->time);
 	alrm_data[0] = bin2bcd(alrm->time.tm_sec);
 	alrm_data[1] = bin2bcd(alrm->time.tm_min);
 	alrm_data[2] = bin2bcd(alrm->time.tm_hour);
@@ -308,6 +350,10 @@ static irqreturn_t rk808_alarm_irq(int irq, void *data)
 	struct rk808_rtc *rk808_rtc = data;
 	int ret;
 
+	/*
+	 * On the RK805 this also clears the power-lost bit; an alarm armed on
+	 * a clock nobody set is the one case that loses the marker.
+	 */
 	ret = regmap_write(rk808_rtc->regmap, rk808_rtc->creg->status_reg,
 			   RTC_STATUS_MASK);
 	if (ret) {
@@ -328,6 +374,40 @@ static const struct rtc_class_ops rk808_rtc_ops = {
 	.read_alarm = rk808_rtc_readalarm,
 	.set_alarm = rk808_rtc_setalarm,
 	.alarm_irq_enable = rk808_rtc_alarm_irq_enable,
+};
+
+/*
+ * RTC_VL_READ, on the one chip whose power-lost bit has been read: the RK805.
+ * The answer is the chip's own bit, which only a set of the time clears.
+ */
+static int rk805_rtc_ioctl(struct device *dev, unsigned int cmd,
+			   unsigned long arg)
+{
+	struct rk808_rtc *rk808_rtc = dev_get_drvdata(dev);
+	unsigned int status, vl;
+	int ret;
+
+	switch (cmd) {
+	case RTC_VL_READ:
+		ret = regmap_read(rk808_rtc->regmap,
+				  rk808_rtc->creg->status_reg, &status);
+		if (ret)
+			return ret;
+		vl = status & RK805_RTC_STATUS_POWER_LOST ?
+		     RTC_VL_DATA_INVALID : 0;
+		return put_user(vl, (unsigned int __user *)arg);
+	default:
+		return -ENOIOCTLCMD;
+	}
+}
+
+static const struct rtc_class_ops rk805_rtc_ops = {
+	.read_time = rk808_rtc_readtime,
+	.set_time = rk808_rtc_set_time,
+	.read_alarm = rk808_rtc_readalarm,
+	.set_alarm = rk808_rtc_setalarm,
+	.alarm_irq_enable = rk808_rtc_alarm_irq_enable,
+	.ioctl = rk805_rtc_ioctl,
 };
 
 #ifdef CONFIG_PM_SLEEP
@@ -379,6 +459,7 @@ static int rk808_rtc_probe(struct platform_device *pdev)
 {
 	struct rk808 *rk808 = dev_get_drvdata(pdev->dev.parent);
 	struct rk808_rtc *rk808_rtc;
+	unsigned int status = 0;
 	int ret;
 
 	rk808_rtc = devm_kzalloc_obj(&pdev->dev, *rk808_rtc);
@@ -394,10 +475,31 @@ static int rk808_rtc_probe(struct platform_device *pdev)
 		rk808_rtc->creg = &rk808_creg;
 		break;
 	}
+	rk808_rtc->nov31 = rk808->variant == RK808_ID ||
+			   rk808->variant == RK818_ID;
 	platform_set_drvdata(pdev, rk808_rtc);
 	rk808_rtc->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!rk808_rtc->regmap)
 		return -ENODEV;
+
+	/*
+	 * The RK805 keeps its power-lost bit: any status write clears it, so
+	 * while it is set the probe writes none, and only set_time clears it.
+	 */
+	rk808_rtc->lost_bit = rk808->variant == RK805_ID;
+	if (rk808_rtc->lost_bit) {
+		ret = regmap_read(rk808_rtc->regmap, rk808_rtc->creg->status_reg,
+				  &status);
+		if (ret) {
+			dev_err(&pdev->dev, "Failed to read RTC status: %d\n",
+				ret);
+			return ret;
+		}
+		if (status & RK805_RTC_STATUS_POWER_LOST)
+			dev_warn(&pdev->dev,
+				 "RTC lost power (status %#04x): its time is invalid until set\n",
+				 status);
+	}
 
 	/* start rtc running by default, and use shadowed timer. */
 	ret = regmap_update_bits(rk808_rtc->regmap, rk808_rtc->creg->ctrl_reg,
@@ -410,12 +512,15 @@ static int rk808_rtc_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	ret = regmap_write(rk808_rtc->regmap, rk808_rtc->creg->status_reg,
-			   RTC_STATUS_MASK);
-	if (ret) {
-		dev_err(&pdev->dev,
-			"Failed to write RTC status: %d\n", ret);
-		return ret;
+	if (!(rk808_rtc->lost_bit && (status & RK805_RTC_STATUS_POWER_LOST))) {
+		ret = regmap_write(rk808_rtc->regmap,
+				   rk808_rtc->creg->status_reg,
+				   RTC_STATUS_MASK);
+		if (ret) {
+			dev_err(&pdev->dev,
+				"Failed to write RTC status: %d\n", ret);
+			return ret;
+		}
 	}
 
 	device_init_wakeup(&pdev->dev, true);
@@ -424,7 +529,25 @@ static int rk808_rtc_probe(struct platform_device *pdev)
 	if (IS_ERR(rk808_rtc->rtc))
 		return PTR_ERR(rk808_rtc->rtc);
 
-	rk808_rtc->rtc->ops = &rk808_rtc_ops;
+	rk808_rtc->rtc->ops = rk808->variant == RK805_ID ? &rk805_rtc_ops :
+							    &rk808_rtc_ops;
+
+	/*
+	 * The chip stores a two-digit BCD year, raw 2000-01-01 to 2099-12-31.
+	 * Through the November-31st conversion above (anchored on 2016) that
+	 * is Gregorian 1999-12-16 00:00:00 to 2100-03-25 23:59:59; a chip
+	 * without it holds the raw range as it is. Outside it a set would
+	 * write an invalid BCD year (raw 1999 as 0xF9, read back as about
+	 * 2159) or 0xA0 and up, so let the RTC core refuse it. No start_secs:
+	 * dates inside the range are stored as they are.
+	 */
+	if (rk808_rtc->nov31) {
+		rk808_rtc->rtc->range_min = mktime64(1999, 12, 16, 0, 0, 0);
+		rk808_rtc->rtc->range_max = mktime64(2100, 3, 25, 23, 59, 59);
+	} else {
+		rk808_rtc->rtc->range_min = mktime64(2000, 1, 1, 0, 0, 0);
+		rk808_rtc->rtc->range_max = mktime64(2099, 12, 31, 23, 59, 59);
+	}
 
 	rk808_rtc->irq = platform_get_irq(pdev, 0);
 	if (rk808_rtc->irq < 0)

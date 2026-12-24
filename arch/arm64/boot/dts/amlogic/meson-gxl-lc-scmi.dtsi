@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Open-SC SCMI package for the GXL boards whose SC is ours (aml-s905x-cc,
+ * -cc-v2, -cc-v3, aml-s805x-ac, -ac-v2), carried DISABLED.  One copy for
+ * every such board: the content is SoC-family facts, not board facts.
+ *
+ * Each of these boards can boot this one DTB under two firmware builds: the
+ * vendor chain, whose BL30 speaks SCPI on MHU channel 2 / cpu_scp_hpri, and
+ * the open chain, whose SC answers SCMI on the same mailbox and the same
+ * shared memory.  The DTB cannot know which is flashed, so the open-chain
+ * U-Boot says so at boot: its ft_board_setup() (CONFIG_MESON_GX_LC_SCMI_FIXUP)
+ * flips the nodes below to "okay", flips /scpi to "disabled", and points each
+ * CPU's `clocks` at protocol@14 and `power-domains` at protocol@13 -- but ONLY
+ * after one SCMI BASE PROTOCOL_VERSION on the NS channel is ANSWERED (on a
+ * mute SC every flip is skipped and the board boots with the DTB's own
+ * clocks).  The vendor chain never touches them, so on a vendor boot this
+ * whole block is inert and /scpi stays the CPU clock provider.
+ *
+ * Every node the fixup must find carries a label: the kernel's dtc emits a
+ * phandle for a labelled node (-@, CONFIG_OF_OVERLAY), and the fixup refuses
+ * -- and says so -- rather than mint one.
+ *
+ * Address map -- SoC-family facts (the mailbox and sram nodes are
+ * meson-gx.dtsi's own): MHU doorbell mailbox@404 -> 0xC883C404
+ * (amlogic,meson-gxbb-mhu), channel 2 = HP = the OSPM channel; NS shmem
+ * cpu_scp_hpri = sram@c8000000 + 0x13400, 0x400 (only KiB 76/77 of that SRAM
+ * are non-secure permitted).
+ *
+ * NODE ORDER IS LOAD-BEARING -- protocol@14 MUST come before protocol@13:
+ * scmi-cpufreq's OPP setup resolves the CPUs' `clocks` phandle into the
+ * clock provider, and with perf ahead of clock every OPP add fails with -19
+ * and no cpufreq policy exists.  Measured both ways on hardware on the CC-V2.
+ * Do not tidy this list.
+ *
+ * SENSOR (0x15): the open SC serves the die temperature as SCMI sensor 2,
+ * "soc-temp", millidegrees, from the die's eFuse thermal trim, and its
+ * adaptive refresh governor takes one sample per read -- so the soc-thermal
+ * zone below polls every second.  The zone exists only when scmi-hwmon binds,
+ * i.e. on the open chain; a vendor boot leaves /firmware/scmi disabled and
+ * nothing here registers.
+ */
+
+#include <dt-bindings/thermal/thermal.h>
+
+&cpu_scp_hpri {
+	compatible = "arm,scmi-shmem", "amlogic,meson-gxbb-scp-shmem";
+};
+
+&cpu_scp_lpri {
+	compatible = "arm,scmi-shmem", "amlogic,meson-gxbb-scp-shmem";
+};
+
+/ {
+	firmware {
+		scmi: scmi {
+			compatible = "arm,scmi";
+			status = "disabled";
+
+			/*
+			 * tx = MHU ch2 (HP / OSPM requests) on cpu_scp_hpri, rx =
+			 * MHU ch1 (LP / SCP -> AP notifications) on cpu_scp_lpri:
+			 * arm_scmi mailbox transport, two mboxes + two shmems.
+			 * With only tx, a notification the SC posts into lpri is
+			 * never consumed and every later one is dropped.  An SC
+			 * without SCP_GXL_LP_TRANSPORT simply never rings ch1;
+			 * requests stay on ch2.
+			 */
+			mboxes = <&mailbox 2>, <&mailbox 1>;
+			mbox-names = "tx", "rx";
+			shmem = <&cpu_scp_hpri>, <&cpu_scp_lpri>;
+
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			scmi_power: protocol@11 {
+				reg = <0x11>;
+				#power-domain-cells = <1>;
+			};
+
+			scmi_clk: protocol@14 {
+				reg = <0x14>;
+				#clock-cells = <1>;
+			};
+
+			scmi_syspower: protocol@12 {
+				reg = <0x12>;
+			};
+
+			scmi_perf: protocol@13 {
+				reg = <0x13>;
+				#power-domain-cells = <1>;
+			};
+
+			scmi_sensor: protocol@15 {
+				reg = <0x15>;
+				#thermal-sensor-cells = <1>;
+			};
+
+			/*
+			 * Libre Computer vendor protocol (libretech,scmi.yaml):
+			 * lc-wake-cfg, the IR / HDMI-CEC wake list, on the BASE
+			 * channel.  An SC built without it does not list 0x81 and
+			 * the node is skipped.
+			 */
+			protocol@81 {
+				reg = <0x81>;
+			};
+
+			/*
+			 * lc-pubmon: whether the SC's PUB sampler runs and where
+			 * its block is (pubmon-sram@11c00).  Listed only by an SC
+			 * built with the sampler; elsewhere the PUB monitor keeps
+			 * its own.
+			 */
+			protocol@82 {
+				reg = <0x82>;
+			};
+
+			/*
+			 * lc-vrtc: where the vRTC's kept time is (inside the
+			 * report map, scp-sram@e000).  An SC that does not list
+			 * 0x84 gives the vRTC no kept time.
+			 */
+			protocol@84 {
+				reg = <0x84>;
+			};
+
+			/*
+			 * lc-power-event: what woke the board.  An SC that does
+			 * not list 0x85 leaves the wake reason to the first
+			 * wakeup interrupt.
+			 */
+			protocol@85 {
+				reg = <0x85>;
+			};
+		};
+	};
+
+	/*
+	 * The open chain's die-temperature zone.  U-Boot's SCMI fixup disables
+	 * /scpi there, so meson-gx.dtsi's cpu-thermal (on &scpi_sensors) never
+	 * registers; this zone carries the same throttling it would have --
+	 * passive 85 C and hot 90 C on the CPUs, hot on vdec, and the
+	 * orderly power-off at 95 C -- so the open chain
+	 * is not left with a shutdown as its only thermal action.  On the vendor
+	 * chain /firmware/scmi stays disabled, this zone never registers, and
+	 * cpu-thermal does the same job.
+	 */
+	thermal-zones {
+		soc-thermal {
+			polling-delay = <1000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&scmi_sensor 2>;
+
+			trips {
+				soc_passive: soc-passive {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				soc_hot: soc-hot {
+					temperature = <90000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				soc_crit: soc-crit {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map1 {
+					trip = <&soc_hot>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+
+				map_vdec {
+					trip = <&soc_hot>;
+					cooling-device = <&vdec THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};

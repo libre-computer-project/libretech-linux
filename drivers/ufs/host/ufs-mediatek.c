@@ -906,6 +906,15 @@ static bool ufs_mtk_is_legacy_chipset(struct ufs_hba *hba, u32 hw_ip_ver)
 {
 	bool is_legacy = false;
 
+	/*
+	 * Before the 01MMmmmm format, the IP version was a date, 0x20YYMMDD
+	 * (MT6893 0x20160706, MT8183 0x20160613). Such an IP has neither the
+	 * MMIO_OTSD_CTRL register nor the later behaviour the version compares
+	 * select, and a date compares above every 0x1MMMmmmm version.
+	 */
+	if ((hw_ip_ver >> 24) == 0x20)
+		is_legacy = true;
+
 	switch (hw_ip_ver) {
 	case IP_LEGACY_VER_MT6893:
 	case IP_LEGACY_VER_MT6781:
@@ -1707,7 +1716,7 @@ static int ufs_mtk_link_set_hpm(struct ufs_hba *hba)
 
 	err = ufs_mtk_unipro_set_lpm(hba, false);
 	if (err) {
-		if (host->ip_ver < IP_VER_MT6899) {
+		if (host->legacy_ip_ver || host->ip_ver < IP_VER_MT6899) {
 			ufs_mtk_dbg_sel(hba);
 			val = ufshcd_readl(hba, REG_UFS_PROBE);
 		} else {

@@ -4,6 +4,8 @@
 #ifndef __PANFROST_MMU_H__
 #define __PANFROST_MMU_H__
 
+#include <linux/types.h>
+
 struct panfrost_device;
 struct panfrost_gem_mapping;
 struct panfrost_file_priv;
@@ -23,5 +25,8 @@ void panfrost_mmu_as_put(struct panfrost_device *pfdev, struct panfrost_mmu *mmu
 struct panfrost_mmu *panfrost_mmu_ctx_get(struct panfrost_mmu *mmu);
 void panfrost_mmu_ctx_put(struct panfrost_mmu *mmu);
 struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev);
+
+void panfrost_mmu_read_latched_fault(struct panfrost_device *pfdev, int as,
+				     u32 *status, u64 *addr);
 
 #endif

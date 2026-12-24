@@ -22,10 +22,9 @@
 #define MESON_OPMODE_ECB 0
 #define MESON_OPMODE_CBC 1
 
-#define MAXFLOW 2
-
 #define MAXDESC 64
 
+#define DESC_MAXLEN GENMASK(16, 0)
 #define DESC_LAST BIT(18)
 #define DESC_ENCRYPTION BIT(28)
 #define DESC_OWN BIT(31)
@@ -61,7 +60,8 @@ struct meson_desc {
  * @engine:	ptr to the crypto_engine for this flow
  * @keylen:	keylen for this flow operation
  * @complete:	completion for the current task on this flow
- * @status:	set to 1 by interrupt if task is done
+ * @status:	the status register as the interrupt read it, 0 until then
+ * @irq:	interrupt of this flow
  * @t_phy:	Physical address of task
  * @tl:		pointer to the current ce_task for this flow
  * @stat_req:	number of request done by this flow
@@ -70,6 +70,7 @@ struct meson_flow {
 	struct crypto_engine *engine;
 	struct completion complete;
 	int status;
+	int irq;
 	unsigned int keylen;
 	dma_addr_t t_phy;
 	struct meson_desc *tl;
@@ -79,23 +80,45 @@ struct meson_flow {
 };
 
 /*
+ * struct meson_pdata - what differs between the SoC series
+ * @descs_reg:		index of flow 0's descriptor register
+ * @status_reg:		index of flow 0's status register
+ * @status_ack:		status bits to write back to acknowledge the interrupt
+ * @status_err:		status bits that report an error, 0 if not known
+ * @keyiv_desc_len:	length of one key / IV descriptor
+ * @has_aes192:		the engine takes 192-bit keys
+ * @priority:		cra_priority of the algorithms
+ */
+struct meson_pdata {
+	u32 descs_reg;
+	u32 status_reg;
+	u32 status_ack;
+	u32 status_err;
+	unsigned int keyiv_desc_len;
+	bool has_aes192;
+	int priority;
+};
+
+/*
  * struct meson_dev - main container for all this driver information
  * @base:	base address of amlogic-crypto
  * @busclk:	bus clock for amlogic-crypto
+ * @pdata:	data of this SoC series
  * @dev:	the platform device
  * @chanlist:	array of all flow
  * @flow:	flow to use in next request
- * @irqs:	IRQ numbers for amlogic-crypto
+ * @flow_cnt:	number of flows
  * @dbgfs_dir:	Debugfs dentry for statistic directory
  * @dbgfs_stats: Debugfs dentry for statistic counters
  */
 struct meson_dev {
 	void __iomem *base;
 	struct clk *busclk;
+	const struct meson_pdata *pdata;
 	struct device *dev;
 	struct meson_flow *chanlist;
 	atomic_t flow;
-	int irqs[MAXFLOW];
+	int flow_cnt;
 #ifdef CONFIG_CRYPTO_DEV_AMLOGIC_GXL_DEBUG
 	struct dentry *dbgfs_dir;
 #endif

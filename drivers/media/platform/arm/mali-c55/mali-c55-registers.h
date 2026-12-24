@@ -16,6 +16,8 @@
 #define MALI_C55_REG_PRODUCT				0x00004
 #define MALI_C55_REG_VERSION				0x00008
 #define MALI_C55_REG_REVISION				0x0000c
+#define MALI_C55_REG_GLOBAL_FSM_RESET			0x00010
+#define MALI_C55_GLOBAL_FSM_RESET			BIT(0)
 #define MALI_C55_REG_PULSE_MODE				0x0003c
 #define MALI_C55_REG_INPUT_MODE_REQUEST			0x0009c
 #define MALI_C55_INPUT_SAFE_STOP			0x00
@@ -25,6 +27,7 @@
 #define MALI_C55_INTERRUPT_MASK_ALL			GENMASK(31, 0)
 
 #define MALI_C55_REG_GLOBAL_MONITOR			0x00050
+#define MALI_C55_GLOBAL_MONITOR_FR_BUSY			BIT(16)
 
 #define MALI_C55_REG_GEN_VIDEO				0x00080
 #define MALI_C55_REG_GEN_VIDEO_ON_MASK			BIT(0)
@@ -89,6 +92,21 @@ enum mali_c55_interrupts {
 #define MALI_C55_GPS_CNR_FITTED				BIT(8)
 #define MALI_C55_GPS_FRSCALER_FITTED			BIT(9)
 #define MALI_C55_GPS_DS_PIPE_FITTED			BIT(10)
+/*
+ * Amlogic G12B: the same register lists REMOVED blocks
+ * (BSP acamera_isp_config.h ISP_GLOBAL_PARAMETER_STATUS_*):
+ * bit 0 demosaic RGBIr, 1 CA correction, 2 DS pipe, 3 3D LUT, 4 Sinter version
+ */
+#define MALI_C55_GPS_REMOVED_DS_PIPE			BIT(2)
+/*
+ * Amlogic G12B input port (BSP acamera_isp_config.h ISP_INPUT_PORT_*, values
+ * from isp_config_seq.h): 0x80 PRESET [3:0] (2, the standard sensor preset),
+ * 0x84 the field/sync/ACL selects (0x01000700), 0x88 HC_LIMIT [15:0] beside
+ * HC_START0 [31:16]
+ */
+#define MALI_C55_G12B_INPUT_PRESET			0x00000002
+#define MALI_C55_G12B_INPUT_SYNC			0x01000700
+#define MALI_C55_G12B_HC_LIMIT_MAX			0x0000ffff
 
 #define MALI_C55_REG_BLANKING				0x00084
 #define MALI_C55_REG_HBLANK_MASK			GENMASK(15, 0)
@@ -123,9 +141,12 @@ enum mali_c55_interrupts {
 #define MALI_C55_REG_BYPASS_2				0x18eb8
 #define MALI_C55_REG_BYPASS_2_SINTER			BIT(0)
 #define MALI_C55_REG_BYPASS_2_TEMPER			BIT(1)
+/* G12B (BSP acamera_isp1_config.h top_bypass_ca_correction) */
+#define MALI_C55_G12B_BYPASS_2_CA_CORRECTION		BIT(2)
 #define MALI_C55_REG_BYPASS_3				0x18ebc
 #define MALI_C55_REG_BYPASS_3_SQUARE_BE			BIT(0)
 #define MALI_C55_REG_BYPASS_3_SENSOR_OFFSET_PRE_SH	BIT(1)
+#define MALI_C55_G12B_BYPASS_3_RADIAL_SHADING		BIT(2)
 #define MALI_C55_REG_BYPASS_3_MESH_SHADING		BIT(3)
 #define MALI_C55_REG_BYPASS_3_WHITE_BALANCE		BIT(4)
 #define MALI_C55_REG_BYPASS_3_IRIDIX_GAIN		BIT(5)
@@ -135,6 +156,15 @@ enum mali_c55_interrupts {
 #define MALI_C55_REG_BYPASS_4_PF_CORRECTION		BIT(3)
 #define MALI_C55_REG_BYPASS_4_CCM			BIT(4)
 #define MALI_C55_REG_BYPASS_4_CNR			BIT(5)
+/*
+ * G12B (BSP acamera_isp1_config.h top_bypass_mirror, _demosaic_rgbir, _3d_lut,
+ * _nonequ_gamma); the vendor's default sequence sets all four (BYPASS_4 0xc5,
+ * isp_config_seq.h settings_context)
+ */
+#define MALI_C55_G12B_BYPASS_4_MIRROR			BIT(0)
+#define MALI_C55_G12B_BYPASS_4_DEMOSAIC_RGBIR		BIT(2)
+#define MALI_C55_G12B_BYPASS_4_3D_LUT			BIT(6)
+#define MALI_C55_G12B_BYPASS_4_NONEQU_GAMMA		BIT(7)
 #define MALI_C55_REG_FR_BYPASS				0x18ec4
 #define MALI_C55_REG_DS_BYPASS				0x18ec8
 #define MALI_C55_BYPASS_CROP				BIT(0)
@@ -142,6 +172,12 @@ enum mali_c55_interrupts {
 #define MALI_C55_BYPASS_GAMMA_RGB			BIT(2)
 #define MALI_C55_BYPASS_SHARPEN				BIT(3)
 #define MALI_C55_BYPASS_CS_CONV				BIT(4)
+/*
+ * The G12B's FR pipe has no scaler, and its bypass word packs the rest one
+ * bit lower (BSP acamera_isp1_config.h top_bypass_fr_*): crop 0, gamma 1,
+ * sharpen 2, colour space conversion 3.
+ */
+#define MALI_C55_G12B_FR_BYPASS_GAMMA_RGB		BIT(1)
 #define MALI_C55_REG_ISP_RAW_BYPASS			0x18ecc
 #define MALI_C55_ISP_RAW_BYPASS_BYPASS_MASK		BIT(0)
 #define MALI_C55_ISP_RAW_BYPASS_FR_BYPASS_MASK		GENMASK(9, 8)
@@ -149,6 +185,13 @@ enum mali_c55_interrupts {
 #define MALI_C55_ISP_RAW_BYPASS_RGB_FR_BYPASS		(1 << 8)
 #define MALI_C55_ISP_RAW_BYPASS_DS_PIPE_DISABLE		BIT(1)
 #define MALI_C55_ISP_RAW_BYPASS_RAW_BYPASS		BIT(0)
+/*
+ * The G12B's FR bypass modes are numbered differently (BSP
+ * acamera_isp1_config.h:1046-1048, isp_processing_fr_bypass_mode): 1 bypasses
+ * the whole ISP and outputs the 16 MSBs of the raw sensor data, 2 outputs only
+ * its 10 LSBs (zero for 10-bit data, which the ISP takes MSB-aligned).
+ */
+#define MALI_C55_G12B_ISP_RAW_BYPASS_RAW_FR_BYPASS	(1 << 8)
 
 #define MALI_C55_REG_ACTIVE_WIDTH_MASK			0xffff
 #define MALI_C55_REG_ACTIVE_HEIGHT_MASK			0xffff0000
@@ -158,6 +201,9 @@ enum mali_c55_interrupts {
 #define MALI_C55_BAYER_ORDER_GRBG			1
 #define MALI_C55_BAYER_ORDER_GBRG			2
 #define MALI_C55_BAYER_ORDER_BGGR			3
+/* G12B: RGGB start post mirror, the same encoding (BSP acamera_isp1_config.h) */
+#define MALI_C55_BAYER_ORDER_POST_MIRROR_MASK		GENMASK(9, 8)
+#define MALI_C55_BAYER_ORDER_POST_MIRROR(x)		((x) << 8)
 
 #define MALI_C55_REG_METERING_CONFIG			0x18ed0
 #define MALI_C55_5BIN_HIST_DISABLE_MASK			BIT(0)
@@ -201,6 +247,38 @@ enum mali_c55_interrupts {
 #define MALI_C55_REG_DIGITAL_GAIN_OFFSET		0x19270
 #define MALI_C55_DIGITAL_GAIN_OFFSET_MASK		GENMASK(19, 0)
 
+/*
+ * Raw frontend: green equalisation and dynamic defect pixel correction, ahead
+ * of the static defect pixel block (Amlogic BSP linux_515_g12b
+ * acamera_isp1_config.h, raw_frontend_*).
+ */
+#define MALI_C55_REG_RAW_FE_ENABLE			0x1928c
+#define MALI_C55_RAW_FE_GE_ENABLE			BIT(0)
+#define MALI_C55_RAW_FE_DP_ENABLE			BIT(2)
+#define MALI_C55_RAW_FE_SHOW_DYNAMIC_DP			BIT(3)
+#define MALI_C55_RAW_FE_DARK_DISABLE			BIT(6)
+#define MALI_C55_RAW_FE_BRIGHT_DISABLE			BIT(7)
+#define MALI_C55_RAW_FE_ENABLE_MASK			(MALI_C55_RAW_FE_GE_ENABLE | \
+							 MALI_C55_RAW_FE_DP_ENABLE | \
+							 MALI_C55_RAW_FE_SHOW_DYNAMIC_DP | \
+							 MALI_C55_RAW_FE_DARK_DISABLE | \
+							 MALI_C55_RAW_FE_BRIGHT_DISABLE)
+#define MALI_C55_REG_RAW_FE_DP				0x19294
+#define MALI_C55_RAW_FE_DP_SLOPE_MASK			GENMASK(11, 0)
+#define MALI_C55_RAW_FE_DP_THRESHOLD_MASK		GENMASK(27, 16)
+#define MALI_C55_REG_RAW_FE_HP				0x19298
+#define MALI_C55_RAW_FE_HPDEV_THRESHOLD_MASK		GENMASK(15, 0)
+#define MALI_C55_RAW_FE_HP_BLEND_MASK			GENMASK(23, 16)
+#define MALI_C55_REG_RAW_FE_GE				0x1929c
+#define MALI_C55_RAW_FE_GE_STRENGTH_MASK		GENMASK(7, 0)
+#define MALI_C55_RAW_FE_GE_THRESHOLD_MASK		GENMASK(31, 16)
+#define MALI_C55_REG_RAW_FE_GE_SLOPE			0x192a0
+#define MALI_C55_RAW_FE_GE_SLOPE_MASK			GENMASK(11, 0)
+#define MALI_C55_RAW_FE_GE_SENS_MASK			GENMASK(23, 16)
+#define MALI_C55_REG_RAW_FE_LINE			0x192a4
+#define MALI_C55_RAW_FE_LINE_THRESH_MASK		GENMASK(15, 0)
+#define MALI_C55_RAW_FE_SIGMA_IN_MASK			GENMASK(31, 16)
+
 #define MALI_C55_REG_SINTER_CONFIG			0x19348
 #define MALI_C55_SINTER_VIEW_FILTER_MASK		GENMASK(1, 0)
 #define MALI_C55_SINTER_SCALE_MODE_MASK			GENMASK(3, 2)
@@ -208,11 +286,242 @@ enum mali_c55_interrupts {
 #define MALI_C55_SINTER_FILTER_SELECT_MASK		BIT(5)
 #define MALI_C55_SINTER_INT_SELECT_MASK			BIT(6)
 #define MALI_C55_SINTER_RM_ENABLE_MASK			BIT(7)
+#define MALI_C55_SINTER_CONFIG_MASK			GENMASK(6, 0)
+#define MALI_C55_REG_SINTER_CONFIG2			0x1934c
+#define MALI_C55_SINTER_INT_CONFIG_MASK			GENMASK(3, 0)
+#define MALI_C55_SINTER_NLM_EN_MASK			BIT(4)
+#define MALI_C55_SINTER_NONLINEAR_WKGEN_MASK		BIT(5)
+#define MALI_C55_REG_SINTER_SAD_FILT_THRESH		0x19350
+#define MALI_C55_SINTER_SAD_FILT_THRESH_MASK		GENMASK(7, 0)
+/* Thresholds for the 0, 1, 2 and 4 filters, a byte each, horizontal then vertical */
+#define MALI_C55_REG_SINTER_THRESH_H			0x1935c
+#define MALI_C55_REG_SINTER_THRESH_V			0x19360
+/* Strengths of the 0, 1, 2 and 4 filters, a byte each */
+#define MALI_C55_REG_SINTER_STRENGTH			0x19364
+#define MALI_C55_REG_SINTER_NP_CONFIG			0x19368
+#define MALI_C55_SINTER_NP_USE_LUT			BIT(0)
+#define MALI_C55_SINTER_NP_USE_EXP_MASK			BIT(1)
+#define MALI_C55_SINTER_NP_BLACK_REFLECT		BIT(2)
+#define MALI_C55_SINTER_NP_GLOBAL_OFFSET_MASK		GENMASK(15, 8)
+#define MALI_C55_REG_SINTER_NP_BLACK_LEVEL		0x1936c
+#define MALI_C55_REG_SINTER_NP_THRESH1			0x19370
+#define MALI_C55_REG_SINTER_NP_THRESH2			0x19374
+#define MALI_C55_REG_SINTER_NP_THRESH3			0x19378
+#define MALI_C55_SINTER_NP_16BIT_MASK			GENMASK(15, 0)
+/* Noise levels 0-3, a byte each */
+#define MALI_C55_REG_SINTER_NP_NOISE_LEVEL		0x1937c
+/* The sinter noise profile, 128 bytes packed four to a word */
+#define MALI_C55_REG_SINTER_NP_LUT			0x19438
+
+/* Iridix local tone mapping (Amlogic BSP acamera_isp1_config.h iridix_*) */
+#define MALI_C55_REG_IRIDIX_GAIN			0x1ac20
+#define MALI_C55_IRIDIX_GAIN_MASK			GENMASK(11, 0)
+#define MALI_C55_REG_IRIDIX_GAIN_OFFSET			0x1ac24
+#define MALI_C55_REG_IRIDIX_CONFIG			0x1ac28
+#define MALI_C55_IRIDIX_ENABLE				BIT(0)
+#define MALI_C55_IRIDIX_MAX_ALG_TYPE			BIT(3)
+#define MALI_C55_IRIDIX_BLACK_LEVEL_AMP0		BIT(5)
+#define MALI_C55_IRIDIX_POSTGAMMA_POS			BIT(6)
+#define MALI_C55_IRIDIX_COLLECT_OVL			BIT(8)
+#define MALI_C55_IRIDIX_COLLECT_RND			BIT(9)
+#define MALI_C55_IRIDIX_STAT_NORM			BIT(10)
+#define MALI_C55_IRIDIX_STAT_MULT_MASK			GENMASK(15, 14)
+#define MALI_C55_REG_IRIDIX_VARIANCE			0x1ac2c
+#define MALI_C55_IRIDIX_VARIANCE_SPACE_MASK		GENMASK(3, 0)
+#define MALI_C55_IRIDIX_VARIANCE_INTENSITY_MASK		GENMASK(7, 4)
+#define MALI_C55_IRIDIX_SLOPE_MAX_MASK			GENMASK(15, 8)
+#define MALI_C55_IRIDIX_SLOPE_MIN_MASK			GENMASK(23, 16)
+#define MALI_C55_REG_IRIDIX_BLACK_LEVEL			0x1ac30
+#define MALI_C55_REG_IRIDIX_WHITE_LEVEL			0x1ac34
+#define MALI_C55_IRIDIX_LEVEL_MASK			GENMASK(19, 0)
+#define MALI_C55_REG_IRIDIX_COLLECTION_CORRECTION	0x1ac38
+#define MALI_C55_IRIDIX_COLLECTION_CORRECTION_MASK	GENMASK(11, 0)
+#define MALI_C55_REG_IRIDIX_PERCEPT			0x1ac3c
+#define MALI_C55_IRIDIX_FWD_PERCEPT_MASK		GENMASK(1, 0)
+#define MALI_C55_IRIDIX_REV_PERCEPT_MASK		GENMASK(9, 8)
+#define MALI_C55_IRIDIX_STRENGTH_INROI_MASK		GENMASK(25, 16)
+#define MALI_C55_REG_IRIDIX_STRENGTH_OUTROI		0x1ac40
+#define MALI_C55_IRIDIX_STRENGTH_MASK			GENMASK(9, 0)
+#define MALI_C55_REG_IRIDIX_ROI_HOR			0x1ac44
+#define MALI_C55_REG_IRIDIX_ROI_VER			0x1ac48
+#define MALI_C55_IRIDIX_ROI_START_MASK			GENMASK(15, 0)
+#define MALI_C55_IRIDIX_ROI_END_MASK			GENMASK(31, 16)
+#define MALI_C55_REG_IRIDIX_FILTER			0x1ac4c
+#define MALI_C55_IRIDIX_FILTER_MUX			BIT(0)
+#define MALI_C55_IRIDIX_SVARIANCE_MASK			GENMASK(11, 8)
+#define MALI_C55_IRIDIX_BRIGHT_PR_MASK			GENMASK(23, 16)
+#define MALI_C55_IRIDIX_CONTRAST_MASK			GENMASK(31, 24)
+#define MALI_C55_REG_IRIDIX_DARK_ENH			0x1ac50
+#define MALI_C55_REG_IRIDIX_FWD_ALPHA			0x1ac54
+#define MALI_C55_REG_IRIDIX_REV_ALPHA			0x1ac58
+#define MALI_C55_IRIDIX_ALPHA_MASK			GENMASK(17, 0)
+#define MALI_C55_REG_IRIDIX_CONTEXT_NO			0x1ac5c
+#define MALI_C55_IRIDIX_CONTEXT_NO_MASK			GENMASK(1, 0)
+#define MALI_C55_REG_IRIDIX_WB_OFFSET			0x1ac60
+#define MALI_C55_REG_IRIDIX_GAIN_R_GR			0x1ac64
+#define MALI_C55_REG_IRIDIX_GAIN_GB_B			0x1ac68
+#define MALI_C55_IRIDIX_GAIN_LO_MASK			GENMASK(11, 0)
+#define MALI_C55_IRIDIX_GAIN_HI_MASK			GENMASK(27, 16)
+#define MALI_C55_REG_IRIDIX_GTM_SELECT			0x1ac6c
+/* The asymmetry LUT, one 32-bit word per entry */
+#define MALI_C55_REG_IRIDIX_ASYMMETRY_LUT		0x1ac70
+
+/*
+ * Radial shading (Amlogic BSP acamera_isp1_config.h radial_shading_*,
+ * acamera_radial_shading_mem_config.h): per channel (R, G, B, IR) a centre
+ * and an off-centre multiplier, x and y in one register each, and a gain
+ * curve against the radius, a 256-word bank per channel in that order.
+ */
+#define MALI_C55_REG_RADIAL_SHADING_ENABLE		0x1abd8
+#define MALI_C55_REG_RADIAL_SHADING_CENTER		0x1abdc
+#define MALI_C55_REG_RADIAL_SHADING_MULT		0x1abec
+#define MALI_C55_RADIAL_SHADING_X_MASK			GENMASK(15, 0)
+#define MALI_C55_RADIAL_SHADING_Y_MASK			GENMASK(31, 16)
+#define MALI_C55_REG_RADIAL_SHADING_MEM			0x17074
+#define MALI_C55_RADIAL_SHADING_BANK_WORDS		256
+
+/* Chroma noise reduction (Amlogic BSP acamera_isp1_config.h cnr_*) */
+#define MALI_C55_REG_CNR_SQUARE_ROOT_ENABLE		0x1b0d0
+#define MALI_C55_REG_CNR_ENABLE				0x1b0d4
+#define MALI_C55_REG_CNR_MODE				0x1b0dc
+#define MALI_C55_REG_CNR_DELTA_FACTOR			0x1b0e0
+#define MALI_C55_REG_CNR_EFFECTIVE_KERNEL		0x1b0e4
+#define MALI_C55_CNR_EFFECTIVE_KERNEL_MASK		GENMASK(6, 0)
+#define MALI_C55_REG_CNR_U_CENTER			0x1b0e8
+#define MALI_C55_REG_CNR_V_CENTER			0x1b0ec
+#define MALI_C55_REG_CNR_GLOBAL_OFFSET			0x1b0f0
+#define MALI_C55_REG_CNR_GLOBAL_SLOPE			0x1b0f4
+#define MALI_C55_CNR_12BIT_MASK				GENMASK(11, 0)
+#define MALI_C55_CNR_16BIT_MASK				GENMASK(15, 0)
+/*
+ * Threshold, offset and slope of the uv_seg1, umean1, umean2, vmean1, vmean2,
+ * uv_var1 and uv_var2 segments, then (after the variance scales) of uv_delta1
+ * and uv_delta2: three consecutive registers per segment
+ */
+#define MALI_C55_REG_CNR_SEGMENTS			0x1b0f8
+#define MALI_C55_CNR_NUM_FIRST_SEGMENTS			7
+#define MALI_C55_REG_CNR_UV_VAR_SCALE			0x1b14c
+#define MALI_C55_CNR_UV_VAR1_SCALE_MASK			GENMASK(5, 0)
+#define MALI_C55_CNR_UV_VAR2_SCALE_MASK			GENMASK(13, 8)
+#define MALI_C55_REG_CNR_DELTA_SEGMENTS			0x1b150
+#define MALI_C55_CNR_SEGMENT_STRIDE			12
+
+/* G12B non-equally spaced gamma (Amlogic BSP acamera_isp1_config.h nonequ_gamma_*) */
+#define MALI_C55_G12B_REG_NONEQU_GAMMA_ENABLE		0x1b16c
+#define MALI_C55_G12B_REG_NONEQU_GAMMA_LUT		0x1b170
+#define MALI_C55_G12B_NONEQU_GAMMA_LUT_MASK		GENMASK(13, 0)
+
+/* G12B purple fringe correction (Amlogic BSP acamera_isp1_config.h pf_correction_*) */
+#define MALI_C55_G12B_REG_PF_USE_COLOR_CORRECTED_RGB	0x1afc8
+#define MALI_C55_G12B_REG_PF_HUE_STRENGTH		0x1afcc
+#define MALI_C55_G12B_REG_PF_SAT_LUMA_STRENGTH		0x1afd0
+#define MALI_C55_G12B_PF_SAT_STRENGTH_MASK		GENMASK(11, 0)
+#define MALI_C55_G12B_PF_LUMA_STRENGTH_MASK		GENMASK(27, 16)
+#define MALI_C55_G12B_REG_PF_PURPLE_STRENGTH		0x1afd4
+#define MALI_C55_G12B_PF_PURPLE_STRENGTH_MASK		GENMASK(11, 0)
+#define MALI_C55_G12B_PF_SATURATION_STRENGTH_MASK	GENMASK(23, 16)
+#define MALI_C55_G12B_REG_PF_OFF_CENTER_MULT		0x1afd8
+#define MALI_C55_G12B_REG_PF_CENTER			0x1afdc
+#define MALI_C55_G12B_PF_CENTER_X_MASK			GENMASK(15, 0)
+#define MALI_C55_G12B_PF_CENTER_Y_MASK			GENMASK(31, 16)
+#define MALI_C55_G12B_REG_PF_CCM_COEFF			0x1afe0
+#define MALI_C55_G12B_PF_CCM_COEFF_MASK			GENMASK(12, 0)
+/* Each segment: slope [11:0] and offset [27:16], then its threshold [11:0] */
+#define MALI_C55_G12B_REG_PF_SEGMENTS			0x1b004
+#define MALI_C55_G12B_PF_SEGMENT_STRIDE			8
+#define MALI_C55_G12B_PF_SLOPE_MASK			GENMASK(11, 0)
+#define MALI_C55_G12B_PF_OFFSET_MASK			GENMASK(27, 16)
+#define MALI_C55_G12B_PF_THRESH_MASK			GENMASK(11, 0)
+/* The radial curve, one byte a node, four to a word */
+#define MALI_C55_G12B_REG_PF_RADIAL_LUT			0x1b058
+#define MALI_C55_G12B_PF_12BIT_MASK			GENMASK(11, 0)
+
+/* G12B chromatic aberration correction (Amlogic BSP acamera_isp1_config.h ca_correction_*) */
+#define MALI_C55_G12B_REG_CA_CONFIG			0x1abb0
+#define MALI_C55_G12B_CA_ENABLE				BIT(0)
+#define MALI_C55_G12B_CA_MESH_SCALE_MASK		GENMASK(5, 4)
+#define MALI_C55_G12B_REG_CA_MESH_SIZE			0x1abb4
+#define MALI_C55_G12B_CA_MESH_WIDTH_MASK		GENMASK(6, 0)
+#define MALI_C55_G12B_CA_MESH_HEIGHT_MASK		GENMASK(22, 16)
+#define MALI_C55_G12B_REG_CA_OFFSETS			0x1abb8
+#define MALI_C55_G12B_CA_LINE_OFFSET_MASK		GENMASK(12, 0)
+#define MALI_C55_G12B_CA_PLANE_OFFSET_MASK		GENMASK(28, 16)
+#define MALI_C55_G12B_REG_CA_MESH_RELOAD		0x1abbc
+/* acamera_ca_correction_filter_mem_config.h, acamera_ca_correction_mesh_mem_config.h */
+#define MALI_C55_G12B_REG_CA_FILTER_MEM			0xeff4
+#define MALI_C55_G12B_REG_CA_MESH_MEM			0xf074
+
+/*
+ * G12B 3D LUT memory (Amlogic BSP acamera_lut3d_mem_config.h lut3d_mem), outside
+ * the configuration space: written directly
+ */
+#define MALI_C55_G12B_REG_LUT3D_MEM			0x508
+
+/* FR sharpen (Amlogic BSP acamera_isp1_config.h fr_sharpen_*) */
+#define MALI_C55_REG_FR_SHARPEN_ENABLE			0x1c078
+#define MALI_C55_REG_FR_SHARPEN_STRENGTH		0x1c07c
+#define MALI_C55_FR_SHARPEN_STRENGTH_MASK		GENMASK(8, 0)
+#define MALI_C55_REG_FR_SHARPEN_CONTROL			0x1c080
+#define MALI_C55_FR_SHARPEN_CONTROL_R_MASK		GENMASK(7, 0)
+#define MALI_C55_FR_SHARPEN_CONTROL_B_MASK		GENMASK(15, 8)
+#define MALI_C55_FR_SHARPEN_ALPHA_UNDERSHOOT_MASK	GENMASK(23, 16)
+#define MALI_C55_REG_FR_SHARPEN_LUMA_LOW		0x1c084
+#define MALI_C55_FR_SHARPEN_LUMA_THRESH_LOW_MASK	GENMASK(9, 0)
+#define MALI_C55_FR_SHARPEN_LUMA_OFFSET_LOW_MASK	GENMASK(23, 16)
+#define MALI_C55_REG_FR_SHARPEN_LUMA_SLOPE_LOW		0x1c088
+#define MALI_C55_FR_SHARPEN_LUMA_SLOPE_LOW_MASK		GENMASK(15, 0)
+#define MALI_C55_FR_SHARPEN_LUMA_THRESH_HIGH_MASK	GENMASK(25, 16)
+#define MALI_C55_REG_FR_SHARPEN_LUMA_HIGH		0x1c08c
+#define MALI_C55_FR_SHARPEN_LUMA_OFFSET_HIGH_MASK	GENMASK(7, 0)
+#define MALI_C55_FR_SHARPEN_LUMA_SLOPE_HIGH_MASK	GENMASK(31, 16)
+#define MALI_C55_REG_FR_SHARPEN_CLIP			0x1c090
+#define MALI_C55_FR_SHARPEN_CLIP_STR_MAX_MASK		GENMASK(13, 0)
+#define MALI_C55_FR_SHARPEN_CLIP_STR_MIN_MASK		GENMASK(29, 16)
+
+/* Demosaic noise profile (Amlogic BSP acamera_isp1_config.h demosaic_rgb_np_*) */
+#define MALI_C55_REG_DEMOSAIC_SHARP_ALT			0x1ae9c
+#define MALI_C55_DEMOSAIC_NP_OFFSET_MASK		GENMASK(23, 16)
+#define MALI_C55_REG_DEMOSAIC_NP_OFF			0x1aeac
+#define MALI_C55_DEMOSAIC_NP_OFF_MASK			GENMASK(6, 0)
+#define MALI_C55_DEMOSAIC_NP_OFF_REFLECT		BIT(7)
+#define MALI_C55_REG_DEMOSAIC_NP_LUT			0x1aef0
+#define MALI_C55_NP_LUT_SIZE				128
 
 /* Temper DMA */
 #define MALI_C55_REG_TEMPER_DMA_IO			0x1ab78
 #define MALI_C55_TEMPER_DMA_WRITE_ON			BIT(0)
 #define MALI_C55_TEMPER_DMA_READ_ON			BIT(1)
+
+/*
+ * Temper on the Amlogic G12B ISP (BSP acamera_isp1_config.h temper_*): its
+ * DMA has separate MSB and LSB banks; temper2 uses the LSB bank alone, read
+ * and written in place, 12 bits a sample at three bytes a pixel.
+ */
+#define MALI_C55_REG_TEMPER_CONFIG			0x1aa1c
+#define MALI_C55_TEMPER_ENABLE				BIT(0)
+#define MALI_C55_TEMPER_TEMPER2_MODE			BIT(1)
+#define MALI_C55_REG_TEMPER_CONFIG2			0x1aa20
+#define MALI_C55_TEMPER_FRAME_DELAY			BIT(0)
+#define MALI_C55_TEMPER_LOG_ENABLE			BIT(1)
+#define MALI_C55_TEMPER_MIXER_SELECT			BIT(4)
+#define MALI_C55_REG_TEMPER_RECURSION			0x1aa24
+#define MALI_C55_TEMPER_RECURSION_LIMIT_MASK		GENMASK(3, 0)
+#define MALI_C55_TEMPER_DELTA_MASK			GENMASK(15, 8)
+#define MALI_C55_REG_TEMPER_NP_CONFIG			0x1aa28
+#define MALI_C55_REG_TEMPER_NP_BLACK_LEVEL		0x1aa2c
+#define MALI_C55_REG_TEMPER_NP_THRESH1			0x1aa30
+#define MALI_C55_REG_TEMPER_NP_NOISE_LEVEL		0x1aa3c
+/* The temper noise profile, 128 bytes packed four to a word */
+#define MALI_C55_REG_TEMPER_NP_LUT			0x1aaf8
+#define MALI_C55_G12B_TEMPER_DMA_WRITE_LSB		BIT(1)
+#define MALI_C55_G12B_TEMPER_DMA_READ_LSB		BIT(3)
+#define MALI_C55_G12B_TEMPER_DMA_DW			BIT(10)
+#define MALI_C55_REG_TEMPER_DMA_FORMAT			0x1ab7c
+#define MALI_C55_G12B_TEMPER_DMA_FORMAT_12BIT		6
+#define MALI_C55_REG_TEMPER_DMA_LSB_WRITER		0x1ab88
+#define MALI_C55_REG_TEMPER_DMA_LSB_READER		0x1ab90
+#define MALI_C55_REG_TEMPER_DMA_LINE_OFFSET		0x1ab94
+#define MALI_C55_G12B_TEMPER_BYTES_PER_PIXEL		3
 
 /* Black Level Correction Configuration */
 #define MALI_C55_REG_SENSOR_OFF_PRE_SHA_00		0x1abcc
@@ -220,6 +529,8 @@ enum mali_c55_interrupts {
 #define MALI_C55_REG_SENSOR_OFF_PRE_SHA_10		0x1abd4
 #define MALI_C55_REG_SENSOR_OFF_PRE_SHA_11		0x1abd8
 #define MALI_C55_SENSOR_OFF_PRE_SHA_MASK		0xfffff
+/* G12B: sensor offset pre-shading 00, then 01/10/11 (BSP acamera_isp1_config.h) */
+#define MALI_C55_G12B_REG_SENSOR_OFF_PRE_SHA_00		0x1abc8
 
 /* Lens Mesh Shading Configuration */
 #define MALI_C55_REG_MESH_SHADING_TABLES		0x13074

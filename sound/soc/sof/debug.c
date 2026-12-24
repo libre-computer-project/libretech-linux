@@ -470,5 +470,16 @@ void snd_sof_handle_fw_exception(struct snd_sof_dev *sdev, const char *msg)
 	snd_sof_ipc_dump(sdev);
 	snd_sof_dsp_dbg_dump(sdev, msg, SOF_DBG_DUMP_REGS | SOF_DBG_DUMP_MBOX);
 	sof_fw_trace_fw_crashed(sdev);
+
+	/*
+	 * A DSP that left an IPC unanswered for ipc_timeout is not running
+	 * the protocol any more, and platforms without a panic doorbell
+	 * (MediaTek) never report it otherwise. Mark the firmware crashed so
+	 * sof_ipc_send_msg() refuses further messages at once instead of
+	 * letting every teardown IPC wait out its own timeout; the next
+	 * firmware boot (resume or rebind) clears the state.
+	 */
+	if (sdev->fw_state == SOF_FW_BOOT_COMPLETE)
+		sof_set_fw_state(sdev, SOF_FW_CRASHED);
 }
 EXPORT_SYMBOL(snd_sof_handle_fw_exception);

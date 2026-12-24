@@ -56,6 +56,11 @@ static struct cedrus_format cedrus_formats[] = {
 		.capabilities	= CEDRUS_CAPABILITY_VP8_DEC,
 	},
 	{
+		.pixelformat	= V4L2_PIX_FMT_JPEG,
+		.directions	= CEDRUS_DECODE_SRC,
+		.capabilities	= CEDRUS_CAPABILITY_JPEG_DEC,
+	},
+	{
 		.pixelformat	= V4L2_PIX_FMT_NV12,
 		.directions	= CEDRUS_DECODE_DST,
 		.capabilities	= CEDRUS_CAPABILITY_UNTILED,
@@ -83,6 +88,28 @@ static struct cedrus_format cedrus_formats[] = {
 
 #define CEDRUS_FORMATS_COUNT	ARRAY_SIZE(cedrus_formats)
 
+/*
+ * Whether @fmt serves @directions in this context. JPEG leaves out the planar
+ * capture formats: its rotation/scale-down output writes their chroma planes
+ * at a wider pitch than the capture format's (on the H5 a 650x490 JPEG as YU12
+ * wrote 1,976 bytes past the buffer), while the semi-planar and tiled ones fit.
+ */
+static bool cedrus_format_usable(struct cedrus_ctx *ctx,
+				 const struct cedrus_format *fmt, u32 directions)
+{
+	if (!cedrus_is_capable(ctx, fmt->capabilities) ||
+	    !(fmt->directions & directions))
+		return false;
+
+	if ((directions & CEDRUS_DECODE_DST) &&
+	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_JPEG &&
+	    (fmt->pixelformat == V4L2_PIX_FMT_YUV420 ||
+	     fmt->pixelformat == V4L2_PIX_FMT_YVU420))
+		return false;
+
+	return true;
+}
+
 static struct cedrus_format *cedrus_find_format(struct cedrus_ctx *ctx,
 						u32 pixelformat, u32 directions)
 {
@@ -93,8 +120,7 @@ static struct cedrus_format *cedrus_find_format(struct cedrus_ctx *ctx,
 	for (i = 0; i < CEDRUS_FORMATS_COUNT; i++) {
 		fmt = &cedrus_formats[i];
 
-		if (!cedrus_is_capable(ctx, fmt->capabilities) ||
-		    !(fmt->directions & directions))
+		if (!cedrus_format_usable(ctx, fmt, directions))
 			continue;
 
 		if (fmt->pixelformat == pixelformat)
@@ -128,6 +154,7 @@ void cedrus_prepare_format(struct v4l2_pix_format *pix_fmt)
 	case V4L2_PIX_FMT_H264_SLICE:
 	case V4L2_PIX_FMT_HEVC_SLICE:
 	case V4L2_PIX_FMT_VP8_FRAME:
+	case V4L2_PIX_FMT_JPEG:
 		/* Zero bytes per line for encoded source. */
 		bytesperline = 0;
 		/* Choose some minimum size since this can't be 0 */
@@ -153,8 +180,14 @@ void cedrus_prepare_format(struct v4l2_pix_format *pix_fmt)
 	case V4L2_PIX_FMT_NV21:
 	case V4L2_PIX_FMT_YUV420:
 	case V4L2_PIX_FMT_YVU420:
-		/* 16-aligned stride. */
-		bytesperline = ALIGN(width, 16);
+		/*
+		 * 16-aligned stride, at least the width. A larger stride the
+		 * caller asks for is kept: the engine's line-stride register
+		 * takes it, and an allocator whose pitch is wider (64 bytes on
+		 * minigbm) can then share its buffers with the decoder.
+		 */
+		bytesperline = clamp(ALIGN(bytesperline, 16), ALIGN(width, 16),
+				     ALIGN(CEDRUS_MAX_WIDTH, 16));
 
 		/* 16-aligned height. */
 		height = ALIGN(height, 16);
@@ -196,10 +229,7 @@ static int cedrus_enum_fmt(struct file *file, struct v4l2_fmtdesc *f,
 	index = 0;
 
 	for (i = 0; i < CEDRUS_FORMATS_COUNT; i++) {
-		if (!cedrus_is_capable(ctx, cedrus_formats[i].capabilities))
-			continue;
-
-		if (!(cedrus_formats[i].directions & direction))
+		if (!cedrus_format_usable(ctx, &cedrus_formats[i], direction))
 			continue;
 
 		if (index == f->index)
@@ -321,6 +351,8 @@ static int cedrus_s_fmt_vid_cap(struct file *file, void *priv,
 void cedrus_reset_cap_format(struct cedrus_ctx *ctx)
 {
 	ctx->dst_fmt.pixelformat = 0;
+	/* A new picture size starts from its own stride, not the last one asked for. */
+	ctx->dst_fmt.bytesperline = 0;
 	cedrus_try_fmt_vid_cap_p(ctx, &ctx->dst_fmt);
 }
 
@@ -341,6 +373,8 @@ static int cedrus_s_fmt_vid_out_p(struct cedrus_ctx *ctx,
 	switch (ctx->src_fmt.pixelformat) {
 	case V4L2_PIX_FMT_H264_SLICE:
 	case V4L2_PIX_FMT_HEVC_SLICE:
+	/* an MPEG-2 field picture pair decodes into one CAPTURE buffer */
+	case V4L2_PIX_FMT_MPEG2_SLICE:
 		vq->subsystem_flags |=
 			VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF;
 		break;
@@ -349,6 +383,15 @@ static int cedrus_s_fmt_vid_out_p(struct cedrus_ctx *ctx,
 			~VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF;
 		break;
 	}
+
+	/*
+	 * A JPEG frame carries everything the decoder needs (its headers are
+	 * parsed in the kernel), so it takes no controls and no request: a
+	 * client of the plain memory-to-memory interface (GStreamer's
+	 * v4l2jpegdec) queues buffers without one. The stateless codecs still
+	 * require a request per buffer.
+	 */
+	vq->requires_requests = ctx->src_fmt.pixelformat != V4L2_PIX_FMT_JPEG;
 
 	switch (ctx->src_fmt.pixelformat) {
 	case V4L2_PIX_FMT_MPEG2_SLICE:
@@ -362,6 +405,9 @@ static int cedrus_s_fmt_vid_out_p(struct cedrus_ctx *ctx,
 		break;
 	case V4L2_PIX_FMT_VP8_FRAME:
 		ctx->current_codec = &cedrus_dec_ops_vp8;
+		break;
+	case V4L2_PIX_FMT_JPEG:
+		ctx->current_codec = &cedrus_dec_ops_jpeg;
 		break;
 	}
 
@@ -410,6 +456,102 @@ static int cedrus_s_fmt_vid_out(struct file *file, void *priv,
 	return cedrus_s_fmt_vid_out_p(cedrus_file2ctx(file), &f->fmt.pix);
 }
 
+/*
+ * JPEG is decoded one whole frame per buffer, as a stateful decoder is, and its
+ * clients (GStreamer's v4l2jpegdec) drain with V4L2_DEC_CMD_STOP: give them the
+ * m2m core's stop/start handling. The stateless codecs keep FLUSH only.
+ */
+static int cedrus_try_decoder_cmd(struct file *file, void *priv,
+				  struct v4l2_decoder_cmd *dc)
+{
+	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
+
+	if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_JPEG)
+		return v4l2_m2m_ioctl_try_decoder_cmd(file, priv, dc);
+
+	return v4l2_m2m_ioctl_stateless_try_decoder_cmd(file, priv, dc);
+}
+
+static int cedrus_decoder_cmd(struct file *file, void *priv,
+			      struct v4l2_decoder_cmd *dc)
+{
+	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
+
+	if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_JPEG)
+		return v4l2_m2m_ioctl_decoder_cmd(file, priv, dc);
+
+	return v4l2_m2m_ioctl_stateless_decoder_cmd(file, priv, dc);
+}
+
+/*
+ * JPEG is decoded through the stateful interface, whose client learns the
+ * picture's visible size from the capture queue's compose rectangle: the
+ * capture format is aligned to 16 rows and columns (a 1920x1080 JPEG fills a
+ * 1920x1088 buffer). The stateless codecs carry their crop in the bitstream
+ * controls and do not answer here.
+ */
+static int cedrus_g_selection(struct file *file, void *priv,
+			      struct v4l2_selection *s)
+{
+	struct cedrus_ctx *ctx = cedrus_file2ctx(file);
+
+	if (ctx->src_fmt.pixelformat != V4L2_PIX_FMT_JPEG ||
+	    s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+		return -EINVAL;
+
+	s->r.left = 0;
+	s->r.top = 0;
+	switch (s->target) {
+	case V4L2_SEL_TGT_COMPOSE:
+	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
+		s->r.width = min(ctx->src_fmt.width, ctx->dst_fmt.width);
+		s->r.height = min(ctx->src_fmt.height, ctx->dst_fmt.height);
+		return 0;
+	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
+	case V4L2_SEL_TGT_COMPOSE_PADDED:
+		s->r.width = ctx->dst_fmt.width;
+		s->r.height = ctx->dst_fmt.height;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+/*
+ * A JPEG capture frame is read by the CPU in most pipelines (GStreamer copies
+ * it for a sink that takes no video meta; videoconvert reads it), and a
+ * coherent buffer is mapped uncached: on the H5 a videoconvert of a 1080p
+ * frame took 270 ms. Ask for non-coherent MMAP buffers on the client's behalf:
+ * vb2 maps them cached and syncs them to the device when queued and to the CPU
+ * when the frame is done. The stateless codecs keep the client's choice.
+ */
+static bool cedrus_jpeg_cached_capture(struct cedrus_ctx *ctx, u32 type,
+				       u32 memory)
+{
+	return ctx->src_fmt.pixelformat == V4L2_PIX_FMT_JPEG &&
+	       V4L2_TYPE_IS_CAPTURE(type) && memory == V4L2_MEMORY_MMAP;
+}
+
+static int cedrus_reqbufs(struct file *file, void *priv,
+			  struct v4l2_requestbuffers *rb)
+{
+	if (cedrus_jpeg_cached_capture(cedrus_file2ctx(file), rb->type,
+				       rb->memory))
+		rb->flags |= V4L2_MEMORY_FLAG_NON_COHERENT;
+
+	return v4l2_m2m_ioctl_reqbufs(file, priv, rb);
+}
+
+static int cedrus_create_bufs(struct file *file, void *priv,
+			      struct v4l2_create_buffers *cb)
+{
+	if (cedrus_jpeg_cached_capture(cedrus_file2ctx(file), cb->format.type,
+				       cb->memory))
+		cb->flags |= V4L2_MEMORY_FLAG_NON_COHERENT;
+
+	return v4l2_m2m_ioctl_create_bufs(file, priv, cb);
+}
+
 const struct v4l2_ioctl_ops cedrus_ioctl_ops = {
 	.vidioc_querycap		= cedrus_querycap,
 
@@ -423,19 +565,20 @@ const struct v4l2_ioctl_ops cedrus_ioctl_ops = {
 	.vidioc_try_fmt_vid_out		= cedrus_try_fmt_vid_out,
 	.vidioc_s_fmt_vid_out		= cedrus_s_fmt_vid_out,
 
-	.vidioc_reqbufs			= v4l2_m2m_ioctl_reqbufs,
+	.vidioc_reqbufs			= cedrus_reqbufs,
 	.vidioc_querybuf		= v4l2_m2m_ioctl_querybuf,
 	.vidioc_qbuf			= v4l2_m2m_ioctl_qbuf,
 	.vidioc_dqbuf			= v4l2_m2m_ioctl_dqbuf,
 	.vidioc_prepare_buf		= v4l2_m2m_ioctl_prepare_buf,
-	.vidioc_create_bufs		= v4l2_m2m_ioctl_create_bufs,
+	.vidioc_create_bufs		= cedrus_create_bufs,
 	.vidioc_expbuf			= v4l2_m2m_ioctl_expbuf,
 
 	.vidioc_streamon		= v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff		= v4l2_m2m_ioctl_streamoff,
 
-	.vidioc_try_decoder_cmd		= v4l2_m2m_ioctl_stateless_try_decoder_cmd,
-	.vidioc_decoder_cmd		= v4l2_m2m_ioctl_stateless_decoder_cmd,
+	.vidioc_try_decoder_cmd		= cedrus_try_decoder_cmd,
+	.vidioc_decoder_cmd		= cedrus_decoder_cmd,
+	.vidioc_g_selection		= cedrus_g_selection,
 
 	.vidioc_subscribe_event		= v4l2_ctrl_subscribe_event,
 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
@@ -523,6 +666,8 @@ static int cedrus_start_streaming(struct vb2_queue *vq, unsigned int count)
 	struct cedrus_dev *dev = ctx->dev;
 	int ret = 0;
 
+	v4l2_m2m_update_start_streaming_state(ctx->fh.m2m_ctx, vq);
+
 	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
 		ret = pm_runtime_resume_and_get(dev->dev);
 		if (ret < 0)
@@ -558,12 +703,22 @@ static void cedrus_stop_streaming(struct vb2_queue *vq)
 	}
 
 	cedrus_queue_cleanup(vq, VB2_BUF_STATE_ERROR);
+	v4l2_m2m_update_stop_streaming_state(ctx->fh.m2m_ctx, vq);
 }
 
 static void cedrus_buf_queue(struct vb2_buffer *vb)
 {
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
 	struct cedrus_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+
+	/* after a STOP has drained everything: this capture buffer ends it */
+	if (V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
+	    v4l2_m2m_dst_buf_is_last(ctx->fh.m2m_ctx)) {
+		vbuf->sequence = 0;
+		vb2_set_plane_payload(vb, 0, 0);
+		v4l2_m2m_last_buffer_done(ctx->fh.m2m_ctx, vbuf);
+		return;
+	}
 
 	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
 }
@@ -616,6 +771,16 @@ int cedrus_queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst_vq->lock = &ctx->dev->dev_mutex;
 	dst_vq->dev = ctx->dev->dev;
+	/* non-coherent MMAP capture buffers, on request (see cedrus_reqbufs) */
+	dst_vq->allow_cache_hints = 1;
+	/*
+	 * A stateless client re-initialising mid-stream creates its new
+	 * surface pool while it still holds frames of the old one, each
+	 * surface with its own CAPTURE buffer: ffmpeg 7.1 on four cores passed
+	 * the default 32 on SLIST_B_Sony_9 (CREATE_BUFS ENOBUFS). As rkvdec,
+	 * allow 64; buffers are still only allocated as they are created.
+	 */
+	dst_vq->max_num_buffers = 64;
 
 	return vb2_queue_init(dst_vq);
 }

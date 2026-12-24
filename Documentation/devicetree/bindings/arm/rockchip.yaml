@@ -288,21 +288,14 @@ properties:
           - const: firefly,roc-rk3308-cc
           - const: rockchip,rk3308
 
-      - description: Firefly roc-rk3328-cc
-        items:
-          - const: firefly,roc-rk3328-cc
-          - const: rockchip,rk3328
-
       - description: Firefly ROC-RK3328-PC
         items:
           - const: firefly,roc-rk3328-pc
           - const: rockchip,rk3328
 
-      - description: Firefly ROC-RK3399-PC
+      - description: Firefly ROC-RK3399-PC Mezzanine
         items:
-          - enum:
-              - firefly,roc-rk3399-pc
-              - firefly,roc-rk3399-pc-mezzanine
+          - const: firefly,roc-rk3399-pc-mezzanine
           - const: rockchip,rk3399
 
       - description: Firefly ROC-RK3399-PC-PLUS
@@ -834,6 +827,28 @@ properties:
         items:
           - const: lckfb,tspi-3m-rk3576
           - const: rockchip,rk3576
+
+      - description: Libre Computer ROC-RK3328-CC
+        items:
+          - const: libretech,roc-rk3328-cc
+          - const: rockchip,rk3328
+
+      - description: Libre Computer ROC-RK3328-CC V2
+        items:
+          - const: libretech,roc-rk3328-cc-v2
+          - const: libretech,roc-rk3328-cc
+          - const: rockchip,rk3328
+
+      - description: Libre Computer ROC-RK3399-PC
+        items:
+          - const: libretech,roc-rk3399-pc
+          - const: rockchip,rk3399
+
+      - description: Libre Computer ROC-RK3399-PC V1.2
+        items:
+          - const: libretech,roc-rk3399-pc-v1.2
+          - const: libretech,roc-rk3399-pc
+          - const: rockchip,rk3399
 
       - description: LincPlus LincStation E1
         items:

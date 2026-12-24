@@ -9,13 +9,68 @@
 #include "rk3328-roc.dtsi"
 
 / {
-	model = "Firefly ROC-RK3328-CC";
-	compatible = "firefly,roc-rk3328-cc", "rockchip,rk3328";
+	model = "Libre Computer ROC-RK3328-CC Renegade";
+	compatible = "libretech,roc-rk3328-cc", "rockchip,rk3328";
+};
+
+/*
+ * The RTL8211E is strapped to MDIO address 1 (PHYAD 001) and also answers at
+ * the broadcast address 0. Without a PHY node the bus scan registers both,
+ * the MAC attaches address 0, and on suspend address 1 (attached to nothing)
+ * is powered down -- the one PHY with it, so the link drops and Wake-on-LAN
+ * never sees its packet. Name the PHY so only it is registered.
+ */
+&gmac2io {
+	phy-handle = <&rtl8211e>;
+
+	mdio {
+		compatible = "snps,dwmac-mdio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		rtl8211e: ethernet-phy@1 {
+			compatible = "ethernet-phy-ieee802.3-c22";
+			reg = <1>;
+		};
+	};
+};
+
+/*
+ * VCCIO4, the RGMII bank, is wired to VCC_IO (3.3 V) through R3717, and the
+ * RTL8211E-VB takes 3.3 V or 2.5 V RGMII only; the shared rk3328-roc.dtsi's
+ * vcc_18 put the bank into 1.8 V mode.
+ */
+&io_domains {
+	vccio4-supply = <&vcc_io>;
+};
+
+&pinctrl {
+	sdmmc0 {
+		/*
+		 * The SD clock at 12 mA, not the SoC default 8 mA. At SDR104
+		 * 200 MHz the write eye is 21 of 36 drive phases at 12 mA
+		 * against 18 at 8 mA, the read eye unchanged; at 4 mA no
+		 * write passes. U-Boot's large writes fail at 8 mA and pass
+		 * at 12 mA. The other SD pins stay at 8 mA.
+		 */
+		sdmmc0_clk_12ma: sdmmc0-clk-12ma {
+			rockchip,pins = <1 RK_PA6 1 &pcfg_pull_none_12ma>;
+		};
+	};
 };
 
 &rk805 {
 	interrupt-parent = <&gpio1>;
 	interrupts = <24 IRQ_TYPE_LEVEL_LOW>;
+};
+
+&sdmmc {
+	pinctrl-0 = <&sdmmc0_clk_12ma &sdmmc0_cmd &sdmmc0_dectn &sdmmc0_bus4>;
+};
+
+/* CVBS on the AV OUT jack (J6) */
+&tve {
+	status = "okay";
 };
 
 &vcc_host1_5v {

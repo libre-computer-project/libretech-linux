@@ -2152,4 +2152,79 @@ config XILINX_AMS
 	  The driver can also be built as a module. If so, the module will be called
 	  xilinx-ams.
 
+config AD9361
+	tristate "Analog Devices AD9361, AD9364 RF Agile Transceiver driver"
+	depends on SPI
+	depends on COMMON_CLK
+	select IIO_BACKEND
+	imply ADI_AXI_ADC
+	imply ADI_AXI_DAC
+	help
+	  Say yes here to build support for Analog Devices:
+	  AD9361, AD9364 RF Agile Transceivers. Provides direct access
+	  via sysfs.
+
+	  The RX data path runs on the AXI AD9361 HDL core through the
+	  iio backend (ADI_AXI_ADC, "adi,axi-ad9361-6.00.a"), and the
+	  driver waits for that core to bind before it probes. The TX
+	  data path runs on the core's DDS half through the iio backend
+	  too (ADI_AXI_DAC, "adi,axi-ad9361-dds-6.00.a", or
+	  "adi,axi-ad9364-dds-6.00.a" in an AD9364 design) and attaches
+	  when that half binds, after the driver.
+
+config AD9361_EXT_BAND_CONTROL
+	bool "Support for controlling RX/TX band selection by the driver"
+	depends on AD9361
+	help
+	  Say yes here if you want to enable support in the AD9361 driver
+	  for controlling GPIOs and chip settings to select different bands
+	  based on the RX/TX LO frequency.
+	  The GPIOs would usually control external filter banks (high & low
+	  pass filters for RX filters, and low pass for TX filters).
+
+config ADRV9009
+	tristate "Analog Devices ADRV9009/ADRV9008 RF Transceiver driver"
+	depends on SPI
+	depends on COMMON_CLK
+	select JESD204
+	select CF_AXI_ADC
+	help
+	  Say yes here to build support for Analog Devices:
+	  ADRV9009/ADRV9008 RF Transceivers. Provides direct access
+	  via sysfs.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called adrv9009_drv.
+
+config AD_ADC
+	tristate "Analog Devices generic AXI ADC (JESD204 observation receivers)"
+	select IIO_BUFFER
+	select IIO_BUFFER_HW_CONSUMER
+	select IIO_BUFFER_DMAENGINE
+	help
+	  Say yes here to build support for the Analog Devices generic AXI ADC
+	  core. On the ADRV9009 it drives the observation receiver
+	  ("adi,axi-adrv9009-obs-1.0"); the main RX/TX cores are handled by
+	  CF_AXI_ADC / CF_AXI_DDS instead.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called ad_adc.
+
+config CF_AXI_ADC
+	tristate "Analog Devices High-Speed AXI ADC driver core"
+	select IIO_BUFFER
+	select IIO_BUFFER_HW_CONSUMER
+	select IIO_BUFFER_DMAENGINE
+	help
+	  Say yes here to build support for Analog Devices AD9467 and AD9643,
+	  High-Speed LVDS analog to digital converters (ADC).
+	  FPGA interface HDL is available here:
+	  http://wiki.analog.com/resources/fpga/xilinx/fmc/ad9467
+	  If unsure, say N (but it's safe to say "Y").
+
+config CF_AXI_TDD
+	tristate "Analog Devices TDD HDL CORE driver"
+	help
+	  Say yes here to build support for Analog Devices TDD HDL CORE driver.
+
 endmenu

@@ -154,6 +154,21 @@ config ERRATA_THEAD_CMO
 
 	  If you don't know what to do here, say "Y".
 
+config ERRATA_THEAD_FENCEI
+	bool "Apply T-Head fence.i errata (write back the D-cache first)"
+	depends on ERRATA_THEAD
+	select RISCV_ALTERNATIVE_EARLY
+	default y
+	help
+	  On some T-Head cores (the Rockchip RK1828's, marchid
+	  0x8000000009140d00) fence.i does not make the hart's own stores that
+	  are still in the L1 D-cache visible to its instruction fetch. Code
+	  the kernel patches (alternatives, runtime constants, text pokes)
+	  would then run stale. This writes the L1 D-cache back before every
+	  fence.i the kernel issues for an I-cache flush.
+
+	  If you don't know what to do here, say "Y".
+
 config ERRATA_THEAD_PMU
 	bool "Apply T-Head PMU errata"
 	depends on ERRATA_THEAD && RISCV_PMU_SBI

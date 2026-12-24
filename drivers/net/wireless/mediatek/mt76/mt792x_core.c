@@ -847,6 +847,34 @@ int mt792x_init_wiphy(struct ieee80211_hw *hw)
 
 	ieee80211_hw_set(hw, CHANCTX_STA_CSA);
 
+	/*
+	 * 7.3 renamed is_mt7921() to is_connac2() and added MT7902 to it;
+	 * keep this to the old set (0x7961 / MT7922 / MT7920).
+	 */
+	if (is_connac2(&dev->mt76) && !is_mt7902(&dev->mt76)) {
+		/*
+		 * Default mac80211 power-save OFF for MT7921 on our kernel.
+		 *
+		 * mac80211 advertises WIPHY_FLAG_PS_ON_BY_DEFAULT for every
+		 * driver, so cfg80211 boots wdev->ps = true and "iw dev wlanX
+		 * get power_save" reads "on" with no userspace config. On the
+		 * MT7921E (PCIe/M.2) the firmware then silently sleeps through
+		 * AP-buffered RX traffic under heavy display CPU/IRQ load
+		 * (HDMI scanout on the Genio 510 EVK): a 360 s ping soak showed
+		 * 27 fail-seconds / 10 s max drop with PS on vs 0 with PS off,
+		 * no deauth/beacon-loss in dmesg -- pure PS-induced RX stalls.
+		 *
+		 * Our targets (Genio EVKs / Chromebooks / x86 hosts) are
+		 * mains-powered dev/demo boxes where link reliability beats the
+		 * marginal idle-power saving, so flip the boot default to off.
+		 * SUPPORTS_PS stays advertised, so a user can still opt back in
+		 * with "iw dev wlanX set power_save on". Clearing the flag here
+		 * (after ieee80211_alloc_hw set it, before ieee80211_register_hw)
+		 * makes cfg80211 init wdev->ps = false. mt7921-scoped so the
+		 * shared mt76 core and other MT76 parts are untouched.
+		 */
+		wiphy->flags &= ~WIPHY_FLAG_PS_ON_BY_DEFAULT;
+	}
 
 	if (dev->pm.enable)
 		ieee80211_hw_set(hw, CONNECTION_MONITOR);
@@ -867,7 +895,7 @@ mt792x_get_offload_capability(struct device *dev, const char *fw_wm)
 	const u8 *data, *end;
 	u8 offload_caps = 0;
 
-	ret = request_firmware(&fw, fw_wm, dev);
+	ret = mt76_connac_request_firmware(&fw, fw_wm, dev);
 	if (ret)
 		return ret;
 

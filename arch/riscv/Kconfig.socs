@@ -31,6 +31,16 @@ config ARCH_RENESAS
 	help
 	  This enables support for the RISC-V based Renesas SoCs.
 
+config ARCH_ROCKCHIP_RK182X
+	bool "Rockchip RK182x NPU coprocessors"
+	depends on 64BIT
+	select ERRATA_THEAD
+	help
+	  This enables support for the Rockchip RK1820 and RK1828, NPU
+	  coprocessors whose control core is a T-Head RV64 core. Linux runs
+	  on that core; the SoC has no ARM side, so the arm/arm64
+	  ARCH_ROCKCHIP drivers are not selected.
+
 config ARCH_SIFIVE
 	bool "SiFive SoCs"
 	select ERRATA_SIFIVE

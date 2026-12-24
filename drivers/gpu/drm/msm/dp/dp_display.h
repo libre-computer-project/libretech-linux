@@ -21,6 +21,8 @@ struct msm_dp {
 	bool power_on;
 	unsigned int connector_type;
 	bool is_edp;
+	/* external link failed to train at enable; cleared by the next HPD plug */
+	bool link_train_failed;
 
 	struct msm_dp_audio *msm_dp_audio;
 	bool psr_supported;

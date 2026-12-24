@@ -181,6 +181,15 @@ properties:
       When set core will change PHY power from P0 to P1/P2/P3 without delay.
     type: boolean
 
+  snps,host-reset-on-resume-quirk:
+    description:
+      When set, a system resume in host mode resets the xHCI host block
+      (USBCMD.HCRST) before the PHYs are brought up again, for PHYs that must
+      start with the controller idle. Without it, a resume after a suspend in
+      which the controller kept its power (an aborted suspend) brings the PHYs
+      up under a host block that still holds its ports' state.
+    type: boolean
+
   snps,dis-tx-ipgap-linecheck-quirk:
     description: When set, disable u2mac linestate check during HS transmit
     type: boolean

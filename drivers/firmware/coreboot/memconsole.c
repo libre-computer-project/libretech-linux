@@ -10,6 +10,7 @@
 #include <linux/sysfs.h>
 #include <linux/kobject.h>
 #include <linux/module.h>
+#include <linux/firmware/coreboot/memconsole.h>
 
 #include "memconsole.h"
 
@@ -36,6 +37,21 @@ void memconsole_setup(ssize_t (*read_func)(char *, loff_t, size_t))
 	memconsole_bin_attr.private = read_func;
 }
 EXPORT_SYMBOL(memconsole_setup);
+
+/*
+ * Copy up to @count bytes of the console from offset @pos into @buf, for a
+ * driver that needs a fact the firmware reports only in its log. Returns the
+ * number of bytes copied, 0 past the end, or -ENODEV before a console is set up.
+ */
+ssize_t memconsole_read_raw(char *buf, loff_t pos, size_t count)
+{
+	ssize_t (*read_func)(char *, loff_t, size_t) = memconsole_bin_attr.private;
+
+	if (!read_func)
+		return -ENODEV;
+	return read_func(buf, pos, count);
+}
+EXPORT_SYMBOL_GPL(memconsole_read_raw);
 
 int memconsole_sysfs_init(void)
 {

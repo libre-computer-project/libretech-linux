@@ -12342,14 +12342,30 @@ EXPORT_SYMBOL_GPL(netdev_set_default_ethtool_ops);
  */
 void netdev_sw_irq_coalesce_default_on(struct net_device *dev)
 {
+	netdev_sw_irq_coalesce_default(dev, 20000, 1);
+}
+EXPORT_SYMBOL_GPL(netdev_sw_irq_coalesce_default_on);
+
+/**
+ * netdev_sw_irq_coalesce_default() - set a default for SW IRQ coalescing
+ * @dev: netdev to set the IRQ coalescing on, before it is registered
+ * @flush_ns: gro_flush_timeout, in ns
+ * @defer: napi_defer_hard_irqs
+ *
+ * As netdev_sw_irq_coalesce_default_on(), with the values a driver measured
+ * for its hardware. Users can use sysfs attributes to override them.
+ */
+void netdev_sw_irq_coalesce_default(struct net_device *dev,
+				    unsigned long flush_ns, u32 defer)
+{
 	WARN_ON(dev->reg_state == NETREG_REGISTERED);
 
 	if (!IS_ENABLED(CONFIG_PREEMPT_RT)) {
-		netdev_set_gro_flush_timeout(dev, 20000);
-		netdev_set_defer_hard_irqs(dev, 1);
+		netdev_set_gro_flush_timeout(dev, flush_ns);
+		netdev_set_defer_hard_irqs(dev, defer);
 	}
 }
-EXPORT_SYMBOL_GPL(netdev_sw_irq_coalesce_default_on);
+EXPORT_SYMBOL_GPL(netdev_sw_irq_coalesce_default);
 
 /**
  * alloc_netdev_mqs - allocate network device

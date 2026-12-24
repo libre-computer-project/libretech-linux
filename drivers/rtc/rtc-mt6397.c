@@ -17,6 +17,20 @@
 #include <linux/rtc.h>
 #include <linux/mfd/mt6397/rtc.h>
 
+/*
+ * The YEAR field counts years from 1968, the base TF-A
+ * (plat/mediatek/drivers/rtc/rtc_mt6359p.h RTC_MIN_YEAR) and U-Boot
+ * (drivers/rtc/mt6358-rtc.c RTC_MIN_YEAR) both read and write it against.
+ * struct rtc_time counts years from 1900, so the gap goes in on the way out
+ * and comes back on the way in. Restored from before 34bbdc12d04e2 ("rtc:
+ * mt6359: Add RTC hardware range and add support for start-year"), which left
+ * this to the RTC core's start_secs offset; that offset is skipped for any
+ * reading at or above start_secs and applied below it, so one field value
+ * meant two different dates depending on which side of 1968 the 1900-based
+ * reading fell.
+ */
+#define RTC_MIN_YEAR_OFFSET	68
+
 static int mtk_rtc_write_trigger(struct mt6397_rtc *rtc)
 {
 	int ret;
@@ -97,6 +111,12 @@ static int mtk_rtc_read_time(struct device *dev, struct rtc_time *tm)
 			goto exit;
 	} while (sec < tm->tm_sec);
 
+	/* HW register use 7 bits to store year data, minus
+	 * RTC_MIN_YEAR_OFFSET before write year data to register, and plus
+	 * RTC_MIN_YEAR_OFFSET back after read year from register
+	 */
+	tm->tm_year += RTC_MIN_YEAR_OFFSET;
+
 	/* HW register start mon/wday from one, but tm_mon/tm_wday start from zero. */
 	tm->tm_mon--;
 	tm->tm_wday--;
@@ -111,6 +131,7 @@ static int mtk_rtc_set_time(struct device *dev, struct rtc_time *tm)
 	int ret;
 	u16 data[RTC_OFFSET_COUNT];
 
+	tm->tm_year -= RTC_MIN_YEAR_OFFSET;
 	tm->tm_mon++;
 	tm->tm_wday++;
 
@@ -130,10 +151,45 @@ static int mtk_rtc_set_time(struct device *dev, struct rtc_time *tm)
 
 	/* Time register write to hardware after call trigger function */
 	ret = mtk_rtc_write_trigger(rtc);
+	if (ret < 0 || !rtc->data->valid_mark)
+		goto exit;
+
+	/* Last, once the time is in: the clock is valid again */
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_SPAR0,
+				 RTC_SPAR0_LC_MASK, RTC_SPAR0_LC_VALID);
+	if (ret < 0)
+		goto exit;
+	ret = mtk_rtc_write_trigger(rtc);
 
 exit:
 	mutex_unlock(&rtc->lock);
 	return ret;
+}
+
+/*
+ * RTC_VL_READ: the time is invalid unless our set_time's pattern is in SPAR0
+ * [15:8]. The firmware's time-reset wipe and a loss of the RTC's supply both
+ * clear it, and a power-off or warm reset keeps it (measured on the MT6358 and
+ * MT6359P: the design notes).
+ * A clock last set by another kernel reads invalid until our first set.
+ */
+static int mtk_rtc_ioctl(struct device *dev, unsigned int cmd,
+			 unsigned long arg)
+{
+	struct mt6397_rtc *rtc = dev_get_drvdata(dev);
+	unsigned int spar0, flags = 0;
+	int ret;
+
+	if (cmd != RTC_VL_READ || !rtc->data->valid_mark)
+		return -ENOIOCTLCMD;
+
+	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_SPAR0, &spar0);
+	if (ret < 0)
+		return ret;
+	if ((spar0 & RTC_SPAR0_LC_MASK) != RTC_SPAR0_LC_VALID)
+		flags = RTC_VL_DATA_INVALID;
+
+	return put_user(flags, (unsigned int __user *)arg);
 }
 
 static int mtk_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alm)
@@ -168,6 +224,7 @@ static int mtk_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alm)
 	tm->tm_mon = data[RTC_OFFSET_MTH] & RTC_AL_MTH_MASK;
 	tm->tm_year = data[RTC_OFFSET_YEAR] & RTC_AL_YEA_MASK;
 
+	tm->tm_year += RTC_MIN_YEAR_OFFSET;
 	tm->tm_mon--;
 
 	return 0;
@@ -183,6 +240,7 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
 	int ret;
 	u16 data[RTC_OFFSET_COUNT];
 
+	tm->tm_year -= RTC_MIN_YEAR_OFFSET;
 	tm->tm_mon++;
 
 	mutex_lock(&rtc->lock);
@@ -238,11 +296,29 @@ exit:
 	return ret;
 }
 
+static int mtk_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled)
+{
+	struct mt6397_rtc *rtc = dev_get_drvdata(dev);
+	int ret;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_IRQ_EN,
+				 RTC_IRQ_EN_ONESHOT_AL,
+				 enabled ? RTC_IRQ_EN_ONESHOT_AL : 0);
+	if (ret == 0)
+		ret = mtk_rtc_write_trigger(rtc);
+	mutex_unlock(&rtc->lock);
+
+	return ret;
+}
+
 static const struct rtc_class_ops mtk_rtc_ops = {
 	.read_time  = mtk_rtc_read_time,
 	.set_time   = mtk_rtc_set_time,
 	.read_alarm = mtk_rtc_read_alarm,
 	.set_alarm  = mtk_rtc_set_alarm,
+	.alarm_irq_enable = mtk_rtc_alarm_irq_enable,
+	.ioctl      = mtk_rtc_ioctl,
 };
 
 /*
@@ -371,10 +447,14 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	device_init_wakeup(&pdev->dev, true);
 
 	rtc->rtc_dev->ops = &mtk_rtc_ops;
-	rtc->rtc_dev->range_min = RTC_TIMESTAMP_BEGIN_1900;
-	rtc->rtc_dev->range_max = mktime64(2027, 12, 31, 23, 59, 59);
-	rtc->rtc_dev->start_secs = mktime64(1968, 1, 2, 0, 0, 0);
-	rtc->rtc_dev->set_start_time = true;
+	/*
+	 * The seven-bit year field is the whole range, read from the 1968 base
+	 * above: 1968 + 0 .. 1968 + 127. No start_secs and no set_start_time,
+	 * so rtc_set_offset() leaves offset_secs at 0 and the core adds nothing
+	 * to or takes nothing from what the driver returns.
+	 */
+	rtc->rtc_dev->range_min = mktime64(1968, 1, 1, 0, 0, 0);
+	rtc->rtc_dev->range_max = mktime64(2095, 12, 31, 23, 59, 59);
 
 	ret = devm_rtc_register_device(rtc->rtc_dev);
 	if (ret)
@@ -410,8 +490,15 @@ static int mt6397_rtc_resume(struct device *dev)
 static SIMPLE_DEV_PM_OPS(mt6397_pm_ops, mt6397_rtc_suspend,
 			mt6397_rtc_resume);
 
+/* MT6357: the MT6358's trigger; its spare bits are unmapped, so no valid mark */
+static const struct mtk_rtc_data mt6357_rtc_data = {
+	.wrtgr = RTC_WRTGR_MT6358,
+};
+
+/* MT6358 and MT6359 (which binds this compatible): the valid mark measured */
 static const struct mtk_rtc_data mt6358_rtc_data = {
 	.wrtgr = RTC_WRTGR_MT6358,
+	.valid_mark = true,
 };
 
 static const struct mtk_rtc_data mt6397_rtc_data = {
@@ -420,7 +507,7 @@ static const struct mtk_rtc_data mt6397_rtc_data = {
 
 static const struct of_device_id mt6397_rtc_of_match[] = {
 	{ .compatible = "mediatek,mt6323-rtc", .data = &mt6397_rtc_data },
-	{ .compatible = "mediatek,mt6357-rtc", .data = &mt6358_rtc_data },
+	{ .compatible = "mediatek,mt6357-rtc", .data = &mt6357_rtc_data },
 	{ .compatible = "mediatek,mt6358-rtc", .data = &mt6358_rtc_data },
 	{ .compatible = "mediatek,mt6397-rtc", .data = &mt6397_rtc_data },
 	{ }

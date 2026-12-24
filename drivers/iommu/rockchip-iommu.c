@@ -550,7 +550,7 @@ static void log_iova(struct rk_iommu *iommu, int index, dma_addr_t iova)
 	u32 mmu_dte_addr;
 	phys_addr_t mmu_dte_addr_phys, dte_addr_phys;
 	u32 *dte_addr;
-	u32 dte;
+	u32 dte = 0;
 	phys_addr_t pte_addr_phys = 0;
 	u32 *pte_addr = NULL;
 	u32 pte = 0;
@@ -565,6 +565,17 @@ static void log_iova(struct rk_iommu *iommu, int index, dma_addr_t iova)
 	mmu_dte_addr_phys = iommu->rk_ops->pt_address(mmu_dte_addr);
 
 	dte_addr_phys = mmu_dte_addr_phys + (4 * dte_index);
+	/*
+	 * The table addresses come from the hardware. While a client resets
+	 * its IOMMU (rkvdec attaches and detaches an empty domain after a
+	 * decode error) a second fault reads RK_MMU_DTE_ADDR as 0, and
+	 * physical 0 is outside the linear map on the RK3399 (the TF-A
+	 * reservation is no-map): dereferencing phys_to_virt() of it oopsed in
+	 * the fault interrupt and panicked the kernel. Only walk memory the
+	 * kernel maps.
+	 */
+	if (!mmu_dte_addr_phys || !pfn_valid(PHYS_PFN(dte_addr_phys)))
+		goto print_it;
 	dte_addr = phys_to_virt(dte_addr_phys);
 	dte = *dte_addr;
 
@@ -572,6 +583,8 @@ static void log_iova(struct rk_iommu *iommu, int index, dma_addr_t iova)
 		goto print_it;
 
 	pte_addr_phys = iommu->rk_ops->pt_address(dte) + (pte_index * 4);
+	if (!pfn_valid(PHYS_PFN(pte_addr_phys)))
+		goto print_it;
 	pte_addr = phys_to_virt(pte_addr_phys);
 	pte = *pte_addr;
 
@@ -925,12 +938,18 @@ static void rk_iommu_disable(struct rk_iommu *iommu)
 
 	/* Ignore error while disabling, just keep going */
 	WARN_ON(clk_bulk_enable(iommu->num_clocks, iommu->clocks));
+	/*
+	 * Mask the interrupts first: during a runtime suspend rk_iommu_irq()
+	 * finds no reference held and returns IRQ_NONE, so a fault still
+	 * asserted while the stall request times out would be counted as
+	 * unhandled until the kernel disables the line for good.
+	 */
+	for (i = 0; i < iommu->num_mmu; i++)
+		rk_iommu_write(iommu->bases[i], RK_MMU_INT_MASK, 0);
 	rk_iommu_enable_stall(iommu);
 	rk_iommu_disable_paging(iommu);
-	for (i = 0; i < iommu->num_mmu; i++) {
-		rk_iommu_write(iommu->bases[i], RK_MMU_INT_MASK, 0);
+	for (i = 0; i < iommu->num_mmu; i++)
 		rk_iommu_write(iommu->bases[i], RK_MMU_DTE_ADDR, 0);
-	}
 	rk_iommu_disable_stall(iommu);
 	clk_bulk_disable(iommu->num_clocks, iommu->clocks);
 }

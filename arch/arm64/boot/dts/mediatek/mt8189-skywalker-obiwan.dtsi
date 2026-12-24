@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Copyright (C) 2025 Google Inc.
+ */
+
+#include "mt8189-skywalker.dtsi"
+
+/ {
+	pp1800_trackpad: regulator-pp1800-trackpad {
+		compatible = "regulator-fixed";
+		regulator-name = "pp1800_trackpad";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		enable-active-high;
+		gpio = <&pio 3 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&trackpad_pwr_pins>;
+		vin-supply = <&pp3300_z1>;
+	};
+
+	rt1019p: audio-codec {
+		compatible = "realtek,rt1019p";
+		pinctrl-names = "default";
+		pinctrl-0 = <&audio_spk_en_pins>;
+		sdb-gpios = <&pio 5 GPIO_ACTIVE_HIGH>;
+		#sound-dai-cells = <0>;
+	};
+};
+
+&ap_i2c_tchpad  {
+	/delete-node/ trackpad@15;
+
+	trackpad_elan: trackpad@15 {
+		compatible = "elan,ekth3000";
+		reg = <0x15>;
+		interrupts-extended = <&pio 125 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&trackpad_pins>;
+		wakeup-source;
+		vcc-supply = <&pp1800_trackpad>;
+		status = "fail-needs-probe";
+	};
+
+	trackpad_goodix: trackpad@2c {
+		compatible = "hid-over-i2c";
+		reg = <0x2c>;
+		interrupts-extended = <&pio 125 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&trackpad_pins>;
+		wakeup-source;
+		post-power-on-delay-ms = <10>;
+		hid-descr-addr = <0x0020>;
+		vdd-supply = <&pp3300_s3>;
+
+		vddl-supply = <&pp1800_trackpad>;
+		status = "fail-needs-probe";
+	};
+
+	trackpad_focal: trackpad@38 {
+		compatible = "hid-over-i2c";
+		reg = <0x38>;
+		interrupts-extended = <&pio 125 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&trackpad_pins>;
+		wakeup-source;
+		post-power-on-delay-ms = <40>;
+		hid-descr-addr = <0x0020>;
+		vdd-supply = <&pp3300_s3>;
+		vddl-supply = <&pp1800_trackpad>;
+		status = "fail-needs-probe";
+	};
+};
+
+&ap_i2c_tchscr {
+
+	touchscreen@41 {
+		status = "disabled";
+	};
+
+	elantouchscreen: touchscreen@10 {
+		compatible = "elan,ekth6a12nay";
+		reg = <0x10>;
+
+		interrupts-extended = <&pio 15 IRQ_TYPE_LEVEL_LOW>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&touchscreen_pins>;
+		reset-gpios = <&pio 126 GPIO_ACTIVE_LOW>;
+		vcc33-supply = <&pp3300_tchscr_x>;
+		vccio-supply = <&pp1800_tchscr_report_disable>;
+		status = "fail-needs-probe";
+	};
+
+	touchscreen: touchscreen@24 {
+		compatible = "parade,tc3408";
+		reg = <0x24>;
+
+		interrupts-extended = <&pio 15 IRQ_TYPE_LEVEL_LOW>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&touchscreen_pins>;
+		reset-gpios = <&pio 126 GPIO_ACTIVE_LOW>;
+		vcc33-supply = <&pp3300_tchscr_x>;
+		vccio-supply = <&pp1800_tchscr_report_disable>;
+		status = "fail-needs-probe";
+	};
+};
+
+&ap_sar_sensor {
+	semtech,ph0-pin = <3 1 3>;
+	semtech,ph1-pin = <3 3 3>;
+	semtech,ph2-pin = <1 3 3>;
+	semtech,ph3-pin = <3 3 3>;
+	semtech,ph01-resolution = <1024>;
+	semtech,ph23-resolution = <1024>;
+	semtech,input-analog-gain = <3>;
+	semtech,cs-idle-sleep = "gnd";
+};
+
+&i2c_tunnel {
+	battery: sbs-battery@b {
+		sbs,i2c-retry-count = <2>;
+		sbs,poll-retry-count = <10>;
+	};
+};
+
+&keyboard_controller {
+	keypad,num-columns = <18>;
+
+	function-row-physmap = <
+		MATRIX_KEY(0x00, 0x02, 0)		/* T1 */
+		MATRIX_KEY(0x03, 0x02, 0)		/* T2 */
+		MATRIX_KEY(0x02, 0x02, 0)		/* T3 */
+		MATRIX_KEY(0x01, 0x02, 0)		/* T4 */
+		MATRIX_KEY(0x04, 0x04, 0)		/* T5 */
+		MATRIX_KEY(0x02, 0x04, 0)		/* T6 */
+		MATRIX_KEY(0x01, 0x04, 0)		/* T7 */
+		MATRIX_KEY(0x02, 0x0b, 0)		/* T8 */
+		MATRIX_KEY(0x01, 0x09, 0)		/* T9 */
+		MATRIX_KEY(0x00, 0x04, 0)		/* T10 */
+		MATRIX_KEY(0x00, 0x01, 0)		/* T11 */
+		MATRIX_KEY(0x01, 0x05, 0)		/* T12 */
+		MATRIX_KEY(0x03, 0x05, 0)		/* T13 */
+		MATRIX_KEY(0x00, 0x0b, 0)		/* T14 */
+	>;
+
+	linux,keymap = <
+		CROS_TOP_ROW_KEYMAP_V30
+		CROS_MAIN_KEYMAP_V30
+
+		MATRIX_KEY(0x00, 0x02, KEY_BACK)		/* T1 */
+		MATRIX_KEY(0x03, 0x02, KEY_REFRESH)		/* T2 */
+		MATRIX_KEY(0x02, 0x02, KEY_ZOOM)		/* T3 */
+		MATRIX_KEY(0x01, 0x02, KEY_SCALE)		/* T4 */
+		MATRIX_KEY(0x04, 0x04, KEY_SYSRQ)		/* T5 */
+		MATRIX_KEY(0x02, 0x04, KEY_BRIGHTNESSDOWN)	/* T6 */
+		MATRIX_KEY(0x01, 0x04, KEY_BRIGHTNESSUP)	/* T7 */
+		MATRIX_KEY(0x02, 0x0b, KEY_KBDILLUMTOGGLE)	/* T8 */
+		MATRIX_KEY(0x01, 0x09, KEY_MICMUTE)		/* T9 */
+		MATRIX_KEY(0x00, 0x04, KEY_MUTE)		/* T10 */
+		MATRIX_KEY(0x00, 0x01, KEY_VOLUMEDOWN)		/* T11 */
+		MATRIX_KEY(0x01, 0x05, KEY_VOLUMEUP)		/* T12 */
+		MATRIX_KEY(0x03, 0x05, KEY_ACCESSIBILITY)	/* T13 */
+		MATRIX_KEY(0x00, 0x0b, KEY_DICTATE)		/* T14 */
+	>;
+};
+
+&pio{
+	/* 182 lines */
+	gpio-line-names =
+		"IMU_INT_SCP_L",		/* 0 */
+		"LID_ACCEL_INT_SCP_L",
+		"ESIM_ERASE",
+		"PP1800_TCHPAD_EN",
+		"HP_INT_ODL",
+		"EN_SPKR",
+		"RST_SPKR_L",
+		"USB3_HUB_RST_L",
+		"SPKR_INT_ODL",
+		"SAR_INT_ODL",
+		"WWAN_RESET_L",			/* 10 */
+		"PEN_EJECT_OD",
+		"TP",
+		"EDP_BL_EN_1V8",
+		"TCHSCR_REPORT_DISABLE",
+		"TCHSCR_INT_1V8_ODL",
+		"AP_FLASH_WP_L",
+		"EC_AP_DPOC_EN_ODL",
+		"",
+		"",
+		"",				/* 20 */
+		"",
+		"",
+		"",
+		"",
+		"EN_PP3300_EDP_X",
+		"",
+		"EC_AP_DP_HPD_L",
+		"EDP_HPD_1V8",
+		"BL_PWM_1V8",
+		"CODEC_PWR_SOC_EN",		/* 30 */
+		"UART_AP_TX_GSC_DBG_RX",
+		"UART_GSC_DBG_TX_AP_RX",
+		"AP_UART1_TXD",
+		"AP_UART1_RXD",
+		"AP_UART2_TXD",
+		"AP_UART2_RXD",
+		"AP_UART3_TXD",
+		"AP_UART3_RXD",
+		"AP_JTAG_TMS",
+		"AP_JTAG_TCK",			/* 40 */
+		"AP_JTAG_TDI",
+		"AP_JTAG_TDO",
+		"AP_JTAG_TRST_L",
+		"AP_KPCOL0",
+		"TP",
+		"TP",
+		"TP",
+		"PCIE_WLAN_WAKE_OBFF_1V8_ODL",
+		"PCIE_WLAN_RST_1V8_L",
+		"PCIE_WLAN_CLKREQ_1V8_ODL",	/* 50 */
+		"SCP_I2C_SENSOR_SCL_1V8",
+		"SCP_I2C_SENSOR_SDA_1V8",
+		"TP",
+		"TP",
+		"AP_I2C_AUD_SCL_1V8",
+		"AP_I2C_AUD_SDA_1V8",
+		"AP_I2C_TPM_SCL_1V8",
+		"AP_I2C_TPM_SDA_1V8",
+		"AP_I2C_TCHSCR_SCL_1V8",
+		"AP_I2C_TCHSCR_SDA_1V8",	/* 60 */
+		"AP_I2C_SAR_SCL_1V8",
+		"AP_I2C_SAR_SDA_1V8",
+		"AP_I2C_HDMI_SCL_1V8",
+		"AP_I2C_HDMI_SDA_1V8",
+		"AP_I2C_TCHPAD_SCL_1V8",
+		"AP_I2C_TCHPAD_SDA_1V8",
+		"TP",
+		"TP",
+		"SPI_AP_CS_EC_L",
+		"SPI_AP_CLK_EC",		/* 70 */
+		"SPI_AP_DO_EC_DI",
+		"SPI_AP_DI_EC_DO",
+		"TP",
+		"TP",
+		"TP",
+		"TP",
+		"",
+		"",
+		"",
+		"",		/* 80 */
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"PWRAP_SPI_CS_L",
+		"PWRAP_SPI_CK",
+		"PWRAP_SPI_MOSI",		/* 90 */
+		"PWRAP_SPI_MISO",
+		"SRCLKENA0",
+		"SRCLKENA1",
+		"SCP_VREQ_VAO",
+		"AP_RTC_CLK32K",
+		"AP_PMIC_WDTRST_L",
+		"AUD_CLK_MOSI (Strap)",
+		"AUD_SYNC_MOSI (Strap)",
+		"AUD_DAT_MOSI0 (Strap)",
+		"AUD_DAT_MOSI1 (Strap)",	/* 100 */
+		"AUD_DAT_MISO0 (Strap)",
+		"AUD_DAT_MISO1 (Strap)",
+		"TP",
+		"TP",
+		"TP",
+		"I2S_HP_DI",
+		"I2S_HP_MCK",
+		"I2S_HP_BCK",
+		"I2S_HP_LRCK",
+		"I2S_HP_DO",			/* 110 */
+		"I2S_SPKR_MCK",
+		"I2S_SPKR_BCK",
+		"I2S_SPKR_LRCK",
+		"I2S_SPKR_DO",
+		"PCM_HDMI_CLK",
+		"PCM_HDMI_SYNC",
+		"TP",
+		"PCM_HDMI_DO",
+		"DMIC0_CLK",
+		"DMIC0_DATA",			/* 120 */
+		"EN_PP3300_WWAN_X",
+		"DMIC1_CLK",
+		"DMIC1_DATA",
+		"WWAN_SAR_DETECT_L",
+		"TCHPAD_INT_ODL",
+		"TCHSCR_RST_1V8_L",
+		"AP_HDMI_RST_ODL",
+		"HDMI_AP_INT_ODL",
+		"TP",
+		"I2S_SPKR_DI",			/* 130 */
+		"AP_XHCI_INIT_DONE",
+		"EC_AP_INT_ODL",
+		"TP",
+		"TP",
+		"EN_HDMI_PWR",
+		"",
+		"AP_EC_WARM_RST_REQ",
+		"GSC_AP_INT_ODL",
+		"HDMI_HPD_1V8_ODL",
+		"AP_SUSPEND_L ",		/* 140 */
+		"EC_AP_RSVD0_ODL",
+		"EC_AP_RSVD1_ODL",
+		"MT6319B_INT",
+		"MT6319C_INT",
+		"BT_KILL_1V8_L",
+		"WIFI_KILL_1V8_L",
+		"WWAN_PWR_OFF_L",
+		"WWAN_W_DISABLE_L",
+		"",
+		"SPI_AP_CLK_BIOS",		/* 150 */
+		"SPI_AP_CS_BIOS_L",
+		"SPI_AP_DO_BIOS_DI",
+		"SPI_AP_DI_BIOS_DO",
+		"TP",
+		"TP",
+		"",
+		"",
+		"",
+		"",
+		"",				/* 160 */
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",			/* 170 */
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"",
+		"SPMI_SCL",			/* 180 */
+		"SPMI_SDA",
+		"EMI_RESET_N";
+
+	trackpad_pwr_pins: trackpad-pwr-pins {
+		pins-pwr {
+			pinmux = <PINMUX_GPIO3__FUNC_GPIO3>;
+			output-low;
+		};
+	};
+};
+
+/delete-node/ &mt6359codec;
+
+&spi1 {
+	status = "disabled";
+};
+
+&u3phy0 {
+	status = "okay";
+};
+
+/* USB hub port 1 */
+&usb_hub_dsp1_hs {
+	remote-endpoint = <&usb_c0_hs>;
+};
+
+&usb_c0_hs {
+	remote-endpoint = <&usb_hub_dsp1_hs>;
+};
+
+&usb_hub_dsp1_ss {
+	remote-endpoint = <&usb_c0_ss>;
+};
+
+&usb_c0_ss {
+	remote-endpoint = <&usb_hub_dsp1_ss>;
+};
+
+/* USB hub port 2 */
+&usb_hub_dsp2_hs {
+	remote-endpoint = <&usb_a1_hs>;
+};
+
+&usb_a1_hs {
+	remote-endpoint = <&usb_hub_dsp2_hs>;
+};
+
+&usb_hub_dsp2_ss {
+	remote-endpoint = <&usb_a1_ss>;
+};
+
+&usb_a1_ss {
+	remote-endpoint = <&usb_hub_dsp2_ss>;
+};
+
+/* USB hub port 3 */
+&usb_hub_dsp3_hs {
+	remote-endpoint = <&usb_a0_hs>;
+};
+
+&usb_a0_hs {
+	remote-endpoint = <&usb_hub_dsp3_hs>;
+};
+
+&usb_hub_dsp3_ss {
+	remote-endpoint = <&usb_a0_ss>;
+};
+
+&usb_a0_ss {
+	remote-endpoint = <&usb_hub_dsp3_ss>;
+};
+
+/* USB hub port 4 */
+&usb_hub_dsp4_hs {
+	remote-endpoint = <&usb_c1_hs>;
+};
+
+&usb_c1_hs {
+	remote-endpoint = <&usb_hub_dsp4_hs>;
+};
+
+&usb_hub_dsp4_ss {
+	remote-endpoint = <&usb_c1_ss>;
+};
+
+&usb_c1_ss {
+	remote-endpoint = <&usb_hub_dsp4_ss>;
+};
+
+&xhci0 {
+	status = "okay";
+};
+
+&pp3300_tchscr_x {
+	regulator-off-on-delay-us = <20000>;
+};

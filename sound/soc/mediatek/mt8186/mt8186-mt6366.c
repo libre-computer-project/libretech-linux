@@ -10,10 +10,14 @@
 //                    AngeloGioacchino Del Regno <angelogioacchino.delregno@collabora.com>
 //
 
+#include <linux/firmware/coreboot/memconsole.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/sizes.h>
+#include <linux/string.h>
 #include <sound/jack.h>
 #include <sound/pcm_params.h>
 #include <sound/rt5682.h>
@@ -571,6 +575,33 @@ SND_SOC_DAILINK_DEFS(hw_src2,
 		     DAILINK_COMP_ARRAY(COMP_CPU("HW_SRC_2")),
 		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+/* codec: the AFE's own I2S3, set at probe */
+SND_SOC_DAILINK_DEFS(hw_src1_i2s3,
+		     DAILINK_COMP_ARRAY(COMP_CPU("HW_SRC_1")),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+/*
+ * HW_SRC_1's output rate, and with it I2S3's, while a stream plays into the
+ * SRC. Each entry is one value of the link's "HW_SRC_1 Out-playback" control.
+ * The format is the one the I2S3 back end's fixup gives the codec.
+ */
+#define MT8186_SRC_OUT(r, fmt) {				\
+	.stream_name = #r,					\
+	.formats = fmt,						\
+	.rate_min = r, .rate_max = r,				\
+	.channels_min = 2, .channels_max = 2,			\
+}
+static const struct snd_soc_pcm_stream mt8186_src1_out_s32[] = {
+	MT8186_SRC_OUT(48000, SNDRV_PCM_FMTBIT_S32_LE),
+	MT8186_SRC_OUT(44100, SNDRV_PCM_FMTBIT_S32_LE),
+	MT8186_SRC_OUT(96000, SNDRV_PCM_FMTBIT_S32_LE),
+};
+static const struct snd_soc_pcm_stream mt8186_src1_out_s24[] = {
+	MT8186_SRC_OUT(48000, SNDRV_PCM_FMTBIT_S24_LE),
+	MT8186_SRC_OUT(44100, SNDRV_PCM_FMTBIT_S24_LE),
+	MT8186_SRC_OUT(96000, SNDRV_PCM_FMTBIT_S24_LE),
+};
 SND_SOC_DAILINK_DEFS(connsys_i2s,
 		     DAILINK_COMP_ARRAY(COMP_CPU("CONNSYS_I2S")),
 		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
@@ -929,6 +960,18 @@ static struct snd_soc_dai_link mt8186_mt6366_rt1019_rt5682s_dai_links[] = {
 		.ignore_suspend = 1,
 		SND_SOC_DAILINK_REG(hw_src2),
 	},
+	/*
+	 * Codec-to-codec: HW_SRC_1's output drives I2S3, so one stream into
+	 * the SRC reaches the speaker converted, with no second stream open.
+	 * c2c_params are set at probe.
+	 */
+	{
+		.name = "HW_SRC_1 Out",
+		.stream_name = "HW_SRC_1 Out",
+		.playback_only = 1,
+		.ignore_suspend = 1,
+		SND_SOC_DAILINK_REG(hw_src1_i2s3),
+	},
 	{
 		.name = "CONNSYS_I2S",
 		.no_pcm = 1,
@@ -1241,6 +1284,22 @@ static int mt8186_mt6366_soc_card_probe(struct mtk_soc_card_data *soc_card_data,
 				dai_link->be_hw_params_fixup = mt8186_i2s_hw_params_24le_fixup;
 			else
 				dai_link->be_hw_params_fixup = mt8186_i2s_hw_params_32le_fixup;
+		} else if (strcmp(dai_link->name, "HW_SRC_1 Out") == 0) {
+			struct device_node *afe_node = dai_link->platforms->of_node;
+
+			/*
+			 * The non-legacy path puts every link's codec of_node
+			 * when the device unbinds, so it holds a reference.
+			 */
+			dai_link->codecs->of_node = legacy ? afe_node : of_node_get(afe_node);
+			dai_link->codecs->dai_name = "I2S3";
+			if (card_data->flags & DA7219_CODEC_PRESENT) {
+				dai_link->c2c_params = mt8186_src1_out_s24;
+				dai_link->num_c2c_params = ARRAY_SIZE(mt8186_src1_out_s24);
+			} else {
+				dai_link->c2c_params = mt8186_src1_out_s32;
+				dai_link->num_c2c_params = ARRAY_SIZE(mt8186_src1_out_s32);
+			}
 		}
 	}
 
@@ -1289,6 +1348,69 @@ static const struct mtk_sof_priv mt8186_sof_priv = {
 	.sof_dai_link_fixup = mt8186_sof_dai_link_fixup
 };
 
+/*
+ * The AP firmware's INFRA device APC decides whether the audio DSP (domain 6)
+ * may reach the AFE (slave PERISYS_AUDIO, module 131: bits 7:6 of D6_APC_8,
+ * 0 = no protection). Stock Chromebook firmware forbids it, and the DSP's AFE
+ * accesses then read 0 and drop writes, so SOF plays nothing. The register is
+ * secure-only, but coreboot prints its readback to the console. Use the DSP only
+ * when that readback says the AFE is open to it.
+ */
+#define MT8186_DAPC_D6_APC_8	"(INFRA_AO_SYS0)D6_APC_8: "
+#define MT8186_CONSOLE_MAX	SZ_256K
+
+static int mt8186_dsp_usable(struct device *dev)
+{
+	/*
+	 * The firmware's verdict cannot change after boot, so a parsed one is
+	 * kept for the card's re-probes. A log that cannot be read yet is not a
+	 * verdict: defer until the deferred-probe timeout, then go without.
+	 */
+	static int verdict = -1;
+	const char *p, *last = NULL;
+	unsigned long apc;
+	ssize_t n, len = 0;
+	char *buf;
+	int ret;
+
+	if (verdict >= 0)
+		return verdict;
+
+	buf = kvmalloc(MT8186_CONSOLE_MAX, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	while (len < MT8186_CONSOLE_MAX - 1) {
+		n = memconsole_read_raw(buf + len, len, MT8186_CONSOLE_MAX - 1 - len);
+		if (n <= 0)
+			break;
+		len += n;
+	}
+	buf[len] = '\0';
+
+	for (p = buf; (p = strstr(p, MT8186_DAPC_D6_APC_8)); p++)
+		last = p;
+
+	if (last && sscanf(last + strlen(MT8186_DAPC_D6_APC_8), "0x%lx", &apc) == 1) {
+		verdict = ((apc >> 6) & 0x3) == 0;
+		dev_info(dev, "audio DSP %s the AFE (D6_APC_8 0x%lx)\n",
+			 verdict ? "may reach" : "is kept out of", apc);
+		ret = verdict;
+	} else if (!len) {
+		ret = driver_deferred_probe_check_state(dev);
+		if (ret != -EPROBE_DEFER) {
+			dev_info(dev, "firmware log not readable; not using the audio DSP\n");
+			ret = 0;
+		}
+	} else {
+		dev_info(dev, "no device APC readback in the firmware log; not using the audio DSP\n");
+		ret = 0;
+	}
+
+	kvfree(buf);
+	return ret;
+}
+
 static const struct mtk_soundcard_pdata mt8186_mt6366_da7219_max98357_pdata = {
 	.card_data = &(struct mtk_platform_card_data) {
 		.card = &mt8186_mt6366_da7219_max98357_soc_card,
@@ -1298,7 +1420,8 @@ static const struct mtk_soundcard_pdata mt8186_mt6366_da7219_max98357_pdata = {
 		.flags = DA7219_CODEC_PRESENT,
 	},
 	.sof_priv = &mt8186_sof_priv,
-	.soc_probe = mt8186_mt6366_soc_card_probe
+	.soc_probe = mt8186_mt6366_soc_card_probe,
+	.dsp_usable = mt8186_dsp_usable,
 };
 
 static const struct mtk_soundcard_pdata mt8186_mt6366_rt1019_rt5682s_pdata = {
@@ -1309,7 +1432,8 @@ static const struct mtk_soundcard_pdata mt8186_mt6366_rt1019_rt5682s_pdata = {
 		.num_pcm_constraints = ARRAY_SIZE(mt8186_pcm_constraints),
 	},
 	.sof_priv = &mt8186_sof_priv,
-	.soc_probe = mt8186_mt6366_soc_card_probe
+	.soc_probe = mt8186_mt6366_soc_card_probe,
+	.dsp_usable = mt8186_dsp_usable,
 };
 
 static const struct mtk_soundcard_pdata mt8186_mt6366_rt5682s_max98360_pdata = {
@@ -1320,7 +1444,8 @@ static const struct mtk_soundcard_pdata mt8186_mt6366_rt5682s_max98360_pdata = {
 		.num_pcm_constraints = ARRAY_SIZE(mt8186_pcm_constraints),
 	},
 	.sof_priv = &mt8186_sof_priv,
-	.soc_probe = mt8186_mt6366_soc_card_probe
+	.soc_probe = mt8186_mt6366_soc_card_probe,
+	.dsp_usable = mt8186_dsp_usable,
 };
 
 static const struct mtk_soundcard_pdata mt8186_mt6366_rt5650_pdata = {
@@ -1331,7 +1456,8 @@ static const struct mtk_soundcard_pdata mt8186_mt6366_rt5650_pdata = {
 		.num_pcm_constraints = ARRAY_SIZE(mt8186_pcm_constraints),
 	},
 	.sof_priv = &mt8186_sof_priv,
-	.soc_probe = mt8186_mt6366_soc_card_probe
+	.soc_probe = mt8186_mt6366_soc_card_probe,
+	.dsp_usable = mt8186_dsp_usable,
 };
 
 #if IS_ENABLED(CONFIG_OF)

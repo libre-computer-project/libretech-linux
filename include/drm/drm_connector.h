@@ -2553,6 +2553,20 @@ struct drm_connector {
 	enum drm_connector_force force;
 
 	/**
+	 * @force_bus_format: Debug/test override pinning the negotiated output
+	 * bus format (a MEDIA_BUS_FMT_* value) for this connector. 0 = auto
+	 * (normal bridge bus-format negotiation). Set via the per-connector
+	 * "force_bus_format" debugfs file. Honored by
+	 * drm_atomic_bridge_chain_select_bus_fmts() for bridge-based pipelines:
+	 * only the matching format from the last bridge's offered list is
+	 * selected, so the value must be one the sink + max-bpc can actually
+	 * produce (widen what is offered with "edid_override" / "max bpc").
+	 * Vendor-agnostic bring-up/test knob -- NOT UAPI; a modeset must be
+	 * re-triggered for a change to take effect.
+	 */
+	u32 force_bus_format;
+
+	/**
 	 * @edid_override: Override EDID set via debugfs.
 	 *
 	 * Do not modify or access outside of the drm_edid_override_* family of

@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2026 Libre Computer
+ *
+ * AML-S905D3-CM on the RPi CM4IO carrier board, on the open firmware chain
+ * (our TF-A, low-16 MiB secure layout): the control and booted DTB of the
+ * aml-s905d3-cm-rpi-cm4-io u-boot target.  The vendor chain boots
+ * meson-sm1-s905d3-libretech-cm-rpi-cm4-io-vendor.dts.
+ */
+
+/dts-v1/;
+
+#include "meson-sm1.dtsi"
+#include "meson-libretech-cottonwood-cm.dtsi"
+#include "meson-sm1-libretech-cottonwood-cm.dtsi"
+#include "meson-libretech-cottonwood-cm-rpi-cm-io.dtsi"
+#include "meson-libretech-cottonwood-cm-rpi-cm4-io.dtsi"
+#include "meson-g12-lc-firmware.dtsi"
+#include "meson-sm1-lc-scmi.dtsi"
+#include "meson-sm1-s905d3-libretech-cm-rpi-cm-io.dtsi"
+
+/ {
+	compatible = "libretech,aml-s905d3-cm", "amlogic,sm1";
+	model = "Libre Computer AML-S905D3-CM on RPi CM4-IO";
+
+	aliases {
+		/* the carrier's battery RTC knows the time off, so it is rtc0; the vRTC wakes */
+		rtc0 = &cm4io_rtc;
+		rtc1 = &vrtc;
+	};
+};
+
+/* A label only: the vendor-layout leaves share this node unchanged. */
+&i2c3 {
+	cm4io_rtc: rtc@51 {
+	};
+};

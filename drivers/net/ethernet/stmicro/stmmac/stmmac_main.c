@@ -1319,6 +1319,24 @@ static void stmmac_check_pcs_mode(struct stmmac_priv *priv)
 	}
 }
 
+static int stmmac_try_connect_phy(struct phylink *phylink, struct fwnode_handle *fwnode,
+				  u32 dev_flags)
+{
+#define WAIT_TIMES 40
+		int ret = 0, i;
+		for (i = 0; i < WAIT_TIMES; i++) {
+			ret = phylink_fwnode_phy_connect(phylink, fwnode, dev_flags);
+			if (!ret || ret != -ENODEV)
+				break;
+			msleep_interruptible(50);
+		}
+
+		if (ret)
+			pr_err("%s: fail to wait %d times, ret = %d\n", __func__, i, ret);
+
+		return ret;
+}
+
 /**
  * stmmac_init_phy - PHY initialization
  * @dev: net device structure
@@ -1380,7 +1398,7 @@ static int stmmac_init_phy(struct net_device *dev)
 		ret = phylink_connect_phy(priv->phylink, phydev);
 	} else {
 		fwnode_handle_put(phy_fwnode);
-		ret = phylink_fwnode_phy_connect(priv->phylink, fwnode, dev_flags);
+		ret = stmmac_try_connect_phy(priv->phylink, fwnode, dev_flags);
 	}
 
 	if (ret) {
@@ -1633,6 +1651,13 @@ static void stmmac_clear_tx_descriptors(struct stmmac_priv *priv,
 		struct dma_desc *p;
 
 		p = stmmac_get_tx_desc(priv, tx_q, i);
+
+		/* A frame freed without stmmac_tx_clean() (resume, TX error)
+		 * leaves its control word behind, and the normal and enhanced
+		 * prepare_tx_desc() OR the next frame's length and flags into
+		 * it. Release the descriptor as tx_clean would, then init it.
+		 */
+		stmmac_release_tx_desc(priv, p, priv->descriptor_mode);
 		stmmac_init_tx_desc(priv, p, priv->descriptor_mode, last);
 	}
 }
@@ -2860,8 +2885,14 @@ static int stmmac_tx_clean(struct stmmac_priv *priv, int budget, u32 queue,
 	unsigned int bytes_compl = 0, pkts_compl = 0;
 	unsigned int entry, xmits = 0, count = 0;
 	u32 tx_packets = 0, tx_errors = 0;
+	struct netdev_queue *txq = netdev_get_tx_queue(priv->dev, queue);
 
-	__netif_tx_lock_bh(netdev_get_tx_queue(priv->dev, queue));
+	/* Only NAPI polls call this: from softirq or threaded NAPI with BH
+	 * already disabled, or from netpoll with IRQs disabled. A _bh unlock
+	 * would run pending softirqs inside netpoll with IRQs re-enabled;
+	 * napi_poll() there spins on the poll_owner this CPU already holds.
+	 */
+	__netif_tx_lock(txq, smp_processor_id());
 
 	tx_q->xsk_frames_done = 0;
 
@@ -3031,7 +3062,7 @@ static int stmmac_tx_clean(struct stmmac_priv *priv, int budget, u32 queue,
 
 	priv->xstats.tx_errors += tx_errors;
 
-	__netif_tx_unlock_bh(netdev_get_tx_queue(priv->dev, queue));
+	__netif_tx_unlock(txq);
 
 	/* Combine decisions from TX clean and XSK TX */
 	return max(count, xmits);
@@ -3330,7 +3361,19 @@ static int stmmac_init_dma_engine(struct stmmac_priv *priv)
 	if (ret)
 		return ret;
 
+	/*
+	 * The DMA software reset resets the whole GMAC, its MDIO controller
+	 * included, so an MDIO transaction issued meanwhile reads 0 or is
+	 * dropped. PHY traffic can be live here: on resume a PHY interrupt
+	 * runs the PHY state machine (and its suspend) from a worker before
+	 * phylink_resume(). Keep the bus, and every bus muxed onto it, out of
+	 * the reset; the MDIO accessors reprogram the clock range per access.
+	 */
+	if (priv->mii)
+		mutex_lock(&priv->mii->mdio_lock);
 	ret = stmmac_reset(priv);
+	if (priv->mii)
+		mutex_unlock(&priv->mii->mdio_lock);
 	if (ret) {
 		netdev_err(priv->dev, "Failed to reset the dma\n");
 		return ret;
@@ -3756,6 +3799,10 @@ static int stmmac_hw_setup(struct net_device *dev)
 		u32 queue;
 
 		for (queue = 0; queue < rx_cnt; queue++) {
+			if (!priv->rx_riwt[queue] && priv->plat->rx_riwt_usec)
+				priv->rx_riwt[queue] =
+					stmmac_usec2riwt(priv->plat->rx_riwt_usec,
+							 priv);
 			if (!priv->rx_riwt[queue])
 				priv->rx_riwt[queue] = DEF_DMA_RIWT;
 
@@ -6261,6 +6308,85 @@ static int stmmac_napi_poll_rxtx(struct napi_struct *napi, int budget)
 }
 
 /**
+ *  stmmac_dump_tx_timeout_state - dump registers on TX timeout for debugging
+ *  @priv: driver private structure
+ *
+ *  Called before reset to capture the failing DMA/MAC/PHY state.
+ *  Rate-limited to first 3 occurrences to avoid log spam on reset loops.
+ *
+ *  ATOMIC CONTEXT. This runs from ->ndo_tx_timeout, which dev_watchdog()
+ *  calls from a timer callback with dev->tx_global_lock held and the TX
+ *  queues frozen. Nothing here may sleep: every read must be a plain
+ *  readl() or an already-cached field.
+ */
+static void stmmac_dump_tx_timeout_state(struct stmmac_priv *priv)
+{
+	void __iomem *ioaddr = priv->ioaddr;
+	struct phy_device *phydev = priv->dev->phydev;
+	struct stmmac_tx_queue *tx_q;
+	static int dump_count;
+
+	if (dump_count >= 3)
+		return;
+	dump_count++;
+
+	netdev_err(priv->dev, "TX timeout register dump (%d/3):\n", dump_count);
+
+	/* DMA registers (dwmac1000 core, base + 0x1000) */
+	netdev_err(priv->dev, "  DMA_BUS_MODE:    0x%08x\n",
+		   readl(ioaddr + 0x1000));
+	netdev_err(priv->dev, "  DMA_STATUS:      0x%08x\n",
+		   readl(ioaddr + 0x1014));
+	netdev_err(priv->dev, "  DMA_CONTROL:     0x%08x\n",
+		   readl(ioaddr + 0x1018));
+	netdev_err(priv->dev, "  DMA_INTR_ENA:    0x%08x\n",
+		   readl(ioaddr + 0x101c));
+	netdev_err(priv->dev, "  DMA_TX_BASE:     0x%08x\n",
+		   readl(ioaddr + 0x1010));
+	netdev_err(priv->dev, "  DMA_CUR_TX_DESC: 0x%08x\n",
+		   readl(ioaddr + 0x1048));
+	netdev_err(priv->dev, "  DMA_CUR_TX_BUF:  0x%08x\n",
+		   readl(ioaddr + 0x1050));
+
+	/* MAC registers */
+	netdev_err(priv->dev, "  MAC_CONTROL:     0x%08x\n",
+		   readl(ioaddr + 0x0000));
+	netdev_err(priv->dev, "  MAC_FRAME_FILT:  0x%08x\n",
+		   readl(ioaddr + 0x0004));
+	netdev_err(priv->dev, "  MAC_STATUS:      0x%08x\n",
+		   readl(ioaddr + 0x0038));
+
+	/* TX descriptor ring state */
+	tx_q = &priv->dma_conf.tx_queue[0];
+	netdev_err(priv->dev, "  TX ring: cur=%d dirty=%d\n",
+		   tx_q->cur_tx, tx_q->dirty_tx);
+
+	/*
+	 * PHY state, from the phylib cache -- NOT over MDIO.
+	 *
+	 * phy_read() -> mdiobus_read() takes mii_bus->mdio_lock (a mutex) and
+	 * the stmmac MDIO accessor polls with usleep_range(), so reading a PHY
+	 * register here schedules from a timer softirq. It does: the four
+	 * phy_read()s this block used to do produced
+	 *   BUG: scheduling while atomic: swapper/0/0/0x00000103
+	 * followed 173 ms later by a fatal stack-protector trip in
+	 * dev_printk_emit(), on an NFS-root board taking an early-boot TX
+	 * timeout.
+	 *
+	 * phydev->{link,speed,duplex,autoneg,state} are maintained by the PHY
+	 * state machine (polled at least once per second) and carry the same
+	 * diagnosis the BMCR/BMSR/ANAR/ANLPAR dump was decoded for, at zero
+	 * risk. They are read without phydev->lock -- also a mutex -- which is
+	 * a benign race on word-sized fields for a debug dump.
+	 */
+	if (phydev)
+		netdev_err(priv->dev,
+			   "  PHY (cached): link=%d speed=%d duplex=%d autoneg=%d state=%d\n",
+			   phydev->link, phydev->speed, phydev->duplex,
+			   phydev->autoneg, phydev->state);
+}
+
+/**
  *  stmmac_tx_timeout
  *  @dev : Pointer to net device structure
  *  @txqueue: the index of the hanging transmit queue
@@ -6273,6 +6399,7 @@ static void stmmac_tx_timeout(struct net_device *dev, unsigned int txqueue)
 {
 	struct stmmac_priv *priv = netdev_priv(dev);
 
+	stmmac_dump_tx_timeout_state(priv);
 	stmmac_global_err(priv);
 }
 
@@ -8275,6 +8402,10 @@ static int __stmmac_dvr_probe(struct device *device,
 	if (ret)
 		goto error_devlink_setup;
 
+	if (priv->plat->sw_irq_defer)
+		netdev_sw_irq_coalesce_default(ndev, priv->plat->sw_irq_flush_ns,
+					       priv->plat->sw_irq_defer);
+
 	ret = register_netdev(ndev);
 	if (ret) {
 		dev_err(priv->device, "%s: ERROR %i registering the device\n",
@@ -8399,8 +8530,37 @@ int stmmac_suspend(struct device *dev)
 	struct stmmac_priv *priv = netdev_priv(ndev);
 	u8 chan;
 
-	if (!ndev || !netif_running(ndev))
+	if (!ndev || !netif_running(ndev)) {
+		pr_debug("%s: skipping suspend\n", __func__);
 		goto suspend_bsp;
+	}
+
+	/* A PHY that wakes the system needs a link to see the wake packet.
+	 * Drop to the slowest speed while the MAC still runs, and wait for
+	 * the renegotiation: one started after the MAC is disabled can fail
+	 * to complete, leaving the PHY with no link through the suspend.
+	 * phylink_suspend() speeds down again after the MAC stops when the PHY
+	 * may wake; by then it is a no-op.
+	 * With the link already down (cable out) there is nothing to
+	 * renegotiate and no link to wait for: phy_speed_down() returns
+	 * -EINVAL before touching autoneg, and the poll would only spend 3 s.
+	 */
+	if (stmmac_wol_enabled_phy(priv) &&
+	    !(ndev->phydev && !ndev->phydev->link)) {
+		pr_debug("%s: device may wake up via phy\n", __func__);
+		rtnl_lock();
+		phylink_speed_down(priv->phylink, true);
+		rtnl_unlock();
+		/* Autoneg complete is not link up: wait for the link too. */
+		if (ndev->phydev) {
+			int bmsr;
+
+			if (phy_read_poll_timeout(ndev->phydev, MII_BMSR, bmsr,
+						  bmsr & BMSR_LSTATUS, 50000,
+						  3000000, false))
+				netdev_warn(ndev, "no link for wake-on-LAN\n");
+		}
+	}
 
 	mutex_lock(&priv->lock);
 
@@ -8423,9 +8583,11 @@ int stmmac_suspend(struct device *dev)
 
 	/* Enable Power down mode by programming the PMT regs */
 	if (priv->wolopts) {
+		pr_debug("%s: irq_wake\n", __func__);
 		stmmac_pmt(priv, priv->hw, priv->wolopts);
 		priv->irq_wake = 1;
 	} else {
+		pr_debug("%s: select_sleep_state\n", __func__);
 		stmmac_mac_set(priv, priv->ioaddr, false);
 		pinctrl_pm_select_sleep_state(priv->device);
 	}
@@ -8504,8 +8666,10 @@ int stmmac_resume(struct device *dev)
 			return ret;
 	}
 
-	if (!netif_running(ndev))
+	if (!netif_running(ndev)) {
+		pr_debug("%s: skipping resume\n", __func__);
 		return 0;
+	}
 
 	/* Power Down bit, into the PM register, is cleared
 	 * automatically as soon as a magic packet or a Wake-up frame
@@ -8582,6 +8746,14 @@ init_coalesce:
 	 * workqueue thread, which will race with initialisation.
 	 */
 	phylink_resume(priv->phylink);
+	/*
+	 * Unconditional: the predicate may read differently now than at
+	 * suspend (power/wakeup or the arm changed, the PHY's resume
+	 * disarmed it), and phy_speed_up() is a no-op unless a speed-down
+	 * saved its advertising.
+	 */
+	phylink_speed_up(priv->phylink);
+
 	rtnl_unlock();
 
 	netif_device_attach(ndev);

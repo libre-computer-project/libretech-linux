@@ -102,6 +102,12 @@ MODULE_DESCRIPTION("Asus HID Keyboard and TouchPad");
 #define QUIRK_ROG_ALLY_XPAD		BIT(13)
 #define QUIRK_HID_FN_LOCK		BIT(14)
 #define QUIRK_FILTER_CAMERA_COMPANION	BIT(15)
+/*
+ * ASUS Vivobook S15 (Snapdragon X Elite) ARM64 keyboard MCU, PID 0x4543:
+ * send OOBE Complete at probe/resume and drive backlight, mic-mute and
+ * camera-privacy LEDs from HID (there is no asus-wmi on this machine).
+ */
+#define QUIRK_DISABLE_OOBE		BIT(16)
 
 #define I2C_KEYBOARD_QUIRKS			(QUIRK_FIX_NOTEBOOK_REPORT | \
 						 QUIRK_NO_INIT_REPORTS | \
@@ -161,11 +167,28 @@ struct asus_touchpad_info {
 	int report_size;
 };
 
+enum asus_vb_led_kind {
+	ASUS_VB_LED_KBD,
+	ASUS_VB_LED_MIC_MUTE,
+	ASUS_VB_LED_CAMERA,
+	ASUS_VB_LED_COUNT
+};
+
+/* QUIRK_DISABLE_OOBE: HID-driven LED on the ARM64 keyboard MCU */
+struct asus_vb_led {
+	struct led_classdev cdev;
+	struct hid_device *hdev;
+	struct work_struct work;
+	enum asus_vb_led_kind kind;
+	unsigned int brightness;
+};
+
 struct asus_drvdata {
 	unsigned long quirks;
 	struct hid_device *hdev;
 	struct input_dev *input;
 	struct input_dev *tp_kbd_input;
+	struct asus_vb_led *vb_led[ASUS_VB_LED_COUNT];
 	struct asus_worker *worker;
 	unsigned int kbd_backlight_brightness;
 	const struct asus_touchpad_info *tp;
@@ -694,6 +717,132 @@ static int asus_kbd_disable_oobe(struct hid_device *hdev)
 
 	hid_info(hdev, "Disabled OOBE for keyboard\n");
 	return 0;
+}
+
+/*
+ * QUIRK_DISABLE_OOBE keyboard (PID 0x4543). RE of AsusOptimization.exe
+ * (ARM64) VA 0x140023e5c: "SetFeature OOBE Complete" stops the rainbow boot
+ * animation; asus_kbd_init() must have sent the "ASUS Tech.Inc." string
+ * first. The 4-report asus_kbd_disable_oobe() sequence above is for the
+ * ProArt P16 and is not what this MCU expects.
+ */
+static int asus_vb_oobe_complete(struct hid_device *hdev)
+{
+	static const u8 oobe_complete[] = { FEATURE_KBD_REPORT_ID, 0xD0, 0x8F, 0x01,
+					    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	int ret;
+
+	ret = asus_kbd_init(hdev, FEATURE_KBD_REPORT_ID);
+	if (ret < 0)
+		return ret;
+
+	ret = asus_kbd_set_report(hdev, oobe_complete, sizeof(oobe_complete));
+	if (ret < 0)
+		return ret;
+
+	hid_info(hdev, "Sent OOBE Complete to keyboard\n");
+	return 0;
+}
+
+static void asus_vb_led_apply(struct asus_vb_led *led)
+{
+	u8 buf[FEATURE_KBD_REPORT_SIZE] = { FEATURE_KBD_REPORT_ID, 0xD0 };
+	int ret;
+
+	switch (led->kind) {
+	case ASUS_VB_LED_KBD:
+		/* this MCU: opcode 0xB0 with a raw 0-3 level, not 0xBA */
+		buf[1] = 0xB0;
+		buf[2] = led->brightness;
+		break;
+	case ASUS_VB_LED_MIC_MUTE:
+		buf[2] = 0x4E;
+		buf[3] = led->brightness;
+		break;
+	case ASUS_VB_LED_CAMERA:
+		buf[2] = 0x89;
+		buf[3] = led->brightness ? 0xF0 : 0xF1;
+		break;
+	default:
+		return;
+	}
+
+	ret = asus_kbd_set_report(led->hdev, buf, sizeof(buf));
+	if (ret < 0)
+		hid_err(led->hdev, "Asus failed to set LED %s: %d\n",
+			led->cdev.name, ret);
+
+	/* Also close the RGB camera shutter; the open command is unknown. */
+	if (led->kind == ASUS_VB_LED_CAMERA && led->brightness) {
+		buf[3] = 0xF2;
+		ret = asus_kbd_set_report(led->hdev, buf, sizeof(buf));
+		if (ret < 0)
+			hid_err(led->hdev, "Asus failed to set camera RGB shutter: %d\n", ret);
+	}
+}
+
+static void asus_vb_led_work(struct work_struct *work)
+{
+	asus_vb_led_apply(container_of(work, struct asus_vb_led, work));
+}
+
+static void asus_vb_led_set(struct led_classdev *cdev, enum led_brightness brightness)
+{
+	struct asus_vb_led *led = container_of(cdev, struct asus_vb_led, cdev);
+
+	led->brightness = brightness;
+	schedule_work(&led->work);
+}
+
+static enum led_brightness asus_vb_led_get(struct led_classdev *cdev)
+{
+	return container_of(cdev, struct asus_vb_led, cdev)->brightness;
+}
+
+static void asus_vb_setup(struct hid_device *hdev, struct asus_drvdata *drvdata)
+{
+	static const struct {
+		const char *name;
+		unsigned int max;
+	} desc[ASUS_VB_LED_COUNT] = {
+		[ASUS_VB_LED_KBD]	= { "asus::kbd_backlight", 3 },
+		[ASUS_VB_LED_MIC_MUTE]	= { "asus::mic_mute", 1 },
+		[ASUS_VB_LED_CAMERA]	= { "asus::camera_privacy", 1 },
+	};
+	int i;
+
+	if (asus_vb_oobe_complete(hdev))
+		hid_warn(hdev, "Failed to send OOBE Complete\n");
+
+	for (i = 0; i < ASUS_VB_LED_COUNT; i++) {
+		struct asus_vb_led *led;
+
+		led = devm_kzalloc(&hdev->dev, sizeof(*led), GFP_KERNEL);
+		if (!led)
+			return;
+		led->hdev = hdev;
+		led->kind = i;
+		led->cdev.name = desc[i].name;
+		led->cdev.max_brightness = desc[i].max;
+		led->cdev.brightness_set = asus_vb_led_set;
+		led->cdev.brightness_get = asus_vb_led_get;
+		INIT_WORK(&led->work, asus_vb_led_work);
+		if (devm_led_classdev_register(&hdev->dev, &led->cdev)) {
+			hid_warn(hdev, "Failed to register LED %s\n", desc[i].name);
+			devm_kfree(&hdev->dev, led);
+			continue;
+		}
+		drvdata->vb_led[i] = led;
+	}
+}
+
+static void asus_vb_stop(struct asus_drvdata *drvdata)
+{
+	int i;
+
+	for (i = 0; i < ASUS_VB_LED_COUNT; i++)
+		if (drvdata->vb_led[i])
+			cancel_work_sync(&drvdata->vb_led[i]->work);
 }
 
 static void asus_kbd_set_fn_lock(struct hid_device *hdev, bool enabled)
@@ -1499,6 +1648,21 @@ static int __maybe_unused asus_resume(struct hid_device *hdev)
 	if (drvdata->listener.brightness_set)
 		asus_kbd_backlight_set(&drvdata->listener, drvdata->kbd_backlight_brightness);
 
+	if (drvdata->quirks & QUIRK_DISABLE_OOBE) {
+		int i;
+
+		/*
+		 * After deep S3 the ARM64 MCU may have lost its "OOBE complete"
+		 * state and restarted the rainbow animation: re-send it, then
+		 * restore the LEDs, mirroring probe.
+		 */
+		if (asus_vb_oobe_complete(hdev))
+			hid_err(hdev, "Asus failed to re-send OOBE Complete on resume\n");
+		for (i = 0; i < ASUS_VB_LED_COUNT; i++)
+			if (drvdata->vb_led[i])
+				asus_vb_led_apply(drvdata->vb_led[i]);
+	}
+
 	return 0;
 }
 
@@ -1642,6 +1806,10 @@ static int asus_probe(struct hid_device *hdev, const struct hid_device_id *id)
 		(asus_kbd_register_leds(hdev)))
 		hid_warn(hdev, "Failed to initialize backlight.\n");
 
+	if ((drvdata->quirks & QUIRK_DISABLE_OOBE) &&
+	    asus_has_report_id(hdev, FEATURE_KBD_REPORT_ID))
+		asus_vb_setup(hdev, drvdata);
+
 	/*
 	 * For ROG keyboards, skip rename for consistency and ->input check as
 	 * some devices do not have inputs.
@@ -1676,6 +1844,7 @@ err_stop_hw:
 	if (drvdata->xgm_led)
 		devm_led_classdev_unregister(&hdev->dev, &drvdata->xgm_led->cdev);
 
+	asus_vb_stop(drvdata);
 	asus_worker_stop(drvdata->worker);
 	hid_hw_stop(hdev);
 	return ret;
@@ -1691,6 +1860,7 @@ static void asus_remove(struct hid_device *hdev)
 	if (drvdata->xgm_led)
 		devm_led_classdev_unregister(&hdev->dev, &drvdata->xgm_led->cdev);
 
+	asus_vb_stop(drvdata);
 	asus_worker_stop(drvdata->worker);
 	hid_hw_stop(hdev);
 }
@@ -1813,6 +1983,10 @@ static const struct hid_device_id asus_devices[] = {
 	{ HID_I2C_DEVICE(USB_VENDOR_ID_ASUSTEK,
 		USB_DEVICE_ID_ASUSTEK_I2C_ZENBOOK_KEYBOARD),
 	  I2C_KEYBOARD_QUIRKS | QUIRK_FILTER_CAMERA_COMPANION },
+	/* ASUS Vivobook S15 (Snapdragon X Elite) ARM64 I2C keyboard */
+	{ HID_I2C_DEVICE(USB_VENDOR_ID_ASUSTEK,
+		USB_DEVICE_ID_ASUSTEK_VIVOBOOK_KBD),
+	  I2C_KEYBOARD_QUIRKS | QUIRK_DISABLE_OOBE },
 	{ HID_I2C_DEVICE(USB_VENDOR_ID_ASUSTEK,
 		USB_DEVICE_ID_ASUSTEK_I2C_TOUCHPAD), I2C_TOUCHPAD_QUIRKS },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_ASUSTEK,

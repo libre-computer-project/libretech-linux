@@ -314,7 +314,33 @@ MODULE_DEVICE_TABLE(of, scmi_of_match);
 
 DEFINE_SCMI_TRANSPORT_DRIVER(scmi_smc, scmi_smc_driver, scmi_smc_desc,
 			     scmi_of_match, core);
-module_platform_driver(scmi_smc_driver);
+
+/*
+ * An "arm,scmi-smc" node that also carries mailboxes is the mailbox
+ * transport's when that is built (mailbox.c scmi_smc_mbox_driver): it keeps
+ * the platform's notifications. Decline it here so the driver core moves on.
+ */
+static int scmi_smc_probe_checked(struct platform_device *pdev)
+{
+	if (IS_ENABLED(CONFIG_ARM_SCMI_TRANSPORT_MAILBOX) &&
+	    of_device_is_compatible(pdev->dev.of_node, "arm,scmi-smc") &&
+	    of_property_present(pdev->dev.of_node, "mboxes"))
+		return -ENODEV;
+	return scmi_smc_probe(pdev);
+}
+
+static int __init scmi_smc_init(void)
+{
+	scmi_smc_driver.probe = scmi_smc_probe_checked;
+	return platform_driver_register(&scmi_smc_driver);
+}
+module_init(scmi_smc_init);
+
+static void __exit scmi_smc_exit(void)
+{
+	platform_driver_unregister(&scmi_smc_driver);
+}
+module_exit(scmi_smc_exit);
 
 MODULE_AUTHOR("Peng Fan <peng.fan@nxp.com>");
 MODULE_AUTHOR("Nikunj Kela <quic_nkela@quicinc.com>");

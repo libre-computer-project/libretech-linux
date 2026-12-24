@@ -25,7 +25,7 @@
 #include "panfrost_dump.h"
 
 #define MAX_JM_CTX_PER_FILE 64
-#define JOB_TIMEOUT_MS 500
+#define JOB_TIMEOUT_MS 10000
 
 #define job_write(dev, reg, data) writel(data, dev->iomem + (reg))
 #define job_read(dev, reg) readl(dev->iomem + (reg))
@@ -282,7 +282,7 @@ err_hwsubmit:
 }
 
 static int panfrost_acquire_object_fences(struct drm_gem_object **bos,
-					  int bo_count,
+					  int bo_count, int bo_write_count,
 					  struct drm_sched_job *job)
 {
 	int i, ret;
@@ -292,9 +292,9 @@ static int panfrost_acquire_object_fences(struct drm_gem_object **bos,
 		if (ret)
 			return ret;
 
-		/* panfrost always uses write mode in its current uapi */
+		/* a written BO waits on every fence, a read-only one on writers */
 		ret = drm_sched_job_add_implicit_dependencies(job, bos[i],
-							      true);
+							      i < bo_write_count);
 		if (ret)
 			return ret;
 	}
@@ -303,13 +303,15 @@ static int panfrost_acquire_object_fences(struct drm_gem_object **bos,
 }
 
 static void panfrost_attach_object_fences(struct drm_gem_object **bos,
-					  int bo_count,
+					  int bo_count, int bo_write_count,
 					  struct dma_fence *fence)
 {
 	int i;
 
 	for (i = 0; i < bo_count; i++)
-		dma_resv_add_fence(bos[i]->resv, fence, DMA_RESV_USAGE_WRITE);
+		dma_resv_add_fence(bos[i]->resv, fence,
+				   i < bo_write_count ? DMA_RESV_USAGE_WRITE :
+							DMA_RESV_USAGE_READ);
 }
 
 int panfrost_job_push(struct panfrost_job *job)
@@ -329,7 +331,7 @@ int panfrost_job_push(struct panfrost_job *job)
 	job->render_done_fence = dma_fence_get(&job->base.s_fence->finished);
 
 	ret = panfrost_acquire_object_fences(job->bos, job->bo_count,
-					     &job->base);
+					     job->bo_write_count, &job->base);
 	if (ret) {
 		mutex_unlock(&pfdev->sched_lock);
 		goto unlock;
@@ -342,10 +344,82 @@ int panfrost_job_push(struct panfrost_job *job)
 	mutex_unlock(&pfdev->sched_lock);
 
 	panfrost_attach_object_fences(job->bos, job->bo_count,
+				      job->bo_write_count,
 				      job->render_done_fence);
 
 unlock:
 	drm_gem_unlock_reservations(job->bos, job->bo_count, &acquire_ctx);
+
+	return ret;
+}
+
+/*
+ * Push the jobs of one SUBMIT_BATCH, all or none. They share jobs[0]'s BO
+ * list, so its reservations are locked once. Every job is armed and given its
+ * dependencies before any is pushed: the implicit fences of the BOs, and the
+ * previous job's finished fence, which keeps the order separate pushes had,
+ * where each job's fence was attached to the BOs before the next one read
+ * them. A failure therefore leaves no job with the scheduler, and the caller
+ * cleans up every one of them; an interrupted lock (-ERESTARTSYS) can restart
+ * the ioctl without running any job twice.
+ */
+int panfrost_job_push_batch(struct panfrost_job **jobs, unsigned int count)
+{
+	struct panfrost_device *pfdev = jobs[0]->pfdev;
+	struct drm_gem_object **bos = jobs[0]->bos;
+	unsigned int bo_count = jobs[0]->bo_count;
+	unsigned int bo_write_count = jobs[0]->bo_write_count;
+	struct ww_acquire_ctx acquire_ctx;
+	unsigned int i;
+	int ret;
+
+	ret = drm_gem_lock_reservations(bos, bo_count, &acquire_ctx);
+	if (ret)
+		return ret;
+
+	/*
+	 * Every job's finished fence is added to every BO, and the jobs run on
+	 * different scheduler entities, so no job's fence replaces another's.
+	 * Reserve a slot per job now: dma_resv_reserve_fences() does not add up
+	 * across calls, so the per-job reservation below guarantees one slot,
+	 * not count, and dma_resv_add_fence() BUGs when the list runs out.
+	 */
+	for (i = 0; i < bo_count; i++) {
+		ret = dma_resv_reserve_fences(bos[i]->resv, count);
+		if (ret)
+			goto unlock;
+	}
+
+	mutex_lock(&pfdev->sched_lock);
+	for (i = 0; i < count; i++) {
+		drm_sched_job_arm(&jobs[i]->base);
+		jobs[i]->render_done_fence =
+			dma_fence_get(&jobs[i]->base.s_fence->finished);
+
+		ret = panfrost_acquire_object_fences(bos, bo_count,
+						     bo_write_count,
+						     &jobs[i]->base);
+		if (!ret && i)
+			ret = drm_sched_job_add_dependency(&jobs[i]->base,
+				dma_fence_get(jobs[i - 1]->render_done_fence));
+		if (ret) {
+			mutex_unlock(&pfdev->sched_lock);
+			goto unlock;
+		}
+	}
+
+	for (i = 0; i < count; i++) {
+		kref_get(&jobs[i]->refcount); /* put by scheduler job completion */
+		drm_sched_entity_push_job(&jobs[i]->base);
+	}
+	mutex_unlock(&pfdev->sched_lock);
+
+	for (i = 0; i < count; i++)
+		panfrost_attach_object_fences(bos, bo_count, bo_write_count,
+					      jobs[i]->render_done_fence);
+
+unlock:
+	drm_gem_unlock_reservations(bos, bo_count, &acquire_ctx);
 
 	return ret;
 }
@@ -359,25 +433,46 @@ static void panfrost_job_cleanup(struct kref *ref)
 	dma_fence_put(job->done_fence);
 	dma_fence_put(job->render_done_fence);
 
-	if (job->mappings) {
-		for (i = 0; i < job->bo_count; i++) {
-			if (!job->mappings[i])
-				break;
+	/* shared_bos: another job in the batch (SUBMIT_BATCH) owns
+	 * bos/mappings -- only the owning job frees them. */
+	if (!job->shared_bos) {
+		if (job->mappings) {
+			for (i = 0; i < job->bo_count; i++) {
+				if (!job->mappings[i])
+					break;
 
-			atomic_dec(&job->mappings[i]->obj->gpu_usecount);
-			panfrost_gem_mapping_put(job->mappings[i]);
+				atomic_dec(&job->mappings[i]->obj->gpu_usecount);
+				panfrost_gem_mapping_put(job->mappings[i]);
+			}
+			kvfree(job->mappings);
 		}
-		kvfree(job->mappings);
-	}
 
-	if (job->bos) {
-		for (i = 0; i < job->bo_count; i++)
-			drm_gem_object_put(job->bos[i]);
+		if (job->bos) {
+			for (i = 0; i < job->bo_count; i++)
+				drm_gem_object_put(job->bos[i]);
 
-		kvfree(job->bos);
+			kvfree(job->bos);
+		}
 	}
 
 	panfrost_jm_ctx_put(job->ctx);
+	/*
+	 * Release the ref taken on the SUBMIT_BATCH owner (see
+	 * panfrost_ioctl_submit_batch): now that this secondary is gone, the
+	 * owner (and the shared bos/mappings arrays) may be freed.  Done after
+	 * this job's own teardown; the put may recursively clean up the owner.
+	 */
+	if (job->shared_owner)
+		panfrost_job_put(job->shared_owner);
+
+	/*
+	 * The job's own reference on its address space. BO mappings hold one
+	 * each, but a job that names no BO has none, and the file can close
+	 * while the job is still queued or on the hardware.
+	 */
+	if (job->mmu)
+		panfrost_mmu_ctx_put(job->mmu);
+
 	kfree(job);
 }
 
@@ -469,6 +564,22 @@ static void panfrost_job_handle_err(struct panfrost_device *pfdev,
 			js, exception_name,
 			job_read(pfdev, JS_HEAD_LO(js)),
 			job_read(pfdev, JS_TAIL_LO(js)));
+
+		/* The two words above are JS_HEAD_LO/JS_TAIL_LO -- the job descriptor we submitted -- so
+		 * they cannot say which access faulted. The MMU latched that address; its own handler prints
+		 * it once and then sets as_faulty_mask and disables the AS, so every later job on that AS
+		 * faults with no address printed anywhere. Read the latched pair here (read-only: no lock,
+		 * no interrupt clear, no AS state) and print it beside head, so a reader can tie the access
+		 * to THIS job by head == jc rather than by where the line landed in the console.
+		 */
+		u32 fault_status = 0;
+		u64 fault_addr = 0;
+		int as = job->mmu ? job->mmu->as : -1;
+
+		panfrost_mmu_read_latched_fault(pfdev, as, &fault_status, &fault_addr);
+		dev_err(pfdev->base.dev, "js fault addr, js=%d, as=%d, status=%s, fault_status=0x%x, fault_addr=0x%016llx, head_eq_jc=%d",
+			js, as, exception_name, fault_status, fault_addr,
+			job_read(pfdev, JS_HEAD_LO(js)) == (u32)job->jc ? 1 : 0);
 	}
 
 	if (js_status == DRM_PANFROST_EXCEPTION_STOPPED) {
@@ -499,10 +610,8 @@ static void panfrost_job_handle_err(struct panfrost_device *pfdev,
 
 	pm_runtime_put_autosuspend(pfdev->base.dev);
 
-	if (panfrost_exception_needs_reset(pfdev, js_status)) {
-		atomic_set(&pfdev->reset.pending, 1);
-		drm_sched_fault(&pfdev->js->queue[js].sched);
-	}
+	if (panfrost_exception_needs_reset(pfdev, js_status))
+		panfrost_device_schedule_reset(pfdev);
 }
 
 static void panfrost_jm_handle_done(struct panfrost_device *pfdev,
@@ -983,6 +1092,37 @@ int panfrost_jm_is_idle(struct panfrost_device *pfdev)
 	}
 
 	return true;
+}
+
+void panfrost_jm_resume_queues(struct panfrost_device *pfdev)
+{
+	int i;
+
+	for (i = 0; i < NUM_JOB_SLOTS; i++)
+		drm_sched_wqueue_start(&pfdev->js->queue[i].sched);
+}
+
+/*
+ * Stop pushing jobs to the slots and wait for the ones already there
+ * (at most credit_limit a slot); the jobs still queued stay queued. A
+ * job that never finishes is the scheduler's to time out and reset
+ * within JOB_TIMEOUT_MS, so wait a second past that, then restart the
+ * queues and give up.
+ */
+int panfrost_jm_suspend_queues(struct panfrost_device *pfdev)
+{
+	int i, idle, ret;
+
+	for (i = 0; i < NUM_JOB_SLOTS; i++)
+		drm_sched_wqueue_stop(&pfdev->js->queue[i].sched);
+
+	ret = read_poll_timeout(panfrost_jm_is_idle, idle, idle,
+				USEC_PER_MSEC, (JOB_TIMEOUT_MS + 1000) * USEC_PER_MSEC,
+				false, pfdev);
+	if (ret)
+		panfrost_jm_resume_queues(pfdev);
+
+	return ret;
 }
 
 static void panfrost_jm_ctx_release(struct kref *kref)

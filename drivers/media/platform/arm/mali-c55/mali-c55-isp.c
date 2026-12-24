@@ -54,7 +54,39 @@ static const struct mali_c55_isp_format_info mali_c55_isp_fmts[] = {
 		.shifted_code = 0, /* Not relevant for this format */
 		.order = 0, /* Not relevant for this format */
 		.bypass = true,
-	}
+	},
+	/*
+	 * A sensor's own Bayer depth, for a source that hands the ISP its
+	 * samples as they are (the Amlogic G12B CSI adapter): the input
+	 * formatter is set to that depth, as the vendor's driver does.
+	 */
+#define MALI_C55_NARROW_FMT(_c, _s, _o, _b) \
+	{ .code = (_c), .shifted_code = (_s), .order = (_o), .bits = (_b) }
+	MALI_C55_NARROW_FMT(MEDIA_BUS_FMT_SRGGB8_1X8, MEDIA_BUS_FMT_SRGGB16_1X16,
+			    MALI_C55_BAYER_ORDER_RGGB, 8),
+	MALI_C55_NARROW_FMT(MEDIA_BUS_FMT_SGRBG8_1X8, MEDIA_BUS_FMT_SGRBG16_1X16,
+			    MALI_C55_BAYER_ORDER_GRBG, 8),
+	MALI_C55_NARROW_FMT(MEDIA_BUS_FMT_SGBRG8_1X8, MEDIA_BUS_FMT_SGBRG16_1X16,
+			    MALI_C55_BAYER_ORDER_GBRG, 8),
+	MALI_C55_NARROW_FMT(MEDIA_BUS_FMT_SBGGR8_1X8, MEDIA_BUS_FMT_SBGGR16_1X16,
+			    MALI_C55_BAYER_ORDER_BGGR, 8),
+	MALI_C55_NARROW_FMT(MEDIA_BUS_FMT_SRGGB10_1X10, MEDIA_BUS_FMT_SRGGB16_1X16,
+			    MALI_C55_BAYER_ORDER_RGGB, 10),
+	MALI_C55_NARROW_FMT(MEDIA_BUS_FMT_SGRBG10_1X10, MEDIA_BUS_FMT_SGRBG16_1X16,
+			    MALI_C55_BAYER_ORDER_GRBG, 10),
+	MALI_C55_NARROW_FMT(MEDIA_BUS_FMT_SGBRG10_1X10, MEDIA_BUS_FMT_SGBRG16_1X16,
+			    MALI_C55_BAYER_ORDER_GBRG, 10),
+	MALI_C55_NARROW_FMT(MEDIA_BUS_FMT_SBGGR10_1X10, MEDIA_BUS_FMT_SBGGR16_1X16,
+			    MALI_C55_BAYER_ORDER_BGGR, 10),
+	MALI_C55_NARROW_FMT(MEDIA_BUS_FMT_SRGGB12_1X12, MEDIA_BUS_FMT_SRGGB16_1X16,
+			    MALI_C55_BAYER_ORDER_RGGB, 12),
+	MALI_C55_NARROW_FMT(MEDIA_BUS_FMT_SGRBG12_1X12, MEDIA_BUS_FMT_SGRBG16_1X16,
+			    MALI_C55_BAYER_ORDER_GRBG, 12),
+	MALI_C55_NARROW_FMT(MEDIA_BUS_FMT_SGBRG12_1X12, MEDIA_BUS_FMT_SGBRG16_1X16,
+			    MALI_C55_BAYER_ORDER_GBRG, 12),
+	MALI_C55_NARROW_FMT(MEDIA_BUS_FMT_SBGGR12_1X12, MEDIA_BUS_FMT_SBGGR16_1X16,
+			    MALI_C55_BAYER_ORDER_BGGR, 12),
+#undef MALI_C55_NARROW_FMT
 	/*
 	 * TODO: Support MEDIA_BUS_FMT_YUV20_1X60 here. This is so that we can
 	 * also support YUV input from a sensor passed-through to the output. At
@@ -100,18 +132,14 @@ mali_c55_isp_get_mbus_config_by_shifted_code(u32 code)
 
 static void mali_c55_isp_stop(struct mali_c55 *mali_c55)
 {
-	u32 val;
-
-	mali_c55_write(mali_c55, MALI_C55_REG_INPUT_MODE_REQUEST,
-		       MALI_C55_INPUT_SAFE_STOP);
-	readl_poll_timeout(mali_c55->base + MALI_C55_REG_MODE_STATUS,
-			   val, !val, 10 * USEC_PER_MSEC, 250 * USEC_PER_MSEC);
+	mali_c55_safe_stop(mali_c55);
 }
 
 static int mali_c55_isp_start(struct mali_c55 *mali_c55,
 			      const struct v4l2_subdev_state *state)
 {
 	struct mali_c55_context *ctx = mali_c55_get_active_context(mali_c55);
+	const struct v4l2_rect *crop;
 	u32 val;
 	int ret;
 
@@ -120,10 +148,40 @@ static int mali_c55_isp_start(struct mali_c55 *mali_c55,
 			     MALI_C55_REG_MCU_CONFIG_WRITE_PING);
 
 	/*
+	 * The G12B input port: 0x80 and 0x84 are its preset and sync/ACL
+	 * controls, not the C55's GEN_VIDEO and blanking; take the vendor's
+	 * values (BSP isp_config_seq.h) for a CSI adapter feeding it.
+	 */
+	if (mali_c55->hw->input_port_g12b) {
+		mali_c55_write(mali_c55, MALI_C55_REG_GEN_VIDEO,
+			       MALI_C55_G12B_INPUT_PRESET);
+		mali_c55_write(mali_c55, MALI_C55_REG_BLANKING,
+			       MALI_C55_G12B_INPUT_SYNC);
+	}
+
+	/*
+	 * Fit temper's frame buffer, if temper was ever enabled, to this crop,
+	 * before the first parameters buffer points temper's DMA at it.
+	 */
+	crop = v4l2_subdev_state_get_crop(state, MALI_C55_ISP_PAD_SINK_VIDEO);
+	mali_c55_temper_resize(mali_c55, crop->width, crop->height);
+
+	/*
 	 * Apply default ISP configuration and the apply configurations from
 	 * the first available parameters buffer.
 	 */
 	mali_c55_params_init_isp_config(mali_c55, state);
+
+	/*
+	 * A DS pipe that nothing drains holds the end of every frame (the
+	 * frame end waits on the DS pipe as well as FR), so each next frame
+	 * collides with it: disable the DS pipe unless its queue streams.
+	 */
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_ISP_RAW_BYPASS,
+		MALI_C55_ISP_RAW_BYPASS_DS_PIPE_DISABLE,
+		vb2_start_streaming_called(&mali_c55->cap_devs[MALI_C55_CAP_DEV_DS].queue) ?
+		0 : MALI_C55_ISP_RAW_BYPASS_DS_PIPE_DISABLE);
+
 	mali_c55_params_write_config(mali_c55);
 	ret = mali_c55_config_write(ctx, MALI_C55_CONFIG_PING, true);
 	if (ret) {
@@ -375,14 +433,19 @@ static int mali_c55_isp_disable_streams(struct v4l2_subdev *sd,
 	struct mali_c55 *mali_c55 = isp->mali_c55;
 	struct v4l2_subdev *src_sd;
 
+	/*
+	 * Stop the ISP while its input still runs: a safe stop completes at
+	 * the end of the frame in flight, which never comes once the source
+	 * has stopped mid-frame.
+	 */
+	mali_c55_isp_stop(mali_c55);
+
 	if (isp->remote_src) {
 		src_sd = media_entity_to_v4l2_subdev(isp->remote_src->entity);
 		v4l2_subdev_disable_streams(src_sd, isp->remote_src->index,
 					    BIT(0));
 	}
 	isp->remote_src = NULL;
-
-	mali_c55_isp_stop(mali_c55);
 
 	return 0;
 }

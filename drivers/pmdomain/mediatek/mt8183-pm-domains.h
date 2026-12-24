@@ -47,6 +47,14 @@ static const struct scpsys_domain_data scpsys_domain_data_mt8183[] = {
 				    MT8183_TOP_AXI_PROT_EN_CLR,
 				    MT8183_TOP_AXI_PROT_EN_STA1),
 		},
+		/*
+		 * CONSYS powers up from off with its MCU held in reset and its
+		 * A-die rails on (its driver's order). Powered on here at probe
+		 * instead, with the MCU out of reset and the rails still off,
+		 * its ROM later parks after the release; an MCU reset alone does
+		 * not recover it, an off-to-on cycle of this domain does.
+		 */
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
 	},
 	[MT8183_POWER_DOMAIN_MFG_ASYNC] = {
 		.name = "mfg_async",

@@ -271,6 +271,8 @@
 		clock-names = "i2s_clk", "i2s_hclk";
 		dmas = <&dmac 0>, <&dmac 1>;
 		dma-names = "tx", "rx";
+		rockchip,playback-channels = <2>;
+		rockchip,capture-channels = <2>;
 		#sound-dai-cells = <0>;
 		status = "disabled";
 	};
@@ -529,6 +531,20 @@
 		status = "disabled";
 	};
 
+	/*
+	 * Timer 0 of the six-channel non-secure timer block (TRM "Timer",
+	 * 0xff1c0000, timer_intr0 = SPI 43).  It keeps running while a CPU
+	 * is in cpu-sleep (local-timer-stop), so it serves as the tick
+	 * broadcast device instead of the software bc_hrtimer.
+	 */
+	rktimer: timer@ff1c0000 {
+		compatible = "rockchip,rk3288-timer";
+		reg = <0x0 0xff1c0000 0x0 0x20>;
+		interrupts = <GIC_SPI 43 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cru PCLK_TIMER>, <&cru SCLK_TIMER0>;
+		clock-names = "pclk", "timer";
+	};
+
 	dmac: dma-controller@ff1f0000 {
 		compatible = "arm,pl330", "arm,primecell";
 		reg = <0x0 0xff1f0000 0x0 0x4000>;
@@ -559,6 +575,12 @@
 					hysteresis = <2000>;
 					type = "passive";
 				};
+				/*
+				 * The orderly power-off, 10 C under the TSADC's 105 C
+				 * hardware shutdown (tsadc below).
+				 * trip-point0 drives no cooling device: throttling starts
+				 * at trip-point1.
+				 */
 				soc_crit: soc-crit {
 					temperature = <95000>;
 					hysteresis = <2000>;
@@ -598,7 +620,12 @@
 		pinctrl-2 = <&otp_pin>;
 		resets = <&cru SRST_TSADC>;
 		reset-names = "tsadc-apb";
-		rockchip,hw-tshut-temp = <100000>;
+		/*
+		 * The hardware shutdown at 105 C, under the
+		 * 125 C absolute maximum junction temperature of the RK3328 datasheet
+		 * (Rev 1.1, 2017-03-09, Table 3-1).
+		 */
+		rockchip,hw-tshut-temp = <105000>;
 		#thermal-sensor-cells = <1>;
 		status = "disabled";
 	};
@@ -691,24 +718,63 @@
 		};
 	};
 
+	h265e: video-codec@ff330000 {
+		compatible = "rockchip,rk3328-wave420l";
+		reg = <0x0 0xff330000 0x0 0x200>;
+		interrupts = <GIC_SPI 95 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cru ACLK_H265>, <&cru PCLK_H265>,
+			 <&cru SCLK_VENC_CORE>, <&cru SCLK_VENC_DSP>;
+		clock-names = "aclk", "pclk", "core", "dsp";
+		resets = <&cru SRST_RKVENC_H265_A>, <&cru SRST_RKVENC_H265_P>,
+			 <&cru SRST_RKVENC_H265_CORE>, <&cru SRST_RKVENC_H265_DSP>;
+		reset-names = "a", "p", "core", "dsp";
+		assigned-clocks = <&cru ACLK_RKVENC>, <&cru SCLK_VENC_CORE>,
+				  <&cru SCLK_VENC_DSP>;
+		assigned-clock-rates = <200000000>, <200000000>, <200000000>;
+		iommus = <&h265e_mmu>;
+		power-domains = <&power RK3328_PD_HEVC>;
+	};
+
 	h265e_mmu: iommu@ff330200 {
 		compatible = "rockchip,iommu";
 		reg = <0x0 0xff330200 0 0x100>;
 		interrupts = <GIC_SPI 96 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&cru ACLK_H265>, <&cru PCLK_H265>;
-		clock-names = "aclk", "iface";
+		/*
+		 * A register access with sclk_venc_core or pclk_h265 gated
+		 * stalls the bus, and a DTE_ADDR write is dropped with
+		 * aclk_h265 gated: the MMU needs all three.
+		 */
+		clocks = <&cru ACLK_H265>, <&cru PCLK_H265>,
+			 <&cru SCLK_VENC_CORE>;
+		clock-names = "aclk", "iface", "core";
 		#iommu-cells = <0>;
-		status = "disabled";
+		power-domains = <&power RK3328_PD_HEVC>;
+	};
+
+	vepu: video-codec@ff340000 {
+		compatible = "rockchip,rk3328-vepu";
+		reg = <0x0 0xff340000 0x0 0x800>;
+		interrupts = <GIC_SPI 97 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cru ACLK_H264>, <&cru HCLK_H264>,
+			 <&cru SCLK_VENC_CORE>;
+		clock-names = "aclk", "hclk", "core";
+		iommus = <&vepu_mmu>;
+		power-domains = <&power RK3328_PD_HEVC>;
 	};
 
 	vepu_mmu: iommu@ff340800 {
 		compatible = "rockchip,iommu";
 		reg = <0x0 0xff340800 0x0 0x40>;
 		interrupts = <GIC_SPI 98 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&cru ACLK_VPU>, <&cru HCLK_VPU>;
-		clock-names = "aclk", "iface";
+		/*
+		 * The encoder's own clocks: an access with aclk_h264 or
+		 * sclk_venc_core gated stalls the bus.
+		 */
+		clocks = <&cru ACLK_H264>, <&cru HCLK_H264>,
+			 <&cru SCLK_VENC_CORE>;
+		clock-names = "aclk", "iface", "core";
 		#iommu-cells = <0>;
-		status = "disabled";
+		power-domains = <&power RK3328_PD_HEVC>;
 	};
 
 	vpu: video-codec@ff350000 {
@@ -718,6 +784,8 @@
 		interrupt-names = "vdpu";
 		clocks = <&cru ACLK_VPU>, <&cru HCLK_VPU>;
 		clock-names = "aclk", "hclk";
+		/* the decoder's own AXI and AHB resets (shared only with the AVS+ decoder) */
+		resets = <&cru SRST_VCODEC_A>, <&cru SRST_VCODEC_H>;
 		iommus = <&vpu_mmu>;
 		power-domains = <&power RK3328_PD_VPU>;
 	};
@@ -768,8 +836,17 @@
 		status = "disabled";
 
 		vop_out: port {
-			vop_out_hdmi: endpoint {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			vop_out_hdmi: endpoint@0 {
+				reg = <0>;
 				remote-endpoint = <&hdmi_in_vop>;
+			};
+
+			vop_out_tve: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&tve_in_vop>;
 			};
 		};
 	};
@@ -782,6 +859,67 @@
 		clock-names = "aclk", "iface";
 		#iommu-cells = <0>;
 		status = "disabled";
+	};
+
+	tve: tve@ff373e00 {
+		compatible = "rockchip,rk3328-tve";
+		reg = <0x0 0xff373e00 0x0 0x100>,
+		      <0x0 0xff420000 0x0 0x10000>;
+		rockchip,saturation = <0x00376749>;
+		rockchip,brightcontrast = <0x0000a305>;
+		rockchip,adjtiming = <0xb6c00880>;
+		rockchip,lumafilter0 = <0x01ff0000>;
+		rockchip,lumafilter1 = <0xf40200fe>;
+		rockchip,lumafilter2 = <0xf332d70c>;
+		rockchip,daclevel = <0x22>;
+		rockchip,dac1level = <0x7>;
+		status = "disabled";
+
+		ports {
+			tve_in: port {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				tve_in_vop: endpoint@0 {
+					reg = <0>;
+					remote-endpoint = <&vop_out_tve>;
+				};
+			};
+		};
+	};
+
+	rga: rga@ff390000 {
+		compatible = "rockchip,rk3328-rga", "rockchip,rk3288-rga";
+		reg = <0x0 0xff390000 0x0 0x10000>;
+		interrupts = <GIC_SPI 33 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cru ACLK_RGA>, <&cru HCLK_RGA>, <&cru SCLK_RGA>;
+		clock-names = "aclk", "hclk", "sclk";
+		assigned-clocks = <&cru SCLK_RGA>;
+		assigned-clock-parents = <&cru PLL_CPLL>;
+		assigned-clock-rates = <400000000>;
+		resets = <&cru SRST_RGA>, <&cru SRST_RGA_A>, <&cru SRST_RGA_H>;
+		reset-names = "core", "axi", "ahb";
+	};
+
+	/* pd_vio, which is not a real power domain (TRM v1.1 part 1 Table 6-1) */
+	iep: iep@ff3a0000 {
+		compatible = "rockchip,rk3328-iep", "rockchip,rk3228-iep";
+		reg = <0x0 0xff3a0000 0x0 0x800>;
+		interrupts = <GIC_SPI 31 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "iep";
+		clocks = <&cru ACLK_IEP>, <&cru HCLK_IEP>;
+		clock-names = "axi", "ahb";
+		iommus = <&iep_mmu>;
+	};
+
+	iep_mmu: iommu@ff3a0800 {
+		compatible = "rockchip,iommu";
+		reg = <0x0 0xff3a0800 0x0 0x40>;
+		interrupts = <GIC_SPI 31 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "iep_mmu";
+		clocks = <&cru ACLK_IEP>, <&cru HCLK_IEP>;
+		clock-names = "aclk", "iface";
+		#iommu-cells = <0>;
 	};
 
 	hdmi: hdmi@ff3c0000 {
@@ -885,7 +1023,7 @@
 			<0>, <24000000>,
 			<24000000>, <24000000>,
 			<15000000>, <15000000>,
-			<300000000>, <100000000>,
+			<300000000>, <400000000>,
 			<400000000>, <100000000>,
 			<50000000>, <100000000>,
 			<100000000>, <100000000>,
@@ -981,8 +1119,9 @@
 	gmac2io: ethernet@ff540000 {
 		compatible = "rockchip,rk3328-gmac";
 		reg = <0x0 0xff540000 0x0 0x10000>;
-		interrupts = <GIC_SPI 24 IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "macirq";
+		interrupts = <GIC_SPI 24 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 25 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "macirq", "eth_wake_irq";
 		clocks = <&cru SCLK_MAC2IO>, <&cru SCLK_MAC2IO_RX>,
 			 <&cru SCLK_MAC2IO_TX>, <&cru SCLK_MAC2IO_REF>,
 			 <&cru SCLK_MAC2IO_REFOUT>, <&cru ACLK_MAC2IO>,
@@ -1108,6 +1247,13 @@
 		snps,dis_u2_susphy_quirk;
 		snps,dis_u3_susphy_quirk;
 		status = "disabled";
+	};
+
+	dfi: dfi@ff790000 {
+		compatible = "rockchip,rk3328-dfi";
+		reg = <0x0 0xff790000 0x0 0x400>;
+		interrupts = <GIC_SPI 20 IRQ_TYPE_LEVEL_HIGH>;
+		rockchip,pmu = <&grf>;
 	};
 
 	gic: interrupt-controller@ff811000 {

@@ -603,11 +603,45 @@ static void drm_gem_shmem_record_mkwrite(struct vm_fault *vmf)
 	folio_mark_dirty(page_folio(shmem->pages[page_offset]));
 }
 
+/*
+ * The protection drm_gem_shmem_mmap() gives the mapping, before mm takes write
+ * away for .pfn_mkwrite(). Built here rather than with pgprot_modify(): on x86
+ * that reads cc_mask, which is not exported to modules.
+ */
+static pgprot_t drm_gem_shmem_page_prot(struct drm_gem_shmem_object *shmem,
+					struct vm_area_struct *vma)
+{
+	pgprot_t prot = vma_get_page_prot(vma);
+
+	if (shmem->map_wc)
+		prot = pgprot_writecombine(prot);
+
+	return prot;
+}
+
 static vm_fault_t try_insert_pfn(struct vm_fault *vmf, unsigned int order,
 				 unsigned long pfn)
 {
 	if (!order) {
-		return vmf_insert_pfn(vmf->vma, vmf->address, pfn);
+		struct vm_area_struct *vma = vmf->vma;
+		struct drm_gem_object *obj = vma->vm_private_data;
+		pgprot_t prot = vma->vm_page_prot;
+		vm_fault_t ret;
+
+		/*
+		 * .pfn_mkwrite() makes vm_page_prot read-only, so that the
+		 * first write to a page faults and is recorded. If this fault
+		 * is that write, insert the page writeable and record it now.
+		 * Otherwise every page written first takes a second fault.
+		 */
+		if (vmf->flags & FAULT_FLAG_WRITE)
+			prot = drm_gem_shmem_page_prot(to_drm_gem_shmem_obj(obj), vma);
+
+		ret = vmf_insert_pfn_prot(vma, vmf->address, pfn, prot);
+		if (ret == VM_FAULT_NOPAGE && (vmf->flags & FAULT_FLAG_WRITE))
+			drm_gem_shmem_record_mkwrite(vmf);
+
+		return ret;
 #ifdef CONFIG_ARCH_SUPPORTS_PMD_PFNMAP
 	} else if (order == PMD_ORDER) {
 		unsigned long paddr = pfn << PAGE_SHIFT;
@@ -782,9 +816,7 @@ int drm_gem_shmem_mmap(struct drm_gem_shmem_object *shmem, struct vm_area_struct
 		return ret;
 
 	vm_flags_set(vma, VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-	vma->vm_page_prot = vma_get_page_prot(vma);
-	if (shmem->map_wc)
-		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+	vma->vm_page_prot = drm_gem_shmem_page_prot(shmem, vma);
 
 	return 0;
 }

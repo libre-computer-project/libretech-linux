@@ -512,6 +512,15 @@ struct ucsi {
 
 /* USB4 connection can imply that USB communcation is supported */
 #define UCSI_USB4_IMPLIES_USB	BIT(2)
+#define UCSI_CAM_1INDEXED	BIT(3)	/* GET_CURRENT_CAM returns 1-based index, not 0-based */
+	/*
+	 * Firmware under-reports bNumConnectors in GET_CAPABILITY (e.g. 1)
+	 * but still emits CCI / answers GET_CONNECTOR_* for connector 2+.
+	 * Force a minimum of 2 registered connectors so events are handled
+	 * and the PPM is ACKed (otherwise dmesg floods with
+	 * "bogus connector number in CCI").
+	 */
+#define UCSI_MIN_CONNECTORS_2	BIT(4)
 };
 
 #define UCSI_MAX_DATA_LENGTH(u) (((u)->version < UCSI_VERSION_2_0) ? 0x10 : 0xff)
@@ -577,6 +586,18 @@ struct ucsi_connector {
 	struct usb_pd_identity partner_identity;
 	struct usb_pd_identity cable_identity;
 };
+
+/*
+ * The con->port_altmode[] index for a GET_CURRENT_CAM result. Some firmware
+ * (e.g. Qualcomm X1E80100, UCSI_CAM_1INDEXED) counts from 1; 0xff (no current
+ * alt mode) passes through unchanged.
+ */
+static inline u8 ucsi_cur_cam_index(struct ucsi *ucsi, u8 cur)
+{
+	if ((ucsi->quirks & UCSI_CAM_1INDEXED) && cur > 0 && cur != 0xff)
+		return cur - 1;
+	return cur;
+}
 
 int ucsi_send_command(struct ucsi *ucsi, u64 command,
 		      void *retval, size_t size);

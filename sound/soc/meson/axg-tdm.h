@@ -34,7 +34,28 @@ struct axg_tdm_iface {
 
 	/* For component wide symmetry */
 	int rate;
+
+	/*
+	 * Frame clock sharing in a linked group: the interface whose bit and
+	 * sample clocks this one's formatters run on (NULL: its own), how
+	 * many interfaces run on this one's, and how many of its streams
+	 * have their clocks set up; the probe order, which ranks leaders.
+	 * Only an interface with no pads may follow another: its pads would
+	 * carry its own clocks.
+	 */
+	struct axg_tdm_iface *clk_src;
+	unsigned int clk_followers;
+	unsigned int clk_users;
+	unsigned int clk_rank;
+	bool clk_shareable;
 };
+
+/* The interface whose bit and sample clocks the formatters of @iface use */
+static inline struct axg_tdm_iface *
+axg_tdm_iface_clk_src(struct axg_tdm_iface *iface)
+{
+	return iface->clk_src ?: iface;
+}
 
 static inline bool axg_tdm_lrclk_invert(unsigned int fmt)
 {
@@ -55,15 +76,28 @@ struct axg_tdm_stream {
 	unsigned int width;
 	unsigned int physical_width;
 	u32 *mask;
+	bool prepared;
 	bool ready;
 
 	/* For continuous clock tracking */
 	bool clk_enabled;
+	/* Counted in the interface's clk_users */
+	bool clk_counted;
+
+	/* Linked group whose last stream to trigger starts this one */
+	struct list_head group_node;
+	void *group;
+	unsigned int group_size;
 };
+
+/* Most streams one group start takes: lockdep nesting subclasses */
+#define AXG_TDM_GROUP_MAX	8
 
 struct axg_tdm_stream *axg_tdm_stream_alloc(struct axg_tdm_iface *iface);
 void axg_tdm_stream_free(struct axg_tdm_stream *ts);
+int axg_tdm_stream_prepare(struct axg_tdm_stream *ts);
 int axg_tdm_stream_start(struct axg_tdm_stream *ts);
+int axg_tdm_streams_start(struct axg_tdm_stream **ts, unsigned int n);
 void axg_tdm_stream_stop(struct axg_tdm_stream *ts);
 int axg_tdm_stream_set_cont_clocks(struct axg_tdm_stream *ts,
 				   unsigned int fmt);

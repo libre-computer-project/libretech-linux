@@ -11,6 +11,8 @@
 #include <linux/crc32.h>
 #include <linux/ethtool_netlink.h>
 #include <linux/firmware.h>
+#include <linux/gpio/consumer.h>
+#include <linux/irq.h>
 #include <linux/of.h>
 #include <linux/phy.h>
 #include <linux/pm_wakeirq.h>
@@ -80,6 +82,26 @@
 #define RTL8211E_RX_DELAY			BIT(11)
 #define RTL8211E_DELAY_MASK			GENMASK(13, 11)
 
+/* RTL8211E Wake-on-LAN. The datasheet (rev 1.6, 7.4) defers these to a WOL
+ * application note; the map is the one Rockchip's RTL8211E WOL patch for its
+ * RK3399 boxes and an i.MX6 board kernel both use. PMEB is its own pin
+ * (open drain, low active), separate from INTB.
+ */
+#define RTL8211E_WOL_ADDR_EXT_PAGE		0x6e
+#define RTL8211E_WOL_ADDR_WORD0			0x15
+#define RTL8211E_WOL_ADDR_WORD1			0x16
+#define RTL8211E_WOL_ADDR_WORD2			0x17
+#define RTL8211E_WOL_EXT_PAGE			0x6d
+#define RTL8211E_WOL_EVENTS			0x15
+#define RTL8211E_WOL_EVENT_MAGIC		BIT(12)
+#define RTL8211E_WOL_STATUS			0x16
+#define RTL8211E_WOL_STATUS_RESET		BIT(15)
+#define RTL8211E_WOL_STATUS_PACKET_LEN		0x1fff
+/* Rockchip's patch also sets bit 0 of ext page 0x6d reg 0x19. That bit cuts
+ * the RX path to the MAC. PMEB asserts on a magic packet without it, so it
+ * is left clear.
+ */
+
 /* RTL8211F PHY configuration */
 #define RTL8211F_PHYCR1				0x18
 #define RTL8211F_ALDPS_PLL_OFF			BIT(1)
@@ -132,9 +154,18 @@
 #define RTL8211F_WOL_PAGE		0xd8a
 #define RTL8211F_WOL_SETTINGS_EVENTS		16
 #define RTL8211F_WOL_EVENT_MAGIC		BIT(12)
-#define RTL8211F_WOL_RST_RMSQ		17
-#define RTL8211F_WOL_RG_RSTB			BIT(15)
-#define RTL8211F_WOL_RMSQ			0x1fff
+#define RTL8211F_WOL_SETTINGS_STATUS		17
+#define RTL8211F_WOL_STATUS_RESET		BIT(15)
+#define RTL8211F_WOL_STATUS_PACKET_LEN		0x1fff
+#define RTL8211F_WOL_SETTINGS_PMEB		19
+#define RTL8211F_WOL_PMEB_PULSE			BIT(0)
+#define RTL8211F_WOL_PMEB_PULSE_WIDTH		GENMASK(2, 1)
+#define RTL8211F_WOL_PMEB_PAD_ISOLATION		BIT(15)
+
+/* RTL8211F Interrupt B Control Register (INTBCR) for PME output */
+#define RTL8211F_INTBCR_PAGE			0xa42
+#define RTL8211F_INTBCR				0x18
+#define RTL8211F_INTBCR_INTB_PMEB		BIT(1)
 
 /* RTL8211F Unique phyiscal and multicast address (WOL) */
 #define RTL8211F_PHYSICAL_ADDR_PAGE		0xd8c
@@ -353,6 +384,15 @@ struct rtl821x_priv {
 	struct clk *clk;
 	/* rtl8211f */
 	u16 iner;
+	/* rtl8211e and rtl8211f wake-on-LAN: the arm set_wol was given,
+	 * whether this suspend wrote it to the PHY, the wake IRQ (0 when not
+	 * a wake source; PMEB's own line on the RTL8211E, the PHY's
+	 * interrupt on the RTL8211F) and whether that IRQ is attached
+	 */
+	u32 wolopts;
+	bool wol_armed;
+	int wake_irq;
+	bool wake_irq_attached;
 };
 
 struct rtl8261x_priv {
@@ -762,32 +802,45 @@ static int rtl821x_probe(struct phy_device *phydev)
 	return 0;
 }
 
+static int rtl8211f_wol_disarm_locked(struct phy_device *phydev);
+static void rtl821x_wol_clear_irq(void *data);
+
 static int rtl8211f_probe(struct phy_device *phydev)
 {
 	struct device *dev = &phydev->mdio.dev;
+	struct rtl821x_priv *priv;
 	int ret;
 
 	ret = rtl821x_probe(phydev);
 	if (ret < 0)
 		return ret;
+	priv = phydev->priv;
 
-	/* Disable all PME events */
-	ret = phy_write_paged(phydev, RTL8211F_WOL_PAGE,
-			      RTL8211F_WOL_SETTINGS_EVENTS, 0);
-	if (ret < 0)
+	/* The PHY keeps its registers through a warm reboot: start disarmed,
+	 * so an arm left by the last kernel or the bootloader can neither pull
+	 * PMEB nor keep the RGMII pads isolated.
+	 */
+	ret = rtl8211f_wol_disarm_locked(phydev);
+	if (ret)
 		return ret;
 
-	/* Mark this PHY as wakeup capable and register the interrupt as a
-	 * wakeup IRQ if the PHY is marked as a wakeup source in firmware,
-	 * and the interrupt is valid.
+	/* set_wol attaches the wake IRQ; detach whatever is attached at unbind */
+	ret = devm_add_action_or_reset(dev, rtl821x_wol_clear_irq, dev);
+	if (ret)
+		return ret;
+
+	/* The PHY can wake the system if firmware marks it a wakeup source
+	 * and its interrupt is valid. The interrupt becomes the wake IRQ only
+	 * while an arm is stored (set_wol), so a power/wakeup enabled with
+	 * nothing armed lets no link change wake the system.
 	 */
 	if (device_property_read_bool(dev, "wakeup-source") &&
 	    phy_interrupt_is_valid(phydev)) {
+		priv->wake_irq = phydev->irq;
 		device_set_wakeup_capable(dev, true);
-		devm_pm_set_wake_irq(dev, phydev->irq);
 	}
 
-	return ret;
+	return 0;
 }
 
 static int rtl8201_ack_interrupt(struct phy_device *phydev)
@@ -961,6 +1014,7 @@ static irqreturn_t rtl8211f_handle_interrupt(struct phy_device *phydev)
 	int irq_status;
 
 	irq_status = phy_read(phydev, RTL8211F_INSR);
+	pr_debug("%s: irq %d\n", __func__, irq_status);
 	if (irq_status < 0) {
 		phy_error(phydev);
 		return IRQ_NONE;
@@ -979,9 +1033,10 @@ static irqreturn_t rtl8211f_handle_interrupt(struct phy_device *phydev)
 	return IRQ_NONE;
 }
 
+/* The arm is the stored wolopts; the PHY's power/wakeup can only veto it. */
 static void rtl8211f_get_wol(struct phy_device *dev, struct ethtool_wolinfo *wol)
 {
-	int wol_events;
+	struct rtl821x_priv *priv = dev->priv;
 
 	/* If the PHY is not capable of waking the system, then WoL can not
 	 * be supported.
@@ -992,53 +1047,39 @@ static void rtl8211f_get_wol(struct phy_device *dev, struct ethtool_wolinfo *wol
 	}
 
 	wol->supported = WAKE_MAGIC;
-
-	wol_events = phy_read_paged(dev, RTL8211F_WOL_PAGE, RTL8211F_WOL_SETTINGS_EVENTS);
-	if (wol_events < 0)
-		return;
-
-	if (wol_events & RTL8211F_WOL_EVENT_MAGIC)
-		wol->wolopts = WAKE_MAGIC;
+	wol->wolopts = priv->wolopts;
 }
 
+/*
+ * Store the arm; nothing is written to the PHY until suspend or power-off,
+ * which read the station address then. So the arm needs no attached
+ * interface, survives a PHY reset (hibernation, an interface down/up), and
+ * follows a later address change. The PHY takes only the magic packet; the
+ * rest of the request is left for the MAC.
+ */
 static int rtl8211f_set_wol(struct phy_device *dev, struct ethtool_wolinfo *wol)
 {
-	const u8 *mac_addr = dev->attached_dev->dev_addr;
-	int oldpage;
+	struct rtl821x_priv *priv = dev->priv;
+	u32 wolopts = wol->wolopts & WAKE_MAGIC;
 
 	if (!device_can_wakeup(&dev->mdio.dev))
 		return -EOPNOTSUPP;
 
-	oldpage = phy_save_page(dev);
-	if (oldpage < 0)
-		goto err;
+	if (wolopts && !priv->wake_irq_attached) {
+		int ret = dev_pm_set_wake_irq(&dev->mdio.dev, priv->wake_irq);
 
-	if (wol->wolopts & WAKE_MAGIC) {
-		/* Store the device address for the magic packet */
-		rtl821x_write_page(dev, RTL8211F_PHYSICAL_ADDR_PAGE);
-		__phy_write(dev, RTL8211F_PHYSICAL_ADDR_WORD0, mac_addr[1] << 8 | (mac_addr[0]));
-		__phy_write(dev, RTL8211F_PHYSICAL_ADDR_WORD1, mac_addr[3] << 8 | (mac_addr[2]));
-		__phy_write(dev, RTL8211F_PHYSICAL_ADDR_WORD2, mac_addr[5] << 8 | (mac_addr[4]));
-
-		/* Enable magic packet matching */
-		rtl821x_write_page(dev, RTL8211F_WOL_PAGE);
-		__phy_write(dev, RTL8211F_WOL_SETTINGS_EVENTS, RTL8211F_WOL_EVENT_MAGIC);
-		/* Set the maximum packet size, and assert WoL reset */
-		__phy_write(dev, RTL8211F_WOL_RST_RMSQ, RTL8211F_WOL_RMSQ);
-	} else {
-		/* Disable magic packet matching */
-		rtl821x_write_page(dev, RTL8211F_WOL_PAGE);
-		__phy_write(dev, RTL8211F_WOL_SETTINGS_EVENTS, 0);
-
-		/* Place WoL in reset */
-		__phy_clear_bits(dev, RTL8211F_WOL_RST_RMSQ,
-				 RTL8211F_WOL_RG_RSTB);
+		if (ret)
+			return ret;
+		priv->wake_irq_attached = true;
+	} else if (!wolopts && priv->wake_irq_attached) {
+		dev_pm_clear_wake_irq(&dev->mdio.dev);
+		priv->wake_irq_attached = false;
 	}
 
-	device_set_wakeup_enable(&dev->mdio.dev, !!(wol->wolopts & WAKE_MAGIC));
+	priv->wolopts = wolopts;
+	device_set_wakeup_enable(&dev->mdio.dev, !!wolopts);
 
-err:
-	return phy_restore_page(dev, oldpage, 0);
+	return 0;
 }
 
 static int rtl8211_config_aneg(struct phy_device *phydev)
@@ -1339,53 +1380,7 @@ static int rtl821x_suspend(struct phy_device *phydev)
 	return ret;
 }
 
-static int rtl8211f_suspend(struct phy_device *phydev)
-{
-	u16 wol_rst;
-	int ret;
-
-	ret = rtl821x_suspend(phydev);
-	if (ret < 0)
-		return ret;
-
-	/* If a PME event is enabled, then configure the interrupt for
-	 * PME events only, disabling link interrupt. We avoid switching
-	 * to PMEB mode as we don't have a status bit for that.
-	 */
-	if (device_may_wakeup(&phydev->mdio.dev)) {
-		ret = phy_write_paged(phydev, 0xa42, RTL821x_INER,
-				      RTL8211F_INER_PME);
-		if (ret < 0)
-			goto err;
-
-		/* Read the INSR to clear any pending interrupt */
-		phy_read(phydev, RTL8211F_INSR);
-
-		/* Reset the WoL to ensure that an event is picked up.
-		 * Unless we do this, even if we receive another packet,
-		 * we may not have a PME interrupt raised.
-		 */
-		ret = phy_read_paged(phydev, RTL8211F_WOL_PAGE,
-				     RTL8211F_WOL_RST_RMSQ);
-		if (ret < 0)
-			goto err;
-
-		wol_rst = ret & ~RTL8211F_WOL_RG_RSTB;
-		ret = phy_write_paged(phydev, RTL8211F_WOL_PAGE,
-				      RTL8211F_WOL_RST_RMSQ, wol_rst);
-		if (ret < 0)
-			goto err;
-
-		wol_rst |= RTL8211F_WOL_RG_RSTB;
-		ret = phy_write_paged(phydev, RTL8211F_WOL_PAGE,
-				      RTL8211F_WOL_RST_RMSQ, wol_rst);
-	}
-
-err:
-	return ret;
-}
-
-static int rtl821x_resume(struct phy_device *phydev)
+static int __rtl821x_resume(struct phy_device *phydev)
 {
 	struct rtl821x_priv *priv = phydev->priv;
 	int ret;
@@ -1399,7 +1394,389 @@ static int rtl821x_resume(struct phy_device *phydev)
 
 	msleep(20);
 
+	return 0;
+}
+
+/* RTL8211F and RTL8211F-VD: page 0xd08 holds their RGMII delays. */
+static int rtl821x_resume(struct phy_device *phydev)
+{
+	int ret;
+
+	ret = __rtl821x_resume(phydev);
+	if (ret < 0)
+		return ret;
+
 	return rtl8211f_config_rgmii_delay(phydev);
+}
+
+static void rtl821x_wol_clear_irq(void *data)
+{
+	dev_pm_clear_wake_irq(data);
+}
+
+/* Stop matching and release PMEB. */
+static int rtl8211e_wol_disarm(struct phy_device *phydev)
+{
+	int oldpage, ret = 0;
+
+	oldpage = phy_select_page(phydev, RTL821x_SET_EXT_PAGE);
+	if (oldpage < 0)
+		goto out;
+
+	ret = __phy_write(phydev, RTL821x_EXT_PAGE_SELECT,
+			  RTL8211E_WOL_EXT_PAGE);
+	if (ret)
+		goto out;
+	ret = __phy_write(phydev, RTL8211E_WOL_EVENTS, 0);
+	if (ret)
+		goto out;
+	ret = __phy_set_bits(phydev, RTL8211E_WOL_STATUS,
+			     RTL8211E_WOL_STATUS_RESET);
+out:
+	return phy_restore_page(phydev, oldpage, ret);
+}
+
+static int rtl8211e_probe(struct phy_device *phydev)
+{
+	struct device *dev = &phydev->mdio.dev;
+	struct rtl821x_priv *priv;
+	struct gpio_desc *wake;
+	int irq = phydev->irq;
+	int ret;
+
+	ret = rtl821x_probe(phydev);
+	if (ret < 0)
+		return ret;
+	priv = phydev->priv;
+
+	/* The PHY keeps its registers through a warm reboot: start disarmed,
+	 * so an arm left by the last kernel cannot pull PMEB.
+	 */
+	ret = rtl8211e_wol_disarm(phydev);
+	if (ret)
+		return ret;
+
+	/* set_wol attaches the wake IRQ; detach whatever is attached at unbind */
+	ret = devm_add_action_or_reset(dev, rtl821x_wol_clear_irq, dev);
+	if (ret)
+		return ret;
+
+	if (!device_property_read_bool(dev, "wakeup-source"))
+		return 0;
+
+	/* PMEB on its own line, named by a property of ours: the node's
+	 * interrupt stays INTB, the link interrupt an upstream kernel reads
+	 * correctly, and PMEB is only the wake IRQ.
+	 */
+	wake = devm_gpiod_get_optional(dev, "libretech,wake", GPIOD_IN);
+	if (IS_ERR(wake))
+		return PTR_ERR(wake);
+	if (wake) {
+		irq = gpiod_to_irq(wake);
+		if (irq < 0)
+			return irq;
+		/* PMEB falls on a wake packet (open drain, pulled up). */
+		ret = irq_set_irq_type(irq, IRQ_TYPE_EDGE_FALLING);
+		if (ret)
+			return ret;
+	} else {
+		if (!phy_interrupt_is_valid(phydev))
+			return 0;
+		/* Older DTs: the node's interrupt is the PMEB line, not INTB.
+		 * It says only that a wake packet arrived, so link changes
+		 * stay polled.
+		 */
+		phydev->irq = PHY_POLL;
+	}
+
+	/*
+	 * PMEB becomes the wake IRQ only while an arm is stored (set_wol): a
+	 * power/wakeup enabled with nothing armed then has no IRQ for the PM
+	 * core to arm, so PMEB falling as the PHY's supply is cut cannot wake
+	 * the system, and power/wakeup is never toggled to prevent it.
+	 */
+	priv->wake_irq = irq;
+	device_set_wakeup_capable(dev, true);
+	return 0;
+}
+
+/* The arm is the stored wolopts; the PHY's power/wakeup can only veto it. */
+static void rtl8211e_get_wol(struct phy_device *phydev,
+			     struct ethtool_wolinfo *wol)
+{
+	struct rtl821x_priv *priv = phydev->priv;
+
+	if (!device_can_wakeup(&phydev->mdio.dev)) {
+		wol->supported = 0;
+		return;
+	}
+
+	wol->supported = WAKE_MAGIC;
+	wol->wolopts = priv->wolopts;
+}
+
+static int rtl8211e_set_wol(struct phy_device *phydev,
+			    struct ethtool_wolinfo *wol)
+{
+	struct rtl821x_priv *priv = phydev->priv;
+
+	if (!device_can_wakeup(&phydev->mdio.dev))
+		return -EOPNOTSUPP;
+
+	if (wol->wolopts & ~WAKE_MAGIC)
+		return -EOPNOTSUPP;
+
+	if (wol->wolopts && !priv->wake_irq_attached) {
+		int ret = dev_pm_set_dedicated_wake_irq(&phydev->mdio.dev,
+							priv->wake_irq);
+
+		if (ret)
+			return ret;
+		priv->wake_irq_attached = true;
+	} else if (!wol->wolopts && priv->wake_irq_attached) {
+		dev_pm_clear_wake_irq(&phydev->mdio.dev);
+		priv->wake_irq_attached = false;
+	}
+
+	priv->wolopts = wol->wolopts;
+	device_set_wakeup_enable(&phydev->mdio.dev, !!wol->wolopts);
+
+	return 0;
+}
+
+static int rtl8211e_wol_arm(struct phy_device *phydev, const u8 *mac)
+{
+	int oldpage, i, ret = 0;
+
+	oldpage = phy_select_page(phydev, RTL821x_SET_EXT_PAGE);
+	if (oldpage < 0)
+		goto out;
+
+	ret = __phy_write(phydev, RTL821x_EXT_PAGE_SELECT,
+			  RTL8211E_WOL_ADDR_EXT_PAGE);
+	if (ret)
+		goto out;
+	for (i = 0; i < 3; i++) {
+		ret = __phy_write(phydev, RTL8211E_WOL_ADDR_WORD0 + i,
+				  mac[2 * i + 1] << 8 | mac[2 * i]);
+		if (ret)
+			goto out;
+	}
+
+	ret = __phy_write(phydev, RTL821x_EXT_PAGE_SELECT,
+			  RTL8211E_WOL_EXT_PAGE);
+	if (ret)
+		goto out;
+	ret = __phy_write(phydev, RTL8211E_WOL_STATUS,
+			  RTL8211E_WOL_STATUS_PACKET_LEN);
+	if (ret)
+		goto out;
+	ret = __phy_write(phydev, RTL8211E_WOL_EVENTS, RTL8211E_WOL_EVENT_MAGIC);
+out:
+	return phy_restore_page(phydev, oldpage, ret);
+}
+
+static int rtl8211e_suspend(struct phy_device *phydev)
+{
+	struct rtl821x_priv *priv = phydev->priv;
+	const u8 *mac = phydev->attached_dev ?
+			phydev->attached_dev->dev_addr : NULL;
+	int ret;
+
+	/* phylib calls this once per stop and again on detach: arm once. */
+	if (priv->wol_armed)
+		return 0;
+
+	/* Not armed: no wake IRQ is attached (set_wol), so nothing to undo. */
+	if (!priv->wolopts || !mac)
+		return rtl821x_suspend(phydev);
+
+	if (!device_may_wakeup(&phydev->mdio.dev)) {
+		phydev_info(phydev, "wake-on-LAN not armed: power/wakeup is disabled\n");
+		return rtl821x_suspend(phydev);
+	}
+
+	/* The address is read at suspend so a later MAC change is matched. */
+	ret = rtl8211e_wol_arm(phydev, mac);
+	if (ret) {
+		phydev_warn(phydev, "wake-on-LAN not armed: %pe\n", ERR_PTR(ret));
+		return rtl821x_suspend(phydev);
+	}
+
+	priv->wol_armed = true;
+	phydev_info(phydev, "wake-on-LAN armed: magic packet on PMEB\n");
+	return 0;
+}
+
+static int rtl8211e_resume(struct phy_device *phydev)
+{
+	struct rtl821x_priv *priv = phydev->priv;
+
+	/* not rtl821x_resume(): RTL8211E has no RTL8211F delay page */
+	if (!priv->wol_armed)
+		return __rtl821x_resume(phydev);
+
+	priv->wol_armed = false;
+	return rtl8211e_wol_disarm(phydev);
+}
+
+/*
+ * The WoL arm and disarm below each walk two pages, so each runs as ONE
+ * bus-locked sequence (phy_select_page() .. phy_restore_page()). Nothing else
+ * may select a page in between: phylib's paged accesses (the interrupt path,
+ * the status read) run concurrently, and the speed-down the MAC does for PHY
+ * WoL renegotiates the link right before this suspend, so the link-change
+ * interrupt is live here. Unlocked, a concurrent page save/restore interleaved
+ * with these writes and they landed on other pages -- on an interface down/up
+ * with WoL armed, WOL_EVENT_MAGIC ended in PHYCR1, which turns off the PHY's
+ * answer at MDIO address 0 (the address the board DTs use), so the PHY was
+ * lost until a power cut.
+ */
+static int rtl8211f_wol_arm_locked(struct phy_device *phydev, const u8 *mac)
+{
+	int oldpage, ret = 0;
+
+	/* The station address the magic packet must carry */
+	oldpage = phy_select_page(phydev, RTL8211F_PHYSICAL_ADDR_PAGE);
+	if (oldpage < 0)
+		goto out;
+	ret = __phy_write(phydev, RTL8211F_PHYSICAL_ADDR_WORD0, mac[1] << 8 | mac[0]);
+	if (ret)
+		goto out;
+	ret = __phy_write(phydev, RTL8211F_PHYSICAL_ADDR_WORD1, mac[3] << 8 | mac[2]);
+	if (ret)
+		goto out;
+	ret = __phy_write(phydev, RTL8211F_PHYSICAL_ADDR_WORD2, mac[5] << 8 | mac[4]);
+	if (ret)
+		goto out;
+
+	/* Maximum packet length, and PMEB as a pulse */
+	ret = rtl821x_write_page(phydev, RTL8211F_WOL_PAGE);
+	if (ret)
+		goto out;
+	ret = __phy_write(phydev, RTL8211F_WOL_SETTINGS_STATUS, RTL8211F_WOL_STATUS_PACKET_LEN);
+	if (ret)
+		goto out;
+	ret = __phy_modify(phydev, RTL8211F_WOL_SETTINGS_PMEB,
+			   RTL8211F_WOL_PMEB_PULSE_WIDTH, RTL8211F_WOL_PMEB_PULSE);
+	if (ret)
+		goto out;
+
+	/* WOL Reset */
+	ret = __phy_set_bits(phydev, RTL8211F_WOL_SETTINGS_STATUS, RTL8211F_WOL_STATUS_RESET);
+	if (ret)
+		goto out;
+
+	/* Enable WOL Wake Packet */
+	ret = __phy_write(phydev, RTL8211F_WOL_SETTINGS_EVENTS, RTL8211F_WOL_EVENT_MAGIC);
+	if (ret)
+		goto out;
+
+	/* Enable Pad Isolation */
+	ret = __phy_set_bits(phydev, RTL8211F_WOL_SETTINGS_PMEB, RTL8211F_WOL_PMEB_PAD_ISOLATION);
+	if (ret)
+		goto out;
+
+	/* Enable PMEB */
+	ret = rtl821x_write_page(phydev, RTL8211F_INTBCR_PAGE);
+	if (ret)
+		goto out;
+	ret = __phy_set_bits(phydev, RTL8211F_INTBCR, RTL8211F_INTBCR_INTB_PMEB);
+out:
+	return phy_restore_page(phydev, oldpage, ret);
+}
+
+static int rtl8211f_wol_disarm_locked(struct phy_device *phydev)
+{
+	int oldpage, ret = 0;
+
+	/* Disable PMEB */
+	oldpage = phy_select_page(phydev, RTL8211F_INTBCR_PAGE);
+	if (oldpage < 0)
+		goto out;
+	ret = __phy_clear_bits(phydev, RTL8211F_INTBCR, RTL8211F_INTBCR_INTB_PMEB);
+	if (ret)
+		goto out;
+
+	/* Disable WOL Wake Packet */
+	ret = rtl821x_write_page(phydev, RTL8211F_WOL_PAGE);
+	if (ret)
+		goto out;
+	ret = __phy_write(phydev, RTL8211F_WOL_SETTINGS_EVENTS, 0);
+	if (ret)
+		goto out;
+
+	/* WOL Reset */
+	ret = __phy_clear_bits(phydev, RTL8211F_WOL_SETTINGS_STATUS, RTL8211F_WOL_STATUS_RESET);
+	if (ret)
+		goto out;
+
+	/* Disable Pad Isolation and the PMEB pulse */
+	ret = __phy_clear_bits(phydev, RTL8211F_WOL_SETTINGS_PMEB,
+			       RTL8211F_WOL_PMEB_PAD_ISOLATION | RTL8211F_WOL_PMEB_PULSE);
+out:
+	return phy_restore_page(phydev, oldpage, ret);
+}
+
+/* Back to the interrupts config_intr chose, without what queued */
+static int rtl8211f_wol_restore_iner(struct phy_device *phydev)
+{
+	struct rtl821x_priv *priv = phydev->priv;
+	int ret;
+
+	ret = phy_read(phydev, RTL8211F_INSR);
+	if (ret < 0)
+		return ret;
+
+	return phy_write_paged(phydev, 0xa42, RTL821x_INER, priv->iner);
+}
+
+static int rtl8211f_suspend(struct phy_device *phydev)
+{
+	struct rtl821x_priv *priv = phydev->priv;
+	const u8 *mac = phydev->attached_dev ?
+			phydev->attached_dev->dev_addr : NULL;
+	int ret;
+
+	/* phylib calls this once per stop and again on detach: arm once. */
+	if (priv->wol_armed)
+		return 0;
+
+	/* Not armed: no wake IRQ is attached (set_wol), so nothing to undo. */
+	if (!priv->wolopts || !mac)
+		return rtl821x_suspend(phydev);
+
+	if (!device_may_wakeup(&phydev->mdio.dev)) {
+		phydev_info(phydev, "wake-on-LAN not armed: power/wakeup is disabled\n");
+		return rtl821x_suspend(phydev);
+	}
+
+	/*
+	 * Only the PME may signal while the system sleeps. The MAC speeds
+	 * the link down for PHY WoL at suspend, so the link renegotiates,
+	 * and its link-change interrupt on the shared INTB/PMEB pin -- the
+	 * pin a sleeping SoC watches as its wake pad -- would wake the
+	 * system about two seconds in. Clear what is already pending.
+	 */
+	ret = phy_write_paged(phydev, 0xa42, RTL821x_INER, RTL8211F_INER_PME);
+	if (!ret) {
+		ret = phy_read(phydev, RTL8211F_INSR);
+		ret = ret < 0 ? ret : 0;
+	}
+
+	/* The address is read at suspend so a later MAC change is matched. */
+	if (!ret)
+		ret = rtl8211f_wol_arm_locked(phydev, mac);
+	if (ret) {
+		phydev_warn(phydev, "wake-on-LAN not armed: %pe\n", ERR_PTR(ret));
+		rtl8211f_wol_disarm_locked(phydev);
+		rtl8211f_wol_restore_iner(phydev);
+		return rtl821x_suspend(phydev);
+	}
+
+	priv->wol_armed = true;
+	phydev_info(phydev, "wake-on-LAN armed: magic packet on PMEB\n");
+	return 0;
 }
 
 static int rtl8211f_resume(struct phy_device *phydev)
@@ -1407,17 +1784,15 @@ static int rtl8211f_resume(struct phy_device *phydev)
 	struct rtl821x_priv *priv = phydev->priv;
 	int ret;
 
-	ret = rtl821x_resume(phydev);
-	if (ret < 0)
+	if (!priv->wol_armed)
+		return rtl821x_resume(phydev);
+
+	priv->wol_armed = false;
+	ret = rtl8211f_wol_disarm_locked(phydev);
+	if (ret)
 		return ret;
 
-	/* If the device was programmed for a PME event, restore the interrupt
-	 * enable so phylib can receive link state interrupts.
-	 */
-	if (device_may_wakeup(&phydev->mdio.dev))
-		ret = phy_write_paged(phydev, 0xa42, RTL821x_INER, priv->iner);
-
-	return ret;
+	return rtl8211f_wol_restore_iner(phydev);
 }
 
 static int rtl8211x_led_hw_is_supported(struct phy_device *phydev, u8 index,
@@ -3237,13 +3612,17 @@ static struct phy_driver realtek_drvs[] = {
 	}, {
 		PHY_ID_MATCH_EXACT(0x001cc915),
 		.name		= "RTL8211E Gigabit Ethernet",
+		.probe		= rtl8211e_probe,
 		.config_init	= &rtl8211e_config_init,
 		.config_intr	= &rtl8211e_config_intr,
 		.handle_interrupt = rtl821x_handle_interrupt,
-		.suspend	= genphy_suspend,
-		.resume		= genphy_resume,
+		.get_wol	= rtl8211e_get_wol,
+		.set_wol	= rtl8211e_set_wol,
+		.suspend	= rtl8211e_suspend,
+		.resume		= rtl8211e_resume,
 		.read_page	= rtl821x_read_page,
 		.write_page	= rtl821x_write_page,
+		.flags		= PHY_ALWAYS_CALL_SUSPEND,
 		.led_hw_is_supported = rtl8211x_led_hw_is_supported,
 		.led_hw_control_get = rtl8211e_led_hw_control_get,
 		.led_hw_control_set = rtl8211e_led_hw_control_set,

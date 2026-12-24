@@ -32,6 +32,17 @@ Description:
 		events this file is not present.  In that case the device cannot
 		be enabled to wake up the system from sleep states.
 
+What:		/sys/devices/.../power/wakeup_held
+Date:		November 2026
+Contact:	Da Xue <da@libre.computer>
+Description:
+		Whether the always-on firmware wakes the system on this device
+		whatever power/wakeup says: "firmware" if it does, in a
+		firmware sleep (suspend to RAM) and, where the firmware can,
+		power off; "none" if it does not. Present where power/wakeup
+		is. A suspend to RAM or a power-off logs each held device whose
+		power/wakeup is "disabled".
+
 What:		/sys/devices/.../power/control
 Date:		January 2009
 Contact:	Rafael J. Wysocki <rafael@kernel.org>

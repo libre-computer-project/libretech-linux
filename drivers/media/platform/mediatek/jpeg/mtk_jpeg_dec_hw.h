@@ -54,6 +54,13 @@ struct mtk_jpeg_dec_param {
 	u32 uv_size;
 	u32 dec_size;
 	u8 uv_brz_w;
+	/*
+	 * Y 2x2 / C 1x2 4:2:2: every field above describes the real layout,
+	 * but the hardware is programmed as 422X2 and writes each MCU row as
+	 * a band of 8 lines at twice the stride, the upper and lower halves of
+	 * each MCU side by side; the done handler restacks the bands.
+	 */
+	u8 restack;
 };
 
 struct mtk_jpeg_bs {

@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/mediatek/mediatek,mt6771-consys.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek CONSYS connectivity subsystem
+
+maintainers:
+  - Libre Computer <henryu38@gmail.com>
+
+description:
+  The connectivity subsystem inside MT6771 / MT8183-family SoCs, in front of
+  an MT6631 Wi-Fi / Bluetooth / GPS / FM radio. Its firmware runs from a
+  window of system DRAM that the host remaps into the subsystem in 2 MiB
+  pages.
+
+properties:
+  compatible:
+    const: mediatek,mt6771-consys
+
+  reg:
+    minItems: 2
+    items:
+      - description: the CONSYS top registers
+      - description: the CONSYS AFE (A-die interface) registers
+      - description: the Wi-Fi host interface (SDIO-like command and data ports)
+      - description:
+          BTIF, the byte pipe carrying STP / WMT; the driver runs the WMT
+          power-on and ROM-patch download over it itself
+
+  clocks:
+    items:
+      - description: the BTIF clock
+
+  clock-names:
+    items:
+      - const: btif
+
+  interrupts:
+    minItems: 2
+    items:
+      - description: the first CONSYS interrupt
+      - description: the second CONSYS interrupt
+      - description: the Wi-Fi host interface interrupt
+
+  power-domains:
+    maxItems: 1
+
+  resets:
+    maxItems: 1
+    description: the CONSYS MCU reset in the top reset generator
+
+  mediatek,infracfg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: the infracfg syscon, which holds the DRAM window remap
+
+  memory-region:
+    maxItems: 1
+    description: the firmware window, 2 MiB aligned
+
+  vcn18-supply: true
+  vcn28-supply: true
+  vcn33-supply: true
+
+required:
+  - compatible
+  - reg
+  - power-domains
+  - resets
+  - mediatek,infracfg
+  - memory-region
+  - vcn18-supply
+  - vcn28-supply
+  - vcn33-supply
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/power/mt8183-power.h>
+    #include <dt-bindings/reset/mt8183-resets.h>
+
+    consys@18070000 {
+        compatible = "mediatek,mt6771-consys";
+        reg = <0x18070000 0x1000>, <0x180b6000 0x100>;
+        interrupts = <GIC_SPI 289 IRQ_TYPE_LEVEL_LOW>,
+                     <GIC_SPI 291 IRQ_TYPE_LEVEL_LOW>;
+        power-domains = <&spm MT8183_POWER_DOMAIN_CONN>;
+        resets = <&watchdog MT8183_TOPRGU_CONN_MCU_SW_RST>;
+        mediatek,infracfg = <&infracfg>;
+        memory-region = <&consys_mem>;
+        vcn18-supply = <&mt6358_vcn18_reg>;
+        vcn28-supply = <&mt6358_vcn28_reg>;
+        vcn33-supply = <&mt6358_vcn33_reg>;
+    };

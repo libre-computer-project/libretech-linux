@@ -216,21 +216,17 @@ static int mtk_hdmi_v2_hdmi_write_hdmi_infoframe(struct drm_bridge *bridge,
 {
 	struct mtk_hdmi *hdmi = hdmi_ctx_from_bridge(bridge);
 
+	/*
+	 * TEST (genio-510 HDMI bring-up): do NOT transmit the HDMI
+	 * Vendor-Specific InfoFrame. Runtime register diff against the working
+	 * BSP (mtk-v6.6) showed the BSP sends no VSIF for CEA modes
+	 * (TOP_INFO_EN/RPT bit11 clear) while our drm-core-helper path enables
+	 * it -- a VSIF the MACROSILICON USB capture sink rejected, blanking the
+	 * output. Keep the VSIF masked to match the BSP. The packet write +
+	 * VSIF_EN set are intentionally dropped.
+	 */
 	regmap_clear_bits(hdmi->regs, TOP_INFO_EN, VSIF_EN_WR | VSIF_EN);
 	regmap_clear_bits(hdmi->regs, TOP_INFO_RPT, VSIF_RPT_EN);
-
-	regmap_write(hdmi->regs, TOP_VSIF_HEADER, mtk_hdmi_v2_format_hw_packet(&buffer[0], 3));
-	regmap_write(hdmi->regs, TOP_VSIF_PKT00, mtk_hdmi_v2_format_hw_packet(&buffer[3], 4));
-	regmap_write(hdmi->regs, TOP_VSIF_PKT01, mtk_hdmi_v2_format_hw_packet(&buffer[7], 2));
-	regmap_write(hdmi->regs, TOP_VSIF_PKT02, 0);
-	regmap_write(hdmi->regs, TOP_VSIF_PKT03, 0);
-	regmap_write(hdmi->regs, TOP_VSIF_PKT04, 0);
-	regmap_write(hdmi->regs, TOP_VSIF_PKT05, 0);
-	regmap_write(hdmi->regs, TOP_VSIF_PKT06, 0);
-	regmap_write(hdmi->regs, TOP_VSIF_PKT07, 0);
-
-	regmap_set_bits(hdmi->regs, TOP_INFO_EN, VSIF_EN_WR | VSIF_EN);
-	regmap_set_bits(hdmi->regs, TOP_INFO_RPT, VSIF_RPT_EN);
 
 	return 0;
 }
@@ -420,10 +416,10 @@ static void mtk_hdmi_v2_hw_i2s_ch_mapping(struct mtk_hdmi *hdmi, u8 chnum, u8 ma
 
 	/*
 	 * Set HDMI Audio packet layout indicator:
-	 * Layout 0 is for two channels
-	 * Layout 1 is for up to eight channels
+	 * Layout 0 (AUD_LAYOUT_1 clear) is for up to two channels
+	 * Layout 1 (AUD_LAYOUT_1 set) is for three to eight channels
 	 */
-	if (chnum == 2)
+	if (chnum > 2)
 		regmap_set_bits(hdmi->regs, AIP_TXCTRL, AUD_LAYOUT_1);
 	else
 		regmap_clear_bits(hdmi->regs, AIP_TXCTRL, AUD_LAYOUT_1);
@@ -931,9 +927,10 @@ static int mtk_hdmi_v2_enable(struct mtk_hdmi *hdmi)
 		return ret;
 	}
 
-	if (!was_active) {
+	if (!was_active || hdmi->sleep_lost) {
 		mtk_hdmi_v2_hw_reset(hdmi);
 		mtk_hdmi_v2_set_sw_hpd(hdmi, true);
+		hdmi->sleep_lost = false;
 	}
 
 	return 0;
@@ -1412,20 +1409,27 @@ static const struct hdmi_codec_ops mtk_hdmi_v2_audio_codec_ops = {
 	.hook_plugged_cb = mtk_hdmi_v2_audio_hook_plugged_cb,
 };
 
+/*
+ * System sleep. The DRM device's own sleep callbacks (mtk_drm_sys_prepare ->
+ * drm_mode_config_helper_suspend) already disable the output and HPD, which
+ * drops every enable reference this driver holds -- so a disable here would
+ * drop one more than was taken. What is left is the runtime state: the HPD
+ * reference is dropped inside dpm_prepare, where the PM core's own reference
+ * keeps the device active, so force it down and let genpd power the domain
+ * off for the sleep. The controller then needs a reset on its next enable.
+ */
 static __maybe_unused int mtk_hdmi_v2_suspend(struct device *dev)
 {
 	struct mtk_hdmi *hdmi = dev_get_drvdata(dev);
 
-	mtk_hdmi_v2_disable(hdmi);
+	hdmi->sleep_lost = true;
 
-	return 0;
+	return pm_runtime_force_suspend(dev);
 }
 
 static __maybe_unused int mtk_hdmi_v2_resume(struct device *dev)
 {
-	struct mtk_hdmi *hdmi = dev_get_drvdata(dev);
-
-	return mtk_hdmi_v2_enable(hdmi);
+	return pm_runtime_force_resume(dev);
 }
 
 static SIMPLE_DEV_PM_OPS(mtk_hdmi_v2_pm_ops, mtk_hdmi_v2_suspend, mtk_hdmi_v2_resume);

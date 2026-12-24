@@ -10,12 +10,53 @@
 / {
 	aliases {
 		ethernet0 = &gmac2io;
-		mmc0 = &sdmmc;
-		mmc1 = &emmc;
+		mmc0 = &emmc;
+		mmc1 = &sdmmc;
+		/* the RK805's RTC has no node of its own: the alias names the PMIC */
+		rtc0 = &rk805;
 	};
 
 	chosen {
-		stdout-path = "serial2:1500000n8";
+		stdout-path = "serial2:115200n8";
+	};
+
+	/*
+	 * SCMI (ARM DEN 0056), served by the Libre Computer BL31 itself (the
+	 * RK3328 has no always-on core): arm,scmi-smc on SiP 0x82000010
+	 * (RK_SIP_SCMI_AGENT0), the message in scmi_shmem. lc-wake-cfg (0x81)
+	 * holds the IR frames BL31 decodes the receiver against in the sleep;
+	 * gpio-ir-recv and U-Boot's ir_wake key set them. lc-power-event (0x85)
+	 * names a wake BL31 decoded, an IR frame, which the OS cannot see in
+	 * its own interrupts. The server is board firmware, not silicon, so the
+	 * agent lives in the
+	 * board dtsi, as on the ROC-RK3399-PC. A BL31 without the server
+	 * answers SMC_UNK and the agent does not probe; nothing else uses it.
+	 *
+	 * Buffer at 0x10f000, below the 2 MiB U-Boot keeps out of /memory
+	 * ("Reserve 2M for ATF bl31"), so no reserved-memory node: the kernel
+	 * never had the region (the RK3588's address).
+	 */
+	firmware {
+		scmi {
+			compatible = "arm,scmi-smc";
+			arm,smc-id = <0x82000010>;
+			shmem = <&scmi_shmem>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			protocol@81 {
+				reg = <0x81>;
+			};
+
+			protocol@85 {
+				reg = <0x85>;
+			};
+		};
+	};
+
+	scmi_shmem: shmem@10f000 {
+		compatible = "arm,scmi-shmem";
+		reg = <0x0 0x0010f000 0x0 0x100>;
 	};
 
 	gmac_clkin: external-gmac-clock {
@@ -37,6 +78,13 @@
 	vcc_sd: regulator-sdmmc {
 		compatible = "regulator-fixed";
 		gpio = <&gpio0 RK_PD6 GPIO_ACTIVE_LOW>;
+		/*
+		 * VCC_IO through a P-MOSFET switch (Q2100), with 10.1 uF on the card
+		 * side (C2101, C2102) and a 10k bleed (R2101): about 100 ms of RC. Off
+		 * for less, a card is not reset (5 ms failed, 20 ms and 100 ms passed
+		 * on one card).
+		 */
+		off-on-delay-us = <100000>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&sdmmc0m1_pin>;
 		regulator-boot-on;
@@ -94,18 +142,28 @@
 	leds {
 		compatible = "gpio-leds";
 
+		/*
+		 * disk: storage activity (bootloader policy, Status LEDs). No warm
+		 * LED, so green also carries the fault: it blinks on a panic.
+		 * Suspend is red off, green on: in s2idle nothing below Linux runs
+		 * to set it (in deep suspend BL31 sets the same). On the board
+		 * (ROC-RK3328-CC V1.3, blinked one output at a time) RK805 OUT1
+		 * (bit 0) lights green and OUT2 (bit 1) red; the schematic's stacked
+		 * labels read the other way.
+		 */
 		power_led: led-0 {
-			label = "firefly:blue:power";
-			linux,default-trigger = "heartbeat";
-			gpios = <&rk805 1 GPIO_ACTIVE_LOW>;
-			default-state = "on";
+			label = "libre-computer:green";
+			linux,default-trigger = "disk-activity";
+			gpios = <&rk805 0 GPIO_ACTIVE_LOW>;
+			panic-indicator;
+			suspend-state = "on";
 		};
 
+		/* power: on while powered */
 		user_led: led-1 {
-			label = "firefly:yellow:user";
-			linux,default-trigger = "mmc1";
-			gpios = <&rk805 0 GPIO_ACTIVE_LOW>;
-			default-state = "off";
+			label = "libre-computer:red";
+			gpios = <&rk805 1 GPIO_ACTIVE_LOW>;
+			default-state = "on";
 		};
 	};
 };
@@ -336,6 +394,8 @@
 	cap-sd-highspeed;
 	disable-wp;
 	max-frequency = <150000000>;
+	/* fork-only ceiling, guarded by the dw_mmc-rockchip fallback ladder */
+	max-frequency-tuned = <200000000>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&sdmmc0_clk &sdmmc0_cmd &sdmmc0_dectn &sdmmc0_bus4>;
 	sd-uhs-sdr12;
@@ -367,8 +427,15 @@
 	status = "okay";
 };
 
+/*
+ * The OTG port is a host unless told otherwise: a role switch, defaulting to
+ * host, lets the system make it a device at run time (usb-display's gadget),
+ * and U-Boot's usb_otg fixup sets the default after a USB boot.
+ */
 &usb20_otg {
-	dr_mode = "host";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "host";
 	status = "okay";
 };
 

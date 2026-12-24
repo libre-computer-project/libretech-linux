@@ -165,6 +165,7 @@ properties:
           - enum:
               - mediatek,mt7622-btif
               - mediatek,mt7623-btif
+              - mediatek,mt8183-btif
           - const: mediatek,mtk-btif
       - items:
           - enum:

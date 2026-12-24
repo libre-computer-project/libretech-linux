@@ -88,6 +88,15 @@ static void pinconf_generic_dump_one(struct pinctrl_dev *pctldev,
 			seq_printf(s, "ERROR READING CONFIG SETTING %d ", i);
 			continue;
 		}
+		/*
+		 * PIN_CONFIG_OUTPUT_ENABLE reports its state in the argument:
+		 * 1 for an output, 0 for a pin that is not one.  That is how
+		 * gpio-by-pinctrl and gpio-mmio read it, so print it only
+		 * when it is set.
+		 */
+		if (item->param == PIN_CONFIG_OUTPUT_ENABLE &&
+		    !pinconf_to_config_argument(config))
+			continue;
 		/* comma between multiple configs */
 		if (*print_sep)
 			seq_puts(s, ", ");

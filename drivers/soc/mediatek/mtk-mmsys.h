@@ -137,6 +137,16 @@ struct mtk_mmsys_routes {
  * different clock sources, mux settings, reset control ...etc., and these
  * differences are all stored here.
  */
+/* async gates one mmsys holds for a path to or from another */
+#define MTK_MMSYS_XSYS_CLK_MAX	2
+
+/* One reset bit of a module on a path between two mmsys */
+struct mtk_mmsys_link_rst {
+	u16 reg;
+	u8 bit;
+	bool active_high;	/* 1 resets (else 0 resets) */
+};
+
 struct mtk_mmsys_driver_data {
 	const char *clk_driver;
 	const struct mtk_mmsys_routes *routes;
@@ -146,6 +156,27 @@ struct mtk_mmsys_driver_data {
 	const u32 num_resets;
 	const bool is_vppsys;
 	const u8 vsync_len;
+	/*
+	 * Relay frame-size registers of a path between two mmsys: those on
+	 * the side the path leaves (main) and on the side it enters (cross).
+	 */
+	const u16 *main_sys_cfg_wd;
+	const u8 num_main_sys_cfg_wd;
+	const u16 *cross_sys_cfg_wd;
+	const u8 num_cross_sys_cfg_wd;
+	/* the same path's async gates, ids in the mmsys' own clock provider */
+	const u8 *main_sys_clk;
+	const u8 num_main_sys_clk;
+	const u8 *cross_sys_clk;
+	const u8 num_cross_sys_clk;
+	/*
+	 * Resets of the path's modules on either side, pulsed with the path
+	 * closed so that every open starts from the same link state.
+	 */
+	const struct mtk_mmsys_link_rst *main_sys_link_rst;
+	const u8 num_main_sys_link_rst;
+	const struct mtk_mmsys_link_rst *cross_sys_link_rst;
+	const u8 num_cross_sys_link_rst;
 };
 
 /*

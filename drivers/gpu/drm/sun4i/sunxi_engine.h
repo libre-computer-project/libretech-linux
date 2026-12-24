@@ -123,6 +123,19 @@ struct sunxi_engine_ops {
 	 */
 	void (*mode_set)(struct sunxi_engine *engine,
 			 const struct drm_display_mode *mode);
+
+	/**
+	 * @crtc_changed:
+	 *
+	 * Called at the end of the CRTC's atomic enable (@on, with its
+	 * mode) and disable (@mode NULL), in process context, so the
+	 * engine can tell a user of its output (a writeback capture node)
+	 * that the display went off or came up.
+	 *
+	 * This function is optional.
+	 */
+	void (*crtc_changed)(struct sunxi_engine *engine, bool on,
+			     const struct drm_display_mode *mode);
 };
 
 /**
@@ -140,6 +153,27 @@ struct sunxi_engine {
 	struct regmap			*regs;
 
 	int id;
+
+	/* The engine applies the CRTC's colour transform matrix (CTM) */
+	bool has_ctm;
+
+	/* The engine applies the CRTC's SHARPNESS_STRENGTH */
+	bool has_sharpness;
+
+	/* The engine applies the CRTC's driver-private SATURATION_BOOST */
+	bool has_saturation;
+
+	/* The engine applies the CRTC's driver-private AUTO_CONTRAST */
+	bool has_auto_contrast;
+
+	/* The engine applies the CRTC's driver-private BLACK_WHITE_STRETCH */
+	bool has_bw_stretch;
+
+	/* The engine applies the CRTC's driver-private PEAKING */
+	bool has_peaking;
+
+	/* The engine applies the CRTC's driver-private FANCY_COLOR_RED/GREEN/BLUE */
+	bool has_fancy_color;
 
 	struct list_head		list;
 };

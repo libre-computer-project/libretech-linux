@@ -859,6 +859,7 @@ static int xe_bo_move_dmabuf(struct ttm_buffer_object *ttm_bo,
 	struct xe_ttm_tt *xe_tt = container_of(ttm_bo->ttm, struct xe_ttm_tt,
 					       ttm);
 	struct xe_device *xe = ttm_to_xe_device(ttm_bo->bdev);
+	struct xe_bo *bo = ttm_to_xe_bo(ttm_bo);
 	bool device_unplugged = drm_dev_is_unplugged(&xe->drm);
 	struct sg_table *sg;
 
@@ -869,6 +870,8 @@ static int xe_bo_move_dmabuf(struct ttm_buffer_object *ttm_bo,
 	    ttm_bo->sg) {
 		dma_resv_wait_timeout(ttm_bo->base.resv, DMA_RESV_USAGE_BOOKKEEP,
 				      false, MAX_SCHEDULE_TIMEOUT);
+		xe_p2p_import_freq_put(bo);
+		xe_p2p_import_unpin(bo);
 		dma_buf_unmap_attachment(attach, ttm_bo->sg, DMA_BIDIRECTIONAL);
 		ttm_bo->sg = NULL;
 	}
@@ -877,16 +880,24 @@ static int xe_bo_move_dmabuf(struct ttm_buffer_object *ttm_bo,
 		goto out;
 
 	if (ttm_bo->sg) {
+		/* Remap keeps the pin and the GT hold. A failed map drops both. */
 		dma_buf_unmap_attachment(attach, ttm_bo->sg, DMA_BIDIRECTIONAL);
 		ttm_bo->sg = NULL;
 	}
 
+	if (!bo->p2p_import_pinned && !dma_buf_pin(attach))
+		bo->p2p_import_pinned = true;
+
 	sg = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
-	if (IS_ERR(sg))
+	if (IS_ERR(sg)) {
+		xe_p2p_import_freq_put(bo);
+		xe_p2p_import_unpin(bo);
 		return PTR_ERR(sg);
+	}
 
 	ttm_bo->sg = sg;
 	xe_tt->sg = sg;
+	xe_p2p_import_freq_get(bo);
 
 out:
 	ttm_bo_move_null(ttm_bo, new_res);
@@ -1750,6 +1761,12 @@ int xe_bo_dma_unmap_pinned(struct xe_bo *bo)
 		struct xe_ttm_tt *xe_tt = container_of(tt, typeof(*xe_tt), ttm);
 
 		if (ttm_bo->type == ttm_bo_type_sg && ttm_bo->sg) {
+			struct dma_buf *dmabuf = ttm_bo->base.import_attach->dmabuf;
+
+			dma_resv_lock(dmabuf->resv, NULL);
+			xe_p2p_import_freq_put(bo);
+			xe_p2p_import_unpin(bo);
+			dma_resv_unlock(dmabuf->resv);
 			dma_buf_unmap_attachment(ttm_bo->base.import_attach,
 						 ttm_bo->sg,
 						 DMA_BIDIRECTIONAL);
@@ -1867,6 +1884,8 @@ static void xe_ttm_bo_delete_mem_notify(struct ttm_buffer_object *ttm_bo)
 		struct xe_ttm_tt *xe_tt = container_of(ttm_bo->ttm,
 						       struct xe_ttm_tt, ttm);
 
+		xe_p2p_import_freq_put(bo);
+		xe_p2p_import_unpin(bo);
 		dma_buf_unmap_attachment(ttm_bo->base.import_attach, ttm_bo->sg,
 					 DMA_BIDIRECTIONAL);
 		ttm_bo->sg = NULL;

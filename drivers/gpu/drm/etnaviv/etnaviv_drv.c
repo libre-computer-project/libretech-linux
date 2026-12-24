@@ -781,6 +781,19 @@ static void __exit etnaviv_exit(void)
 }
 module_exit(etnaviv_exit);
 
+/* Full cmdbuf word stream dump at submit. Used to
+ * diff mesa's per-op FE LINK chain vs the BSP's.
+ * Off by default; output volume for a small MobileNet graph is large (~7 KB cmdbuf
+ * per op x 30 ops = ~200 KB of printk per inference).
+ * Output prefix CMDBUF_DUMP_MESA to mirror BSP-side CMDBUF_DUMP format.
+ */
+int etnaviv_dump_cmdbuf;
+EXPORT_SYMBOL_GPL(etnaviv_dump_cmdbuf);
+module_param_named(dump_cmdbuf, etnaviv_dump_cmdbuf, int, 0644);
+MODULE_PARM_DESC(dump_cmdbuf,
+    "Dump every per-op cmdbuf word stream at submit (0=off, 1=on). Output "
+    "prefixed CMDBUF_DUMP_MESA. Use to diff mesa FE LINK chain vs BSP.");
+
 MODULE_AUTHOR("Christian Gmeiner <christian.gmeiner@gmail.com>");
 MODULE_AUTHOR("Russell King <rmk+kernel@armlinux.org.uk>");
 MODULE_AUTHOR("Lucas Stach <l.stach@pengutronix.de>");

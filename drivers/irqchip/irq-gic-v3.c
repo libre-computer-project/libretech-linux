@@ -37,6 +37,18 @@
 
 #include "irq-gic-common.h"
 
+/*
+ * The lowest SGI a firmware node (ACPI GSI) may translate. On arm64 the SGIs
+ * from MAX_IPI up are not used by Linux and may be donated by firmware, e.g.
+ * FF-A's schedule receiver interrupt. Elsewhere every SGI stays refused.
+ */
+#ifdef CONFIG_ARM64
+#define GIC_FWNODE_FIRST_SGI	MAX_IPI
+static_assert(MAX_IPI <= 16);
+#else
+#define GIC_FWNODE_FIRST_SGI	16
+#endif
+
 static u8 dist_prio_irq __ro_after_init = GICV3_PRIO_IRQ;
 static u8 dist_prio_nmi __ro_after_init = GICV3_PRIO_NMI;
 
@@ -1641,7 +1653,7 @@ static int gic_irq_domain_translate(struct irq_domain *d,
 		if(fwspec->param_count != 2)
 			return -EINVAL;
 
-		if (fwspec->param[0] < 16) {
+		if (fwspec->param[0] < GIC_FWNODE_FIRST_SGI) {
 			pr_err(FW_BUG "Illegal GSI%d translation request\n",
 			       fwspec->param[0]);
 			return -EINVAL;

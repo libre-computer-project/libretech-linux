@@ -73,6 +73,32 @@ static void panfrost_clks_disable(struct panfrost_device *pfdev, bool on_suspend
 	clk_disable_unprepare(pfdev->clock);
 }
 
+/*
+ * Probe holds one extra prepare on each clock for the life of the device, so the
+ * prepare-and-enable helpers only stack on it -- except where suspend must
+ * unprepare the clocks for real. On MediaTek a PLL behind the GPU clock powers
+ * down only in its unprepare op (mtk_pll_unprepare), so a held prepare keeps
+ * MFGPLL running: MT8188 system suspend (GPU_PM_CLK_DIS) then never reaches the
+ * SoC's 26 MHz-off state, and MT8189 runtime suspend (GPU_PM_RT_CLK_UNPREPARE)
+ * leaves the clocks prepared when the MFG domains go off.
+ */
+static bool panfrost_clks_held_prepared(struct panfrost_device *pfdev)
+{
+	return !(pfdev->comp->pm_features &
+		 (BIT(GPU_PM_CLK_DIS) | BIT(GPU_PM_RT_CLK_UNPREPARE)));
+}
+
+static int panfrost_clk_hold(struct panfrost_device *pfdev, struct clk *clk)
+{
+	return panfrost_clks_held_prepared(pfdev) ? clk_prepare(clk) : 0;
+}
+
+static void panfrost_clk_release(struct panfrost_device *pfdev, struct clk *clk)
+{
+	if (panfrost_clks_held_prepared(pfdev))
+		clk_unprepare(clk);
+}
+
 static int panfrost_clk_init(struct panfrost_device *pfdev)
 {
 	unsigned long rate;
@@ -87,7 +113,7 @@ static int panfrost_clk_init(struct panfrost_device *pfdev)
 	rate = clk_get_rate(pfdev->clock);
 	dev_info(pfdev->base.dev, "clock rate = %lu\n", rate);
 
-	err = clk_prepare(pfdev->clock);
+	err = panfrost_clk_hold(pfdev, pfdev->clock);
 	if (err)
 		return err;
 
@@ -102,7 +128,7 @@ static int panfrost_clk_init(struct panfrost_device *pfdev)
 		rate = clk_get_rate(pfdev->bus_clock);
 		dev_info(pfdev->base.dev, "bus_clock rate = %lu\n", rate);
 
-		err = clk_prepare(pfdev->bus_clock);
+		err = panfrost_clk_hold(pfdev, pfdev->bus_clock);
 		if (err)
 			goto unprepare_clock;
 	}
@@ -114,7 +140,7 @@ static int panfrost_clk_init(struct panfrost_device *pfdev)
 		goto unprepare_bus_clock;
 	}
 
-	err = clk_prepare(pfdev->bus_ace_clock);
+	err = panfrost_clk_hold(pfdev, pfdev->bus_ace_clock);
 	if (err)
 		goto unprepare_bus_clock;
 
@@ -125,11 +151,11 @@ static int panfrost_clk_init(struct panfrost_device *pfdev)
 	return 0;
 
 unprepare_bus_ace_clock:
-	clk_unprepare(pfdev->bus_ace_clock);
+	panfrost_clk_release(pfdev, pfdev->bus_ace_clock);
 unprepare_bus_clock:
-	clk_unprepare(pfdev->bus_clock);
+	panfrost_clk_release(pfdev, pfdev->bus_clock);
 unprepare_clock:
-	clk_unprepare(pfdev->clock);
+	panfrost_clk_release(pfdev, pfdev->clock);
 
 	return err;
 }
@@ -137,9 +163,9 @@ unprepare_clock:
 static void panfrost_clk_fini(struct panfrost_device *pfdev)
 {
 	panfrost_clks_disable(pfdev, true);
-	clk_unprepare(pfdev->bus_ace_clock);
-	clk_unprepare(pfdev->bus_clock);
-	clk_unprepare(pfdev->clock);
+	panfrost_clk_release(pfdev, pfdev->bus_ace_clock);
+	panfrost_clk_release(pfdev, pfdev->bus_clock);
+	panfrost_clk_release(pfdev, pfdev->clock);
 }
 
 static int panfrost_regulator_init(struct panfrost_device *pfdev)
@@ -540,6 +566,20 @@ static int panfrost_device_runtime_resume(struct device *dev)
 		}
 	}
 
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_CLK_UNPREPARE)) {
+		ret = clk_prepare_enable(pfdev->clock);
+		if (ret)
+			return ret;
+
+		if (pfdev->bus_clock) {
+			ret = clk_prepare_enable(pfdev->bus_clock);
+			if (ret) {
+				clk_disable_unprepare(pfdev->clock);
+				return ret;
+			}
+		}
+	}
+
 	panfrost_device_reset(pfdev, true);
 	panfrost_devfreq_resume(pfdev);
 
@@ -562,6 +602,13 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
 		panfrost_clks_disable(pfdev, true);
 		reset_control_assert(pfdev->rstc);
+	}
+
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_CLK_UNPREPARE)) {
+		if (pfdev->bus_clock)
+			clk_disable_unprepare(pfdev->bus_clock);
+
+		clk_disable_unprepare(pfdev->clock);
 	}
 
 	return 0;
@@ -593,6 +640,8 @@ static int panfrost_device_resume(struct device *dev)
 	if (ret)
 		goto err_resume;
 
+	panfrost_jm_resume_queues(pfdev);
+
 	return 0;
 
 err_resume:
@@ -609,9 +658,22 @@ static int panfrost_device_suspend(struct device *dev)
 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
 	int ret;
 
-	ret = pm_runtime_force_suspend(dev);
+	/*
+	 * The runtime suspend below refuses while a slot has work, which
+	 * aborts the whole system suspend. A client's queue can hold many
+	 * jobs past the ones on the slots, so do not drain it: stop the
+	 * scheduler from pushing more, let the slots finish, and resume
+	 * pushing when the system resumes.
+	 */
+	ret = panfrost_jm_suspend_queues(pfdev);
 	if (ret)
 		return ret;
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret) {
+		panfrost_jm_resume_queues(pfdev);
+		return ret;
+	}
 
 	if (pfdev->comp->pm_features & BIT(GPU_PM_CLK_DIS))
 		panfrost_clks_disable(pfdev, false);

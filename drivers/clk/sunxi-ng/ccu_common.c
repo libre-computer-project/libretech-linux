@@ -22,7 +22,7 @@ struct sunxi_ccu {
 	struct ccu_reset		reset;
 };
 
-void ccu_helper_wait_for_lock(struct ccu_common *common, u32 lock)
+static void ccu_wait_for_lock(struct ccu_common *common, u32 lock)
 {
 	void __iomem *addr;
 	u32 reg;
@@ -35,9 +35,53 @@ void ccu_helper_wait_for_lock(struct ccu_common *common, u32 lock)
 	else
 		addr = common->base + common->reg;
 
-	WARN_ON(readl_relaxed_poll_timeout_atomic(addr, reg, reg & lock, 100, 70000));
+	/*
+	 * Poll every 1 us: a CPU PLL locks while the CPU runs from the 24 MHz
+	 * oscillator, where a 100 us wait between reads costs more than the
+	 * lock itself.
+	 */
+	WARN_ON(readl_relaxed_poll_timeout_atomic(addr, reg, reg & lock, 1, 70000));
+}
+
+/*
+ * Called by the rate setters after they write new factors. A PLL with a
+ * ccu_pll_nb is gated, ungated and waited for again by that notifier's
+ * POST_RATE_CHANGE, which follows every set_rate, so a wait here would
+ * only be thrown away by the gate; for a CPU PLL it is spent with the CPU
+ * parked on the 24 MHz oscillator.
+ */
+void ccu_helper_wait_for_lock(struct ccu_common *common, u32 lock)
+{
+	if (common->features & CCU_FEATURE_PLL_NOTIFIER)
+		return;
+
+	ccu_wait_for_lock(common, lock);
 }
 EXPORT_SYMBOL_NS_GPL(ccu_helper_wait_for_lock, "SUNXI_CCU");
+
+static bool pll_nk_skip_relock = true;
+module_param(pll_nk_skip_relock, bool, 0644);
+MODULE_PARM_DESC(pll_nk_skip_relock,
+		 "A notifier PLL whose set_rate changed only N and K waits for its own lock and skips the notifier's gate-cycle relock");
+
+/*
+ * Called by a rate setter that changed only N and K. For a PLL with a
+ * ccu_pll_nb the setter waits for the lock itself and marks the PLL
+ * locked, and the notifier's POST_RATE_CHANGE then skips its gate cycle
+ * and second wait. A change of M or P keeps the gate cycle.
+ */
+void ccu_helper_wait_for_nk_lock(struct ccu_common *common, u32 lock)
+{
+	if (!(common->features & CCU_FEATURE_PLL_NOTIFIER) ||
+	    !READ_ONCE(pll_nk_skip_relock)) {
+		ccu_helper_wait_for_lock(common, lock);
+		return;
+	}
+
+	ccu_wait_for_lock(common, lock);
+	WRITE_ONCE(common->pll_locked, true);
+}
+EXPORT_SYMBOL_NS_GPL(ccu_helper_wait_for_nk_lock, "SUNXI_CCU");
 
 bool ccu_is_better_rate(struct ccu_common *common,
 			unsigned long target_rate,
@@ -85,8 +129,18 @@ static int ccu_pll_notifier_cb(struct notifier_block *nb,
 	struct ccu_pll_nb *pll = to_ccu_pll_nb(nb);
 	int ret = 0;
 
+	/* a stale mark from a change that never reached POST must not count */
+	if (event == PRE_RATE_CHANGE)
+		WRITE_ONCE(pll->common->pll_locked, false);
+
 	if (event != POST_RATE_CHANGE)
 		goto out;
+
+	/* set_rate changed only N/K and waited for that lock itself */
+	if (READ_ONCE(pll->common->pll_locked)) {
+		WRITE_ONCE(pll->common->pll_locked, false);
+		goto out;
+	}
 
 	ccu_gate_helper_disable(pll->common, pll->enable);
 
@@ -94,7 +148,7 @@ static int ccu_pll_notifier_cb(struct notifier_block *nb,
 	if (ret)
 		goto out;
 
-	ccu_helper_wait_for_lock(pll->common, pll->lock);
+	ccu_wait_for_lock(pll->common, pll->lock);
 
 out:
 	return notifier_from_errno(ret);
@@ -102,10 +156,15 @@ out:
 
 int ccu_pll_notifier_register(struct ccu_pll_nb *pll_nb)
 {
+	int ret;
+
 	pll_nb->clk_nb.notifier_call = ccu_pll_notifier_cb;
 
-	return clk_notifier_register(pll_nb->common->hw.clk,
-				     &pll_nb->clk_nb);
+	ret = clk_notifier_register(pll_nb->common->hw.clk, &pll_nb->clk_nb);
+	if (!ret)
+		pll_nb->common->features |= CCU_FEATURE_PLL_NOTIFIER;
+
+	return ret;
 }
 EXPORT_SYMBOL_NS_GPL(ccu_pll_notifier_register, "SUNXI_CCU");
 

@@ -2219,6 +2219,98 @@
 			power-domains = <&spm MT8186_POWER_DOMAIN_DIS>;
 		};
 
+		/*
+		 * MDP3. The engine addresses continue the mdpsys/mutex/larb2
+		 * 4 KiB stride through the device-APC slave order (mdpsys_config,
+		 * mdp_mutex0, smi_larb0, mdp_rdma0, -, mdp_aal0, -, mdp_hdr0,
+		 * mdp_rsz0, mdp_rsz1, mdp_wrot0, mdp_wrot1, mdp_tdshp0).
+		 */
+		mdp3_mutex0: mutex@1b001000 {
+			compatible = "mediatek,mt8186-mdp3-mutex";
+			reg = <0 0x1b001000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0x1000 0x1000>;
+			clocks = <&mdpsys CLK_MDP_MUTEX0>;
+			power-domains = <&spm MT8186_POWER_DOMAIN_DIS>;
+		};
+
+		dma-controller@1b003000 {
+			compatible = "mediatek,mt8186-mdp3-rdma",
+				     "mediatek,mt8183-mdp3-rdma";
+			reg = <0 0x1b003000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0x3000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_RDMA0_SOF>,
+					      <CMDQ_EVENT_MDP_RDMA0_FRAME_DONE>;
+			power-domains = <&spm MT8186_POWER_DOMAIN_DIS>;
+			clocks = <&mdpsys CLK_MDP_RDMA0>;
+			iommus = <&iommu_mm IOMMU_PORT_L2_MDP_RDMA0>;
+			mboxes = <&gce 20 CMDQ_THR_PRIO_LOWEST>,
+				 <&gce 21 CMDQ_THR_PRIO_LOWEST>;
+			#dma-cells = <1>;
+		};
+
+		mdp3-aal0@1b005000 {
+			compatible = "mediatek,mt8186-mdp3-aal",
+				     "mediatek,mt8195-mdp3-aal";
+			reg = <0 0x1b005000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0x5000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_AAL0_SOF>,
+					      <CMDQ_EVENT_MDP_AAL0_FRAME_DONE>;
+			clocks = <&mdpsys CLK_MDP_AAL0>;
+		};
+
+		mdp3-hdr0@1b007000 {
+			compatible = "mediatek,mt8186-mdp3-hdr",
+				     "mediatek,mt8195-mdp3-hdr";
+			reg = <0 0x1b007000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0x7000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_HDR0_SOF>,
+					      <CMDQ_EVENT_MDP_HDR0_FRAME_DONE>;
+			clocks = <&mdpsys CLK_MDP_HDR0>;
+		};
+
+		mdp3-rsz0@1b008000 {
+			compatible = "mediatek,mt8186-mdp3-rsz",
+				     "mediatek,mt8183-mdp3-rsz";
+			reg = <0 0x1b008000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0x8000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_RSZ0_SOF>,
+					      <CMDQ_EVENT_MDP_RSZ0_FRAME_DONE>;
+			clocks = <&mdpsys CLK_MDP_RSZ0>;
+		};
+
+		mdp3-rsz1@1b009000 {
+			compatible = "mediatek,mt8186-mdp3-rsz",
+				     "mediatek,mt8183-mdp3-rsz";
+			reg = <0 0x1b009000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0x9000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_RSZ1_SOF>,
+					      <CMDQ_EVENT_MDP_RSZ1_FRAME_DONE>;
+			clocks = <&mdpsys CLK_MDP_RSZ1>;
+		};
+
+		dma-controller@1b00a000 {
+			compatible = "mediatek,mt8186-mdp3-wrot",
+				     "mediatek,mt8183-mdp3-wrot";
+			reg = <0 0x1b00a000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0xa000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_WROT0_SOF>,
+					      <CMDQ_EVENT_MDP_WROT0_FRAME_DONE>;
+			power-domains = <&spm MT8186_POWER_DOMAIN_DIS>;
+			clocks = <&mdpsys CLK_MDP_WROT0>;
+			iommus = <&iommu_mm IOMMU_PORT_L2_MDP_WROT0>;
+			#dma-cells = <1>;
+		};
+
+		mdp3-tdshp0@1b00c000 {
+			compatible = "mediatek,mt8186-mdp3-tdshp",
+				     "mediatek,mt8195-mdp3-tdshp";
+			reg = <0 0x1b00c000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0xc000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_TDSHP0_SOF>,
+					      <CMDQ_EVENT_MDP_TDSHP0_FRAME_DONE>;
+			clocks = <&mdpsys CLK_MDP_TDSHP0>;
+		};
+
 		ipesys: clock-controller@1c000000 {
 			compatible = "mediatek,mt8186-ipesys";
 			reg = <0 0x1c000000 0 0x1000>;

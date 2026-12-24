@@ -678,6 +678,12 @@ struct vdec_av1_slice_pfc {
 	struct vdec_av1_slice_vsi vsi;
 	u64 ref_idx[V4L2_AV1_REFS_PER_FRAME];
 	int seq;
+	/*
+	 * The frame's film-grain control, copied at LAT time: by the time the
+	 * core stage returns the capture buffer the context's controls already
+	 * hold a later frame's values.
+	 */
+	struct v4l2_ctrl_av1_film_grain film_grain;
 };
 
 /**
@@ -738,6 +744,22 @@ struct vdec_av1_slice_instance {
 };
 
 static int vdec_av1_slice_core_decode(struct vdec_lat_buf *lat_buf);
+
+/*
+ * mono_chrome: the hardware writes no chroma (mtk_vdec_mono_chroma_fill). The
+ * block chroma plane it would write is coded width x coded height / 2 (5/4 of
+ * that for MT2110T), after bytesperline x coded height in a single-plane
+ * capture.
+ */
+static void vdec_av1_slice_mono_fill(struct mtk_vcodec_dec_ctx *ctx, u32 bitdepth)
+{
+	struct mtk_q_data *q = &ctx->q_data[MTK_Q_DATA_DST];
+	size_t bpl = bitdepth == 10 ? q->coded_width * 5 / 4 : q->coded_width;
+
+	mtk_vdec_mono_chroma_fill(ctx, bitdepth,
+				  (size_t)q->bytesperline[0] * q->coded_height,
+				  bpl * q->coded_height / 2);
+}
 
 static inline int vdec_av1_slice_get_msb(u32 n)
 {
@@ -1574,6 +1596,17 @@ static int vdec_av1_slice_setup_pfc(struct vdec_av1_slice_instance *instance,
 	if (IS_ERR(ctrl_seq))
 		return PTR_ERR(ctrl_seq);
 
+	{
+		const struct v4l2_ctrl_av1_film_grain *fg =
+			vdec_av1_get_ctrl_ptr(instance->ctx,
+					      V4L2_CID_STATELESS_AV1_FILM_GRAIN);
+
+		if (IS_ERR(fg))
+			memset(&pfc->film_grain, 0, sizeof(pfc->film_grain));
+		else
+			pfc->film_grain = *fg;
+	}
+
 	/* setup vsi information */
 	vdec_av1_slice_setup_seq(&vsi->frame.seq, ctrl_seq);
 	vdec_av1_slice_setup_uh(instance, &vsi->frame, ctrl_fh);
@@ -1792,15 +1825,22 @@ static int vdec_av1_slice_setup_core_buffer(struct vdec_av1_slice_instance *inst
 					    struct vdec_fb *fb,
 					    struct vdec_lat_buf *lat_buf)
 {
+	struct mtk_q_data *dst_q = &instance->ctx->q_data[MTK_Q_DATA_DST];
 	struct vb2_buffer *vb;
 	struct vb2_queue *vq;
-	int w, h, plane, size;
+	int plane, size;
 	int i;
 
-	plane = instance->ctx->q_data[MTK_Q_DATA_DST].fmt->num_planes;
-	w = vsi->frame.uh.upscaled_width;
-	h = vsi->frame.uh.frame_height;
-	size = ALIGN(w, VCODEC_DEC_ALIGNED_64) * ALIGN(h, VCODEC_DEC_ALIGNED_64);
+	/*
+	 * A single-plane capture keeps its CbCr after the BUFFER's luma
+	 * (bytesperline x coded height), the layout the format describes and
+	 * the reader (MDP3, the client) assumes -- not after the current
+	 * frame's aligned size, which is smaller for a down-sized frame (AV1
+	 * spatial layers, frame-size changes) and put the chroma where no
+	 * reader looks.
+	 */
+	plane = dst_q->fmt->num_planes;
+	size = dst_q->bytesperline[0] * dst_q->coded_height;
 
 	/* frame buffer */
 	vsi->fb.y.dma_addr = fb->base_y.dma_addr;
@@ -1827,11 +1867,12 @@ static int vdec_av1_slice_setup_core_buffer(struct vdec_av1_slice_instance *inst
 			continue;
 		}
 
-		vref->y.dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
+		/* a linear-capture reference lives in the buffer's MM21 shadow */
+		vref->y.dma_addr = mtk_vdec_cap_plane_addr(vb, 0);
 		if (plane == 1)
 			vref->c.dma_addr = vref->y.dma_addr + size;
 		else
-			vref->c.dma_addr = vb2_dma_contig_plane_dma_addr(vb, 1);
+			vref->c.dma_addr = mtk_vdec_cap_plane_addr(vb, 1);
 	}
 	vsi->tile.dma_addr = lat_buf->tile_addr.dma_addr;
 	vsi->tile.size = lat_buf->tile_addr.size;
@@ -2190,11 +2231,24 @@ static int vdec_av1_slice_core_decode(struct vdec_lat_buf *lat_buf)
 		goto err;
 	}
 
+	/* 4:0:0: the hardware wrote no chroma */
+	if (pfc->vsi.frame.seq.mono_chrome)
+		vdec_av1_slice_mono_fill(ctx, pfc->vsi.frame.seq.bitdepth);
+
 	mtk_vdec_debug(ctx, "core dma_addr_end 0x%pad\n",
 		       &instance->core_vsi->trans.dma_addr_end);
 	vdec_msg_queue_update_ube_rptr(&ctx->msg_queue, instance->core_vsi->trans.dma_addr_end);
 
+	/* this frame's film grain and size, for a linear-capture MDP3 pass */
+	ctx->cap_fg = &pfc->film_grain;
+	ctx->cap_w = pfc->vsi.frame.uh.upscaled_width;
+	ctx->cap_h = pfc->vsi.frame.uh.frame_height;
+	ctx->cap_max_w = pfc->vsi.frame.seq.max_frame_width;
 	ctx->dev->vdec_pdata->cap_to_disp(ctx, 0, lat_buf->src_buf_req);
+	ctx->cap_fg = NULL;
+	ctx->cap_w = 0;
+	ctx->cap_h = 0;
+	ctx->cap_max_w = 0;
 
 	return 0;
 

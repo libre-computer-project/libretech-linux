@@ -750,15 +750,29 @@ static int stmmac_ethtool_op_set_eee(struct net_device *dev,
 	return phylink_ethtool_set_eee(priv->phylink, edata);
 }
 
-static u32 stmmac_usec2riwt(u32 usec, struct stmmac_priv *priv)
+/* The RX watchdog counts cycles of the clock in riwt_clk when the glue
+ * names one (the DMA's system clock), else of stmmac_clk.
+ */
+static unsigned long stmmac_riwt_clk_rate(struct stmmac_priv *priv)
 {
-	unsigned long clk = clk_get_rate(priv->plat->stmmac_clk);
+	unsigned long clk = 0;
 
-	if (!clk) {
+	if (priv->plat->riwt_clk)
+		clk = clk_get_rate(priv->plat->riwt_clk);
+	if (!clk)
+		clk = clk_get_rate(priv->plat->stmmac_clk);
+	if (!clk)
 		clk = priv->plat->clk_ref_rate;
-		if (!clk)
-			return 0;
-	}
+
+	return clk;
+}
+
+u32 stmmac_usec2riwt(u32 usec, struct stmmac_priv *priv)
+{
+	unsigned long clk = stmmac_riwt_clk_rate(priv);
+
+	if (!clk)
+		return 0;
 
 	/* Receive Interrupt Watchdog Timer (riwt) has a resolution of 256
 	 * ticks.
@@ -768,13 +782,10 @@ static u32 stmmac_usec2riwt(u32 usec, struct stmmac_priv *priv)
 
 static u32 stmmac_riwt2usec(u32 riwt, struct stmmac_priv *priv)
 {
-	unsigned long clk = clk_get_rate(priv->plat->stmmac_clk);
+	unsigned long clk = stmmac_riwt_clk_rate(priv);
 
-	if (!clk) {
-		clk = priv->plat->clk_ref_rate;
-		if (!clk)
-			return 0;
-	}
+	if (!clk)
+		return 0;
 
 	return DIV_ROUND_CLOSEST(riwt * 256, clk / USEC_PER_SEC);
 }

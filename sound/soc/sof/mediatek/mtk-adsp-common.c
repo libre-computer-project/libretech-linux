@@ -167,6 +167,15 @@ int mtk_adsp_stream_pcm_hw_params(struct snd_sof_dev *sdev,
 				  struct snd_sof_platform_stream_params *platform_params)
 {
 	platform_params->cont_update_posn = 1;
+	/*
+	 * The pointer is read from the stream's mailbox, which the firmware
+	 * updates on every copy (cont_update_posn), so the position IPC only
+	 * delivers period wakeups. A stream that asked for none does not need
+	 * it, and without it the DSP no longer interrupts the host each period.
+	 */
+	platform_params->no_ipc_position =
+		(params->info & SNDRV_PCM_INFO_NO_PERIOD_WAKEUP) &&
+		(params->flags & SNDRV_PCM_HW_PARAMS_NO_PERIOD_WAKEUP);
 	return 0;
 }
 EXPORT_SYMBOL(mtk_adsp_stream_pcm_hw_params);

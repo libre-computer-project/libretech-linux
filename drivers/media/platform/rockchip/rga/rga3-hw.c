@@ -4,6 +4,8 @@
  * Author: Sven Püschel <s.pueschel@pengutronix.de>
  */
 
+#include <linux/delay.h>
+#include <linux/iopoll.h>
 #include <linux/pm_runtime.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
@@ -489,6 +491,17 @@ static void *rga3_adjust_and_map_format(struct rga_ctx *ctx,
 	return &rga3_formats[0];
 }
 
+static bool rga3_soft_reset(struct rockchip_rga *rga)
+{
+	u32 val;
+
+	rga_write(rga, RGA3_INT_EN, 0);
+	rga_write(rga, RGA3_SYS_CTRL, RGA3_CCLK_SRESET | RGA3_ACLK_SRESET);
+	udelay(10);
+	return readl_poll_timeout(rga->regs + RGA3_STATUS0, val,
+				  (val & 0x1) == 0, 10, RGA3_RESET_TIMEOUT) == 0;
+}
+
 const struct rga_hw rga3_hw = {
 	.card_type = "rga3",
 	.has_internal_iommu = false,
@@ -505,6 +518,7 @@ const struct rga_hw rga3_hw = {
 	.setup_cmdbuf = rga3_hw_setup_cmdbuf,
 	.start = rga3_hw_start,
 	.handle_irq = rga3_handle_irq,
+	.soft_reset = rga3_soft_reset,
 	.get_version = rga3_get_version,
 	.enum_format = rga3_enum_format,
 	.adjust_and_map_format = rga3_adjust_and_map_format,

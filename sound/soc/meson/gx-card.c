@@ -135,6 +135,7 @@ static struct platform_driver gx_card_pdrv = {
 	.driver = {
 		.name = "gx-sound-card",
 		.of_match_table = gx_card_of_match,
+		.pm = &snd_soc_pm_ops,
 	},
 };
 module_platform_driver(gx_card_pdrv);

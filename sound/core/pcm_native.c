@@ -25,6 +25,7 @@
 #include <linux/uio.h>
 #include <linux/delay.h>
 #include <linux/bitops.h>
+#include <linux/cacheinfo.h>
 
 #include "pcm_local.h"
 
@@ -3876,8 +3877,17 @@ static __poll_t snd_pcm_poll(struct file *file, poll_table *wait)
 /*
  * Only on coherent architectures, we can mmap the status and the control records
  * for effcient data transfer.  On others, we have to use HWSYNC ioctl...
+ *
+ * The records are ordinary kernel pages mapped cacheable to user space, so what
+ * matters is that the kernel's and the user's mappings of one page cannot alias
+ * in the data cache.  ARMv8 data caches behave as physically indexed and tagged,
+ * so arm64 qualifies; like PPC it is weakly ordered, which the records already
+ * tolerate.  32-bit ARM qualifies only on CPUs whose data cache cannot alias
+ * (every ARMv7, and ARMv6 with a non-aliasing VIPT cache), so there the
+ * allowed checks below ask cpu_dcache_is_aliasing() at run time.
  */
-#if defined(CONFIG_X86) || defined(CONFIG_PPC) || defined(CONFIG_ALPHA)
+#if defined(CONFIG_X86) || defined(CONFIG_PPC) || defined(CONFIG_ALPHA) || \
+	defined(CONFIG_ARM64) || defined(CONFIG_ARM)
 /*
  * mmap status record
  */
@@ -3942,6 +3952,9 @@ static int snd_pcm_mmap_control(struct snd_pcm_substream *substream, struct file
 
 static bool pcm_status_mmap_allowed(struct snd_pcm_file *pcm_file)
 {
+	/* the kernel's and the user's mappings of the record must not alias */
+	if (cpu_dcache_is_aliasing())
+		return false;
 	/* If drivers require the explicit sync (typically for non-coherent
 	 * pages), we have to disable the mmap of status and control data
 	 * to enforce the control via SYNC_PTR ioctl.
@@ -3961,6 +3974,8 @@ static bool pcm_status_mmap_allowed(struct snd_pcm_file *pcm_file)
 static bool pcm_control_mmap_allowed(struct snd_pcm_file *pcm_file)
 {
 	if (pcm_file->no_compat_mmap)
+		return false;
+	if (cpu_dcache_is_aliasing())
 		return false;
 	/* see above */
 	if (pcm_file->substream->runtime->hw.info & SNDRV_PCM_INFO_EXPLICIT_SYNC)

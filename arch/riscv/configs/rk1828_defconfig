@@ -1,0 +1,80 @@
+# The targeted defconfig for the Rockchip RK1828's SRV core: one T-Head RV64GC hart, booted by
+# OpenSBI from a USB download into node 5's DRAM, with an initramfs root. The whole download
+# (OpenSBI, Image, initramfs) must fit the boot chain's 16 MiB slot, so the kernel is lean: one
+# hart, no modules, no EFI, no block layer, and only the network stack the USB link needs.
+CONFIG_EXPERT=y
+CONFIG_HZ_PERIODIC=y
+CONFIG_HIGH_RES_TIMERS=y
+CONFIG_PREEMPT_LAZY=y
+# CONFIG_PREEMPT_DYNAMIC is not set
+CONFIG_BLK_DEV_INITRD=y
+# RAM is node 5's DRAM window at 0x540000000 and the SRAM at 0x1040000000: a flat memory map
+# of that span would be 704 MB of struct page
+CONFIG_SPARSEMEM_MANUAL=y
+# No 2 MiB section alignment: with STRICT_KERNEL_RWX the RV64 image pads each section to PMD_SIZE
+# (5.2 MB of sections in a 13.5 MB image_size), which does not fit the download slot. The cost is no
+# W^X on kernel memory, for a kernel loaded over USB into a coprocessor.
+# CONFIG_STRICT_KERNEL_RWX is not set
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y
+CONFIG_PRINTK_TIME=y
+# CONFIG_SMP is not set
+# CONFIG_SECURITY is not set
+# CONFIG_AUDIT is not set
+# CONFIG_CGROUPS is not set
+# CONFIG_MODULES is not set
+# The SoC: T-Head errata (MAE applies only when sxstatus.MAEE is set, CMO for non-coherent DMA)
+CONFIG_ARCH_ROCKCHIP_RK182X=y
+CONFIG_ERRATA_THEAD=y
+CONFIG_ERRATA_THEAD_MAE=y
+CONFIG_ERRATA_THEAD_CMO=y
+# CONFIG_PORTABLE is not set
+CONFIG_NONPORTABLE=y
+# CONFIG_EFI is not set
+# CONFIG_SUSPEND is not set
+# CONFIG_RISCV_ISA_V is not set
+# Console: the DesignWare APB UART, plus the SBI console for earlycon
+CONFIG_SERIAL_8250=y
+CONFIG_SERIAL_8250_CONSOLE=y
+CONFIG_SERIAL_8250_DW=y
+CONFIG_SERIAL_OF_PLATFORM=y
+CONFIG_SERIAL_EARLYCON_RISCV_SBI=y
+CONFIG_HVC_RISCV_SBI=y
+# CONFIG_INPUT_KEYBOARD is not set
+# CONFIG_INPUT_MOUSE is not set
+# CONFIG_SERIO is not set
+# CONFIG_VT is not set
+# CONFIG_HWMON is not set
+# CONFIG_HID_SUPPORT is not set
+# USB device side: the DWC3 as a CDC-ECM Ethernet gadget, its DMA bounced through SRAM; the shell
+# stays on the console UART (the CDC composite's serial half fails on this controller)
+CONFIG_DMA_RESTRICTED_POOL=y
+CONFIG_USB_GADGET=y
+CONFIG_USB_DWC3=y
+CONFIG_USB_DWC3_GADGET=y
+CONFIG_USB_ETH=y
+# CONFIG_USB_ETH_RNDIS is not set
+# CONFIG_IOMMU_SUPPORT is not set
+# CONFIG_BLOCK is not set
+# A small network stack for the USB link: IPv4, and IPv6 for link-local addresses
+CONFIG_NET=y
+CONFIG_PACKET=y
+CONFIG_UNIX=y
+CONFIG_INET=y
+CONFIG_NETDEVICES=y
+# CONFIG_WIRELESS is not set
+CONFIG_ETHERNET=y
+CONFIG_NET_VENDOR_STMICRO=y
+CONFIG_STMMAC_ETH=y
+CONFIG_STMMAC_PLATFORM=y
+CONFIG_DWMAC_ROCKCHIP=y
+CONFIG_PHYLIB=y
+CONFIG_REALTEK_PHY=y
+CONFIG_MOTORCOMM_PHY=y
+CONFIG_COMMON_CLK=y
+# CONFIG_WLAN is not set
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_TMPFS=y
+# CONFIG_MISC_FILESYSTEMS is not set
+# CONFIG_CRYPTO_HW is not set

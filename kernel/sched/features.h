@@ -32,6 +32,20 @@ SCHED_FEAT(PREEMPT_SHORT, true)
 SCHED_FEAT(NEXT_BUDDY, false)
 
 /*
+ * Obey the WF_SYNC hint when NEXT_BUDDY is off: the waker keeps the CPU
+ * until it has run sysctl_sched_migration_cost since it was picked
+ * (sync_batch_action()), then a wakeup is judged as any other. Under
+ * PREEMPT_RT's lazy preemption a waker is otherwise preempted at nearly
+ * every wakeup it issues, and AF_UNIX / pipe / loopback traffic stops
+ * batching. The boot default is CONFIG_SCHED_SYNC_BATCH_DEFAULT.
+ */
+#ifdef CONFIG_SCHED_SYNC_BATCH_DEFAULT
+SCHED_FEAT(SYNC_BATCH, true)
+#else
+SCHED_FEAT(SYNC_BATCH, false)
+#endif
+
+/*
  * Allow completely ignoring cfs_rq->next; which can be set from various
  * places:
  *   - NEXT_BUDDY (wakeup preemption)

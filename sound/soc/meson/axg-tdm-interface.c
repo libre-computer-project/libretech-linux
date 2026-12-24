@@ -146,6 +146,7 @@ static int axg_tdm_iface_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 static int axg_tdm_iface_startup(struct snd_pcm_substream *substream,
 				 struct snd_soc_dai *dai)
 {
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct axg_tdm_iface *iface = snd_soc_dai_get_drvdata(dai);
 	struct axg_tdm_stream *ts =
 		snd_soc_dai_get_dma_data(dai, substream);
@@ -156,7 +157,15 @@ static int axg_tdm_iface_startup(struct snd_pcm_substream *substream,
 		return -EINVAL;
 	}
 
-	if (snd_soc_component_active(dai->component)) {
+	if (snd_soc_component_active(dai->component) &&
+	    rtd->dai_link->be_hw_params_fixup) {
+		/*
+		 * The link sets this stream's rate apart from its front-end's,
+		 * which shares this runtime: constraining it would pin the
+		 * front-end too. The rate is checked in hw_params instead.
+		 */
+		ret = 0;
+	} else if (snd_soc_component_active(dai->component)) {
 		/* Apply component wide rate symmetry */
 		ret = snd_pcm_hw_constraint_single(substream->runtime,
 						   SNDRV_PCM_HW_PARAM_RATE,
@@ -185,8 +194,18 @@ static int axg_tdm_iface_set_stream(struct snd_pcm_substream *substream,
 {
 	struct axg_tdm_iface *iface = snd_soc_dai_get_drvdata(dai);
 	struct axg_tdm_stream *ts = snd_soc_dai_get_dma_data(dai, substream);
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	unsigned int channels = params_channels(params);
 	unsigned int width = params_width(params);
+
+	/* A fixed-up link skipped the startup constraint: check it here */
+	if (rtd->dai_link->be_hw_params_fixup &&
+	    snd_soc_component_active(dai->component) > 1 &&
+	    iface->rate != params_rate(params)) {
+		dev_err(dai->dev, "interface runs at %d Hz, not %u Hz\n",
+			iface->rate, params_rate(params));
+		return -EINVAL;
+	}
 
 	/* Save rate and sample_bits for component symmetry */
 	iface->rate = params_rate(params);
@@ -304,12 +323,19 @@ static int axg_tdm_iface_set_sclk(struct snd_soc_dai *dai,
 	return ret;
 }
 
+static bool axg_tdm_iface_clk_pinned(struct axg_tdm_iface *iface,
+				     struct snd_pcm_hw_params *params);
+static void axg_tdm_iface_clk_use(struct axg_tdm_stream *ts, bool use);
+static int axg_tdm_iface_clk_share_rearm(struct snd_pcm_substream *substream,
+					 struct axg_tdm_stream *ts);
+
 static int axg_tdm_iface_hw_params(struct snd_pcm_substream *substream,
 				   struct snd_pcm_hw_params *params,
 				   struct snd_soc_dai *dai)
 {
 	struct axg_tdm_iface *iface = snd_soc_dai_get_drvdata(dai);
 	struct axg_tdm_stream *ts = snd_soc_dai_get_dma_data(dai, substream);
+	unsigned int fmt;
 	int ret;
 
 	switch (iface->fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
@@ -338,6 +364,12 @@ static int axg_tdm_iface_hw_params(struct snd_pcm_substream *substream,
 
 	if ((iface->fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) ==
 	    SND_SOC_DAIFMT_BP_FP) {
+		/* Other interfaces run on these clocks: they cannot change */
+		if (axg_tdm_iface_clk_pinned(iface, params)) {
+			dev_err(dai->dev, "clocks shared at another rate\n");
+			return -EBUSY;
+		}
+
 		ret = axg_tdm_iface_set_sclk(dai, params);
 		if (ret)
 			return ret;
@@ -347,19 +379,400 @@ static int axg_tdm_iface_hw_params(struct snd_pcm_substream *substream,
 			return ret;
 	}
 
-	ret = axg_tdm_stream_set_cont_clocks(ts, iface->fmt);
-	if (ret)
-		dev_err(dai->dev, "failed to apply continuous clock setting\n");
+	/*
+	 * When the interface provides the clocks, run them from hw_params
+	 * to hw_free, as SND_SOC_DAIFMT_CONT does. The sample clock dividers
+	 * are gated by holding them at 0 and do not restart from a clean
+	 * count: enabled at the trigger, the interface's first frame comes
+	 * 0 to about 18 frames late, by a different amount on each start and
+	 * on each interface. Running before the trigger, they put the first
+	 * frame on the next frame edge, so streams linked across interfaces
+	 * start together.
+	 */
+	fmt = iface->fmt;
+	if ((fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) == SND_SOC_DAIFMT_BP_FP)
+		fmt |= SND_SOC_DAIFMT_CONT;
 
-	return ret;
+	ret = axg_tdm_stream_set_cont_clocks(ts, fmt);
+	if (ret) {
+		dev_err(dai->dev, "failed to apply continuous clock setting\n");
+		return ret;
+	}
+
+	axg_tdm_iface_clk_use(ts, true);
+
+	return 0;
 }
+
+static void axg_tdm_iface_unhold(struct axg_tdm_stream *ts);
 
 static int axg_tdm_iface_hw_free(struct snd_pcm_substream *substream,
 				 struct snd_soc_dai *dai)
 {
 	struct axg_tdm_stream *ts = snd_soc_dai_get_dma_data(dai, substream);
+	int ret;
 
-	return axg_tdm_stream_set_cont_clocks(ts, 0);
+	/* Disarm formatters a prepare armed but no trigger started */
+	axg_tdm_iface_unhold(ts);
+	axg_tdm_stream_stop(ts);
+
+	ret = axg_tdm_stream_set_cont_clocks(ts, 0);
+	axg_tdm_iface_clk_use(ts, false);
+
+	return ret;
+}
+
+static int axg_tdm_iface_prepare(struct snd_pcm_substream *substream,
+				 struct snd_soc_dai *dai)
+{
+	struct axg_tdm_stream *ts = snd_soc_dai_get_dma_data(dai, substream);
+	int ret;
+
+	ret = axg_tdm_iface_clk_share_rearm(substream, ts);
+	if (ret)
+		return ret;
+
+	return axg_tdm_stream_prepare(ts);
+}
+
+/*
+ * The streams of a linked group trigger one after the other. A formatter
+ * starts on the frame after its enable, so when a frame edge falls between
+ * two streams' enables they start a frame apart. Hold the starts of a linked
+ * group until its last TDM stream triggers, then enable them all at once.
+ */
+static DEFINE_MUTEX(axg_tdm_group_lock);
+static LIST_HEAD(axg_tdm_group_pending);
+
+static const struct snd_soc_dai_ops axg_tdm_iface_ops;
+
+/* The front-end feeding this back-end, if it has exactly one */
+static struct snd_pcm_substream *
+axg_tdm_iface_fe(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *be = snd_soc_substream_to_rtd(substream);
+	struct snd_pcm_substream *fe = NULL;
+	struct snd_soc_dpcm *dpcm;
+
+	for_each_dpcm_fe(be, substream->stream, dpcm) {
+		if (fe)
+			return NULL;
+		fe = snd_soc_dpcm_get_substream(dpcm->fe, substream->stream);
+	}
+
+	return fe;
+}
+
+/*
+ * How many TDM back-ends of the group this start will trigger: those fed by
+ * exactly one front-end and that DPCM will send a START. The streams already
+ * triggered no longer qualify, so only the first to trigger counts.
+ */
+static unsigned int axg_tdm_iface_group_size(struct snd_pcm_substream *fe_ss,
+					     struct snd_soc_pcm_runtime *self)
+{
+	struct snd_pcm_substream *s;
+	unsigned int n = 0;
+
+	snd_pcm_group_for_each_entry(s, fe_ss) {
+		struct snd_soc_pcm_runtime *fe;
+		struct snd_soc_dpcm *dpcm;
+
+		if (s->pcm->card != fe_ss->pcm->card)
+			continue;
+
+		fe = snd_soc_substream_to_rtd(s);
+		if (!fe->dai_link->dynamic)
+			continue;
+
+		for_each_dpcm_be(fe, s->stream, dpcm) {
+			struct snd_soc_pcm_runtime *be = dpcm->be;
+			struct snd_soc_dpcm *other;
+			enum snd_soc_dpcm_state state = be->dpcm[s->stream].state;
+			unsigned int fes = 0;
+
+			if (snd_soc_rtd_to_cpu(be, 0)->driver->ops != &axg_tdm_iface_ops)
+				continue;
+			/*
+			 * dpcm_be_dai_trigger() sends these, and only these, a
+			 * START; it counts the start of the one it is
+			 * triggering (self) before the call
+			 */
+			if (be != self &&
+			    (be->dpcm[s->stream].be_start ||
+			     (state != SND_SOC_DPCM_STATE_PREPARE &&
+			      state != SND_SOC_DPCM_STATE_STOP)))
+				continue;
+			for_each_dpcm_fe(be, s->stream, other)
+				fes++;
+			if (fes == 1)
+				n++;
+		}
+	}
+
+	return n;
+}
+
+static int axg_tdm_iface_start(struct snd_pcm_substream *substream,
+			       struct axg_tdm_stream *ts)
+{
+	struct snd_pcm_substream *fe_ss = axg_tdm_iface_fe(substream);
+	struct axg_tdm_stream *group[AXG_TDM_GROUP_MAX];
+	struct axg_tdm_stream *p, *tmp;
+	unsigned int size = 0, n = 0;
+	int ret;
+
+	if (!fe_ss || !snd_pcm_stream_linked(fe_ss))
+		return axg_tdm_stream_start(ts);
+
+	ret = axg_tdm_iface_clk_share_rearm(substream, ts);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&axg_tdm_group_lock);
+
+	/* The first stream of the group to trigger sizes it */
+	list_for_each_entry(p, &axg_tdm_group_pending, group_node) {
+		if (p->group == fe_ss->group) {
+			size = p->group_size;
+			break;
+		}
+	}
+	if (!size)
+		size = axg_tdm_iface_group_size(fe_ss,
+						snd_soc_substream_to_rtd(substream));
+	if (size < 2 || size > AXG_TDM_GROUP_MAX)
+		return axg_tdm_stream_start(ts);
+
+	ts->group = fe_ss->group;
+	ts->group_size = size;
+	list_add_tail(&ts->group_node, &axg_tdm_group_pending);
+
+	list_for_each_entry(p, &axg_tdm_group_pending, group_node)
+		if (p->group == ts->group)
+			n++;
+	if (n < size)
+		return 0;
+
+	n = 0;
+	list_for_each_entry_safe(p, tmp, &axg_tdm_group_pending, group_node) {
+		if (p->group != ts->group)
+			continue;
+		list_del_init(&p->group_node);
+		p->group = NULL;
+		group[n++] = p;
+	}
+
+	return axg_tdm_streams_start(group, n);
+}
+
+/* Drop a held start: the group was stopped before its last stream came */
+static void axg_tdm_iface_unhold(struct axg_tdm_stream *ts)
+{
+	guard(mutex)(&axg_tdm_group_lock);
+
+	if (ts->group) {
+		list_del_init(&ts->group_node);
+		ts->group = NULL;
+	}
+}
+
+/*
+ * Two interfaces on their own clocks run two frame grids whose phase is set
+ * afresh at each open, so streams linked across them land one frame apart
+ * whenever an edge of one grid falls between those of the other. When their
+ * bit and sample clocks run at the same rates and in the same format, one
+ * grid serves both: the formatters of a linked interface with no pads are
+ * reparented to the clocks of the group's first interface. The share lasts
+ * while the follower has a stream set up, and pins the leader's rates.
+ */
+static DEFINE_MUTEX(axg_tdm_clk_lock);
+static atomic_t axg_tdm_clk_ranks = ATOMIC_INIT(0);
+
+static bool axg_tdm_iface_provider(struct axg_tdm_iface *iface)
+{
+	return (iface->fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) ==
+		SND_SOC_DAIFMT_BP_FP;
+}
+
+static bool axg_tdm_iface_clk_pinned(struct axg_tdm_iface *iface,
+				     struct snd_pcm_hw_params *params)
+{
+	unsigned long srate = iface->slots * iface->slot_width *
+			      params_rate(params);
+
+	guard(mutex)(&axg_tdm_clk_lock);
+
+	/* The rates the dividers would give, not the asked ones */
+	return iface->clk_followers &&
+	       (clk_get_rate(iface->lrclk) !=
+			clk_round_rate(iface->lrclk, params_rate(params)) ||
+		clk_get_rate(iface->sclk) != clk_round_rate(iface->sclk, srate));
+}
+
+static bool axg_tdm_iface_clk_match(struct axg_tdm_iface *a,
+				    struct axg_tdm_iface *b)
+{
+	const unsigned int mask = SND_SOC_DAIFMT_FORMAT_MASK |
+				  SND_SOC_DAIFMT_INV_MASK;
+
+	return (a->fmt & mask) == (b->fmt & mask) &&
+	       clk_get_rate(a->sclk) == clk_get_rate(b->sclk) &&
+	       clk_get_rate(a->lrclk) == clk_get_rate(b->lrclk);
+}
+
+/* Release the clocks of the interface @iface follows */
+static void axg_tdm_iface_clk_unshare(struct axg_tdm_iface *iface)
+{
+	struct axg_tdm_iface *leader = iface->clk_src;
+
+	if (!leader)
+		return;
+
+	clk_disable_unprepare(leader->lrclk);
+	clk_disable_unprepare(leader->sclk);
+	leader->clk_followers--;
+	iface->clk_src = NULL;
+}
+
+static void axg_tdm_iface_clk_use(struct axg_tdm_stream *ts, bool use)
+{
+	struct axg_tdm_iface *iface = ts->iface;
+
+	guard(mutex)(&axg_tdm_clk_lock);
+
+	/*
+	 * New hw_params on the stream an interface's share rests on: drop
+	 * the share, which the next prepare chooses again for the new rates
+	 */
+	if (use && ts->clk_counted && iface->clk_users == 1 && iface->clk_src) {
+		axg_tdm_iface_clk_unshare(iface);
+		axg_tdm_stream_stop(ts);
+	}
+
+	if (use == ts->clk_counted)
+		return;
+
+	ts->clk_counted = use;
+	if (use)
+		iface->clk_users++;
+	else if (!--iface->clk_users)
+		axg_tdm_iface_clk_unshare(iface);
+}
+
+/*
+ * Which of two candidate leaders every member of a group picks, whatever
+ * order it meets them in: one with pads, which cannot follow, then the
+ * first probed
+ */
+static bool axg_tdm_iface_clk_before(struct axg_tdm_iface *a,
+				     struct axg_tdm_iface *b)
+{
+	if (a->clk_shareable != b->clk_shareable)
+		return !a->clk_shareable;
+
+	return a->clk_rank < b->clk_rank;
+}
+
+/*
+ * The clock leader of the linked group of @fe_ss: of the providing TDM
+ * interfaces, each followed back to the clocks it runs on, that have their
+ * clocks set up and match @iface, the one axg_tdm_iface_clk_before() puts
+ * first. It may be @iface itself.
+ */
+static struct axg_tdm_iface *
+axg_tdm_iface_clk_leader(struct snd_pcm_substream *fe_ss,
+			 struct axg_tdm_iface *iface)
+{
+	struct axg_tdm_iface *leader = NULL;
+	struct snd_pcm_substream *s;
+
+	snd_pcm_group_for_each_entry(s, fe_ss) {
+		struct snd_soc_pcm_runtime *fe;
+		struct snd_soc_dpcm *dpcm;
+
+		if (s->pcm->card != fe_ss->pcm->card)
+			continue;
+
+		fe = snd_soc_substream_to_rtd(s);
+		if (!fe->dai_link->dynamic)
+			continue;
+
+		for_each_dpcm_be(fe, s->stream, dpcm) {
+			struct snd_soc_dai *dai = snd_soc_rtd_to_cpu(dpcm->be, 0);
+			struct axg_tdm_iface *other;
+
+			if (dai->driver->ops != &axg_tdm_iface_ops)
+				continue;
+
+			other = axg_tdm_iface_clk_src(snd_soc_dai_get_drvdata(dai));
+			if (axg_tdm_iface_provider(other) && other->clk_users &&
+			    axg_tdm_iface_clk_match(other, iface) &&
+			    (!leader || axg_tdm_iface_clk_before(other, leader)))
+				leader = other;
+		}
+	}
+
+	return leader;
+}
+
+/*
+ * Run the formatters of a linked interface on the clocks of its group's
+ * leader. Asked at prepare and at the start, as a stream can be linked after
+ * its last prepare. The choice is made only while this stream is the
+ * interface's one user, so no running formatter changes clocks; the
+ * formatters take it when they arm. True when the share is new.
+ */
+static bool axg_tdm_iface_clk_share(struct snd_pcm_substream *substream,
+				    struct axg_tdm_stream *ts)
+{
+	struct axg_tdm_iface *iface = ts->iface;
+	struct snd_pcm_substream *fe_ss;
+	struct axg_tdm_iface *leader;
+
+	if (!iface->clk_shareable || !axg_tdm_iface_provider(iface))
+		return false;
+
+	fe_ss = axg_tdm_iface_fe(substream);
+	if (!fe_ss || !snd_pcm_stream_linked(fe_ss))
+		return false;
+
+	guard(mutex)(&axg_tdm_clk_lock);
+
+	if (iface->clk_src || iface->clk_followers || iface->clk_users != 1)
+		return false;
+
+	leader = axg_tdm_iface_clk_leader(fe_ss, iface);
+	if (!leader || leader == iface)
+		return false;
+
+	if (clk_prepare_enable(leader->sclk))
+		return false;
+	if (clk_prepare_enable(leader->lrclk)) {
+		clk_disable_unprepare(leader->sclk);
+		return false;
+	}
+
+	iface->clk_src = leader;
+	leader->clk_followers++;
+
+	return true;
+}
+
+/*
+ * Share the group's clocks if this stream can, and re-arm its formatters on
+ * them: they may be armed on the interface's own clocks, as alsa-lib
+ * prepares a stream in hw_params, before it is linked
+ */
+static int axg_tdm_iface_clk_share_rearm(struct snd_pcm_substream *substream,
+					 struct axg_tdm_stream *ts)
+{
+	if (!axg_tdm_iface_clk_share(substream, ts))
+		return 0;
+
+	axg_tdm_stream_stop(ts);
+
+	return axg_tdm_stream_prepare(ts);
 }
 
 static int axg_tdm_iface_trigger(struct snd_pcm_substream *substream,
@@ -371,6 +784,8 @@ static int axg_tdm_iface_trigger(struct snd_pcm_substream *substream,
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
+		axg_tdm_iface_start(substream, ts);
+		break;
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		axg_tdm_stream_start(ts);
@@ -378,6 +793,7 @@ static int axg_tdm_iface_trigger(struct snd_pcm_substream *substream,
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 	case SNDRV_PCM_TRIGGER_STOP:
+		axg_tdm_iface_unhold(ts);
 		axg_tdm_stream_stop(ts);
 		break;
 	default:
@@ -431,6 +847,7 @@ static const struct snd_soc_dai_ops axg_tdm_iface_ops = {
 	.startup	= axg_tdm_iface_startup,
 	.hw_params	= axg_tdm_iface_hw_params,
 	.hw_free	= axg_tdm_iface_hw_free,
+	.prepare	= axg_tdm_iface_prepare,
 	.trigger	= axg_tdm_iface_trigger,
 };
 
@@ -564,6 +981,10 @@ static int axg_tdm_iface_probe(struct platform_device *pdev)
 	iface->mclk = devm_clk_get_optional(dev, "mclk");
 	if (IS_ERR(iface->mclk))
 		return dev_err_probe(dev, PTR_ERR(iface->mclk), "failed to get mclk\n");
+
+	/* With no pads, nothing outside the SoC sees which clocks it runs on */
+	iface->clk_shareable = !of_property_present(dev->of_node, "pinctrl-0");
+	iface->clk_rank = atomic_inc_return(&axg_tdm_clk_ranks);
 
 	return devm_snd_soc_register_component(dev,
 					&axg_tdm_iface_component_drv, dai_drv,

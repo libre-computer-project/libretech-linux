@@ -2647,6 +2647,16 @@ int snd_sof_load_topology(struct snd_soc_component *scomp, const char *file)
 
 	/* call sof_complete when topologies are loaded successfully */
 	ret = sof_complete(scomp);
+	if (ret < 0) {
+		/*
+		 * The topology core removes a topology only when its own load
+		 * fails. A component whose probe fails is not removed either,
+		 * so the loaded objects would outlive the card: the DAI links
+		 * keep the platform name set by sof_link_load(), and the next
+		 * card bind is refused.
+		 */
+		snd_soc_tplg_component_remove(scomp);
+	}
 
 out:
 	if (ret >= 0 && sdev->led_present)

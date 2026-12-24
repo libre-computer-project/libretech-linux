@@ -10127,6 +10127,32 @@ preempt_sync(struct rq *rq, int wake_flags,
 }
 
 /*
+ * SYNC_BATCH: a WF_SYNC waker keeps the CPU for a bounded window, so the
+ * wakeups it issues in a batch are not each a preemption. The window is the
+ * waker's runtime since it was picked, which update_curr_fair() has just
+ * brought up to date. (preempt_sync() reads rq_clock_task() - exec_start,
+ * which update_curr_fair() has just made zero, so it never ends its window.)
+ * Past the window the wakeup is judged as any other.
+ */
+static inline enum preempt_wakeup_action
+sync_batch_action(int wake_flags, struct sched_entity *pse,
+		  struct sched_entity *se)
+{
+	u64 threshold = sysctl_sched_migration_cost;
+	s64 ran = se->sum_exec_runtime - se->prev_sum_exec_runtime;
+
+	/* as in preempt_sync(): tasks stacking on one CPU get a shorter window */
+	if (wake_flags & WF_RQ_SELECTED)
+		threshold >>= 2;
+
+	if (ran < (s64)threshold)
+		return PREEMPT_WAKEUP_NONE;
+	if (entity_before(pse, se))
+		return PREEMPT_WAKEUP_RESCHED;
+	return PREEMPT_WAKEUP_PICK;
+}
+
+/*
  * Preempt the current task with a newly woken task if needed:
  */
 static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_flags)
@@ -10228,6 +10254,12 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
 		 */
 		if (wake_flags & WF_SYNC)
 			preempt_action = preempt_sync(rq, wake_flags, pse, se);
+	} else if (sched_feat(SYNC_BATCH) && (wake_flags & WF_SYNC)) {
+		/*
+		 * Without a buddy, still give a WF_SYNC waker a bounded window,
+		 * so wakeups it issues in a batch are not each preempted.
+		 */
+		preempt_action = sync_batch_action(wake_flags, pse, se);
 	}
 
 	switch (preempt_action) {

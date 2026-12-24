@@ -11,6 +11,7 @@
 #include <linux/device.h>
 #include <linux/ethtool.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/ioport.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -19,6 +20,8 @@
 #include <linux/platform_device.h>
 #include <linux/stmmac.h>
 
+#include "stmmac.h"
+#include "dwmac_dma.h"
 #include "stmmac_platform.h"
 
 #define PRG_ETH0			0x0
@@ -379,6 +382,49 @@ static int meson8b_init_prg_eth(struct meson8b_dwmac *dwmac)
 	return 0;
 }
 
+/*
+ * meson8b_dwmac_fix_reset - DMA reset with PRG_ETH0 re-initialization
+ *
+ * U-Boot may leave the MAC DMA and PRG_ETH0 glue registers in a dirty state
+ * (pending TX descriptors, wrong clock/PHY mode bits). The standard DMA soft
+ * reset only clears the MAC/DMA core but not the Amlogic-specific PRG_ETH0
+ * register, which controls PHY mode, TX clock, and reference clock enables.
+ *
+ * Since meson8b_init_prg_eth() and set_phy_mode() are only called at probe
+ * time, a corrupted PRG_ETH0 persists through every dev_close/dev_open reset
+ * cycle (including TX timeout recovery), causing an infinite TX timeout loop.
+ *
+ * This callback is invoked by stmmac_reset() on every DMA init -- both the
+ * initial dev_open and any subsequent TX timeout reset. It re-writes the
+ * meson-specific glue registers to a known-good state before issuing the
+ * standard DMA soft reset.
+ */
+static int meson8b_dwmac_fix_reset(struct stmmac_priv *priv)
+{
+	struct meson8b_dwmac *dwmac = priv->plat->bsp_priv;
+	void __iomem *ioaddr = priv->ioaddr;
+	u32 value;
+	int ret;
+
+	/* Re-initialize the Amlogic-specific PHY mode and clock registers */
+	ret = dwmac->data->set_phy_mode(dwmac);
+	if (ret)
+		return ret;
+
+	ret = meson8b_init_prg_eth(dwmac);
+	if (ret)
+		return ret;
+
+	/* Standard DMA soft reset */
+	value = readl(ioaddr + DMA_BUS_MODE);
+	value |= DMA_BUS_MODE_SFT_RESET;
+	writel(value, ioaddr + DMA_BUS_MODE);
+
+	return readl_poll_timeout(ioaddr + DMA_BUS_MODE, value,
+				  !(value & DMA_BUS_MODE_SFT_RESET),
+				  10000, 200000);
+}
+
 static int meson8b_dwmac_probe(struct platform_device *pdev)
 {
 	struct plat_stmmacenet_data *plat_dat;
@@ -393,6 +439,20 @@ static int meson8b_dwmac_probe(struct platform_device *pdev)
 	plat_dat = devm_stmmac_probe_config_dt(pdev, stmmac_res.mac);
 	if (IS_ERR(plat_dat))
 		return PTR_ERR(plat_dat);
+
+	/*
+	 * Which WoL engine a board uses is a board fact: the MAC PMT block
+	 * and the PHY's magic-packet detector are independent engines with
+	 * independent wake IRQs (GIC SPI 8 vs GPIOZ_14 on gpio_intc), so the
+	 * choice is a DT property, not a compiled-in pin. Mirrors
+	 * dwmac-mediatek.c's "mediatek,mac-wol" shape: "amlogic,mac-wol" on
+	 * the eth node selects the MAC engine; absent = today's behaviour
+	 * byte for byte (PHY WoL, no board changes unless it opts in).
+	 */
+	if (of_property_read_bool(pdev->dev.of_node, "amlogic,mac-wol"))
+		plat_dat->flags &= ~STMMAC_FLAG_USE_PHY_WOL;
+	else
+		plat_dat->flags |= STMMAC_FLAG_USE_PHY_WOL;
 
 	dwmac = devm_kzalloc_obj(&pdev->dev, *dwmac);
 	if (!dwmac)
@@ -460,6 +520,45 @@ static int meson8b_dwmac_probe(struct platform_device *pdev)
 		return ret;
 
 	plat_dat->bsp_priv = dwmac;
+	plat_dat->fix_soc_reset = meson8b_dwmac_fix_reset;
+
+	/*
+	 * SM1 (S905D3): interrupt 50 us after a received packet instead of
+	 * the core's 246, and hold the interrupt off for 100 us while packets
+	 * keep coming.  Measured on the S905D3 at 1 Gbit/s: round trip 459 to
+	 * 237 us, receive CPU at line rate 23.6% to 19.3%, about 3 points more
+	 * at 100 and 400 Mbit/s.  G12B (A311D) the same, measured twice at
+	 * 1 Gbit/s: round trip 1520 to 1269 us, receive CPU at line rate
+	 * 15.8% to 11.4%, 1 to 2.5 points more at 100 and 400 Mbit/s.  GXL
+	 * S905X the same, measured twice at 100 Mbit/s: round trip 1616 to
+	 * about 1398 us, receive CPU at line rate 23.6% to 13.6%, about 6.5
+	 * points more at 50 Mbit/s and up to 1.2 at 10.  The other SoCs on
+	 * this glue (S805X and S905D included) keep the defaults until they
+	 * are measured.  ethtool -C and the sysfs napi_defer_hard_irqs /
+	 * gro_flush_timeout still override.
+	 */
+	if (of_machine_is_compatible("amlogic,sm1") ||
+	    of_machine_is_compatible("amlogic,g12b") ||
+	    of_machine_is_compatible("amlogic,s905x")) {
+		plat_dat->rx_riwt_usec = 50;
+		plat_dat->sw_irq_defer = 1;
+		plat_dat->sw_irq_flush_ns = 100 * NSEC_PER_USEC;
+	}
+
+	/*
+	 * G12B (A311D): DMA bursts of 32 beats (x8) each way instead of the
+	 * core's 8.  At 8 the transmit DMA loses the bus to receive, and the
+	 * A311D sends about 840 Mbit/s both ways at once at 1 Gbit/s against
+	 * two different peers; at 32 it sends 896 and receives 937, one way
+	 * at a time and the round trip unchanged.  A longer receive burst does
+	 * most of it; a burst of 4 starves receive.  The other SoCs on this
+	 * glue keep the default until they are measured, and a device tree's
+	 * snps,pbl / snps,txpbl / snps,rxpbl still wins.
+	 */
+	if (of_machine_is_compatible("amlogic,g12b") &&
+	    !of_property_present(pdev->dev.of_node, "snps,pbl") &&
+	    !plat_dat->dma_cfg->txpbl && !plat_dat->dma_cfg->rxpbl)
+		plat_dat->dma_cfg->pbl = 32;
 
 	return stmmac_dvr_probe(&pdev->dev, plat_dat, &stmmac_res);
 }

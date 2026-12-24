@@ -430,7 +430,7 @@ static void scmi_create_protocol_devices(struct fwnode_handle *fwnode,
 					 int prot_id, const char *name)
 {
 	mutex_lock(&info->devreq_mtx);
-	scmi_device_create(fwnode, info->dev, prot_id, name);
+	scmi_device_create(fwnode, info->dev, &info->version, prot_id, name);
 	mutex_unlock(&info->devreq_mtx);
 }
 
@@ -2816,7 +2816,8 @@ static int scmi_chan_setup(struct scmi_info *info, struct fwnode_handle *fwnode,
 	snprintf(name, sizeof(name), SCMI_TRANSPORT_DEVNAME_PREFIX "_%s_%02X",
 		 idx ? "rx" : "tx", prot_id);
 	/* Create a uniquely named, dedicated transport device for this chan */
-	tdev = scmi_device_create(fwnode, info->dev, prot_id, name);
+	tdev = scmi_device_create(fwnode, info->dev, &info->version, prot_id,
+				  name);
 	if (!tdev) {
 		dev_err(info->dev,
 			"failed to create transport device (%s)\n", name);
@@ -3021,6 +3022,10 @@ static int scmi_device_request_notifier(struct notifier_block *nb,
 	fwnode = idr_find(&info->active_protocols, id_table->protocol_id);
 	rcu_read_unlock();
 	if (!fwnode)
+		return NOTIFY_DONE;
+
+	/* Another vendor's driver for the same (vendor) protocol number */
+	if (!scmi_device_id_vendor_match(id_table, &info->version))
 		return NOTIFY_DONE;
 
 	dev_dbg(info->dev, "%sRequested device (%s) for protocol 0x%x\n",

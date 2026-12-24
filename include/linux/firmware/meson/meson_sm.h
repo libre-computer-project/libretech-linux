@@ -12,6 +12,7 @@ enum {
 	SM_EFUSE_WRITE,
 	SM_EFUSE_USER_MAX,
 	SM_GET_CHIP_ID,
+	SM_TEST_N_DIR,
 	SM_THERMAL_CALIB_READ,
 	SM_A1_PWRC_SET,
 	SM_A1_PWRC_GET,
@@ -30,5 +31,13 @@ int meson_sm_call_read(struct meson_sm_firmware *fw, void *buffer,
 struct meson_sm_firmware *meson_sm_get(struct device_node *firmware_node);
 int meson_sm_get_thermal_calib(struct meson_sm_firmware *fw, u32 *trim_info,
 			       u32 tsensor_id);
+
+#define MESON_SM_SERIAL_SIZE	12
+int meson_sm_get_serial(struct meson_sm_firmware *fw, u8 *serial);
+
+struct arm_smccc_1_2_regs;
+int meson_sm_call_smc64(struct meson_sm_firmware *fw,
+			struct arm_smccc_1_2_regs *regs, const void *in,
+			size_t in_len, void *out, size_t out_len);
 
 #endif /* _MESON_SM_FW_H_ */

@@ -4,9 +4,11 @@
 #define __SOC_MEDIATEK_MT8188_MMSYS_H
 
 #include <linux/soc/mediatek/mtk-mmsys.h>
+#include <dt-bindings/clock/mediatek,mt8188-clk.h>
 #include <dt-bindings/reset/mt8188-resets.h>
 
 #define MT8188_VDO0_SW0_RST_B				0x190
+#define MT8188_VDO0_SW1_RST_B				0x194
 #define MT8188_VDO0_OVL_MOUT_EN				0xf14
 #define MT8188_MOUT_DISP_OVL0_TO_DISP_RDMA0		BIT(0)
 #define MT8188_MOUT_DISP_OVL0_TO_DISP_WDMA0		BIT(1)
@@ -17,6 +19,8 @@
 
 #define MT8188_VDO0_SEL_IN				0xf34
 #define MT8188_VDO0_SEL_OUT				0xf38
+#define MT8188_SOUT_VDO1_VIRTUAL0_TO_MASK		BIT(0)
+#define MT8188_SOUT_VDO1_VIRTUAL0_TO_VPP_MERGE		(0 << 0)
 
 #define MT8188_VDO0_DISP_RDMA_SEL			0xf40
 #define MT8188_SOUT_DISP_RDMA0_TO_MASK			GENMASK(2, 0)
@@ -49,6 +53,7 @@
 #define MT8188_VDO0_VPP_MERGE_SEL			0xf60
 #define MT8188_SEL_IN_VPP_MERGE_FROM_MASK		GENMASK(1, 0)
 #define MT8188_SEL_IN_VPP_MERGE_FROM_DSC_WRAP0_OUT	(0 << 0)
+#define MT8188_SEL_IN_VPP_MERGE_FROM_VDO1_VIRTUAL0	(2 << 0)
 #define MT8188_SEL_IN_VPP_MERGE_FROM_DITHER0_OUT	(3 << 0)
 
 #define MT8188_SOUT_VPP_MERGE_TO_MASK			GENMASK(6, 4)
@@ -71,13 +76,24 @@
 #define MT8188_SOUT_DSC_WRAP0_OUT_TO_VPP_MERGE		BIT(18)
 #define MT8188_SOUT_DSC_WRAP0_OUT_TO_DISP_WDMA0		BIT(19)
 
+/* WDMA0's input; 2 (VPP_MERGE0) found on silicon, 0 is the reset value */
+#define MT8188_VDO0_DISP_WDMA_SEL			0xf6c
+#define MT8188_SEL_IN_DISP_WDMA0_FROM_MASK		GENMASK(1, 0)
+#define MT8188_SEL_IN_DISP_WDMA0_FROM_VPP_MERGE		(2 << 0)
+
+/* frame size of the vdosys1 -> vdosys0 relay, vdosys0 side */
+#define MT8188_VDO0_DL_RELAY2_CFG_WD			0x248
+
 #define MT8188_VDO1_SW0_RST_B					0x1d0
+#define MT8188_VDO1_MOUT_RST					0xf00
 #define MT8188_VDO1_HDR_TOP_CFG					0xd00
 #define MT8188_VDO1_MIXER_IN1_ALPHA				0xd30
 #define MT8188_VDO1_MIXER_IN1_PAD				0xd40
 #define MT8188_VDO1_MIXER_VSYNC_LEN				0xd5c
 #define MT8188_VDO1_MERGE0_ASYNC_CFG_WD				0xe30
 #define MT8188_VDO1_HDRBE_ASYNC_CFG_WD				0xe70
+/* frame size of the vdosys1 -> vdosys0 relay, vdosys1 side */
+#define MT8188_VDO1_OUT_CFG_WD					0xee0
 #define MT8188_VDO1_VPP_MERGE0_P0_SEL_IN			0xf04
 #define MT8188_VPP_MERGE0_P0_SEL_IN_FROM_MDP_RDMA0		1
 #define MT8188_VDO1_VPP_MERGE0_P1_SEL_IN			0xf08
@@ -86,7 +102,9 @@
 #define MT8188_DISP_DPI1_SEL_IN_FROM_VPP_MERGE4_MOUT		0
 #define MT8188_VDO1_DISP_DP_INTF0_SEL_IN			0xf14
 #define MT8188_DISP_DP_INTF0_SEL_IN_FROM_VPP_MERGE4_MOUT	0
+/* MERGE4_MOUT_EN in the register manual: one enable bit per output */
 #define MT8188_VDO1_MERGE4_SOUT_SEL				0xf18
+#define MT8188_MERGE4_SOUT_TO_VDO0				BIT(0)
 #define MT8188_MERGE4_SOUT_TO_DPI1_SEL				BIT(2)
 #define MT8188_MERGE4_SOUT_TO_DP_INTF0_SEL			BIT(3)
 #define MT8188_VDO1_MIXER_IN1_SEL_IN				0xf24
@@ -256,6 +274,16 @@ static const struct mtk_mmsys_routes mmsys_mt8188_routing_table[] = {
 	MMSYS_ROUTE(MERGE, 0, WDMA, 0,
 		    MT8188_VDO0_VPP_MERGE_SEL, MT8188_SOUT_VPP_MERGE_TO_MASK,
 		    MT8188_SOUT_VPP_MERGE_TO_DISP_WDMA0),
+	MMSYS_ROUTE(MERGE, 0, WDMA, 0,
+		    MT8188_VDO0_DISP_WDMA_SEL, MT8188_SEL_IN_DISP_WDMA0_FROM_MASK,
+		    MT8188_SEL_IN_DISP_WDMA0_FROM_VPP_MERGE),
+	/* vdosys1's output (MERGE5, its merge4) into VPP_MERGE0 */
+	MMSYS_ROUTE(MERGE, 5, MERGE, 0,
+		    MT8188_VDO0_SEL_OUT, MT8188_SOUT_VDO1_VIRTUAL0_TO_MASK,
+		    MT8188_SOUT_VDO1_VIRTUAL0_TO_VPP_MERGE),
+	MMSYS_ROUTE(MERGE, 5, MERGE, 0,
+		    MT8188_VDO0_VPP_MERGE_SEL, MT8188_SEL_IN_VPP_MERGE_FROM_MASK,
+		    MT8188_SEL_IN_VPP_MERGE_FROM_VDO1_VIRTUAL0),
 	MMSYS_ROUTE(MERGE, 0, DSC, 0,
 		    MT8188_VDO0_VPP_MERGE_SEL, MT8188_SOUT_VPP_MERGE_TO_MASK,
 		    MT8188_SOUT_VPP_MERGE_TO_DSC_WRAP0_IN),
@@ -313,15 +341,48 @@ static const struct mtk_mmsys_routes mmsys_mt8188_vdo1_routing_table[] = {
 	MMSYS_ROUTE(MERGE, 5, DPI, 1,
 		    MT8188_VDO1_DISP_DPI1_SEL_IN, GENMASK(1, 0),
 		    MT8188_DISP_DPI1_SEL_IN_FROM_VPP_MERGE4_MOUT),
+	/* each output its own bit: a modeset keeps the other enables */
 	MMSYS_ROUTE(MERGE, 5, DPI, 1,
-		    MT8188_VDO1_MERGE4_SOUT_SEL, GENMASK(3, 0),
+		    MT8188_VDO1_MERGE4_SOUT_SEL, MT8188_MERGE4_SOUT_TO_DPI1_SEL,
 		    MT8188_MERGE4_SOUT_TO_DPI1_SEL),
 	MMSYS_ROUTE(MERGE, 5, DP_INTF, 1,
 		    MT8188_VDO1_DISP_DP_INTF0_SEL_IN, GENMASK(1, 0),
 		    MT8188_DISP_DP_INTF0_SEL_IN_FROM_VPP_MERGE4_MOUT),
 	MMSYS_ROUTE(MERGE, 5, DP_INTF, 1,
-		    MT8188_VDO1_MERGE4_SOUT_SEL, GENMASK(3, 0),
+		    MT8188_VDO1_MERGE4_SOUT_SEL, MT8188_MERGE4_SOUT_TO_DP_INTF0_SEL,
 		    MT8188_MERGE4_SOUT_TO_DP_INTF0_SEL),
+	/* vdosys1's output to vdosys0, beside the display it drives */
+	MMSYS_ROUTE(MERGE, 5, WDMA, 0,
+		    MT8188_VDO1_MERGE4_SOUT_SEL, MT8188_MERGE4_SOUT_TO_VDO0,
+		    MT8188_MERGE4_SOUT_TO_VDO0),
+};
+
+/* relay frame sizes a vdosys1 -> vdosys0 path needs, per side */
+static const u16 mmsys_mt8188_vdo0_cross_sys_cfg_wd[] = {
+	MT8188_VDO0_DL_RELAY2_CFG_WD,
+};
+
+static const u16 mmsys_mt8188_vdo1_main_sys_cfg_wd[] = {
+	MT8188_VDO1_OUT_CFG_WD,
+};
+
+/* the path's resets: vdosys1's OUT_DL_RELAY; vdosys0's DL_ASYNC2, MERGE0 */
+static const struct mtk_mmsys_link_rst mmsys_mt8188_vdo1_main_sys_link_rst[] = {
+	{ MT8188_VDO1_MOUT_RST, 3, true },
+};
+
+static const struct mtk_mmsys_link_rst mmsys_mt8188_vdo0_cross_sys_link_rst[] = {
+	{ MT8188_VDO0_SW1_RST_B, 5, false },
+	{ MT8188_VDO0_SW0_RST_B, 24, false },
+};
+
+/* the path's async gates, in each mmsys' own clock provider */
+static const u8 mmsys_mt8188_vdo0_cross_sys_clk[] = {
+	CLK_VDO0_DL_ASYNC2,
+};
+
+static const u8 mmsys_mt8188_vdo1_main_sys_clk[] = {
+	CLK_VDO1_MERGE_VDO1_DL_ASYNC,
 };
 
 #endif /* __SOC_MEDIATEK_MT8188_MMSYS_H */

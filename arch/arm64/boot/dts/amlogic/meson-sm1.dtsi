@@ -148,34 +148,40 @@
 			opp-microvolt = <790000>;
 		};
 
-		opp-1500000000 {
-			opp-hz = /bits/ 64 <1500000000>;
-			opp-microvolt = <800000>;
-		};
-
 		opp-1608000000 {
 			opp-hz = /bits/ 64 <1608000000>;
 			opp-microvolt = <810000>;
 		};
 
-		opp-1704000000 {
-			opp-hz = /bits/ 64 <1704000000>;
-			opp-microvolt = <850000>;
-		};
-
 		opp-1800000000 {
 			opp-hz = /bits/ 64 <1800000000>;
-			opp-microvolt = <900000>;
+			opp-microvolt = <940000>;
 		};
 
 		opp-1908000000 {
 			opp-hz = /bits/ 64 <1908000000>;
-			opp-microvolt = <950000>;
+			opp-microvolt = <1000000>;
 		};
 	};
 };
 
 &apb {
+	csi_dphy: phy@50000 {
+		compatible = "amlogic,g12a-mipi-csi-dphy";
+		reg = <0x0 0x50000 0x0 0x2000>;
+		clocks = <&clkc CLKID_MIPI_ISP_CSI_PHY0>,
+			 <&clkc CLKID_MIPI_CSI_PHY_CLK0>;
+		clock-names = "pclk", "phy";
+		phys = <&csi_analog_dphy>;
+		phy-names = "analog";
+		#phy-cells = <0>;
+		status = "disabled";
+	};
+
+	/* CSI-2 host on SM1 is at 0xFFE0C000, outside APB.
+	 * Keep a disabled placeholder here; real node is in &{/soc}.
+	 */
+
 	audio: bus@60000 {
 		compatible = "simple-bus";
 		reg = <0x0 0x60000 0x0 0x1000>;
@@ -310,6 +316,15 @@
 			clocks = <&clkc_audio AUD_CLKID_DDR_ARB>;
 		};
 
+		loopback_a: audio-controller@2c0 {
+			compatible = "amlogic,sm1-loopback";
+			reg = <0x0 0x2c0 0x0 0x34>;
+			sound-name-prefix = "LB_A";
+			clocks = <&clkc_audio AUD_CLKID_LOOPBACK>;
+			clock-names = "pclk";
+			status = "disabled";
+		};
+
 		tdmin_a: audio-controller@300 {
 			compatible = "amlogic,sm1-tdmin";
 			reg = <0x0 0x300 0x0 0x40>;
@@ -442,6 +457,19 @@
 			status = "disabled";
 		};
 
+		spdifout_b: audio-controller@680 {
+			compatible = "amlogic,sm1-spdifout",
+				     "amlogic,axg-spdifout";
+			reg = <0x0 0x680 0x0 0x50>;
+			#sound-dai-cells = <0>;
+			sound-name-prefix = "SPDIFOUT_B";
+			clocks = <&clkc_audio AUD_CLKID_SPDIFOUT_B>,
+				 <&clkc_audio AUD_CLKID_SPDIFOUT_B_CLK>;
+			clock-names = "pclk", "mclk";
+			resets = <&clkc_audio AUD_RESET_SPDIFOUT_B>;
+			status = "disabled";
+		};
+
 		toacodec: audio-controller@740 {
 			compatible = "amlogic,sm1-toacodec",
 				     "amlogic,g12a-toacodec";
@@ -506,6 +534,56 @@
 		resets = <&clkc_audio AUD_RESET_PDM>;
 		status = "disabled";
 	};
+
+	aed: audio-controller@62000 {
+		compatible = "amlogic,sm1-aed";
+		reg = <0x0 0x62000 0x0 0x21c>;
+		#sound-dai-cells = <0>;
+		clocks = <&clkc_audio AUD_CLKID_EQDRC>,
+			 <&clkc_audio AUD_CLKID_EQDRC_CLK>;
+		clock-names = "pclk", "eqdrc";
+		assigned-clocks = <&clkc_audio AUD_CLKID_EQDRC_CLK_SEL>,
+				  <&clkc_audio AUD_CLKID_EQDRC_CLK>;
+		assigned-clock-parents = <&clkc CLKID_FCLK_DIV5>, <0>;
+		assigned-clock-rates = <0>, <200000000>;
+		status = "disabled";
+	};
+
+	/* resampler A: 48 kHz x 256 from master clock F, which no TDM uses */
+	resample_a: audio-controller@61c00 {
+		compatible = "amlogic,sm1-resample";
+		reg = <0x0 0x61c00 0x0 0x108>;
+		clocks = <&clkc_audio AUD_CLKID_RESAMPLE>,
+			 <&clkc_audio AUD_CLKID_RESAMPLE_CLK>;
+		clock-names = "pclk", "resample";
+		assigned-clocks = <&clkc_audio AUD_CLKID_MST_F_MCLK_SEL>,
+				  <&clkc_audio AUD_CLKID_MST_F_MCLK>,
+				  <&clkc_audio AUD_CLKID_RESAMPLE_CLK_SEL>,
+				  <&clkc_audio AUD_CLKID_RESAMPLE_CLK>;
+		assigned-clock-parents = <&clkc CLKID_MPLL2>, <0>,
+					 <&clkc_audio AUD_CLKID_MST_F_MCLK>, <0>;
+		assigned-clock-rates = <0>, <12288000>, <0>, <12288000>;
+		status = "disabled";
+	};
+
+	/* voice activity detector: core at 25 MHz from fclk_div5 */
+	vad: audio-controller@61800 {
+		compatible = "amlogic,sm1-vad";
+		reg = <0x0 0x61800 0x0 0xc8>,
+		      <0x0 0x60748 0x0 0x4>;
+		reg-names = "vad", "tovad";
+		interrupts = <GIC_SPI 155 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 48 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "wakeup", "frame";
+		clocks = <&clkc_audio AUD_CLKID_TOVAD>,
+			 <&clkc_audio AUD_CLKID_VAD_CLK>;
+		clock-names = "pclk", "vad";
+		assigned-clocks = <&clkc_audio AUD_CLKID_VAD_CLK_SEL>,
+				  <&clkc_audio AUD_CLKID_VAD_CLK>;
+		assigned-clock-parents = <&clkc CLKID_FCLK_DIV5>, <0>;
+		assigned-clock-rates = <0>, <25000000>;
+		status = "disabled";
+	};
 };
 
 &cecb_AO {
@@ -562,6 +640,22 @@
 	compatible = "amlogic,sm1-ddr-pmu";
 };
 
+&dmc {
+	/*
+	 * Same channel-control window as G12B (DMC_AM0_CHAN_CTRL at 0xff638180,
+	 * firmware leaves every priority at 0). Scanout cannot wait: the VPU
+	 * read ports (16/17/18) get the top weight. Port 16 is the OSD
+	 * scanout here too: the DDR PMU's vpu_read1 filter reads the mode's
+	 * whole 1024x768x4x60 rate on an AML-S905D3-CC.
+	 */
+	dmc_qos: qos@180 {
+		compatible = "amlogic,sm1-dmc-port-priority",
+			     "amlogic,g12b-dmc-port-priority";
+		reg = <0x0 0x180 0x0 0x140>;
+		amlogic,port-priority = <16 7>, <17 7>, <18 7>;
+	};
+};
+
 &pwrc {
 	compatible = "amlogic,meson-sm1-pwrc";
 };
@@ -580,12 +674,109 @@
 
 &vpu {
 	power-domains = <&pwrc PWRC_SM1_VPU_ID>;
+	/*
+	 * VDIN0's go-field (vsync) and write-done lines, which the writeback
+	 * runs from instead of polling (S905D3 interrupt map: GIC IDs 115,
+	 * vdin0_vsync_int, and 111, vid0_wr_irq). Both pulse once a frame while
+	 * VDIN0 captures, measured on an AML-S905D3-CC.
+	 */
+	interrupts = <GIC_SPI 3 IRQ_TYPE_EDGE_RISING>,
+		     <GIC_SPI 83 IRQ_TYPE_EDGE_RISING>,
+		     <GIC_SPI 79 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "vsync", "vdin0-vsync", "vdin0-wr";
+};
+
+&ge2d {
+	compatible = "amlogic,sm1-ge2d";
+	power-domains = <&pwrc PWRC_SM1_GE2D_ID>;
 };
 
 &usb {
 	power-domains = <&pwrc PWRC_SM1_USB_ID>;
 };
 
+/*
+ * The NPU's wiring is an SM1 fact, but the IP is present only on the
+ * S905D3 (S905X3 has none): each S905D3 board enables it.
+ */
 &npu {
 	power-domains = <&pwrc PWRC_SM1_NNA_ID>;
+	interrupts = <GIC_SPI 186 IRQ_TYPE_LEVEL_HIGH>;
+};
+
+&{/soc} {
+	csi: csi@ffe0c000 {
+		compatible = "amlogic,g12a-csi2";
+		reg = <0x0 0xffe0c000 0x0 0x1000>;
+		phys = <&csi_dphy>;
+		phy-names = "dphy";
+		power-domains = <&pwrc PWRC_SM1_CSI_ID>;
+		status = "disabled";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+			};
+
+			port@1 {
+				reg = <1>;
+
+				csi_out: endpoint {
+					remote-endpoint = <&cap_in>;
+				};
+			};
+		};
+	};
+
+	wave420l: hevc-encoder@ff610000 {
+		compatible = "amlogic,meson-sm1-wave420l";
+		reg = <0x0 0xff610000 0x0 0x4000>;
+		interrupts = <GIC_SPI 187 IRQ_TYPE_EDGE_RISING>;
+		clocks = <&clkc CLKID_DOS>,
+			 <&clkc CLKID_WAVE420L_A>,
+			 <&clkc CLKID_WAVE420L_B>,
+			 <&clkc CLKID_WAVE420L_C>;
+		clock-names = "dos", "wave420_aclk", "wave420_bclk", "wave420_cclk";
+		assigned-clocks = <&clkc CLKID_WAVE420L_A_SEL>,
+				  <&clkc CLKID_WAVE420L_B_SEL>,
+				  <&clkc CLKID_WAVE420L_C_SEL>,
+				  <&clkc CLKID_WAVE420L_A>,
+				  <&clkc CLKID_WAVE420L_B>,
+				  <&clkc CLKID_WAVE420L_C>;
+		assigned-clock-parents = <&clkc CLKID_FCLK_DIV3>,
+					 <&clkc CLKID_FCLK_DIV3>,
+					 <&clkc CLKID_FCLK_DIV3>;
+		assigned-clock-rates = <0>, <0>, <0>,
+				       <666666667>, <666666667>, <666666667>;
+		amlogic,hhi-sysctrl = <&hhi>;
+		amlogic,ao-sysctrl = <&rti>;
+		status = "disabled";
+	};
+
+	csi_capture: csi-capture@ffe0d000 {
+		compatible = "amlogic,g12a-csi-capture";
+		reg = <0x0 0xffe0d000 0x0 0x2000>;
+		clocks = <&clkc CLKID_MIPI_ISP_GATE>,
+			 <&clkc CLKID_MIPI_ISP>,
+			 <&clkc CLKID_CSI2_ADAPT>,
+			 <&clkc CLKID_VPU_CLKB>;
+		clock-names = "gate", "isp", "adapt", "viu-b";
+		power-domains = <&pwrc PWRC_SM1_CSI_ID>;
+		/*
+		 * No interrupt: VDIN1's v-sync (vendor vdin1, GIC SPI 85) and
+		 * SPI 83 never fire for this capture, so the driver's line-count
+		 * poll is the frame boundary.
+		 */
+		amlogic,canvas = <&canvas>;
+		status = "disabled";
+
+		port {
+			cap_in: endpoint {
+				remote-endpoint = <&csi_out>;
+			};
+		};
+	};
 };

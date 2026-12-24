@@ -126,6 +126,7 @@ struct mali_c55_isp_format_info {
 	u32 shifted_code;
 	bool bypass;
 	u32 order;
+	u8 bits;	/* the input formatter's depth; 0 for 20 */
 };
 
 enum mali_c55_planes {
@@ -234,8 +235,52 @@ struct mali_c55_context {
 	struct list_head list;
 };
 
+/**
+ * struct mali_c55_hw - what differs between the ISPs this driver runs
+ * @gps_removed: GLOBAL_PARAMETER_STATUS (0x68) lists statically REMOVED
+ *		 blocks (bit 0 demosaic RGBIr, 1 CA correction, 2 DS pipe,
+ *		 3 3D LUT, 4 Sinter version), as on the Amlogic G12B ISP, not
+ *		 the Mali-C55's FITTED bits; the pong config space is present
+ * @optional_clks: the clocks are optional; the G12B ISP has one core
+ *		   clock (cts_mipi_isp_clk), named "vclk"
+ * @input_port_g12b: the input-port block (0x80-0x94) has the G12B meanings:
+ *		     preset and sync selects at 0x80/0x84, HC_LIMIT beside
+ *		     HC_START at 0x88
+ * @bayer_post_mirror: the Bayer order register (0x18e8c) also holds the
+ *		       order after the mirror block in bits 9:8, which must
+ *		       equal the order before it (bits 1:0) while the mirror
+ *		       is bypassed (BSP acamera_isp1_config.h)
+ * @sensor_offs_base: the sensor offset pre-shading 00 register when not the
+ *		      C55's (G12B: 0x1abc8, one register lower, BSP
+ *		      acamera_isp1_config.h; 01/10/11 follow it); 0 for the C55's
+ * @stats_g12b: the statistics memories are laid out as on the G12B: the
+ *		1024-bin histogram at 0x24a8 and a metering memory per config
+ *		space at 0x44b0 (+0x17fc0 for pong), sized for 33x33 zones
+ * @bypass_2_extra: further BYPASS_2 (0x18eb8) bits set at stream start, for
+ *		    blocks this ISP has and the driver does not program
+ * @bypass_4_extra: the same for BYPASS_4 (0x18ec0)
+ */
+struct mali_c55_hw {
+	bool gps_removed;
+	bool optional_clks;
+	bool input_port_g12b;
+	bool bayer_post_mirror;
+	u32 sensor_offs_base;
+	bool stats_g12b;
+	u32 bypass_2_extra;
+	u32 bypass_4_extra;
+	bool fr_bypass_g12b;
+	bool nonequ_gamma_g12b;
+	bool pf_correction_g12b;
+	bool ca_correction_g12b;
+	bool lut3d_g12b;
+	bool temper_g12b;
+	bool radial_shading_g12b;
+};
+
 struct mali_c55 {
 	struct device *dev;
+	const struct mali_c55_hw *hw;
 	void __iomem *base;
 	struct clk_bulk_data clks[MALI_C55_NUM_CLKS];
 	struct reset_control_bulk_data resets[MALI_C55_NUM_RESETS];
@@ -257,7 +302,24 @@ struct mali_c55 {
 
 	struct mali_c55_context context;
 	u32 next_config;
+
+	/*
+	 * Temper's frame buffer in DDR: allocated once a parameters buffer
+	 * enables temper, regrown at ISP start, freed at remove. temper_buf
+	 * is published last (release) and read by the parameters handler in
+	 * interrupt context (acquire); temper_lock serialises the process
+	 * context paths that allocate it.
+	 */
+	struct mutex temper_lock;
+	void *temper_buf;
+	dma_addr_t temper_dma;
+	size_t temper_size;
+	u32 temper_line;
 };
+
+int mali_c55_temper_request(struct mali_c55 *mali_c55);
+void mali_c55_temper_resize(struct mali_c55 *mali_c55, u32 width, u32 height);
+void mali_c55_temper_free(struct mali_c55 *mali_c55);
 
 void mali_c55_write(struct mali_c55 *mali_c55, unsigned int addr, u32 val);
 void mali_c55_cap_dev_write(struct mali_c55_cap_dev *cap_dev, unsigned int addr,
@@ -265,6 +327,7 @@ void mali_c55_cap_dev_write(struct mali_c55_cap_dev *cap_dev, unsigned int addr,
 void mali_c55_update_bits(struct mali_c55 *mali_c55, unsigned int addr,
 			  u32 mask, u32 val);
 u32 mali_c55_read(struct mali_c55 *mali_c55, unsigned int addr);
+int mali_c55_safe_stop(struct mali_c55 *mali_c55);
 void mali_c55_ctx_write(struct mali_c55 *mali_c55, unsigned int addr, u32 val);
 u32 mali_c55_ctx_read(struct mali_c55 *mali_c55, unsigned int addr);
 void mali_c55_ctx_update_bits(struct mali_c55 *mali_c55, unsigned int addr,

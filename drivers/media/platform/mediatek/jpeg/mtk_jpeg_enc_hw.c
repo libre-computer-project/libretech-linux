@@ -238,6 +238,16 @@ static void mtk_jpegenc_put_buf(struct mtk_jpegenc_comp_dev *jpeg)
 			if (tmp_dst_done_buf->frame_num ==
 				ctx->last_done_frame_num) {
 				list_del(&tmp_dst_done_buf->list);
+				/*
+				 * The frame of the last OUTPUT buffer queued
+				 * before V4L2_ENC_CMD_STOP: returned in frame
+				 * order, it ends the drain.
+				 */
+				if (tmp_dst_done_buf->last) {
+					tmp_dst_done_buf->last = false;
+					tmp_dst_done_buf->b.flags |= V4L2_BUF_FLAG_LAST;
+					v4l2_m2m_mark_stopped(ctx->fh.m2m_ctx);
+				}
 				v4l2_m2m_buf_done(&tmp_dst_done_buf->b,
 						  VB2_BUF_STATE_DONE);
 				ctx->last_done_frame_num++;
@@ -255,8 +265,13 @@ static void mtk_jpegenc_timeout_work(struct work_struct *work)
 			     struct mtk_jpegenc_comp_dev,
 			     job_timeout_work);
 	struct mtk_jpeg_dev *master_jpeg = cjpeg->master_dev;
+	struct mtk_jpeg_ctx *ctx = cjpeg->hw_param.curr_ctx;
 	enum vb2_buffer_state buf_state = VB2_BUF_STATE_ERROR;
 	struct vb2_v4l2_buffer *src_buf, *dst_buf;
+
+	/* the IRQ completed this job already */
+	if (atomic_cmpxchg(&cjpeg->job_claim, 1, 0) != 1)
+		return;
 
 	src_buf = cjpeg->hw_param.src_buffer;
 	dst_buf = cjpeg->hw_param.dst_buffer;
@@ -265,11 +280,16 @@ static void mtk_jpegenc_timeout_work(struct work_struct *work)
 	mtk_jpeg_enc_reset(cjpeg->reg_base);
 	clk_disable_unprepare(cjpeg->venc_clk.clks->clk);
 	pm_runtime_put(cjpeg->dev);
+	/*
+	 * Return the buffers before the core is marked idle: once it is, the
+	 * worker may hand it a new job and overwrite hw_param.
+	 */
+	v4l2_m2m_buf_done(src_buf, buf_state);
+	mtk_jpegenc_put_buf(cjpeg);
 	cjpeg->hw_state = MTK_JPEG_HW_IDLE;
 	atomic_inc(&master_jpeg->hw_rdy);
 	wake_up(&master_jpeg->hw_wq);
-	v4l2_m2m_buf_done(src_buf, buf_state);
-	mtk_jpegenc_put_buf(cjpeg);
+	mtk_jpeg_job_left_hw(master_jpeg, ctx);
 }
 
 static irqreturn_t mtk_jpegenc_hw_irq_handler(int irq, void *priv)
@@ -283,6 +303,18 @@ static irqreturn_t mtk_jpegenc_hw_irq_handler(int irq, void *priv)
 	struct mtk_jpegenc_comp_dev *jpeg = priv;
 	struct mtk_jpeg_dev *master_jpeg = jpeg->master_dev;
 
+	/*
+	 * Read and acknowledge the status first. Nothing pending: not ours
+	 * (a timeout reset the core, which may already run a newer job).
+	 * Then take the job; if the timeout work took it, it completes it.
+	 */
+	irq_status = readl(jpeg->reg_base + JPEG_ENC_INT_STS) &
+		JPEG_ENC_INT_STATUS_MASK_ALLIRQ;
+	if (!irq_status)
+		return IRQ_NONE;
+	writel(0, jpeg->reg_base + JPEG_ENC_INT_STS);
+	if (atomic_cmpxchg(&jpeg->job_claim, 1, 0) != 1)
+		return IRQ_HANDLED;
 	cancel_delayed_work(&jpeg->job_timeout_work);
 
 	ctx = jpeg->hw_param.curr_ctx;
@@ -290,10 +322,6 @@ static irqreturn_t mtk_jpegenc_hw_irq_handler(int irq, void *priv)
 	dst_buf = jpeg->hw_param.dst_buffer;
 	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf);
 
-	irq_status = readl(jpeg->reg_base + JPEG_ENC_INT_STS) &
-		JPEG_ENC_INT_STATUS_MASK_ALLIRQ;
-	if (irq_status)
-		writel(0, jpeg->reg_base + JPEG_ENC_INT_STS);
 	if (!(irq_status & JPEG_ENC_INT_STATUS_DONE))
 		dev_warn(jpeg->dev, "Jpg Enc occurs unknown Err.");
 
@@ -303,12 +331,20 @@ static irqreturn_t mtk_jpegenc_hw_irq_handler(int irq, void *priv)
 	buf_state = VB2_BUF_STATE_DONE;
 	v4l2_m2m_buf_done(src_buf, buf_state);
 	mtk_jpegenc_put_buf(jpeg);
-	pm_runtime_put(ctx->jpeg->dev);
+	pm_runtime_put(jpeg->dev);
 	clk_disable_unprepare(jpeg->venc_clk.clks->clk);
 
 	jpeg->hw_state = MTK_JPEG_HW_IDLE;
-	wake_up(&master_jpeg->hw_wq);
+	/*
+	 * Increment hw_rdy BEFORE waking the worker to avoid a lost wakeup:
+	 * mtk_jpegenc_worker() re-checks hw_rdy when woken, so a wake that
+	 * precedes the increment is missed (the worker sees 0 and sleeps
+	 * again, and the later inc issues no further wake). Match the correct
+	 * order already used by mtk_jpegenc_timeout_work().
+	 */
 	atomic_inc(&master_jpeg->hw_rdy);
+	wake_up(&master_jpeg->hw_wq);
+	mtk_jpeg_job_left_hw(master_jpeg, ctx);
 
 	return IRQ_HANDLED;
 }
@@ -322,13 +358,18 @@ static int mtk_jpegenc_hw_init_irq(struct mtk_jpegenc_comp_dev *dev)
 	if (dev->jpegenc_irq < 0)
 		return dev->jpegenc_irq;
 
-	ret = devm_request_irq(&pdev->dev,
-			       dev->jpegenc_irq,
-			       mtk_jpegenc_hw_irq_handler,
-			       0,
-			       pdev->name, dev);
+	/*
+	 * Threaded: the handler ends the job with clk_disable_unprepare(),
+	 * which takes the clk prepare mutex and may sleep.
+	 */
+	ret = devm_request_threaded_irq(&pdev->dev,
+					dev->jpegenc_irq,
+					NULL,
+					mtk_jpegenc_hw_irq_handler,
+					IRQF_ONESHOT,
+					pdev->name, dev);
 	if (ret) {
-		dev_err(&pdev->dev, "Failed to devm_request_irq %d (%d)",
+		dev_err(&pdev->dev, "Failed to request irq %d (%d)",
 			dev->jpegenc_irq, ret);
 		return ret;
 	}

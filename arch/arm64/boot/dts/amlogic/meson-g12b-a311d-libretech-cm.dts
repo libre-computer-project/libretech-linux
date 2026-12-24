@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2026 Libre Computer
+ *
+ * AML-A311D-CM on the open firmware chain (our TF-A, low-16 MiB secure
+ * layout): the control and booted DTB of the aml-a311d-cm u-boot target.
+ * The vendor chain boots the module on its carriers only:
+ * meson-g12b-a311d-libretech-cm-rpi-cm4-io-vendor.dts and
+ * meson-g12b-a311d-libretech-cm-rpi-cm5-io-vendor.dts.
+ */
+
+/dts-v1/;
+
+#include "meson-g12b-a311d.dtsi"
+#include "meson-libretech-cottonwood-cm.dtsi"
+#include "meson-g12b-libretech-cottonwood-cm.dtsi"
+#include "meson-g12-lc-firmware.dtsi"
+#include "meson-g12b-lc-scmi.dtsi"
+
+/ {
+	compatible = "libretech,aml-a311d-cm", "amlogic,a311d", "amlogic,g12b";
+	model = "Libre Computer AML-A311D-CM";
+
+	aliases {
+		/* no battery RTC: the vRTC, whose kept time the SC holds, is rtc0 */
+		rtc0 = &vrtc;
+	};
+
+	reserved-memory {
+		linux,cma {
+			/*
+			 * AML-A311D-CM comes in up to 4 GiB RAM variants: a cap of
+			 * 896 MiB, 7/32 of 4 GiB. U-Boot sizes and places the pool
+			 * (meson_fixup_cma_size()), a static range at the top of the
+			 * largest free run below 1 GiB, of min(this value, 7/32 of
+			 * detected RAM, that run).
+			 */
+			size = <0x0 0x38000000>;
+		};
+	};
+};

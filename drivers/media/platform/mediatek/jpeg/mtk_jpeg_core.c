@@ -225,10 +225,20 @@ static int mtk_jpeg_enum_fmt_vid_out(struct file *file, void *priv,
 {
 	struct mtk_jpeg_ctx *ctx = mtk_jpeg_file_to_ctx(file);
 	struct mtk_jpeg_dev *jpeg = ctx->jpeg;
+	int ret;
 
-	return mtk_jpeg_enum_fmt(jpeg->variant->formats,
-				 jpeg->variant->num_formats, f,
-				 MTK_JPEG_FMT_FLAG_OUTPUT);
+	ret = mtk_jpeg_enum_fmt(jpeg->variant->formats,
+				jpeg->variant->num_formats, f,
+				MTK_JPEG_FMT_FLAG_OUTPUT);
+	/*
+	 * The decoder parses each JPEG header and signals the initial format
+	 * and every change of it with V4L2_EVENT_SOURCE_CHANGE, so say so:
+	 * a client that is not told waits for no event, sets up CAPTURE on
+	 * its own and later reads the initial event as a resolution change.
+	 */
+	if (!ret && f->pixelformat == V4L2_PIX_FMT_JPEG)
+		f->flags |= V4L2_FMT_FLAG_DYN_RESOLUTION;
+	return ret;
 }
 
 static struct mtk_jpeg_q_data *mtk_jpeg_get_q_data(struct mtk_jpeg_ctx *ctx,
@@ -288,10 +298,23 @@ static int mtk_jpeg_try_fmt_mplane(struct v4l2_pix_format_mplane *pix_mp,
 	pix_mp->width = clamp(round_up(pix_mp->width, fmt->h_align),
 			      MTK_JPEG_MIN_WIDTH, MTK_JPEG_MAX_WIDTH);
 
+	/*
+	 * The engines move whole MCU rows (16 lines for 4:2:0), so a plane
+	 * holds the picture height rounded up to a full MCU row. Without it,
+	 * a 1080-line NV12M source makes the encoder's Y read DMA run 8 lines
+	 * past the buffer (an MM-IOMMU read fault on the page after it).
+	 *
+	 * The line stride is what the engines use: 16-byte aligned for the
+	 * planar formats and 32-byte aligned for packed YUYV / YVYU, which the
+	 * encoder programs as round_up(width * 2, 32) whatever bytesperline
+	 * says. A 1366-wide NV12M source at a 1368-byte stride encodes to a
+	 * sheared picture and faults the chroma read DMA.
+	 */
 	for (i = 0; i < fmt->colplanes; i++) {
 		struct v4l2_plane_pix_format *pfmt = &pix_mp->plane_fmt[i];
-		u32 stride = pix_mp->width * fmt->h_sample[i] / 4;
-		u32 h = pix_mp->height * fmt->v_sample[i] / 4;
+		u32 stride = round_up(pix_mp->width * fmt->h_sample[i] / 4,
+				      fmt->h_sample[i] == 8 ? 32 : 16);
+		u32 h = round_up(pix_mp->height, 16) * fmt->v_sample[i] / 4;
 
 		pfmt->bytesperline = stride;
 		pfmt->sizeimage = stride * h;
@@ -603,6 +626,76 @@ end:
 	return v4l2_m2m_qbuf(file, fh->m2m_ctx, buf);
 }
 
+/*
+ * V4L2_ENC_CMD_STOP / V4L2_DEC_CMD_STOP: the m2m core ends the drain on the
+ * frame of the last OUTPUT buffer still queued
+ * (v4l2_m2m_is_last_draining_src_buf()), or, with that queue empty, by
+ * returning the next CAPTURE buffer empty and LAST. The multi-core engines hand
+ * a frame to a core as soon as one is free, so the OUTPUT queue can be empty
+ * while frames are still on the hardware; the core's empty LAST buffer would
+ * then reach the client ahead of them. In that case the frame handed out last
+ * ends the drain, flagged when it is returned in frame order
+ * (mtk_jpegenc_put_buf(), mtk_jpegdec_put_buf()). Called with done_queue_lock
+ * held, which makes the decision atomic with the worker taking a frame; true
+ * when it took the stop.
+ */
+static bool mtk_jpeg_stop_in_flight(struct mtk_jpeg_ctx *ctx)
+{
+	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
+
+	lockdep_assert_held(&ctx->done_queue_lock);
+	if (m2m_ctx->is_draining || m2m_ctx->has_stopped ||
+	    v4l2_m2m_num_src_bufs_ready(m2m_ctx) || !ctx->last_taken ||
+	    ctx->last_done_frame_num == ctx->total_frame_num)
+		return false;
+	ctx->last_taken->last = true;
+	m2m_ctx->is_draining = true;
+	return true;
+}
+
+static int mtk_jpeg_enc_encoder_cmd(struct file *file, void *priv,
+				    struct v4l2_encoder_cmd *ec)
+{
+	struct mtk_jpeg_ctx *ctx = mtk_jpeg_file_to_ctx(file);
+	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
+	unsigned long flags;
+	int ret;
+
+	ret = v4l2_m2m_ioctl_try_encoder_cmd(file, priv, ec);
+	if (ret)
+		return ret;
+	if (ec->cmd != V4L2_ENC_CMD_STOP || !ctx->jpeg->variant->jpeg_worker)
+		return v4l2_m2m_encoder_cmd(file, m2m_ctx, ec);
+
+	spin_lock_irqsave(&ctx->done_queue_lock, flags);
+	ret = mtk_jpeg_stop_in_flight(ctx) ? 0 :
+	      v4l2_m2m_encoder_cmd(file, m2m_ctx, ec);
+	spin_unlock_irqrestore(&ctx->done_queue_lock, flags);
+	return ret;
+}
+
+/* The decoder drains like the encoder (multi-core: mtk_jpeg_stop_in_flight()). */
+static int mtk_jpeg_dec_decoder_cmd(struct file *file, void *priv,
+				    struct v4l2_decoder_cmd *dc)
+{
+	struct mtk_jpeg_ctx *ctx = mtk_jpeg_file_to_ctx(file);
+	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
+	unsigned long flags;
+	int ret;
+
+	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, priv, dc);
+	if (ret)
+		return ret;
+	if (dc->cmd != V4L2_DEC_CMD_STOP || !ctx->jpeg->variant->jpeg_worker)
+		return v4l2_m2m_decoder_cmd(file, m2m_ctx, dc);
+
+	spin_lock_irqsave(&ctx->done_queue_lock, flags);
+	ret = mtk_jpeg_stop_in_flight(ctx) ? 0 :
+	      v4l2_m2m_decoder_cmd(file, m2m_ctx, dc);
+	spin_unlock_irqrestore(&ctx->done_queue_lock, flags);
+	return ret;
+}
+
 static const struct v4l2_ioctl_ops mtk_jpeg_enc_ioctl_ops = {
 	.vidioc_querycap                = mtk_jpeg_querycap,
 	.vidioc_enum_fmt_vid_cap	= mtk_jpeg_enum_fmt_vid_cap,
@@ -629,7 +722,7 @@ static const struct v4l2_ioctl_ops mtk_jpeg_enc_ioctl_ops = {
 
 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
 
-	.vidioc_encoder_cmd		= v4l2_m2m_ioctl_encoder_cmd,
+	.vidioc_encoder_cmd		= mtk_jpeg_enc_encoder_cmd,
 	.vidioc_try_encoder_cmd		= v4l2_m2m_ioctl_try_encoder_cmd,
 };
 
@@ -658,7 +751,7 @@ static const struct v4l2_ioctl_ops mtk_jpeg_dec_ioctl_ops = {
 
 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
 
-	.vidioc_decoder_cmd = v4l2_m2m_ioctl_decoder_cmd,
+	.vidioc_decoder_cmd = mtk_jpeg_dec_decoder_cmd,
 	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd,
 };
 
@@ -779,6 +872,21 @@ static void mtk_jpeg_set_queue_data(struct mtk_jpeg_ctx *ctx,
 		 param->dec_w, param->dec_h);
 }
 
+/*
+ * A drain whose OUTPUT queue was empty at the STOP command ends on the next
+ * CAPTURE buffer queued: return it empty, flagged LAST.
+ */
+static bool mtk_jpeg_cap_ends_drain(struct mtk_jpeg_ctx *ctx, struct vb2_buffer *vb)
+{
+	if (!V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) ||
+	    !vb2_is_streaming(vb->vb2_queue) ||
+	    !v4l2_m2m_dst_buf_is_last(ctx->fh.m2m_ctx))
+		return false;
+	vb2_set_plane_payload(vb, 0, 0);
+	v4l2_m2m_last_buffer_done(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
+	return true;
+}
+
 static void mtk_jpeg_enc_buf_queue(struct vb2_buffer *vb)
 {
 	struct mtk_jpeg_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
@@ -787,7 +895,18 @@ static void mtk_jpeg_enc_buf_queue(struct vb2_buffer *vb)
 	v4l2_dbg(2, debug, &jpeg->v4l2_dev, "(%d) buf_q id=%d, vb=%p\n",
 		 vb->vb2_queue->type, vb->index, vb);
 
+	if (mtk_jpeg_cap_ends_drain(ctx, vb))
+		return;
+
 	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(vb));
+}
+
+static int mtk_jpeg_start_streaming(struct vb2_queue *q, unsigned int count)
+{
+	struct mtk_jpeg_ctx *ctx = vb2_get_drv_priv(q);
+
+	v4l2_m2m_update_start_streaming_state(ctx->fh.m2m_ctx, q);
+	return 0;
 }
 
 static void mtk_jpeg_dec_buf_queue(struct vb2_buffer *vb)
@@ -801,8 +920,11 @@ static void mtk_jpeg_dec_buf_queue(struct vb2_buffer *vb)
 	v4l2_dbg(2, debug, &jpeg->v4l2_dev, "(%d) buf_q id=%d, vb=%p\n",
 		 vb->vb2_queue->type, vb->index, vb);
 
-	if (vb->vb2_queue->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+	if (vb->vb2_queue->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+		if (mtk_jpeg_cap_ends_drain(ctx, vb))
+			return;
 		goto end;
+	}
 
 	jpeg_src_buf = mtk_jpeg_vb2_to_srcbuf(vb);
 	param = &jpeg_src_buf->dec_param;
@@ -810,6 +932,12 @@ static void mtk_jpeg_dec_buf_queue(struct vb2_buffer *vb)
 
 	header_valid = mtk_jpeg_parse(param, (u8 *)vb2_plane_vaddr(vb, 0),
 				      vb2_get_plane_payload(vb, 0));
+	/*
+	 * The 4:2:2 restack runs in the multi-core threaded done handler;
+	 * the single-core variant completes jobs in hard IRQ context.
+	 */
+	if (header_valid && param->restack && !jpeg->variant->jpeg_worker)
+		header_valid = false;
 	if (!header_valid) {
 		v4l2_err(&jpeg->v4l2_dev, "Header invalid.\n");
 		vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
@@ -838,19 +966,38 @@ static struct vb2_v4l2_buffer *mtk_jpeg_buf_remove(struct mtk_jpeg_ctx *ctx,
 		return v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
 }
 
+/*
+ * Multi-core: a job handed to a core has left the m2m queues and its m2m job
+ * is already finished, so it is still on the hardware here. Wait for its IRQ
+ * or timeout to return the buffers; the timeout bounds the wait.
+ */
+static void mtk_jpeg_wait_jobs_in_hw(struct mtk_jpeg_ctx *ctx)
+{
+	struct mtk_jpeg_dev *jpeg = ctx->jpeg;
+
+	if (jpeg->variant->jpeg_worker)
+		wait_event(jpeg->job_done_wq,
+			   atomic_read(&ctx->jobs_in_hw) <= 0);
+}
+
 static void mtk_jpeg_enc_stop_streaming(struct vb2_queue *q)
 {
 	struct mtk_jpeg_ctx *ctx = vb2_get_drv_priv(q);
 	struct vb2_v4l2_buffer *vb;
 
+	mtk_jpeg_wait_jobs_in_hw(ctx);
+	ctx->last_taken = NULL;	/* no frame is in flight now */
 	while ((vb = mtk_jpeg_buf_remove(ctx, q->type)))
 		v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+	v4l2_m2m_update_stop_streaming_state(ctx->fh.m2m_ctx, q);
 }
 
 static void mtk_jpeg_dec_stop_streaming(struct vb2_queue *q)
 {
 	struct mtk_jpeg_ctx *ctx = vb2_get_drv_priv(q);
 	struct vb2_v4l2_buffer *vb;
+
+	mtk_jpeg_wait_jobs_in_hw(ctx);
 
 	/*
 	 * STREAMOFF is an acknowledgment for source change event.
@@ -869,14 +1016,17 @@ static void mtk_jpeg_dec_stop_streaming(struct vb2_queue *q)
 		ctx->state = MTK_JPEG_INIT;
 	}
 
+	ctx->last_taken = NULL;	/* no frame is in flight now */
 	while ((vb = mtk_jpeg_buf_remove(ctx, q->type)))
 		v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+	v4l2_m2m_update_stop_streaming_state(ctx->fh.m2m_ctx, q);
 }
 
 static const struct vb2_ops mtk_jpeg_dec_qops = {
 	.queue_setup        = mtk_jpeg_queue_setup,
 	.buf_prepare        = mtk_jpeg_buf_prepare,
 	.buf_queue          = mtk_jpeg_dec_buf_queue,
+	.start_streaming    = mtk_jpeg_start_streaming,
 	.stop_streaming     = mtk_jpeg_dec_stop_streaming,
 };
 
@@ -884,6 +1034,7 @@ static const struct vb2_ops mtk_jpeg_enc_qops = {
 	.queue_setup        = mtk_jpeg_queue_setup,
 	.buf_prepare        = mtk_jpeg_buf_prepare,
 	.buf_queue          = mtk_jpeg_enc_buf_queue,
+	.start_streaming    = mtk_jpeg_start_streaming,
 	.stop_streaming     = mtk_jpeg_enc_stop_streaming,
 };
 
@@ -1010,8 +1161,10 @@ static void mtk_jpeg_dec_device_run(void *priv)
 		goto dec_end;
 
 	mtk_jpeg_set_dec_src(ctx, &src_buf->vb2_buf, &bs);
-	if (mtk_jpeg_set_dec_dst(ctx, &jpeg_src_buf->dec_param, &dst_buf->vb2_buf, &fb))
+	if (mtk_jpeg_set_dec_dst(ctx, &jpeg_src_buf->dec_param, &dst_buf->vb2_buf, &fb)) {
+		pm_runtime_put(jpeg->dev);
 		goto dec_end;
+	}
 
 	schedule_delayed_work(&jpeg->job_timeout_work,
 			      msecs_to_jiffies(MTK_JPEG_HW_TIMEOUT_MSEC));
@@ -1083,7 +1236,17 @@ static int mtk_jpeg_queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	dst_vq->io_modes = VB2_DMABUF | VB2_MMAP;
 	dst_vq->drv_priv = ctx;
-	dst_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	/*
+	 * The multi-core enc/dec access the CAPTURE buffer as a
+	 * struct mtk_jpeg_src_buf (mtk_jpeg_vb2_to_srcbuf): the worker writes
+	 * ->curr_ctx/->frame_num and mtk_jpegenc_put_buf links ->list into
+	 * ctx->dst_done_queue. Those fields live past the end of a
+	 * struct v4l2_m2m_buffer, so sizing the queue for the smaller struct
+	 * overflows the allocation and corrupts the adjacent vb2 buffer's
+	 * dma-contig cookie -> ___free_pages() oops at vb2_queue_release()
+	 * (mt8195 KI-E004). Size it like the OUTPUT queue (src_vq above).
+	 */
+	dst_vq->buf_struct_size = sizeof(struct mtk_jpeg_src_buf);
 	dst_vq->ops = jpeg->variant->qops;
 	dst_vq->mem_ops = &vb2_dma_contig_memops;
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
@@ -1160,9 +1323,11 @@ static int mtk_jpeg_open(struct file *file)
 		goto free;
 	}
 
-	INIT_WORK(&ctx->jpeg_work, jpeg->variant->jpeg_worker);
+	if (jpeg->variant->jpeg_worker)
+		INIT_WORK(&ctx->jpeg_work, jpeg->variant->jpeg_worker);
 	INIT_LIST_HEAD(&ctx->dst_done_queue);
 	spin_lock_init(&ctx->done_queue_lock);
+	atomic_set(&ctx->jobs_in_hw, 0);
 	v4l2_fh_init(&ctx->fh, vfd);
 	v4l2_fh_add(&ctx->fh, file);
 
@@ -1202,8 +1367,13 @@ static int mtk_jpeg_release(struct file *file)
 	struct mtk_jpeg_dev *jpeg = video_drvdata(file);
 	struct mtk_jpeg_ctx *ctx = mtk_jpeg_file_to_ctx(file);
 
+	/*
+	 * Flush, never cancel: a queued jpeg_work belongs to an m2m job that is
+	 * already running, and only the worker calls v4l2_m2m_job_finish() for
+	 * it. Cancelled, v4l2_m2m_ctx_release() waits for that job forever.
+	 */
 	if (jpeg->variant->jpeg_worker)
-		cancel_work_sync(&ctx->jpeg_work);
+		flush_work(&ctx->jpeg_work);
 	mutex_lock(&jpeg->lock);
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
@@ -1305,6 +1475,20 @@ static int mtk_jpeg_probe(struct platform_device *pdev)
 	jpeg->dev = &pdev->dev;
 	jpeg->variant = of_device_get_match_data(jpeg->dev);
 
+	/*
+	 * The mt8188 MM IOMMU places the VENC/JPEG SMI larb in iova region 1
+	 * (4G-8G, mt8188_larb_region_msk). The default 32-bit DMA mask cannot
+	 * allocate there, so the engine is handed a region-0 (<4G) iova its
+	 * larb cannot translate -- the DMA faults (pa=0x0) and the output is
+	 * all-zeros. A 34-bit mask (matching IOVA_34_EN) lets the iommu honour
+	 * the region. Harmless on single-region SoCs (region 0 caps at 4G).
+	 */
+	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(34));
+	if (ret) {
+		dev_err(&pdev->dev, "Failed to set DMA mask\n");
+		return ret;
+	}
+
 	platform_set_drvdata(pdev, jpeg);
 
 	ret = devm_of_platform_populate(&pdev->dev);
@@ -1321,6 +1505,7 @@ static int mtk_jpeg_probe(struct platform_device *pdev)
 		}
 	} else {
 		init_waitqueue_head(&jpeg->hw_wq);
+		init_waitqueue_head(&jpeg->job_done_wq);
 
 		for_each_child_of_node(pdev->dev.of_node, child)
 			num_child++;
@@ -1599,11 +1784,18 @@ static void mtk_jpegenc_worker(struct work_struct *work)
 retry_select:
 	hw_id = mtk_jpegenc_get_hw(ctx);
 	if (hw_id < 0) {
-		ret = wait_event_interruptible(jpeg->hw_wq,
-					       atomic_read(&jpeg->hw_rdy) > 0);
-		if (ret != 0 || (i++ > MTK_JPEG_MAX_RETRY_TIME)) {
-			dev_err(jpeg->dev, "%s : %d, all HW are busy\n",
-				__func__, __LINE__);
+		ret = wait_event_interruptible_timeout(jpeg->hw_wq,
+						       atomic_read(&jpeg->hw_rdy) > 0,
+						       MTK_JPEG_HW_TIMEOUT_MSEC);
+		if (ret < 0) {
+			dev_err(jpeg->dev, "encoder HW wait interrupted: %d\n",
+				ret);
+			v4l2_m2m_job_finish(jpeg->m2m_dev, ctx->fh.m2m_ctx);
+			return;
+		}
+
+		if (!ret && i++ > MTK_JPEG_MAX_RETRY_TIME) {
+			dev_err(jpeg->dev, "all encoder HW are busy\n");
 			v4l2_m2m_job_finish(jpeg->m2m_dev, ctx->fh.m2m_ctx);
 			return;
 		}
@@ -1638,17 +1830,30 @@ retry_select:
 		goto enc_end;
 	}
 
+	/*
+	 * Take the frame and number it atomically with a V4L2_ENC_CMD_STOP
+	 * (mtk_jpeg_enc_encoder_cmd), which decides from the queue and the
+	 * frames in flight which frame ends a drain.
+	 */
+	spin_lock_irqsave(&ctx->done_queue_lock, flags);
 	v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
 	v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+	jpeg_dst_buf = mtk_jpeg_vb2_to_srcbuf(&dst_buf->vb2_buf);
+	jpeg_dst_buf->frame_num = ctx->total_frame_num++;
+	/* mtk_jpegenc_put_buf() flags it LAST when it returns it, in order */
+	jpeg_dst_buf->last = v4l2_m2m_is_last_draining_src_buf(ctx->fh.m2m_ctx,
+								src_buf);
+	ctx->last_taken = jpeg_dst_buf;
+	spin_unlock_irqrestore(&ctx->done_queue_lock, flags);
 
+	atomic_inc(&ctx->jobs_in_hw);
+	/* exactly one of the IRQ and the timeout completes this job */
+	atomic_set(&comp_jpeg[hw_id]->job_claim, 1);
 	schedule_delayed_work(&comp_jpeg[hw_id]->job_timeout_work,
 			      msecs_to_jiffies(MTK_JPEG_HW_TIMEOUT_MSEC));
 
 	spin_lock_irqsave(&comp_jpeg[hw_id]->hw_lock, flags);
-	jpeg_dst_buf = mtk_jpeg_vb2_to_srcbuf(&dst_buf->vb2_buf);
 	jpeg_dst_buf->curr_ctx = ctx;
-	jpeg_dst_buf->frame_num = ctx->total_frame_num;
-	ctx->total_frame_num++;
 	mtk_jpeg_enc_reset(comp_jpeg[hw_id]->reg_base);
 	mtk_jpeg_set_enc_dst(ctx,
 			     comp_jpeg[hw_id]->reg_base,
@@ -1666,6 +1871,10 @@ retry_select:
 enc_end:
 	v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
 	v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+	if (v4l2_m2m_is_last_draining_src_buf(ctx->fh.m2m_ctx, src_buf)) {
+		dst_buf->flags |= V4L2_BUF_FLAG_LAST;
+		v4l2_m2m_mark_stopped(ctx->fh.m2m_ctx);
+	}
 	v4l2_m2m_buf_done(src_buf, buf_state);
 	v4l2_m2m_buf_done(dst_buf, buf_state);
 getbuf_fail:
@@ -1735,9 +1944,7 @@ retry_select:
 	}
 
 	jpeg_src_buf->curr_ctx = ctx;
-	jpeg_src_buf->frame_num = ctx->total_frame_num;
 	jpeg_dst_buf->curr_ctx = ctx;
-	jpeg_dst_buf->frame_num = ctx->total_frame_num;
 
 	mtk_jpegdec_set_hw_param(ctx, hw_id, src_buf, dst_buf);
 	ret = pm_runtime_resume_and_get(comp_jpeg[hw_id]->dev);
@@ -1754,9 +1961,6 @@ retry_select:
 		goto clk_end;
 	}
 
-	v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
-	v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
-
 	mtk_jpeg_set_dec_src(ctx, &src_buf->vb2_buf, &bs);
 	if (mtk_jpeg_set_dec_dst(ctx,
 				 &jpeg_src_buf->dec_param,
@@ -1766,11 +1970,29 @@ retry_select:
 		goto setdst_end;
 	}
 
+	/*
+	 * As in mtk_jpegenc_worker(): take and number the frame atomically with
+	 * a V4L2_DEC_CMD_STOP, and only once it is certain to run -- a numbered
+	 * frame that never completes would stall mtk_jpegdec_put_buf()'s order.
+	 */
+	spin_lock_irqsave(&ctx->done_queue_lock, flags);
+	v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+	v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+	jpeg_src_buf->frame_num = ctx->total_frame_num;
+	jpeg_dst_buf->frame_num = ctx->total_frame_num++;
+	/* mtk_jpegdec_put_buf() flags it LAST when it returns it, in order */
+	jpeg_dst_buf->last = v4l2_m2m_is_last_draining_src_buf(ctx->fh.m2m_ctx,
+								src_buf);
+	ctx->last_taken = jpeg_dst_buf;
+	spin_unlock_irqrestore(&ctx->done_queue_lock, flags);
+
+	atomic_inc(&ctx->jobs_in_hw);
+	/* exactly one of the IRQ and the timeout completes this job */
+	atomic_set(&comp_jpeg[hw_id]->job_claim, 1);
 	schedule_delayed_work(&comp_jpeg[hw_id]->job_timeout_work,
 			      msecs_to_jiffies(MTK_JPEG_HW_TIMEOUT_MSEC));
 
 	spin_lock_irqsave(&comp_jpeg[hw_id]->hw_lock, flags);
-	ctx->total_frame_num++;
 	mtk_jpeg_dec_reset(comp_jpeg[hw_id]->reg_base);
 	mtk_jpeg_dec_set_config(comp_jpeg[hw_id]->reg_base,
 				jpeg->variant->support_34bit,
@@ -1791,6 +2013,10 @@ clk_end:
 dec_end:
 	v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
 	v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+	if (v4l2_m2m_is_last_draining_src_buf(ctx->fh.m2m_ctx, src_buf)) {
+		dst_buf->flags |= V4L2_BUF_FLAG_LAST;
+		v4l2_m2m_mark_stopped(ctx->fh.m2m_ctx);
+	}
 	v4l2_m2m_buf_done(src_buf, buf_state);
 	v4l2_m2m_buf_done(dst_buf, buf_state);
 getbuf_fail:
@@ -1894,6 +2120,28 @@ static const struct mtk_jpeg_variant mt8173_jpeg_drvdata = {
 	.cap_q_default_fourcc = V4L2_PIX_FMT_YUV420M,
 };
 
+/*
+ * mt8188 single-core jpeg decoder: like the mt8173/mt2701 decoder variant but
+ * its SMI larb is in MM-IOMMU iova region 1 (4G-8G), so it must program the
+ * 34-bit destination/bitstream address-extension registers (support_34bit) or
+ * the region-1 iova is truncated to 32 bits and the engine faults (pa=0x0).
+ */
+static const struct mtk_jpeg_variant mt8188_jpegdec_drvdata = {
+	.clks = mt8173_jpeg_dec_clocks,
+	.num_clks = ARRAY_SIZE(mt8173_jpeg_dec_clocks),
+	.formats = mtk_jpeg_dec_formats,
+	.num_formats = MTK_JPEG_DEC_NUM_FORMATS,
+	.qops = &mtk_jpeg_dec_qops,
+	.irq_handler = mtk_jpeg_dec_irq,
+	.hw_reset = mtk_jpeg_dec_reset,
+	.m2m_ops = &mtk_jpeg_dec_m2m_ops,
+	.dev_name = "mtk-jpeg-dec",
+	.ioctl_ops = &mtk_jpeg_dec_ioctl_ops,
+	.out_q_default_fourcc = V4L2_PIX_FMT_JPEG,
+	.cap_q_default_fourcc = V4L2_PIX_FMT_YUV420M,
+	.support_34bit = true,
+};
+
 static const struct mtk_jpeg_variant mtk_jpeg_drvdata = {
 	.clks = mtk_jpeg_clocks,
 	.num_clks = ARRAY_SIZE(mtk_jpeg_clocks),
@@ -1908,6 +2156,29 @@ static const struct mtk_jpeg_variant mtk_jpeg_drvdata = {
 	.out_q_default_fourcc = V4L2_PIX_FMT_YUYV,
 	.cap_q_default_fourcc = V4L2_PIX_FMT_JPEG,
 	.multi_core = false,
+};
+
+/*
+ * mt8188 single-core jpeg encoder: same as the generic single-core variant
+ * but its SMI larb sits in MM-IOMMU iova region 1 (4G-8G), so the engine must
+ * program the 34-bit address-extension registers (support_34bit) or it
+ * truncates the region-1 iova to 32 bits and faults (pa=0x0, all-zero output).
+ */
+static const struct mtk_jpeg_variant mt8188_jpegenc_drvdata = {
+	.clks = mtk_jpeg_clocks,
+	.num_clks = ARRAY_SIZE(mtk_jpeg_clocks),
+	.formats = mtk_jpeg_enc_formats,
+	.num_formats = MTK_JPEG_ENC_NUM_FORMATS,
+	.qops = &mtk_jpeg_enc_qops,
+	.irq_handler = mtk_jpeg_enc_irq,
+	.hw_reset = mtk_jpeg_enc_reset,
+	.m2m_ops = &mtk_jpeg_enc_m2m_ops,
+	.dev_name = "mtk-jpeg-enc",
+	.ioctl_ops = &mtk_jpeg_enc_ioctl_ops,
+	.out_q_default_fourcc = V4L2_PIX_FMT_YUYV,
+	.cap_q_default_fourcc = V4L2_PIX_FMT_JPEG,
+	.multi_core = false,
+	.support_34bit = true,
 };
 
 static const struct mtk_jpeg_variant mtk8189_jpegenc_drvdata = {
@@ -1976,6 +2247,14 @@ static const struct of_device_id mtk_jpeg_match[] = {
 	{
 		.compatible = "mediatek,mt2701-jpgdec",
 		.data = &mt8173_jpeg_drvdata,
+	},
+	{
+		.compatible = "mediatek,mt8188-jpgdec",
+		.data = &mt8188_jpegdec_drvdata,
+	},
+	{
+		.compatible = "mediatek,mt8188-jpgenc",
+		.data = &mt8188_jpegenc_drvdata,
 	},
 	{
 		.compatible = "mediatek,mtk-jpgenc",

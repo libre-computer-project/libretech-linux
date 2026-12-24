@@ -79,6 +79,7 @@ struct cmdq_task {
 	dma_addr_t		pa_base;
 	struct cmdq_thread	*thread;
 	struct cmdq_pkt		*pkt; /* the packet sent from mailbox client */
+	bool			prealloc;
 };
 
 struct cmdq {
@@ -130,6 +131,35 @@ u8 cmdq_get_shift_pa(struct mbox_chan *chan)
 	return cmdq->pdata->shift;
 }
 EXPORT_SYMBOL(cmdq_get_shift_pa);
+
+int cmdq_pkt_attach_task(struct cmdq_pkt *pkt, gfp_t gfp)
+{
+	struct cmdq_task *task;
+
+	if (!pkt)
+		return -EINVAL;
+	if (pkt->prealloc_task)
+		return 0;
+
+	task = kzalloc(sizeof(*task), gfp);
+	if (!task)
+		return -ENOMEM;
+
+	task->prealloc = true;
+	pkt->prealloc_task = task;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(cmdq_pkt_attach_task);
+
+void cmdq_pkt_detach_task(struct cmdq_pkt *pkt)
+{
+	if (!pkt)
+		return;
+
+	kfree(pkt->prealloc_task);
+	pkt->prealloc_task = NULL;
+}
+EXPORT_SYMBOL_GPL(cmdq_pkt_detach_task);
 
 static void cmdq_vm_init(struct cmdq *cmdq)
 {
@@ -276,29 +306,36 @@ static bool cmdq_thread_is_in_wfe(struct cmdq_thread *thread)
 	return readl(thread->base + CMDQ_THR_WAIT_TOKEN) & CMDQ_THR_IS_WAITING;
 }
 
+/*
+ * Unlink @task, then hand its packet back. The unlink comes first because
+ * the client's callback may free a pre-attached task (cmdq_pkt_destroy()
+ * -> cmdq_pkt_detach_task(), from mtk-mdp3's release work on another CPU
+ * as soon as the callback has queued it): nothing may touch @task after
+ * mbox_chan_received_data(). A task the mailbox allocated is still freed
+ * by the caller, which reads task->prealloc before calling this.
+ */
 static void cmdq_task_exec_done(struct cmdq_task *task, int sta)
 {
+	struct mbox_chan *chan = task->thread->chan;
 	struct cmdq_cb_data data;
 
+	list_del(&task->list_entry);
 	data.sta = sta;
 	data.pkt = task->pkt;
-	mbox_chan_received_data(task->thread->chan, &data);
-
-	list_del(&task->list_entry);
+	mbox_chan_received_data(chan, &data);
 }
 
-static void cmdq_task_handle_error(struct cmdq_task *task)
+/* Restart @thread at its next busy task, after the failed one was unlinked */
+static void cmdq_thread_handle_error(struct cmdq *cmdq,
+				     struct cmdq_thread *thread)
 {
-	struct cmdq_thread *thread = task->thread;
 	struct cmdq_task *next_task;
-	struct cmdq *cmdq = task->cmdq;
 
-	dev_err(cmdq->mbox.dev, "task 0x%p error\n", task);
 	WARN_ON(cmdq_thread_suspend(cmdq, thread) < 0);
 	next_task = list_first_entry_or_null(&thread->task_busy_list,
 			struct cmdq_task, list_entry);
 	if (next_task)
-		writel(next_task->pa_base >> cmdq->pdata->shift,
+		writel(cmdq_convert_gce_addr(next_task->pa_base, cmdq->pdata),
 		       thread->base + CMDQ_THR_CURR_ADDR);
 	cmdq_thread_resume(thread);
 }
@@ -340,12 +377,20 @@ static void cmdq_thread_irq_handler(struct cmdq *cmdq,
 			curr_task = task;
 
 		if (!curr_task || curr_pa == task_end_pa - CMDQ_INST_SIZE) {
+			bool prealloc = task->prealloc;
+
 			cmdq_task_exec_done(task, 0);
-			kfree(task);
+			if (!prealloc)
+				kfree(task);
 		} else if (err) {
+			bool prealloc = task->prealloc;
+
+			/* here curr_task == task: the failed one */
+			dev_err(cmdq->mbox.dev, "task 0x%p error\n", task);
 			cmdq_task_exec_done(task, -ENOEXEC);
-			cmdq_task_handle_error(curr_task);
-			kfree(task);
+			cmdq_thread_handle_error(cmdq, thread);
+			if (!prealloc)
+				kfree(task);
 		}
 
 		if (curr_task)
@@ -456,9 +501,15 @@ static int cmdq_mbox_send_data(struct mbox_chan *chan, void *data)
 	/* Client should not flush new tasks if suspended. */
 	WARN_ON(cmdq->suspended);
 
-	task = kzalloc_obj(*task, GFP_ATOMIC);
-	if (!task)
-		return -ENOMEM;
+	if (pkt->prealloc_task) {
+		task = pkt->prealloc_task;
+		memset(task, 0, sizeof(*task));
+		task->prealloc = true;
+	} else {
+		task = kzalloc_obj(*task, GFP_ATOMIC);
+		if (!task)
+			return -ENOMEM;
+	}
 
 	task->cmdq = cmdq;
 	INIT_LIST_HEAD(&task->list_entry);
@@ -535,8 +586,11 @@ static void cmdq_mbox_shutdown(struct mbox_chan *chan)
 
 	list_for_each_entry_safe(task, tmp, &thread->task_busy_list,
 				 list_entry) {
+		bool prealloc = task->prealloc;
+
 		cmdq_task_exec_done(task, -ECONNABORTED);
-		kfree(task);
+		if (!prealloc)
+			kfree(task);
 	}
 
 	cmdq_thread_disable(cmdq, thread);
@@ -557,7 +611,6 @@ done:
 static int cmdq_mbox_flush(struct mbox_chan *chan, unsigned long timeout)
 {
 	struct cmdq_thread *thread = (struct cmdq_thread *)chan->con_priv;
-	struct cmdq_cb_data data;
 	struct cmdq *cmdq = dev_get_drvdata(chan->mbox->dev);
 	struct cmdq_task *task, *tmp;
 	unsigned long flags;
@@ -580,11 +633,11 @@ static int cmdq_mbox_flush(struct mbox_chan *chan, unsigned long timeout)
 
 	list_for_each_entry_safe(task, tmp, &thread->task_busy_list,
 				 list_entry) {
-		data.sta = -ECONNABORTED;
-		data.pkt = task->pkt;
-		mbox_chan_received_data(task->thread->chan, &data);
-		list_del(&task->list_entry);
-		kfree(task);
+		bool prealloc = task->prealloc;
+
+		cmdq_task_exec_done(task, -ECONNABORTED);
+		if (!prealloc)
+			kfree(task);
 	}
 
 	cmdq_thread_resume(thread);
@@ -828,6 +881,16 @@ static const struct gce_plat gce_plat_mt8188 = {
 	.gce_num = 2
 };
 
+/* MM-infra sees DRAM 1 GiB above the CPU physical address (ChromeOS / AIoT data) */
+static const struct gce_plat gce_plat_mt8189 = {
+	.thread_nr = 32,
+	.shift = 3,
+	.mminfra_offset = SZ_1G,
+	.control_by_sw = false,
+	.sw_ddr_en = true,
+	.gce_num = 2
+};
+
 static const struct gce_plat gce_plat_mt8192 = {
 	.thread_nr = 24,
 	.shift = 3,
@@ -858,6 +921,7 @@ static const struct of_device_id cmdq_of_ids[] = {
 	{.compatible = "mediatek,mt8183-gce", .data = (void *)&gce_plat_mt8183},
 	{.compatible = "mediatek,mt8186-gce", .data = (void *)&gce_plat_mt8186},
 	{.compatible = "mediatek,mt8188-gce", .data = (void *)&gce_plat_mt8188},
+	{.compatible = "mediatek,mt8189-gce", .data = (void *)&gce_plat_mt8189},
 	{.compatible = "mediatek,mt8192-gce", .data = (void *)&gce_plat_mt8192},
 	{.compatible = "mediatek,mt8195-gce", .data = (void *)&gce_plat_mt8195},
 	{.compatible = "mediatek,mt8196-gce", .data = (void *)&gce_plat_mt8196},

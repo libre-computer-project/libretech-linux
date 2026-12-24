@@ -48,13 +48,11 @@ struct meson_cvbs_enci_mode {
 	unsigned int analog_sync_adj;
 };
 
-/* LCD Encoder gamma setup */
-void meson_encl_load_gamma(struct meson_drm *priv);
-
 /* HDMI Clock parameters */
 enum drm_mode_status
-meson_venc_hdmi_supported_mode(const struct drm_display_mode *mode);
-bool meson_venc_hdmi_supported_vic(int vic);
+meson_venc_hdmi_supported_mode(struct meson_drm *priv,
+			       const struct drm_display_mode *mode);
+bool meson_venc_hdmi_supported_vic(struct meson_drm *priv, int vic);
 bool meson_venc_hdmi_venc_repeat(int vic);
 
 /* CVBS Timings and Parameters */
@@ -65,7 +63,7 @@ void meson_venci_cvbs_mode_set(struct meson_drm *priv,
 			       struct meson_cvbs_enci_mode *mode);
 void meson_venc_hdmi_mode_set(struct meson_drm *priv, int vic,
 			      unsigned int ycrcb_map,
-			      bool yuv420_mode,
+			      bool yuv420_mode, bool yuv422_mode,
 			      const struct drm_display_mode *mode);
 void meson_venc_mipi_dsi_mode_set(struct meson_drm *priv,
 				  const struct drm_display_mode *mode);

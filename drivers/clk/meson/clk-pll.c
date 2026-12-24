@@ -369,6 +369,16 @@ static int meson_clk_pll_enable(struct clk_hw *hw)
 	/* Enable the pll */
 	meson_parm_write(clk->map, &pll->en, 1);
 
+	/*
+	 * Let the enabled PLL settle before it leaves reset, as the vendor
+	 * driver does ("if not, it will probably lock failed (GP0 PLL)",
+	 * clk-pll.c meson_clk_pll_enable()). Released at once, the G12A/SM1
+	 * GP0 PLL failed to lock on about one re-enable in three (-EIO from
+	 * the DSI host's bit clock on every HDMI -> DSI modeset that hung).
+	 */
+	if (MESON_PARM_APPLICABLE(&pll->rst))
+		udelay(50);
+
 	/* Take the pll out reset */
 	if (MESON_PARM_APPLICABLE(&pll->rst))
 		meson_parm_write(clk->map, &pll->rst, 0);

@@ -8,22 +8,50 @@
 #define MT8183_DISP_OVL1_2L_MOUT_EN		0xf08
 #define MT8183_DISP_DITHER0_MOUT_EN		0xf0c
 #define MT8183_DISP_PATH0_SEL_IN		0xf24
+#define MT8183_DISP_WDMA0_PRE_SEL_IN		0xf28
 #define MT8183_DISP_DSI0_SEL_IN			0xf2c
 #define MT8183_DISP_DPI0_SEL_IN			0xf30
 #define MT8183_DISP_RDMA0_SOUT_SEL_IN		0xf50
 #define MT8183_DISP_RDMA1_SOUT_SEL_IN		0xf54
+#define MT8183_OVL_TO_WDMA_SEL_IN		0xf40
+#define MT8183_DISP_WDMA0_SEL_IN		0xfcc
 
 #define MT8183_OVL0_MOUT_EN_OVL0_2L		BIT(4)
 #define MT8183_OVL0_2L_MOUT_EN_DISP_PATH0	BIT(0)
 #define MT8183_OVL1_2L_MOUT_EN_RDMA1		BIT(4)
 #define MT8183_DITHER0_MOUT_IN_DSI0		BIT(0)
 #define MT8183_DISP_PATH0_SEL_IN_OVL0_2L	0x1
+/*
+ * DSI0's input from the main path (DITHER0): the select's reset value, which
+ * the route writes anyway, because a bootloader that drove the panel through
+ * RDMA1 leaves it at 3 and DSI0 then never sees a frame (the CHUWI HiPad
+ * Plus's U-Boot: every vblank wait timed out until the select read 0 again)
+ */
+#define MT8183_DSI0_SEL_IN_DITHER0		0x0
+#define MT8183_DSI0_SEL_IN_MASK			0x3
 #define MT8183_DSI0_SEL_IN_RDMA0		0x1
 #define MT8183_DSI0_SEL_IN_RDMA1		0x3
 #define MT8183_DPI0_SEL_IN_RDMA0		0x1
 #define MT8183_DPI0_SEL_IN_RDMA1		0x2
 #define MT8183_RDMA0_SOUT_COLOR0		0x1
 #define MT8183_RDMA1_SOUT_DSI0			0x1
+/*
+ * OVL_2L0 / OVL_2L1 -> DISP_WDMA0 (the writeback tap). MT8183 is the MT6771
+ * die, and the MT6771 display driver's path tables (ddp_path.c mout_map /
+ * sel_in_map, same register offsets) give both: the blender's MOUT bit 2
+ * feeds OVL_TO_WDMA, whose inputs are OVL0, OVL0_2L, OVL1_2L, RSZ0 (0..3);
+ * WDMA0_PRE_SEL_IN 0 takes OVL_TO_WDMA and WDMA0_SEL_IN 3 takes WDMA0_PRE.
+ * The OVL_2L0 set was also found on a Fennel by sweep (the only one of 270
+ * candidates that captured exactly); the OVL_2L1 set captured exactly on
+ * MED-MT83-ACE. The select fields are 4 bits wide (writable-mask probe).
+ */
+#define MT8183_OVL0_2L_MOUT_EN_OVL_TO_WDMA	BIT(2)
+#define MT8183_OVL1_2L_MOUT_EN_OVL_TO_WDMA	BIT(2)
+#define MT8183_OVL_TO_WDMA_SEL_IN_OVL0_2L	0x1
+#define MT8183_OVL_TO_WDMA_SEL_IN_OVL1_2L	0x2
+#define MT8183_WDMA0_PRE_SEL_IN_WDMA0_SEL	0x0
+#define MT8183_WDMA0_SEL_IN_OVL_TO_WDMA		0x3
+#define MT8183_SEL_IN_MASK			GENMASK(3, 0)
 
 #define MT8183_MMSYS_SW0_RST_B			0x140
 
@@ -40,6 +68,9 @@ static const struct mtk_mmsys_routes mmsys_mt8183_routing_table[] = {
 	MMSYS_ROUTE(DITHER, 0, DSI, 0,
 		    MT8183_DISP_DITHER0_MOUT_EN, MT8183_DITHER0_MOUT_IN_DSI0,
 		    MT8183_DITHER0_MOUT_IN_DSI0),
+	MMSYS_ROUTE(DITHER, 0, DSI, 0,
+		    MT8183_DISP_DSI0_SEL_IN, MT8183_DSI0_SEL_IN_MASK,
+		    MT8183_DSI0_SEL_IN_DITHER0),
 	MMSYS_ROUTE(OVL_2L, 0, RDMA, 0,
 		    MT8183_DISP_PATH0_SEL_IN, MT8183_DISP_PATH0_SEL_IN_OVL0_2L,
 		    MT8183_DISP_PATH0_SEL_IN_OVL0_2L),
@@ -49,6 +80,30 @@ static const struct mtk_mmsys_routes mmsys_mt8183_routing_table[] = {
 	MMSYS_ROUTE(RDMA, 0, COLOR, 0,
 		    MT8183_DISP_RDMA0_SOUT_SEL_IN, MT8183_RDMA0_SOUT_COLOR0,
 		    MT8183_RDMA0_SOUT_COLOR0),
+	MMSYS_ROUTE(OVL_2L, 0, WDMA, 0,
+		    MT8183_DISP_OVL0_2L_MOUT_EN, MT8183_OVL0_2L_MOUT_EN_OVL_TO_WDMA,
+		    MT8183_OVL0_2L_MOUT_EN_OVL_TO_WDMA),
+	MMSYS_ROUTE(OVL_2L, 0, WDMA, 0,
+		    MT8183_OVL_TO_WDMA_SEL_IN, 0x3,
+		    MT8183_OVL_TO_WDMA_SEL_IN_OVL0_2L),
+	MMSYS_ROUTE(OVL_2L, 0, WDMA, 0,
+		    MT8183_DISP_WDMA0_PRE_SEL_IN, 0x3,
+		    MT8183_WDMA0_PRE_SEL_IN_WDMA0_SEL),
+	MMSYS_ROUTE(OVL_2L, 0, WDMA, 0,
+		    MT8183_DISP_WDMA0_SEL_IN, 0x3,
+		    MT8183_WDMA0_SEL_IN_OVL_TO_WDMA),
+	MMSYS_ROUTE(OVL_2L, 1, WDMA, 0,
+		    MT8183_DISP_OVL1_2L_MOUT_EN, MT8183_OVL1_2L_MOUT_EN_OVL_TO_WDMA,
+		    MT8183_OVL1_2L_MOUT_EN_OVL_TO_WDMA),
+	MMSYS_ROUTE(OVL_2L, 1, WDMA, 0,
+		    MT8183_OVL_TO_WDMA_SEL_IN, MT8183_SEL_IN_MASK,
+		    MT8183_OVL_TO_WDMA_SEL_IN_OVL1_2L),
+	MMSYS_ROUTE(OVL_2L, 1, WDMA, 0,
+		    MT8183_DISP_WDMA0_PRE_SEL_IN, MT8183_SEL_IN_MASK,
+		    MT8183_WDMA0_PRE_SEL_IN_WDMA0_SEL),
+	MMSYS_ROUTE(OVL_2L, 1, WDMA, 0,
+		    MT8183_DISP_WDMA0_SEL_IN, MT8183_SEL_IN_MASK,
+		    MT8183_WDMA0_SEL_IN_OVL_TO_WDMA),
 };
 
 #endif /* __SOC_MEDIATEK_MT8183_MMSYS_H */

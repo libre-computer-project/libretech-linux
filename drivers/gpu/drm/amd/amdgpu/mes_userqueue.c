@@ -294,6 +294,10 @@ int mes_userq_reset_queue(struct amdgpu_device *adev,
 			if (uq == guilty_uq)
 				continue;
 			if (uq->doorbell_index == db) {
+				/* no HQD coordinates: an MMIO reset would hit a guessed slot */
+				if (use_mmio && (pipe == AMDGPU_GFX_HQD_UNKNOWN ||
+						 queue == AMDGPU_GFX_HQD_UNKNOWN))
+					return -ENODATA;
 				uq->state = AMDGPU_USERQ_STATE_HUNG;
 				if (use_mmio)
 					r = amdgpu_mes_reset_queue_mmio(adev, queue_type, 0, 1, pipe, queue, 0);

@@ -33,8 +33,24 @@
 
 #define RNG_DATA			0x08
 
+/*
+ * MT8195 and MT8186: the entropy source starts only with VON_EN set in CONF;
+ * with RNG_EN alone, RNG_READY never sets (the sequence of the MT8186 TF-A
+ * TRNG service, plat/mediatek/drivers/rng/mt8186). A word then takes about
+ * 0.35-0.5 ms, past TIMEOUT_POLL; the TF-A service allows 1 ms.
+ *
+ * MT8183 runs without VON_EN, but a word then takes up to ~60 us, at the edge
+ * of TIMEOUT_POLL; with VON_EN it is ready in 16-49 us. It takes the MT8195
+ * path, which also gives it the sleeping 1 ms wait.
+ */
+#define RNG_CONF			0x0c
+#define RNG_CONF_VON_EN			BIT(5)
+#define VON_USEC_POLL			10
+#define VON_TIMEOUT_POLL		1000
+
 /* Driver feature flags */
 #define MTK_RNG_SMC			BIT(0)
+#define MTK_RNG_VON_EN			BIT(1)
 
 #define MTK_SIP_KERNEL_GET_RND		MTK_SIP_SMC_CMD(0x550)
 
@@ -58,6 +74,11 @@ static int mtk_rng_init(struct hwrng *rng)
 	if (err)
 		return err;
 
+	if (priv->flags & MTK_RNG_VON_EN) {
+		val = readl(priv->base + RNG_CONF);
+		writel(val | RNG_CONF_VON_EN, priv->base + RNG_CONF);
+	}
+
 	val = readl(priv->base + RNG_CTRL);
 	val |= RNG_EN;
 	writel(val, priv->base + RNG_CTRL);
@@ -74,6 +95,11 @@ static void mtk_rng_cleanup(struct hwrng *rng)
 	val &= ~RNG_EN;
 	writel(val, priv->base + RNG_CTRL);
 
+	if (priv->flags & MTK_RNG_VON_EN) {
+		val = readl(priv->base + RNG_CONF);
+		writel(val & ~RNG_CONF_VON_EN, priv->base + RNG_CONF);
+	}
+
 	clk_disable_unprepare(priv->clk);
 }
 
@@ -83,7 +109,12 @@ static bool mtk_rng_wait_ready(struct hwrng *rng, bool wait)
 	int ready;
 
 	ready = readl(priv->base + RNG_CTRL) & RNG_READY;
-	if (!ready && wait)
+	if (!ready && wait && (priv->flags & MTK_RNG_VON_EN))
+		/* the hwrng read path may sleep */
+		readl_poll_timeout(priv->base + RNG_CTRL, ready,
+				   ready & RNG_READY, VON_USEC_POLL,
+				   VON_TIMEOUT_POLL);
+	else if (!ready && wait)
 		readl_poll_timeout_atomic(priv->base + RNG_CTRL, ready,
 					  ready & RNG_READY, USEC_POLL,
 					  TIMEOUT_POLL);
@@ -267,6 +298,8 @@ static const struct of_device_id mtk_rng_match[] = {
 	{ .compatible = "mediatek,mt7986-rng" },
 	{ .compatible = "mediatek,mt7987-rng", .data = (void *)MTK_RNG_SMC },
 	{ .compatible = "mediatek,mt7988-rng", .data = (void *)MTK_RNG_SMC },
+	{ .compatible = "mediatek,mt8183-rng", .data = (void *)MTK_RNG_VON_EN },
+	{ .compatible = "mediatek,mt8195-rng", .data = (void *)MTK_RNG_VON_EN },
 	{},
 };
 MODULE_DEVICE_TABLE(of, mtk_rng_match);

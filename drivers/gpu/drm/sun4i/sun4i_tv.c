@@ -8,8 +8,10 @@
 
 #include <linux/clk.h>
 #include <linux/component.h>
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
+#include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
@@ -117,6 +119,25 @@
 
 #define SUN4I_TVE_WSS_DATA2_REG		0x244
 
+/*
+ * H3 encoder registers beyond the A10 set, named by their offset as in the
+ * BSP (de_tvec.h): the DAC level (0x300), the DAC calibration word and its
+ * trigger bits (0x304), its measured error (0x308) and PAL's 0x3a0.
+ */
+#define SUN8I_TVE_EN_CLOCK_GATE			BIT(31)
+#define SUN8I_TVE_DAC0_EN			BIT(0)
+#define SUN8I_TVE_AUTO_DETECT_EN_REG	0x030
+#define SUN8I_TVE_DAC_LEVEL_REG		0x300
+#define SUN8I_TVE_DAC_LEVEL_FORCE		BIT(0)
+#define SUN8I_TVE_DAC_CALI_REG		0x304
+#define SUN8I_TVE_DAC_CALI_START		BIT(0)
+#define SUN8I_TVE_DAC_CALI_ENABLE		BIT(4)
+#define SUN8I_TVE_DAC_CALI(err)			((err) << 16 | 0xc << 8)
+#define SUN8I_TVE_DAC_CALI_ERR_REG	0x308
+#define SUN8I_TVE_DAC_CALI_ERR(v)		(((v) >> 16) & 0x3ff)
+#define SUN8I_TVE_DAC_CALI_ERR_POSITIVE		BIT(9)
+#define SUN8I_TVE_MAX_REG		0x3fc
+
 struct color_gains {
 	u16	cb;
 	u16	cr;
@@ -159,6 +180,23 @@ struct tv_mode {
 	const struct resync_parameters	*resync_params;
 };
 
+struct sun4i_tv;
+
+/*
+ * Per-SoC encoder programming. setup() loads everything for the mode but
+ * the output enable, open() and close() switch the output.
+ */
+struct sun4i_tv_variant {
+	unsigned int	max_register;
+	bool		progressive_feed;
+	void		(*init)(struct sun4i_tv *tv);
+	void		(*setup)(struct sun4i_tv *tv,
+				 const struct drm_display_mode *mode,
+				 unsigned int tv_mode);
+	void		(*open)(struct sun4i_tv *tv);
+	void		(*close)(struct sun4i_tv *tv);
+};
+
 struct sun4i_tv {
 	struct drm_connector	connector;
 	struct drm_encoder	encoder;
@@ -168,6 +206,7 @@ struct sun4i_tv {
 	struct reset_control	*reset;
 
 	struct sun4i_drv	*drv;
+	const struct sun4i_tv_variant	*variant;
 };
 
 static const struct video_levels ntsc_video_levels = {
@@ -260,36 +299,25 @@ sun4i_tv_find_tv_by_mode(unsigned int mode)
 	return NULL;
 }
 
-static void sun4i_tv_disable(struct drm_encoder *encoder,
-			    struct drm_atomic_commit *state)
+static void sun4i_tv_a10_close(struct sun4i_tv *tv)
 {
-	struct sun4i_tv *tv = drm_encoder_to_sun4i_tv(encoder);
-	struct sun4i_crtc *crtc = drm_crtc_to_sun4i_crtc(encoder->crtc);
-
-	DRM_DEBUG_DRIVER("Disabling the TV Output\n");
-
 	regmap_update_bits(tv->regs, SUN4I_TVE_EN_REG,
 			   SUN4I_TVE_EN_ENABLE,
 			   0);
-
-	sunxi_engine_disable_color_correction(crtc->engine);
 }
 
-static void sun4i_tv_enable(struct drm_encoder *encoder,
-			    struct drm_atomic_commit *state)
+static void sun4i_tv_a10_open(struct sun4i_tv *tv)
 {
-	struct sun4i_tv *tv = drm_encoder_to_sun4i_tv(encoder);
-	struct sun4i_crtc *crtc = drm_crtc_to_sun4i_crtc(encoder->crtc);
-	struct drm_crtc_state *crtc_state =
-		drm_atomic_get_new_crtc_state(state, encoder->crtc);
-	struct drm_display_mode *mode = &crtc_state->mode;
-	struct drm_connector *connector = &tv->connector;
-	struct drm_connector_state *conn_state =
-		drm_atomic_get_new_connector_state(state, connector);
-	const struct tv_mode *tv_mode =
-		sun4i_tv_find_tv_by_mode(conn_state->tv.mode);
+	regmap_update_bits(tv->regs, SUN4I_TVE_EN_REG,
+			   SUN4I_TVE_EN_ENABLE,
+			   SUN4I_TVE_EN_ENABLE);
+}
 
-	DRM_DEBUG_DRIVER("Enabling the TV Output\n");
+static void sun4i_tv_a10_setup(struct sun4i_tv *tv,
+			       const struct drm_display_mode *mode,
+			       unsigned int mode_id)
+{
+	const struct tv_mode *tv_mode = sun4i_tv_find_tv_by_mode(mode_id);
 
 	/* Enable and map the DAC to the output */
 	regmap_update_bits(tv->regs, SUN4I_TVE_EN_REG,
@@ -383,19 +411,254 @@ static void sun4i_tv_enable(struct drm_encoder *encoder,
 		      SUN4I_TVE_RESYNC_FIELD : 0));
 
 	regmap_write(tv->regs, SUN4I_TVE_SLAVE_REG, 0);
+}
+
+static const struct sun4i_tv_variant sun4i_a10_tv_variant = {
+	.max_register	= SUN4I_TVE_WSS_DATA2_REG,
+	.setup		= sun4i_tv_a10_setup,
+	.open		= sun4i_tv_a10_open,
+	.close		= sun4i_tv_a10_close,
+};
+
+/*
+ * The H3 encoder, programmed as the Allwinner BSP's de_tve_sun8iw7.c does.
+ * Its DAC, notch, chroma and resync registers differ from the A10's, so the
+ * A10 tables above do not apply.
+ */
+struct sun8i_tve_reg {
+	u16	reg;
+	u32	val;
+};
+
+static const struct sun8i_tve_reg sun8i_h3_tve_ntsc[] = {
+	{ 0x000, 0x00000300 }, { 0x004, 0x07070000 }, { 0x00c, 0x30001400 },
+	{ 0x010, 0x21f07c1f }, { 0x014, 0x00760020 }, { 0x018, 0x00000016 },
+	{ 0x01c, 0x0016020d }, { 0x020, 0x00f0011a }, { 0x100, 0x00000001 },
+	{ 0x104, 0x00000000 }, { 0x108, 0x00000002 }, { 0x10c, 0x0000004f },
+	{ 0x110, 0x00000000 }, { 0x114, 0x0016447e }, { 0x118, 0x0000a0a0 },
+	{ 0x11c, 0x001000f0 }, { 0x120, 0x01e80320 }, { 0x124, 0x000005a0 },
+	{ 0x128, 0x00010000 }, { 0x12c, 0x00000101 }, { 0x130, 0x20050368 },
+	{ 0x134, 0x00000000 }, { 0x138, 0x00000000 }, { 0x13c, 0x00000000 },
+};
+
+static const struct sun8i_tve_reg sun8i_h3_tve_pal[] = {
+	{ 0x000, 0x00000300 }, { 0x004, 0x07070001 }, { 0x00c, 0x30001400 },
+	{ 0x010, 0x2a098acb }, { 0x014, 0x008a0018 }, { 0x018, 0x00000016 },
+	{ 0x01c, 0x00160271 }, { 0x020, 0x00fc00fc }, { 0x100, 0x00000000 },
+	{ 0x104, 0x00000001 }, { 0x108, 0x00000005 }, { 0x10c, 0x00002929 },
+	{ 0x110, 0x00000000 }, { 0x114, 0x0016447e }, { 0x118, 0x0000a8a8 },
+	{ 0x11c, 0x001000fc }, { 0x120, 0x01e80320 }, { 0x124, 0x000005a0 },
+	{ 0x128, 0x00010000 }, { 0x12c, 0x00000101 }, { 0x130, 0x2005000a },
+	{ 0x134, 0x00000000 }, { 0x138, 0x00000000 }, { 0x13c, 0x00000000 },
+	{ 0x3a0, 0x00030001 },
+};
+
+/* The BSP's DAC level for a zero board offset: 784 * 1100 / 1030 */
+#define SUN8I_H3_TVE_DAC_LEVEL		837
+#define SUN8I_H3_TVE_DAC_SETUP		0x433e12b1
+
+static int sun8i_tve_cali_err(u32 v)
+{
+	return (v & SUN8I_TVE_DAC_CALI_ERR_POSITIVE) ? (v & 0x1ff) : -(v & 0x1ff);
+}
+
+/*
+ * DAC auto-calibration (tve_low_dac_auto_cali): measure the DAC error three
+ * times, keep the reading closest to the other two, and load it unless it
+ * is 100 or more away from the eFuse's value. The eFuse value is taken as 0,
+ * which is what the BSP gets from a blank eFuse.
+ */
+static void sun8i_tve_dac_calibrate(struct sun4i_tv *tv)
+{
+	int err[3], d01, d12, d20, best;
+	unsigned int i, v;
+	u32 word;
+
+	regmap_write(tv->regs, SUN4I_TVE_EN_REG, SUN8I_TVE_EN_CLOCK_GATE | 0x300);
+	regmap_write(tv->regs, SUN8I_TVE_AUTO_DETECT_EN_REG, 0);
+	regmap_write(tv->regs, SUN4I_TVE_DAC0_REG, SUN8I_H3_TVE_DAC_SETUP);
+	regmap_write(tv->regs, SUN8I_TVE_DAC_CALI_REG, SUN8I_TVE_DAC_CALI(0));
+	regmap_set_bits(tv->regs, SUN8I_TVE_DAC_LEVEL_REG,
+			SUN8I_TVE_DAC_LEVEL_FORCE);
+
+	for (i = 0; i < 3; i++) {
+		regmap_set_bits(tv->regs, SUN8I_TVE_DAC_CALI_REG,
+				SUN8I_TVE_DAC_CALI_ENABLE);
+		usleep_range(1000, 1100);
+		regmap_set_bits(tv->regs, SUN8I_TVE_DAC_CALI_REG,
+				SUN8I_TVE_DAC_CALI_START);
+		usleep_range(1000, 1100);
+		regmap_read(tv->regs, SUN8I_TVE_DAC_CALI_ERR_REG, &v);
+		err[i] = sun8i_tve_cali_err(SUN8I_TVE_DAC_CALI_ERR(v));
+		regmap_clear_bits(tv->regs, SUN8I_TVE_DAC_CALI_REG,
+				  SUN8I_TVE_DAC_CALI_START |
+				  SUN8I_TVE_DAC_CALI_ENABLE);
+		usleep_range(1000, 1100);
+	}
+
+	d01 = abs(err[1] - err[0]);
+	d12 = abs(err[2] - err[1]);
+	d20 = abs(err[0] - err[2]);
+	if (d20 + d01 < d01 + d12 && d20 + d01 < d12 + d20)
+		best = err[0];
+	else if (d01 + d12 < d20 + d01 && d01 + d12 < d12 + d20)
+		best = err[1];
+	else
+		best = err[2];
+	if (abs(best) >= 100)
+		best = 0;
+
+	word = best >= 0 ? SUN8I_TVE_DAC_CALI_ERR_POSITIVE | best : -best;
+	regmap_write(tv->regs, SUN8I_TVE_DAC_CALI_REG, SUN8I_TVE_DAC_CALI(word));
+	regmap_clear_bits(tv->regs, SUN8I_TVE_DAC_LEVEL_REG,
+			  SUN8I_TVE_DAC_LEVEL_FORCE);
+	/* plug detect on, as the BSP leaves it */
+	regmap_write(tv->regs, SUN8I_TVE_AUTO_DETECT_EN_REG, 1);
+
+	DRM_DEBUG_DRIVER("TVE DAC calibration: %d %d %d, loaded %d\n",
+			 err[0], err[1], err[2], best);
+}
+
+static void sun8i_h3_tv_init(struct sun4i_tv *tv)
+{
+	regmap_write(tv->regs, SUN8I_TVE_DAC_CALI_REG, SUN8I_TVE_DAC_CALI(0));
+	regmap_write(tv->regs, SUN8I_TVE_DAC_LEVEL_REG,
+		     SUN8I_H3_TVE_DAC_LEVEL << 16);
+	regmap_write(tv->regs, SUN4I_TVE_DAC0_REG, SUN8I_H3_TVE_DAC_SETUP);
+	regmap_write(tv->regs, SUN4I_TVE_EN_REG, SUN8I_TVE_EN_CLOCK_GATE);
+}
+
+static void sun8i_h3_tv_setup(struct sun4i_tv *tv,
+			      const struct drm_display_mode *mode,
+			      unsigned int mode_id)
+{
+	const struct sun8i_tve_reg *tbl;
+	unsigned int i, n;
+
+	sun8i_tve_dac_calibrate(tv);
+
+	if (mode_id == DRM_MODE_TV_MODE_PAL) {
+		tbl = sun8i_h3_tve_pal;
+		n = ARRAY_SIZE(sun8i_h3_tve_pal);
+	} else {
+		tbl = sun8i_h3_tve_ntsc;
+		n = ARRAY_SIZE(sun8i_h3_tve_ntsc);
+	}
+	for (i = 0; i < n; i++)
+		regmap_write(tv->regs, tbl[i].reg, tbl[i].val);
+}
+
+static void sun8i_h3_tv_open(struct sun4i_tv *tv)
+{
+	regmap_clear_bits(tv->regs, SUN4I_TVE_EN_REG, SUN8I_TVE_EN_CLOCK_GATE);
+	regmap_set_bits(tv->regs, SUN4I_TVE_EN_REG, SUN4I_TVE_EN_ENABLE);
+	regmap_set_bits(tv->regs, SUN4I_TVE_DAC0_REG, SUN8I_TVE_DAC0_EN);
+}
+
+static void sun8i_h3_tv_close(struct sun4i_tv *tv)
+{
+	regmap_clear_bits(tv->regs, SUN4I_TVE_EN_REG, SUN4I_TVE_EN_ENABLE);
+	regmap_set_bits(tv->regs, SUN4I_TVE_EN_REG, SUN8I_TVE_EN_CLOCK_GATE);
+}
+
+static const struct sun4i_tv_variant sun8i_h3_tv_variant = {
+	.max_register	= SUN8I_TVE_MAX_REG,
+	.progressive_feed = true,
+	.init		= sun8i_h3_tv_init,
+	.setup		= sun8i_h3_tv_setup,
+	.open		= sun8i_h3_tv_open,
+	.close		= sun8i_h3_tv_close,
+};
+
+/*
+ * The H5 encoder (the BSP's de_tve_v1.c) takes the H3's mode tables,
+ * calibration and switching; only its init differs: the calibration word
+ * starts at the BSP's blank-eFuse value 0x285 with no 0xc << 8, 0x30c gets
+ * 0x00101110 (unnamed in the BSP), and the DAC level (0x300) is left as reset.
+ */
+#define SUN50I_H5_TVE_DAC_CALI_BLANK	0x285
+#define SUN50I_H5_TVE_30C_REG		0x30c
+#define SUN50I_H5_TVE_30C_VAL		0x00101110
+
+static void sun50i_h5_tv_init(struct sun4i_tv *tv)
+{
+	regmap_write(tv->regs, SUN8I_TVE_DAC_CALI_REG,
+		     SUN50I_H5_TVE_DAC_CALI_BLANK << 16);
+	regmap_write(tv->regs, SUN50I_H5_TVE_30C_REG, SUN50I_H5_TVE_30C_VAL);
+	regmap_write(tv->regs, SUN4I_TVE_DAC0_REG, SUN8I_H3_TVE_DAC_SETUP);
+	regmap_write(tv->regs, SUN4I_TVE_EN_REG, SUN8I_TVE_EN_CLOCK_GATE);
+}
+
+static const struct sun4i_tv_variant sun50i_h5_tv_variant = {
+	.max_register	= SUN8I_TVE_MAX_REG,
+	.progressive_feed = true,
+	.init		= sun50i_h5_tv_init,
+	.setup		= sun8i_h3_tv_setup,
+	.open		= sun8i_h3_tv_open,
+	.close		= sun8i_h3_tv_close,
+};
+
+static void sun4i_tv_disable(struct drm_encoder *encoder,
+			    struct drm_atomic_commit *state)
+{
+	struct sun4i_tv *tv = drm_encoder_to_sun4i_tv(encoder);
+	struct sun4i_crtc *crtc = drm_crtc_to_sun4i_crtc(encoder->crtc);
+
+	DRM_DEBUG_DRIVER("Disabling the TV Output\n");
+
+	tv->variant->close(tv);
+
+	sunxi_engine_disable_color_correction(crtc->engine);
+}
+
+static void sun4i_tv_enable(struct drm_encoder *encoder,
+			    struct drm_atomic_commit *state)
+{
+	struct sun4i_tv *tv = drm_encoder_to_sun4i_tv(encoder);
+	struct sun4i_crtc *crtc = drm_crtc_to_sun4i_crtc(encoder->crtc);
+	struct drm_crtc_state *crtc_state =
+		drm_atomic_get_new_crtc_state(state, encoder->crtc);
+	struct drm_connector_state *conn_state =
+		drm_atomic_get_new_connector_state(state, &tv->connector);
+
+	DRM_DEBUG_DRIVER("Enabling the TV Output\n");
+
+	tv->variant->setup(tv, &crtc_state->mode, conn_state->tv.mode);
 
 	sunxi_engine_apply_color_correction(crtc->engine);
 
-	regmap_update_bits(tv->regs, SUN4I_TVE_EN_REG,
-			   SUN4I_TVE_EN_ENABLE,
-			   SUN4I_TVE_EN_ENABLE);
+	tv->variant->open(tv);
 }
 
 static const struct drm_encoder_funcs sun4i_tv_funcs = {
 	.destroy = drm_encoder_cleanup,
 };
 
+/*
+ * The H3 encoder interlaces by itself: it takes whole progressive frames at
+ * the field rate (the BSP's TV timings have b_interlace = 0), so the TCON and
+ * mixer are given the 480i/576i mode as a progressive one at twice the pixel
+ * clock (858x525 or 864x625 at 27 MHz).
+ */
+static int sun4i_tv_atomic_check(struct drm_encoder *encoder,
+				 struct drm_crtc_state *crtc_state,
+				 struct drm_connector_state *conn_state)
+{
+	struct sun4i_tv *tv = drm_encoder_to_sun4i_tv(encoder);
+	struct drm_display_mode *adj = &crtc_state->adjusted_mode;
+
+	if (tv->variant->progressive_feed &&
+	    (adj->flags & DRM_MODE_FLAG_INTERLACE)) {
+		adj->flags &= ~DRM_MODE_FLAG_INTERLACE;
+		adj->clock *= 2;
+		drm_mode_set_crtcinfo(adj, 0);
+	}
+
+	return 0;
+}
+
 static const struct drm_encoder_helper_funcs sun4i_tv_helper_funcs = {
+	.atomic_check	= sun4i_tv_atomic_check,
 	.atomic_disable	= sun4i_tv_disable,
 	.atomic_enable	= sun4i_tv_enable,
 };
@@ -433,6 +696,7 @@ static int sun4i_tv_bind(struct device *dev, struct device *master,
 	struct platform_device *pdev = to_platform_device(dev);
 	struct drm_device *drm = data;
 	struct sun4i_drv *drv = drm->dev_private;
+	struct regmap_config regmap_config = sun4i_tv_regmap_config;
 	struct sun4i_tv *tv;
 	void __iomem *regs;
 	int ret;
@@ -441,6 +705,10 @@ static int sun4i_tv_bind(struct device *dev, struct device *master,
 	if (!tv)
 		return -ENOMEM;
 	tv->drv = drv;
+	tv->variant = of_device_get_match_data(dev);
+	if (!tv->variant)
+		return -EINVAL;
+	regmap_config.max_register = tv->variant->max_register;
 	dev_set_drvdata(dev, tv);
 
 	regs = devm_platform_ioremap_resource(pdev, 0);
@@ -449,8 +717,7 @@ static int sun4i_tv_bind(struct device *dev, struct device *master,
 		return PTR_ERR(regs);
 	}
 
-	tv->regs = devm_regmap_init_mmio(dev, regs,
-					 &sun4i_tv_regmap_config);
+	tv->regs = devm_regmap_init_mmio(dev, regs, &regmap_config);
 	if (IS_ERR(tv->regs)) {
 		dev_err(dev, "Couldn't create the TV encoder regmap\n");
 		return PTR_ERR(tv->regs);
@@ -475,6 +742,9 @@ static int sun4i_tv_bind(struct device *dev, struct device *master,
 		goto err_assert_reset;
 	}
 	clk_prepare_enable(tv->clk);
+
+	if (tv->variant->init)
+		tv->variant->init(tv);
 
 	drm_encoder_helper_add(&tv->encoder,
 			       &sun4i_tv_helper_funcs);
@@ -556,7 +826,18 @@ static void sun4i_tv_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id sun4i_tv_of_table[] = {
-	{ .compatible = "allwinner,sun4i-a10-tv-encoder" },
+	{
+		.compatible = "allwinner,sun4i-a10-tv-encoder",
+		.data = &sun4i_a10_tv_variant,
+	},
+	{
+		.compatible = "allwinner,sun8i-h3-tv-encoder",
+		.data = &sun8i_h3_tv_variant,
+	},
+	{
+		.compatible = "allwinner,sun50i-h5-tv-encoder",
+		.data = &sun50i_h5_tv_variant,
+	},
 	{ }
 };
 MODULE_DEVICE_TABLE(of, sun4i_tv_of_table);

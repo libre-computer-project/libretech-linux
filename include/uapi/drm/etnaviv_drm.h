@@ -78,6 +78,37 @@ struct drm_etnaviv_timespec {
 #define ETNAVIV_PARAM_GPU_CUSTOMER_ID               0x1d
 #define ETNAVIV_PARAM_GPU_ECO_ID                    0x1e
 
+/*
+ * Out-of-tree (Libre Computer): the params below are not upstream. They
+ * sit in a private block at 0x8000, far above upstream's sequential
+ * numbering (it has used 0x01-0x1e), so an upstream param never takes one
+ * of their numbers. A kernel without one answers -EINVAL.
+ */
+#define ETNAVIV_PARAM_GPU_NN_CORE_COUNT             0x8000
+#define ETNAVIV_PARAM_GPU_NN_MAD_PER_CORE           0x8001
+#define ETNAVIV_PARAM_GPU_TP_CORE_COUNT             0x8002
+#define ETNAVIV_PARAM_GPU_ON_CHIP_SRAM_SIZE         0x8003
+#define ETNAVIV_PARAM_GPU_AXI_SRAM_SIZE             0x8004
+
+/*
+ * GPU virtual address where the kernel flat-mapped the AXI SRAM
+ * coherent DDR allocation for this NPU. 0 if the chip has no AXI SRAM
+ * or the kernel alloc failed; userspace MUST skip OCB_REMAP
+ * programming in that case. Non-zero VA is stable across contexts
+ * (kernel flat-maps every MMUv2 context at the same VA).
+ */
+#define ETNAVIV_PARAM_GPU_AXI_SRAM_START            0x8005
+
+/*
+ * The mask of ETNA_SUBMIT_x flags this kernel accepts on GEM_SUBMIT.
+ * A kernel without this param answers -EINVAL, which userspace reads as
+ * "no private flag is accepted". Userspace sets a private flag
+ * (ETNA_SUBMIT_NO_DRAIN, ETNA_SUBMIT_NPU_CONTINUE,
+ * ETNA_SUBMIT_NPU_OUTPUT_BYTES) only when its bit is in this mask, because
+ * GEM_SUBMIT refuses a flag outside ETNA_SUBMIT_FLAGS.
+ */
+#define ETNAVIV_PARAM_SUBMIT_FLAGS                  0x8006
+
 #define ETNA_MAX_PIPES 4
 
 struct drm_etnaviv_param {
@@ -187,10 +218,47 @@ struct drm_etnaviv_gem_submit_pmr {
 #define ETNA_SUBMIT_FENCE_FD_IN         0x0002
 #define ETNA_SUBMIT_FENCE_FD_OUT        0x0004
 #define ETNA_SUBMIT_SOFTPIN             0x0008
+/*
+ * Out-of-tree (Libre Computer): the flags below are not upstream. They
+ * take the top bits of the mask, which upstream allocates from the bottom,
+ * and userspace sets one only when ETNAVIV_PARAM_SUBMIT_FLAGS reports it.
+ *
+ * ETNA_SUBMIT_NO_DRAIN: skip the A311D (customer_id 0x88) post-NN-AXI
+ * udelay drain for this submit's GL_EVENT. The drain (npu_drain_udelay)
+ * only exists to settle NN-AXI writes before a CPU output READ; a submit
+ * whose output is a throwaway (never read back) -- e.g. the mesa per-invoke
+ * NN-priming prefix -- does not need it. Userspace sets this ONLY on such
+ * throwaway submits; the ISR then skips udelay for that event. No effect on
+ * S905D3 (0x99), which uses the npu_poll deferral path, not the udelay.
+ */
+#define ETNA_SUBMIT_NO_DRAIN            0x80000000
+/*
+ * ETNA_SUBMIT_NPU_CONTINUE: this submit continues the inference the
+ * previous submit on the same MMU context started (a model the runtime
+ * split across several submits). On the A311D (customer_id 0x88) the
+ * kernel then skips the per-submit flop-reset NN op it otherwise runs
+ * before the user stream: that reset clears NN-engine state BETWEEN
+ * inferences, and run in the middle of one it breaks the rest of it.
+ * Honoured only when the previous submit ran on the same
+ * MMU context; after another context's work the reset still runs.
+ * No effect on other parts.
+ */
+#define ETNA_SUBMIT_NPU_CONTINUE        0x40000000
+/*
+ * ETNA_SUBMIT_NPU_OUTPUT_BYTES: drm_etnaviv_gem_submit.npu_output_bytes, the
+ * field appended after upstream's pad, carries a value. Without the flag the
+ * kernel reads that field as 0, so the field means nothing to a kernel that
+ * does not report the flag. 0x20000000 named the earlier form of the field,
+ * kept in upstream's pad slot; it is retired, and a kernel refuses it.
+ */
+#define ETNA_SUBMIT_NPU_OUTPUT_BYTES    0x10000000
 #define ETNA_SUBMIT_FLAGS		(ETNA_SUBMIT_NO_IMPLICIT | \
 					 ETNA_SUBMIT_FENCE_FD_IN | \
 					 ETNA_SUBMIT_FENCE_FD_OUT| \
-					 ETNA_SUBMIT_SOFTPIN)
+					 ETNA_SUBMIT_SOFTPIN | \
+					 ETNA_SUBMIT_NO_DRAIN | \
+					 ETNA_SUBMIT_NPU_CONTINUE | \
+					 ETNA_SUBMIT_NPU_OUTPUT_BYTES)
 #define ETNA_PIPE_3D      0x00
 #define ETNA_PIPE_2D      0x01
 #define ETNA_PIPE_VG      0x02
@@ -209,6 +277,24 @@ struct drm_etnaviv_gem_submit {
 	__u64 pmrs;           /* in, ptr to array of submit_pmr's */
 	__u32 nr_pmrs;        /* in, number of submit_pmr's */
 	__u32 pad;
+	/*
+	 * Out-of-tree (Libre Computer): the fields below are not upstream. They
+	 * are appended after upstream's struct, so an older caller passes the
+	 * shorter struct, which DRM zero-extends, and a kernel without them
+	 * ignores them.
+	 *
+	 * npu_output_bytes, N9 (A311D 0x88): final-op output byte count of this
+	 * submit, used by the kernel to scale the post-NN-AXI drain (drain grows
+	 * ~linearly with output bytes; a fixed drain corrupts large-output
+	 * convs). Read only with ETNA_SUBMIT_NPU_OUTPUT_BYTES; without it the
+	 * kernel uses 0, which floors the drain to npu_drain_udelay (the legacy
+	 * fixed value). Ignored on S905D3 (0x99), which uses the npu_poll
+	 * deferral path.
+	 *
+	 * npu_pad: must be zero.
+	 */
+	__u32 npu_output_bytes;
+	__u32 npu_pad;
 };
 
 /* The normal way to synchronize with the GPU is just to CPU_PREP on

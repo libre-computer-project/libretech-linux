@@ -3212,13 +3212,14 @@ static int mt8188_afe_pcm_dev_probe(struct platform_device *pdev)
 	struct regmap *infra_ao;
 	int i, irq_id, ret;
 
-	ret = devm_of_reserved_mem_device_init(dev);
-	if (ret)
-		dev_dbg(dev, "failed to assign memory region: %d\n", ret);
-
+	/* The reserved-memory assignment checks the region against the mask. */
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(33));
 	if (ret)
 		return ret;
+
+	ret = devm_of_reserved_mem_device_init(dev);
+	if (ret)
+		dev_dbg(dev, "failed to assign memory region: %d\n", ret);
 
 	afe = devm_kzalloc_obj(&pdev->dev, *afe);
 	if (!afe)

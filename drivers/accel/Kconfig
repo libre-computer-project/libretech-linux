@@ -26,6 +26,7 @@ menuconfig DRM_ACCEL
 
 source "drivers/accel/amdxdna/Kconfig"
 source "drivers/accel/ethosu/Kconfig"
+source "drivers/accel/gna/Kconfig"
 source "drivers/accel/habanalabs/Kconfig"
 source "drivers/accel/ivpu/Kconfig"
 source "drivers/accel/qaic/Kconfig"

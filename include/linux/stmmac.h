@@ -259,6 +259,9 @@ struct plat_stmmacenet_data {
 	bool force_thresh_dma_mode;
 	bool riwt_off;
 	int rx_coe;
+	u32 rx_riwt_usec;		/* default RX watchdog; 0: DEF_DMA_RIWT */
+	u32 sw_irq_defer;		/* default napi_defer_hard_irqs; 0: none */
+	unsigned long sw_irq_flush_ns;	/* its gro_flush_timeout */
 	int max_speed;
 	int maxmtu;
 	int multicast_filter_bins;
@@ -292,6 +295,8 @@ struct plat_stmmacenet_data {
 	int (*suspend)(struct device *dev, void *priv);
 	int (*resume)(struct device *dev, void *priv);
 	int (*mac_setup)(void *priv, struct mac_device_info *mac);
+	/* optional: whether the PHY is armed to wake this suspend (PHY WoL) */
+	bool (*phy_wol_armed)(struct device *dev, void *priv);
 	int (*clks_config)(void *priv, bool enabled);
 	int (*crosststamp)(ktime_t *device, struct system_counterval_t *system,
 			   void *ctx);
@@ -334,6 +339,7 @@ struct plat_stmmacenet_data {
 	 */
 	struct clk *stmmac_clk;
 	struct clk *pclk;
+	struct clk *riwt_clk;		/* RX watchdog clock; NULL: stmmac_clk */
 	struct clk *clk_ptp_ref;
 	struct clk *clk_tx_i;
 	unsigned long clk_ptp_rate;

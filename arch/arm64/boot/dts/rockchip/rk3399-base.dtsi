@@ -82,6 +82,7 @@
 			reg = <0x0 0x0>;
 			enable-method = "psci";
 			capacity-dmips-mhz = <485>;
+			cci-control-port = <&cci_control0>;
 			clocks = <&cru ARMCLKL>;
 			#cooling-cells = <2>; /* min followed by max */
 			dynamic-power-coefficient = <100>;
@@ -101,6 +102,7 @@
 			reg = <0x0 0x1>;
 			enable-method = "psci";
 			capacity-dmips-mhz = <485>;
+			cci-control-port = <&cci_control0>;
 			clocks = <&cru ARMCLKL>;
 			#cooling-cells = <2>; /* min followed by max */
 			dynamic-power-coefficient = <100>;
@@ -120,6 +122,7 @@
 			reg = <0x0 0x2>;
 			enable-method = "psci";
 			capacity-dmips-mhz = <485>;
+			cci-control-port = <&cci_control0>;
 			clocks = <&cru ARMCLKL>;
 			#cooling-cells = <2>; /* min followed by max */
 			dynamic-power-coefficient = <100>;
@@ -139,6 +142,7 @@
 			reg = <0x0 0x3>;
 			enable-method = "psci";
 			capacity-dmips-mhz = <485>;
+			cci-control-port = <&cci_control0>;
 			clocks = <&cru ARMCLKL>;
 			#cooling-cells = <2>; /* min followed by max */
 			dynamic-power-coefficient = <100>;
@@ -158,6 +162,7 @@
 			reg = <0x0 0x100>;
 			enable-method = "psci";
 			capacity-dmips-mhz = <1024>;
+			cci-control-port = <&cci_control1>;
 			clocks = <&cru ARMCLKB>;
 			#cooling-cells = <2>; /* min followed by max */
 			dynamic-power-coefficient = <436>;
@@ -183,6 +188,7 @@
 			reg = <0x0 0x101>;
 			enable-method = "psci";
 			capacity-dmips-mhz = <1024>;
+			cci-control-port = <&cci_control1>;
 			clocks = <&cru ARMCLKB>;
 			#cooling-cells = <2>; /* min followed by max */
 			dynamic-power-coefficient = <436>;
@@ -255,6 +261,51 @@
 		clocks = <&cru SCLK_DDRC>;
 		clock-names = "dmc_clk";
 		status = "disabled";
+	};
+
+	cci: cci@ffb00000 {
+		compatible = "arm,cci-500";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		reg = <0x0 0xffb00000 0 0x10000>;
+		ranges = <0x0 0x0 0xffb00000 0x90000>;
+
+		cci_control0: slave-if@1000 {
+			compatible = "arm,cci-400-ctrl-if";
+			interface-type = "ace";
+			reg = <0x1000 0x1000>;
+		};
+
+		cci_control1: slave-if@2000 {
+			compatible = "arm,cci-400-ctrl-if";
+			interface-type = "ace";
+			reg = <0x2000 0x1000>;
+		};
+
+		pmu@10000 {
+			compatible = "arm,cci-500-pmu,r0";
+			reg = <0x10000 0x80000>;
+			/*
+			 * One overflow interrupt per counter is what the
+			 * binding asks for; on RK3399 all eight are the same
+			 * shared errirq_cci, and drivers/perf/arm-cci.c
+			 * de-duplicates them itself (is_duplicate_irq()).
+			 * The list must still have eight entries, because the
+			 * driver requires platform_get_irq(pdev, 0..7) to
+			 * resolve before it looks at the values.
+			 *
+			 * FOUR cells, not three: this GIC has ppi-partitions
+			 * and so declares #interrupt-cells = <4>.
+			 */
+			interrupts = <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH 0>;
+		};
 	};
 
 	pmu_a53 {
@@ -558,6 +609,7 @@
 			snps,dis_u2_susphy_quirk;
 			snps,dis-del-phy-power-chg-quirk;
 			snps,dis-tx-ipgap-linecheck-quirk;
+			snps,host-reset-on-resume-quirk;
 			power-domains = <&power RK3399_PD_USB3>;
 			status = "disabled";
 		};
@@ -594,6 +646,7 @@
 			snps,dis_u2_susphy_quirk;
 			snps,dis-del-phy-power-chg-quirk;
 			snps,dis-tx-ipgap-linecheck-quirk;
+			snps,host-reset-on-resume-quirk;
 			power-domains = <&power RK3399_PD_USB3>;
 			status = "disabled";
 		};
@@ -919,19 +972,25 @@
 
 	thermal_zones: thermal-zones {
 		cpu_thermal: cpu-thermal {
+			sustainable-power = <1800>;
 			polling-delay-passive = <100>;
 			polling-delay = <1000>;
 
 			thermal-sensors = <&tsadc 0>;
 
+			/*
+			 * Libre Computer policy:
+			 *  the A72s throttle from 85 C, every core from 90 C, the
+			 * orderly power-off at 95 C, the TSADC's hardware shutdown at 105 C.
+			 */
 			trips {
 				cpu_alert0: cpu_alert0 {
-					temperature = <70000>;
+					temperature = <85000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
 				cpu_alert1: cpu_alert1 {
-					temperature = <75000>;
+					temperature = <90000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -963,6 +1022,7 @@
 		};
 
 		gpu_thermal: gpu-thermal {
+			sustainable-power = <1200>;
 			polling-delay-passive = <100>;
 			polling-delay = <1000>;
 
@@ -970,7 +1030,7 @@
 
 			trips {
 				gpu_alert0: gpu_alert0 {
-					temperature = <75000>;
+					temperature = <85000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
@@ -1002,7 +1062,8 @@
 		resets = <&cru SRST_TSADC>;
 		reset-names = "tsadc-apb";
 		rockchip,grf = <&grf>;
-		rockchip,hw-tshut-temp = <95000>;
+		/* the datasheet's absolute maximum is 125 C (V1.8) */
+		rockchip,hw-tshut-temp = <105000>;
 		pinctrl-names = "init", "default", "sleep";
 		pinctrl-0 = <&otp_pin>;
 		pinctrl-1 = <&otp_out>;
@@ -1111,19 +1172,27 @@
 		reg = <0x0 0xffac0080 0x0 0x20>;
 	};
 
+	/*
+	 * Scanout cannot wait: both VOPs get the top NoC priority (P1 = P0 = 3).
+	 * At the reset priority (0) VOPB's post buffer underflows continuously
+	 * at 3840x2160@60 and the picture flickers.
+	 */
 	qos_vop_big_r: qos@ffac8000 {
 		compatible = "rockchip,rk3399-qos", "syscon";
 		reg = <0x0 0xffac8000 0x0 0x20>;
+		priority-init = <0x303>;
 	};
 
 	qos_vop_big_w: qos@ffac8080 {
 		compatible = "rockchip,rk3399-qos", "syscon";
 		reg = <0x0 0xffac8080 0x0 0x20>;
+		priority-init = <0x303>;
 	};
 
 	qos_vop_little: qos@ffad0000 {
 		compatible = "rockchip,rk3399-qos", "syscon";
 		reg = <0x0 0xffad0000 0x0 0x20>;
+		priority-init = <0x303>;
 	};
 
 	qos_perihp: qos@ffad8080 {
@@ -1748,6 +1817,7 @@
 		reg = <0x0 0xff848000 0x0 0x100>;
 		clocks = <&cru PCLK_WDT>;
 		interrupts = <GIC_SPI 120 IRQ_TYPE_LEVEL_HIGH 0>;
+		resets = <&cru SRST_P_WDT0>;
 	};
 
 	rktimer: rktimer@ff850000 {

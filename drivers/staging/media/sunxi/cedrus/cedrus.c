@@ -13,6 +13,7 @@
  * Marek Szyprowski, <m.szyprowski@samsung.com>
  */
 
+#include <drm/twod.h>
 #include <linux/platform_device.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -26,6 +27,7 @@
 #include "cedrus.h"
 #include "cedrus_video.h"
 #include "cedrus_dec.h"
+#include "cedrus_enc.h"
 #include "cedrus_hw.h"
 
 static int cedrus_try_ctrl(struct v4l2_ctrl *ctrl)
@@ -33,8 +35,8 @@ static int cedrus_try_ctrl(struct v4l2_ctrl *ctrl)
 	if (ctrl->id == V4L2_CID_STATELESS_H264_SPS) {
 		const struct v4l2_ctrl_h264_sps *sps = ctrl->p_new.p_h264_sps;
 
-		if (sps->chroma_format_idc != 1)
-			/* Only 4:2:0 is supported */
+		if (sps->chroma_format_idc > 1)
+			/* Only 4:0:0 and 4:2:0 are supported */
 			return -EINVAL;
 		if (sps->bit_depth_luma_minus8 != sps->bit_depth_chroma_minus8)
 			/* Luma and chroma bit depth mismatch */
@@ -77,6 +79,16 @@ static int cedrus_try_ctrl(struct v4l2_ctrl *ctrl)
 			ctx->bit_depth = bit_depth;
 			cedrus_reset_cap_format(ctx);
 		}
+	} else if (ctrl->id == V4L2_CID_STATELESS_MPEG2_SEQUENCE) {
+		const struct v4l2_ctrl_mpeg2_sequence *seq = ctrl->p_new.p_mpeg2_sequence;
+
+		/*
+		 * Only 4:2:0 (Main Profile). The engine's MPEG-2 path has no
+		 * 4:2:2 mode: the trigger's chroma field changes nothing there,
+		 * and a 4:2:2 slice stops after its first macroblock.
+		 */
+		if (seq->chroma_format > 1)
+			return -EINVAL;
 	}
 
 	return 0;
@@ -90,6 +102,7 @@ static const struct cedrus_control cedrus_controls[] = {
 	{
 		.cfg = {
 			.id	= V4L2_CID_STATELESS_MPEG2_SEQUENCE,
+			.ops	= &cedrus_ctrl_ops,
 		},
 		.capabilities	= CEDRUS_CAPABILITY_MPEG2_DEC,
 	},
@@ -441,8 +454,25 @@ static const struct video_device cedrus_video_device = {
 	.device_caps	= V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING,
 };
 
+/*
+ * The decoder and encoder nodes share one m2m_dev, so the m2m core runs
+ * one VE job at a time across both; dispatch on the context's node.
+ */
+static void cedrus_m2m_device_run(void *priv)
+{
+	struct v4l2_fh *fh = priv;
+	struct cedrus_dev *dev = video_get_drvdata(fh->vdev);
+
+	BUILD_BUG_ON(offsetof(struct cedrus_ctx, fh) != 0);
+
+	if (cedrus_priv_is_enc(dev, priv))
+		cedrus_enc_device_run(priv);
+	else
+		cedrus_device_run(priv);
+}
+
 static const struct v4l2_m2m_ops cedrus_m2m_ops = {
-	.device_run	= cedrus_device_run,
+	.device_run	= cedrus_m2m_device_run,
 };
 
 static const struct media_device_ops cedrus_m2m_media_ops = {
@@ -475,6 +505,7 @@ static int cedrus_probe(struct platform_device *pdev)
 	mutex_init(&dev->dev_mutex);
 
 	INIT_DELAYED_WORK(&dev->watchdog_work, cedrus_watchdog);
+	INIT_DELAYED_WORK(&dev->enc_watchdog_work, cedrus_enc_watchdog);
 
 	ret = v4l2_device_register(&pdev->dev, &dev->v4l2_dev);
 	if (ret) {
@@ -530,7 +561,22 @@ static int cedrus_probe(struct platform_device *pdev)
 		goto err_m2m_mc;
 	}
 
+	/* Register encoder video device if hardware supports it */
+	if (dev->capabilities & CEDRUS_CAPABILITY_H264_ENC) {
+		ret = cedrus_enc_register(dev);
+		if (ret) {
+			v4l2_err(&dev->v4l2_dev,
+				 "Failed to register encoder: %d\n", ret);
+			goto err_mdev_unregister;
+		}
+	}
+
+	dev->twod_dec_reg = twod_decoder_register_global("cedrus", 100, 130000);
+
 	return 0;
+
+err_mdev_unregister:
+	media_device_unregister(&dev->mdev);
 
 err_m2m_mc:
 	v4l2_m2m_unregister_media_controller(dev->m2m_dev);
@@ -552,6 +598,12 @@ static void cedrus_remove(struct platform_device *pdev)
 	struct cedrus_dev *dev = platform_get_drvdata(pdev);
 
 	cancel_delayed_work_sync(&dev->watchdog_work);
+	cancel_delayed_work_sync(&dev->enc_watchdog_work);
+	twod_decoder_unregister(dev->twod_dec_reg);
+	dev->twod_dec_reg = NULL;
+
+	cedrus_enc_unregister(dev);
+
 	if (media_devnode_is_registered(dev->mdev.devnode)) {
 		media_device_unregister(&dev->mdev);
 		v4l2_m2m_unregister_media_controller(dev->m2m_dev);
@@ -599,7 +651,9 @@ static const struct cedrus_variant sun8i_h3_cedrus_variant = {
 			  CEDRUS_CAPABILITY_MPEG2_DEC |
 			  CEDRUS_CAPABILITY_H264_DEC |
 			  CEDRUS_CAPABILITY_H265_DEC |
-			  CEDRUS_CAPABILITY_VP8_DEC,
+			  CEDRUS_CAPABILITY_VP8_DEC |
+			  CEDRUS_CAPABILITY_H264_ENC |
+			  CEDRUS_CAPABILITY_JPEG_DEC,
 	.mod_rate	= 402000000,
 };
 
@@ -639,7 +693,10 @@ static const struct cedrus_variant sun50i_h5_cedrus_variant = {
 			  CEDRUS_CAPABILITY_MPEG2_DEC |
 			  CEDRUS_CAPABILITY_H264_DEC |
 			  CEDRUS_CAPABILITY_H265_DEC |
-			  CEDRUS_CAPABILITY_VP8_DEC,
+			  CEDRUS_CAPABILITY_VP8_DEC |
+			  CEDRUS_CAPABILITY_H264_ENC |
+			  CEDRUS_CAPABILITY_ENC_ADDR_SHIFT8 |
+			  CEDRUS_CAPABILITY_JPEG_DEC,
 	.mod_rate	= 402000000,
 };
 

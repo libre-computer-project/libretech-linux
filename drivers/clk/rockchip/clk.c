@@ -157,12 +157,13 @@ static int rockchip_clk_frac_notifier_cb(struct notifier_block *nb,
 						  frac->mux_frac_idx);
 			frac->rate_change_remuxed = 1;
 		}
-	} else if (event == POST_RATE_CHANGE) {
+	} else if (event == POST_RATE_CHANGE || event == ABORT_RATE_CHANGE) {
 		/*
 		 * The POST_RATE_CHANGE notifier runs directly after the
 		 * divider clock is set in clk_change_rate, so we'll have
 		 * remuxed back to the original parent before clk_change_rate
-		 * reaches the mux itself.
+		 * reaches the mux itself. An aborted change gets no POST, so
+		 * ABORT_RATE_CHANGE restores the mux too.
 		 */
 		if (frac->rate_change_remuxed) {
 			frac->mux_ops->set_parent(&frac_mux->hw,

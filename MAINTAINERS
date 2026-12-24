@@ -2660,6 +2660,7 @@ L:	linux-amlogic@lists.infradead.org
 S:	Maintained
 W:	http://linux-meson.com/
 F:	Documentation/devicetree/bindings/phy/amlogic*
+F:	Documentation/devicetree/bindings/soc/amlogic/amlogic,gxl-ddr-pub-mon.yaml
 F:	arch/arm/boot/dts/amlogic/
 F:	arch/arm/mach-meson/
 F:	arch/arm64/boot/dts/amlogic/
@@ -13459,6 +13460,13 @@ S:	Supported
 F:	drivers/infiniband/hw/irdma/
 F:	include/uapi/rdma/irdma-abi.h
 
+INTEL GAUSSIAN & NEURAL ACCELERATOR (GNA)
+M:	Maciej Kwapulinski <maciej.kwapulinski@linux.intel.com>
+S:	Maintained
+F:	Documentation/accel/gna.rst
+F:	drivers/accel/gna/
+F:	include/uapi/drm/gna_drm.h
+
 INTEL GPIO DRIVERS
 M:	Andy Shevchenko <andy@kernel.org>
 L:	linux-gpio@vger.kernel.org
@@ -17220,6 +17228,16 @@ L:	linux-i2c@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/i2c/mediatek,mt7621-i2c.yaml
 F:	drivers/i2c/busses/i2c-mt7621.c
+
+MEDIATEK MT8188 AIE DRIVER
+M:	Fish Wu <fish.wu@mediatek.com>
+M:	Bo Kong <bo.kong@mediatek.com>
+L:	linux-media@vger.kernel.org
+L:	linux-mediatek@lists.infradead.org (moderated for non-subscribers)
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/mediatek,mt8188-aie.yaml
+F:	drivers/media/platform/mediatek/aie/
+F:	include/uapi/linux/mtk_aie_v4l2_controls.h
 
 MEDIATEK MTMIPS CLOCK DRIVER
 M:	Sergio Paracuellos <sergio.paracuellos@gmail.com>

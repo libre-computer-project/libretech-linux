@@ -669,6 +669,10 @@ int amdgpu_gfx_reset_mes_compute(struct amdgpu_device *adev,
 				 struct amdgpu_usermode_queue *uq,
 				 unsigned int *hung_queue_count,
 				 void *faulty_queue_input);
+/* HQD pipe/queue a reset caller does not know: never MMIO-reset by it */
+#define AMDGPU_GFX_HQD_UNKNOWN (~0u)
+bool amdgpu_gfx_hqd_owned_by_kernel(struct amdgpu_device *adev, int queue_type,
+				    u32 me, u32 pipe, u32 queue);
 void amdgpu_gfx_ras_error_func(struct amdgpu_device *adev,
 		void *ras_error_status,
 		void (*func)(struct amdgpu_device *adev, void *ras_error_status,

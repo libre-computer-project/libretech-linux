@@ -581,12 +581,30 @@ static void qcom_smmu_write_s2cr(struct arm_smmu_device *smmu, int idx)
 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_S2CR(idx), reg);
 }
 
+/*
+ * SMMUs whose masters must be translated: on X1E80100 an identity domain
+ * corrupts the real-transfer DMA of the apps_smmu masters (DWC3 devices
+ * fail to enumerate, geni-i2c/GPI reads return garbage), while a DMA
+ * domain works. Masters in qcom_smmu_client_of_match keep identity.
+ */
+static const struct of_device_id qcom_smmu_dma_only_of_match[] = {
+	{ .compatible = "qcom,x1e80100-smmu-500" },
+	{ }
+};
+
 static int qcom_smmu_def_domain_type(struct device *dev)
 {
+	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
 	const struct of_device_id *match =
 		of_match_device(qcom_smmu_client_of_match, dev);
 
-	return match ? IOMMU_DOMAIN_IDENTITY : 0;
+	if (match)
+		return IOMMU_DOMAIN_IDENTITY;
+
+	if (of_match_node(qcom_smmu_dma_only_of_match, cfg->smmu->dev->of_node))
+		return IOMMU_DOMAIN_DMA;
+
+	return 0;
 }
 
 static int qcom_sdm845_smmu500_reset(struct arm_smmu_device *smmu)

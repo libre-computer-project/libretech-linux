@@ -666,7 +666,20 @@ static const struct spi_nor_fixups winbond_nor_fixups = {
 static const struct spi_nor_fixup winbond_fixups[] = {
 	{ .fixups = &winbond_nor_fixups },
 	{ .id = SNOR_ID(0xef, 0x40, 0x18), .fixups = &w25q128_fixups },
-	{ .id = SNOR_ID(0xef, 0x40, 0x19), .fixups = &w25q256_fixups },
+	/*
+	 * W25Q256: the part supports the 4-byte instruction set (13h/0Ch/...),
+	 * but that is advertised through SFDP 4BAIT, which a blank-SFDP unit
+	 * never exposes -- so the core falls back to entering 4-byte ADDRESS
+	 * MODE with EN4B and keeps using the 3-byte opcodes. That is the mode a
+	 * crash can strand the flash in, and on a board whose RESET# is not
+	 * wired it makes spi_nor_set_4byte_addr_mode() emit its "enabling reset
+	 * hack" WARN and taint the kernel. Declaring the opcodes here is the
+	 * documented remedy for exactly this case (see
+	 * spi_nor_init_fixup_flags()): the core then issues 13h with a 4-byte
+	 * address and never touches the mode bit at all.
+	 */
+	{ .id = SNOR_ID(0xef, 0x40, 0x19), .fixups = &w25q256_fixups,
+	  .fixup_flags = SPI_NOR_4B_OPCODES },
 	{ .id = SNOR_ID(0xef, 0x40), .match = winbond_rv_match,
 	  .fixups = &winbond_nor_partname_fixups },
 	{ .id = SNOR_ID(0xef, 0x40, 0x21), .match = winbond_jv_match,

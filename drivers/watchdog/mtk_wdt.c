@@ -304,6 +304,7 @@ static int mtk_wdt_set_timeout(struct watchdog_device *wdt_dev,
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
 	void __iomem *wdt_base = mtk_wdt->wdt_base;
+	unsigned int length;
 	u32 reg;
 
 	wdt_dev->timeout = timeout;
@@ -317,9 +318,14 @@ static int mtk_wdt_set_timeout(struct watchdog_device *wdt_dev,
 	/*
 	 * One bit is the value of 512 ticks
 	 * The clock has 32 KHz
+	 *
+	 * The length field holds at most WDT_MAX_TIMEOUT seconds. A longer
+	 * timeout is accepted through max_hw_heartbeat_ms, and the watchdog
+	 * core pings the hardware in between, so clamp the hardware length:
+	 * unclamped, 40 s wraps the field to 8 s.
 	 */
-	reg = WDT_LENGTH_TIMEOUT((timeout - wdt_dev->pretimeout) << 6)
-			| WDT_LENGTH_KEY;
+	length = min(timeout - wdt_dev->pretimeout, WDT_MAX_TIMEOUT);
+	reg = WDT_LENGTH_TIMEOUT(length << 6) | WDT_LENGTH_KEY;
 	iowrite32(reg, wdt_base + WDT_LENGTH);
 
 	mtk_wdt_ping(wdt_dev);

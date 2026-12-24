@@ -617,6 +617,9 @@ static int dwc2_driver_probe(struct platform_device *dev)
 	IS_ENABLED(CONFIG_USB_DWC2_DUAL_ROLE)
 	/* Postponed adding a new gadget to the udc class driver list */
 	if (hsotg->gadget_enabled) {
+		/* drvdata is set above: the attribute may be used from here on */
+		if (dwc2_gadget_sysfs_init(hsotg))
+			dev_warn(hsotg->dev, "no gadget_fifo_map attribute\n");
 		retval = usb_add_gadget_udc(hsotg->dev, &hsotg->gadget);
 		if (retval) {
 			hsotg->gadget.udc = NULL;

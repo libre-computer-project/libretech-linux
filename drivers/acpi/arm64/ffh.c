@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/acpi.h>
 #include <linux/arm-smccc.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 
 /*
@@ -18,6 +19,18 @@ struct acpi_ffh_data {
 	void (*invoke_ffh64_fn)(const struct arm_smccc_1_2_regs *args,
 				struct arm_smccc_1_2_regs *res);
 };
+
+static acpi_ffh_custom_handler_t ffh_custom_handler;
+
+/*
+ * ACPICA drops the interpreter lock around a region handler it did not
+ * install itself, so two AML methods can be inside FFH at once. Firmware may
+ * reach one secure partition both ways: a raw FF-A direct request on offset 1
+ * and a platform handler on a custom offset (the GB10 fans and its RTC go to
+ * the same EC partition). The SPMC answers the second request BUSY while the
+ * first runs, and the method aborts. Run one FFH access at a time.
+ */
+static DEFINE_MUTEX(acpi_ffh_lock);
 
 int acpi_ffh_address_space_arch_setup(void *handler_ctxt, void **region_ctxt)
 {
@@ -62,7 +75,7 @@ static bool acpi_ffh_smccc_owner_allowed(u32 fid)
 	return false;
 }
 
-int acpi_ffh_address_space_arch_handler(acpi_integer *value, void *region_context)
+static int acpi_ffh_call(acpi_integer *value, void *region_context)
 {
 	int ret = 0;
 	struct acpi_ffh_data *ffh_ctxt = region_context;
@@ -100,8 +113,40 @@ int acpi_ffh_address_space_arch_handler(acpi_integer *value, void *region_contex
 			memcpy(value, r, ffh_ctxt->info.length);
 		}
 	} else {
-		ret = AE_ERROR;
+		acpi_ffh_custom_handler_t handler = READ_ONCE(ffh_custom_handler);
+		int err;
+
+		if (!handler)
+			return AE_ERROR;
+		err = handler(&ffh_ctxt->info, value, region_context);
+		if (err) {
+			pr_err("ARM FFH custom offset handler returned error=%d\n", err);
+			ret = AE_ERROR;
+		}
 	}
 
 	return ret;
 }
+
+int acpi_ffh_address_space_arch_handler(acpi_integer *value, void *region_context)
+{
+	int ret;
+
+	mutex_lock(&acpi_ffh_lock);
+	ret = acpi_ffh_call(value, region_context);
+	mutex_unlock(&acpi_ffh_lock);
+
+	return ret;
+}
+
+/*
+ * A platform driver may own the FFH offsets the specification leaves free
+ * (anything but 0 and 1). The DGX Spark's EC services use one to reach the EC
+ * over FF-A (drivers/platform/arm64/nvidia-ffa-ec.c). NULL unregisters.
+ */
+int acpi_arm64_ffh_update_custom_offset_handler(acpi_ffh_custom_handler_t handler)
+{
+	WRITE_ONCE(ffh_custom_handler, handler);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(acpi_arm64_ffh_update_custom_offset_handler);

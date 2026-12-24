@@ -5,12 +5,95 @@
  */
 
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
+#include <linux/iommu.h>
 #include <linux/of_platform.h>
 #include <linux/of_address.h>
 #include <linux/pm_runtime.h>
+#include <linux/moduleparam.h>
+
+/* HW-iter sweep: mt8183 WROT VIDO_DMA_PREULTRA (output-DMA QoS) for the
+ * kernel-direct rotate reverse-DMA underrun (~5% sparse wrong pixels). mt8183
+ * has no wrot.pre_ultra struct field (VIDO_DMA_PREULTRA is mt8195-only in the
+ * upstream config_wrot_frame), so this knob writes it directly. -1 = off (the
+ * shipped behaviour); >=0 writes the value (mask 0x00ffffff). */
+static int mdp_kd_preultra = -1;
+module_param(mdp_kd_preultra, int, 0644);
+MODULE_PARM_DESC(mdp_kd_preultra, "mt8183 WROT VIDO_DMA_PREULTRA (-1=off; HW-iter sweep)");
+
+/* mt8183 WROT DMA DCM off: the dpframework turns off WROT DMA dynamic-clock-
+ * management unconditionally (VIDO_ROT_EN bits 23+20), but the kernel-direct path
+ * skips it (wrot_filter_constraint=false). With DCM on, the mt8183 WROT's complex
+ * rotated/reverse DMA demuxes chroma into the luma plane (16-block bleed). 1 = turn
+ * DCM off (the fix). Default 0 for A/B; flip once HW-confirmed it doesn't regress
+ * the linear detile/CSC/scale paths. */
+static int mdp_kd_wrot_dcm_off;
+module_param(mdp_kd_wrot_dcm_off, int, 0644);
+MODULE_PARM_DESC(mdp_kd_wrot_dcm_off, "mt8183 WROT: turn off DMA DCM (1=fix rotate chroma bleed)");
+
+/* mt8195 WROT internal output dither (TRIAGE PROTOTYPE, default OFF). The SCP's
+ * DpEngine_WROT.cpp keeps the VIDO_DITHER_00..09 enable block #if 0'd out, and
+ * neither the SCP nor the kernel-direct path programs it, so the only live use on
+ * the m2m pipe is reducing 8-bit RGB -> RGB565 (5-6-5) banding via error/round
+ * dither. 1 = write the firmware's reference dither-enable block (verbatim from
+ * the #if 0 reference). 0 = shipped behaviour (fixed-alpha only). Gate the test on
+ * RGB565 output only -- applying dither to a non-RGB565 WROT output is undefined. */
+static int mdp_kd_dither;
+module_param(mdp_kd_dither, int, 0644);
+MODULE_PARM_DESC(mdp_kd_dither, "mt8195 WROT output dither for RGB565 (TRIAGE; 0=off)");
+
+/* mt8195 WROT programmable external color-correction matrix -- DEBUG/RE FALLBACK.
+ * The productized UAPI is the per-context V4L2 control V4L2_CID_MTK_MDP_CCM (see
+ * mtk-mdp3-m2m.c); these global module params are retained only as a rebuild-free
+ * debug/RE knob and are SUPERSEDED by the control whenever it is set (config_wrot
+ * _frame prefers cmd->ccm).
+ * The WROT CSC stage has a full user-programmable 3x3 ext-matrix (VIDO_MAT_RMY..
+ * BMV + PRE/POSTADD) that the SCP's DpEngine_WROT drives via config.pColorMatrix
+ * but the upstream driver never exposes -- CSC ops use only the built-in
+ * matrix_sel (mat_ctrl=0x61). Flipping ext_mat (bit1) + writing the coeff regs =
+ * a user-programmable CSC (the "programmable CCORR 3x3" the PQ-exposure plan
+ * wanted, living in the WROT since mt8195 has no CCORR comp). Only meaningful
+ * when the op engages the WROT matrix (mat_en set, i.e. an RGB-output CSC);
+ * gated on that. mdp_kd_ccm: 0=off, 1=on. mdp_kd_ccm_coef[9] = the nine matrix
+ * coefficients c00,c01,c02,c10,c11,c12,c20,c21,c22 as raw signed fixed-point
+ * (masked 0x1fff), packed into VIDO_MAT_RMY..BMV exactly as the dpframework
+ * DpEngine_WROT does (RMY={c00,c01} RMV={c02,c10} GMY={c11,c12} BMY={c20,c21}
+ * BMV={c22}, low<<0 / high<<16). mdp_kd_ccm_preadd/postadd = the raw
+ * VIDO_MAT_PRE/POSTADD words (each three signed offsets, bit layout <<0/<<10/
+ * <<20). Exposing them as runtime params lets userspace program + RE the exact
+ * mt8195 SVPP coeff encoding without a rebuild. Default off => production
+ * byte-identical. */
+static int mdp_kd_ccm;
+module_param(mdp_kd_ccm, int, 0644);
+MODULE_PARM_DESC(mdp_kd_ccm, "mt8195 WROT programmable CSC matrix (0=off,1=on; coeffs via mdp_kd_ccm_coef)");
+static int mdp_kd_ccm_coef[9] = { 0x400, 0, 0, 0, 0x400, 0, 0, 0, 0x400 };
+static int mdp_kd_ccm_ncoef;
+module_param_array(mdp_kd_ccm_coef, int, &mdp_kd_ccm_ncoef, 0644);
+MODULE_PARM_DESC(mdp_kd_ccm_coef, "9 WROT ext-matrix coeffs c00..c22 (raw signed fixed, masked 0x1fff)");
+static int mdp_kd_ccm_preadd;
+module_param(mdp_kd_ccm_preadd, int, 0644);
+MODULE_PARM_DESC(mdp_kd_ccm_preadd, "raw VIDO_MAT_PREADD word (default 0)");
+static int mdp_kd_ccm_postadd;
+module_param(mdp_kd_ccm_postadd, int, 0644);
+MODULE_PARM_DESC(mdp_kd_ccm_postadd, "raw VIDO_MAT_POSTADD word (default 0)");
+
+/* mt8195 RSZ coefficient-table select (PRZ_CONTROL_1 H field bits 16..20, V field
+ * bits 21..25). The SCP's DpEngine_RSZ drives this from config -- downscale uses
+ * CUB_ACC table 17, upscale 6-tap table 27, and the CUB tables "can be selected
+ * between 0~19 by request" (a per-request scaler sharpness/anti-alias set). The
+ * mainline driver hard-codes the direction default, so this is a driven-but-
+ * unexposed knob. Board-characterized on a 2:1 downscale: table 0=sharpest ..
+ * 6=softest (monotonic), default 17 mid; tables 7..27 cluster. The productized
+ * UAPI is the per-context V4L2 control V4L2_CID_MTK_MDP_RSZ_COEFF_TABLE (cmd->
+ * rsz_table); this global param is a debug/RE fallback used only when the control
+ * is unset. -1 => driver default (no override => production byte-identical). */
+static int mdp_kd_rsz_table = -1;
+module_param(mdp_kd_rsz_table, int, 0644);
+MODULE_PARM_DESC(mdp_kd_rsz_table, "mt8195 RSZ coeff table-select debug override, both axes (0..27; -1=driver default; the V4L2 control supersedes it)");
 #include "mtk-mdp3-cfg.h"
 #include "mtk-mdp3-comp.h"
 #include "mtk-mdp3-core.h"
+#include "mtk-mdp3-kapi.h"
 #include "mtk-mdp3-regs.h"
 
 #include "mdp_reg_aal.h"
@@ -29,6 +112,8 @@
 
 static u32 mdp_comp_alias_id[MDP_COMP_TYPE_COUNT];
 static int p_id;
+
+bool mdp_kd_debug_on(void);	/* exported from mtk-mdp3-vpu.c */
 
 static inline const struct mdp_platform_config *
 __get_plat_cfg(const struct mdp_comp_ctx *ctx)
@@ -106,17 +191,30 @@ static int config_rdma_frame(struct mdp_comp_ctx *ctx,
 	}
 
 	/* Setup smi control */
-	MM_REG_WRITE_MASK(cmd, subsys_id, base, MDP_RDMA_GMCIF_CON,
-			  (7 <<  4) + //burst type to 8
-			  (1 << 16),  //enable pre-ultra
-			  0x00030071);
+	if (mdp_cfg && mdp_cfg->rdma_full_con_write)
+		/* MediaTek AIoT MT8189 RDMA: command divide, read request type 0xf */
+		MM_REG_WRITE(cmd, subsys_id, base, MDP_RDMA_GMCIF_CON,
+			     BIT(0) | GENMASK(7, 4) | GENMASK(9, 8) | BIT(16));
+	else
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, MDP_RDMA_GMCIF_CON,
+				  (7 <<  4) + //burst type to 8
+				  (1 << 16),  //enable pre-ultra
+				  0x00030071);
 
 	/* Setup source frame info */
 	if (CFG_CHECK(MT8183, p_id))
 		reg = CFG_COMP(MT8183, ctx->param, rdma.src_ctrl);
 	else if (CFG_CHECK(MT8195, p_id))
 		reg = CFG_COMP(MT8195, ctx->param, rdma.src_ctrl);
-	MM_REG_WRITE_MASK(cmd, subsys_id, base, MDP_RDMA_SRC_CON, reg, 0x03C8FE0F);
+	if (mdp_cfg && mdp_cfg->rdma_full_con_write)
+		/* the AIoT MT8189 RDMA writes all of SRC_CON, UNIFORM_CONFIG set */
+		MM_REG_WRITE(cmd, subsys_id, base, MDP_RDMA_SRC_CON, reg | BIT(17));
+	else
+		/* SRC_CON BIT_NUMBER is 19:18 (MT8395 map); the mask carried bit
+		 * 19 only. MT8195 writes bit 18 on every job, so a 10-bit block
+		 * source (1) sets it and the next 8-bit job clears it. */
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, MDP_RDMA_SRC_CON, reg,
+				  0x03C8FE0F | (CFG_CHECK(MT8195, p_id) ? BIT(18) : 0));
 
 	if (mdp_cfg)
 		if (mdp_cfg->rdma_support_10bit && en_ufo) {
@@ -146,6 +244,13 @@ static int config_rdma_frame(struct mdp_comp_ctx *ctx,
 						  reg, 0x001FFFFF);
 			}
 		}
+
+	/* The pixel pitch of an uncompressed 10-bit block source (MT2110T/R) */
+	if (mdp_cfg && mdp_cfg->rdma_support_10bit && block10bit && !en_ufo &&
+	    CFG_CHECK(MT8195, p_id))
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, MDP_RDMA_MF_BKGD_SIZE_IN_PXL,
+				  CFG_COMP(MT8195, ctx->param, rdma.mf_bkgd_in_pxl),
+				  0x001FFFFF);
 
 	if (CFG_CHECK(MT8183, p_id)) {
 		reg = CFG_COMP(MT8183, ctx->param, rdma.control);
@@ -358,6 +463,27 @@ static int config_rdma_subfrm(struct mdp_comp_ctx *ctx,
 			MM_REG_WRITE_MASK(cmd, subsys_id, base,
 					  MDP_RDMA_RESV_DUMMY_0, BIT(2), BIT(2));
 
+	if (mdp_kd_debug_on()) {
+		struct device *dev = &ctx->comp->mdp_dev->pdev->dev;
+		u32 off0 = 0, off1 = 0, src = 0, clip = 0;
+
+		if (CFG_CHECK(MT8195, p_id)) {
+			off0 = CFG_COMP(MT8195, ctx->param, rdma.subfrms[index].offset[0]);
+			off1 = CFG_COMP(MT8195, ctx->param, rdma.subfrms[index].offset[1]);
+			src = CFG_COMP(MT8195, ctx->param, rdma.subfrms[index].src);
+			clip = CFG_COMP(MT8195, ctx->param, rdma.subfrms[index].clip);
+		} else if (CFG_CHECK(MT8183, p_id)) {
+			off0 = CFG_COMP(MT8183, ctx->param, rdma.subfrms[index].offset[0]);
+			off1 = CFG_COMP(MT8183, ctx->param, rdma.subfrms[index].offset[1]);
+			src = CFG_COMP(MT8183, ctx->param, rdma.subfrms[index].src);
+			clip = CFG_COMP(MT8183, ctx->param, rdma.subfrms[index].clip);
+		}
+		dev_info(dev,
+			 "MDPKD-RDMA-SUB pubid=%d index=%u off0=%#x off1=%#x src=%#x clip=%#x in=[%u..%u]\n",
+			 ctx->comp->public_id, index, off0, off1, src, clip,
+			 csf_l, csf_r);
+	}
+
 	return 0;
 }
 
@@ -405,12 +531,34 @@ static int init_rsz(struct mdp_comp_ctx *ctx, struct mdp_cmdq_cmd *cmd)
 	if (CFG_CHECK(MT8195, p_id)) {
 		struct device *dev;
 
+		/* only an MT8195-class SoC with a second VPP has this */
 		dev = ctx->comp->mdp_dev->mm_subsys[MDP_MM_SUBSYS_1].mmsys;
-		mtk_mmsys_vpp_rsz_dcm_config(dev, true, NULL);
+		if (dev)
+			mtk_mmsys_vpp_rsz_dcm_config(dev, true, NULL);
 	}
 
 	return 0;
 }
+
+/* Transpose-decomposition fix: when a GREY chunk (RSZ bypassed) follows an active-RSZ
+ * scale chunk in the SAME multi-chunk job, config_rsz_frame's bypass branch used to
+ * write only PRZ_ENABLE=0 and return, leaving the scale's stale PRZ_CONTROL_1 / H/V
+ * COEFF_STEP latched. The disabled RSZ leaks the stale HORIZONTAL coeff into the data
+ * path -> the GREY rot output drifts on the width axis (HW-confirmed: rot270 readback
+ * EN=0 but HCOEF=0x7fbba = the scale's value; drift is row0-only, col0 bit-perfect).
+ * Force-clear control1 + set 1:1 coeffs in the bypass branch. Safe for all bypassed-RSZ
+ * paths (standalone rotate/CSC/detile have no preceding scale -> already clean). Default
+ * on; mdp_kd_rsz_clear=0 A/B-confirms the regression. */
+static int mdp_kd_rsz_clear = 1;
+module_param(mdp_kd_rsz_clear, int, 0644);
+MODULE_PARM_DESC(mdp_kd_rsz_clear, "clear stale RSZ control1/coeffs in the bypass path (anti-leak; default 1)");
+
+/* Write PRZ_CONTROL_2 deterministically in the bypass path so its high mode bits do not
+ * carry over from the prior chunk (the transpose rot270-after-scale width-drift root cause;
+ * effective-HW-state diff: standalone 0x0a100260 vs tpose 0x60). Default 1; =0 A/B-confirms. */
+static int mdp_kd_rsz_ctl2 = 1;
+module_param(mdp_kd_rsz_ctl2, int, 0644);
+MODULE_PARM_DESC(mdp_kd_rsz_ctl2, "write PRZ_CONTROL_2 in the RSZ bypass path (anti prior-state; default 1)");
 
 static int config_rsz_frame(struct mdp_comp_ctx *ctx,
 			    struct mdp_cmdq_cmd *cmd,
@@ -433,6 +581,29 @@ static int config_rsz_frame(struct mdp_comp_ctx *ctx,
 	if (bypass) {
 		/* Disable RSZ */
 		MM_REG_WRITE_MASK(cmd, subsys_id, base, PRZ_ENABLE, 0x0, BIT(0));
+		if (mdp_kd_rsz_clear) {
+			/* Clear stale control1 + set 1:1 coeffs so a prior active-RSZ scale
+			 * chunk's coeffs cannot leak into this bypassed RSZ (see note above). */
+			MM_REG_WRITE_MASK(cmd, subsys_id, base, PRZ_CONTROL_1,
+					  0x0, 0x03FFFDF3);
+			MM_REG_WRITE_MASK(cmd, subsys_id, base, PRZ_HORIZONTAL_COEFF_STEP,
+					  0x100000, 0x007FFFFF);
+			MM_REG_WRITE_MASK(cmd, subsys_id, base, PRZ_VERTICAL_COEFF_STEP,
+					  0x100000, 0x007FFFFF);
+		}
+		/* The bypass path never wrote PRZ_CONTROL_2, so its high mode bits
+		 * (0x0a100200) carried over from the prior chunk: a prior rot270 left
+		 * them set (standalone rot270 worked), the transpose's scale chunk left
+		 * them clear -> the in-job rot270 ran with PRZ_CONTROL_2=0x60 and drifted
+		 * the width axis. Effective-HW-state diff: standalone 0x0a100260 vs tpose
+		 * 0x60 (the only non-addr register difference). Write it deterministically
+		 * (mask matches the frame path's 0x0FFFC290, leaving the low bits 5/6).
+		 * Bit 9 is power_saving, an 8-bit path even in bypass: off for a
+		 * 10-bit block source, as the MediaTek BSP's mdp_alg_rsz.c does. */
+		if (mdp_kd_rsz_ctl2)
+			MM_REG_WRITE_MASK(cmd, subsys_id, base, PRZ_CONTROL_2,
+					  MDP_COLOR_IS_10BIT_PACKED(ctx->input->buffer.format.colorformat) ?
+					  0x0a100060 : 0x0a100260, 0x0FFFC290);
 		return 0;
 	}
 
@@ -440,6 +611,25 @@ static int config_rsz_frame(struct mdp_comp_ctx *ctx,
 		reg = CFG_COMP(MT8183, ctx->param, rsz.control1);
 	else if (CFG_CHECK(MT8195, p_id))
 		reg = CFG_COMP(MT8195, ctx->param, rsz.control1);
+	/* mt8195 RSZ coeff-table override (active RSZ only): the per-context V4L2
+	 * control V4L2_CID_MTK_MDP_RSZ_COEFF_TABLE (cmd->rsz_table) takes precedence
+	 * over the mdp_kd_rsz_table debug param. Overrides both 5-bit table fields
+	 * (H bits 16..20, V bits 21..25) while keeping the algorithm bits, so on a
+	 * downscale it selects a HW coeff table (0=sharpest..6=softest). >=0 => active;
+	 * -1 (both control and param) => driver default, production byte-identical.
+	 * KERNEL-DIRECT ONLY (cmd->rsz_kd): on the SCP path the config is SCP-computed
+	 * and the SCP GCE path is fragile -- patching its control1 risks a wedge/WARN
+	 * (2026-07-02), and the feature has no value there. So the override never runs
+	 * on an SCP-computed job (the SCP keeps its own default table 17/27). */
+	if (CFG_CHECK(MT8195, p_id) && cmd->rsz_kd) {
+		int rt = (cmd->rsz_table >= 0) ? cmd->rsz_table : mdp_kd_rsz_table;
+
+		if (rt >= 0) {
+			u32 t = (u32)rt & 0x1f;
+
+			reg = (reg & ~0x03ff0000u) | (t << 16) | (t << 21);
+		}
+	}
 	MM_REG_WRITE_MASK(cmd, subsys_id, base, PRZ_CONTROL_1, reg, 0x03FFFDF3);
 
 	if (CFG_CHECK(MT8183, p_id))
@@ -550,7 +740,6 @@ static int config_rsz_subfrm(struct mdp_comp_ctx *ctx,
 	if (CFG_CHECK(MT8195, p_id)) {
 		struct device *dev;
 		struct mdp_comp *merge;
-		const struct mtk_mdp_driver_data *data = ctx->comp->mdp_dev->mdp_data;
 		enum mtk_mdp_comp_id public_id = ctx->comp->public_id;
 
 		switch (public_id) {
@@ -564,11 +753,27 @@ static int config_rsz_subfrm(struct mdp_comp_ctx *ctx,
 			goto rsz_subfrm_done;
 		}
 
+		/*
+		 * MT8195's RSZ2/RSZ3 feed MERGE2/MERGE3 in its second VPP;
+		 * MT8189's bypass-path RSZ2/RSZ3 have neither.
+		 */
+		dev = ctx->comp->mdp_dev->mm_subsys[MDP_MM_SUBSYS_1].mmsys;
+		if (!merge || !dev)
+			goto rsz_subfrm_done;
+
 		if (CFG_CHECK(MT8195, p_id))
 			reg = CFG_COMP(MT8195, ctx->param, rsz.subfrms[index].rsz_switch);
 
-		id = data->comp_data[public_id].match.alias_id;
-		dev = ctx->comp->mdp_dev->mm_subsys[MDP_MM_SUBSYS_1].mmsys;
+		/*
+		 * The buffer-before-RSZ switch belongs to the MERGE this RSZ feeds,
+		 * so select it by that component (MERGE2 -> SVPP2's switch, MERGE3 ->
+		 * SVPP3's), exactly as the vendor driver does. The RSZ's own alias
+		 * cannot be the selector: MT8195 numbers RSZ2/RSZ3 2/3, MT8188 numbers
+		 * the same two instances 1/2, so the RSZ-alias form rejects MT8188's
+		 * RSZ2 ("Invalid id 1") and points MT8188's RSZ3 at MT8195's SVPP2
+		 * register.
+		 */
+		id = merge->alias_id;
 		mtk_mmsys_vpp_rsz_merge_config(dev, id, reg, NULL);
 
 		if (CFG_CHECK(MT8195, p_id))
@@ -590,6 +795,27 @@ static int config_rsz_subfrm(struct mdp_comp_ctx *ctx,
 	}
 
 rsz_subfrm_done:
+	if (mdp_kd_debug_on()) {
+		struct device *dev = &ctx->comp->mdp_dev->pdev->dev;
+		u32 r_src = 0, r_clip = 0, l_left = 0, l_top = 0;
+
+		if (CFG_CHECK(MT8195, p_id)) {
+			r_src = CFG_COMP(MT8195, ctx->param, rsz.subfrms[index].src);
+			r_clip = CFG_COMP(MT8195, ctx->param, rsz.subfrms[index].clip);
+			l_left = CFG_COMP(MT8195, ctx->param, subfrms[index].luma.left);
+			l_top = CFG_COMP(MT8195, ctx->param, subfrms[index].luma.top);
+		} else if (CFG_CHECK(MT8183, p_id)) {
+			r_src = CFG_COMP(MT8183, ctx->param, rsz.subfrms[index].src);
+			r_clip = CFG_COMP(MT8183, ctx->param, rsz.subfrms[index].clip);
+			l_left = CFG_COMP(MT8183, ctx->param, subfrms[index].luma.left);
+			l_top = CFG_COMP(MT8183, ctx->param, subfrms[index].luma.top);
+		}
+		dev_info(dev,
+			 "MDPKD-RSZ-SUB pubid=%d index=%u src=%#x clip=%#x luma.left=%#x luma.top=%#x in=[%u..%u]\n",
+			 ctx->comp->public_id, index, r_src, r_clip, l_left,
+			 l_top, csf_l, csf_r);
+	}
+
 	return 0;
 }
 
@@ -627,6 +853,19 @@ static const struct mdp_comp_ops rsz_ops = {
 	.advance_subfrm = advance_rsz_subfrm,
 };
 
+/* Transpose-decomposition fix: MT8195's init_wrot clears VIDO_CTRL=0 while the WROT is
+ * held in soft-reset (so the rotate engine comes out of reset with a clean control word);
+ * MT8183 omitted that step. A GREY rotate chunk (rot270) that follows a non-rotate WROT
+ * chunk (the scale, or a cvt copy) in the same multi-chunk job then comes out of reset
+ * carrying the prior chunk's rotate-engine state -> width-axis drift (HW-confirmed:
+ * scratch_b is bit-correct incl high columns, standalone rot270 is bit-exact, only the
+ * rot270-after-non-rotate ordering drifts). Extend the VIDO_CTRL=0 clear to MT8183.
+ * Default on; mdp_kd_wrot_ctrlclr=0 A/B-confirms. Harmless for non-rotate WROT chunks
+ * (config_wrot_frame rewrites VIDO_CTRL anyway). */
+static int mdp_kd_wrot_ctrlclr = 1;
+module_param(mdp_kd_wrot_ctrlclr, int, 0644);
+MODULE_PARM_DESC(mdp_kd_wrot_ctrlclr, "mt8183: clear VIDO_CTRL during WROT soft-reset (anti rotate-state leak; default 1)");
+
 static int init_wrot(struct mdp_comp_ctx *ctx, struct mdp_cmdq_cmd *cmd)
 {
 	phys_addr_t base = ctx->comp->reg_base;
@@ -637,7 +876,8 @@ static int init_wrot(struct mdp_comp_ctx *ctx, struct mdp_cmdq_cmd *cmd)
 	MM_REG_POLL_MASK(cmd, subsys_id, base, VIDO_SOFT_RST_STAT, BIT(0), BIT(0));
 
 	/* Reset setting */
-	if (CFG_CHECK(MT8195, p_id))
+	if (CFG_CHECK(MT8195, p_id) ||
+	    (CFG_CHECK(MT8183, p_id) && mdp_kd_wrot_ctrlclr))
 		MM_REG_WRITE(cmd, subsys_id, base, VIDO_CTRL, 0x0);
 
 	MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_SOFT_RST, 0x0, BIT(0));
@@ -685,7 +925,7 @@ static int config_wrot_frame(struct mdp_comp_ctx *ctx,
 				  reg, 0x04000000);
 	}
 
-	if (CFG_CHECK(MT8195, p_id)) {
+	if (CFG_CHECK(MT8195, p_id) && !mdp_cfg->wrot_mt8183_gen) {
 		reg = CFG_COMP(MT8195, ctx->param, wrot.bit_number);
 		MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_CTRL_2,
 				  reg, 0x00000007);
@@ -699,10 +939,15 @@ static int config_wrot_frame(struct mdp_comp_ctx *ctx,
 	MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_CTRL, reg, 0xF131510F);
 
 	/* Write pre-ultra threshold */
-	if (CFG_CHECK(MT8195, p_id)) {
+	if (CFG_CHECK(MT8195, p_id) && !mdp_cfg->wrot_mt8183_gen) {
 		reg = CFG_COMP(MT8195, ctx->param, wrot.pre_ultra);
 		MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_DMA_PREULTRA, reg,
 				  0x00FFFFFF);
+	} else if (CFG_CHECK(MT8183, p_id) && mdp_kd_preultra >= 0) {
+		/* HW-iter sweep: raise the mt8183 WROT output-DMA QoS to fix the
+		 * kernel-direct rotate reverse-DMA underrun (no struct field). */
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_DMA_PREULTRA,
+				  (u32)mdp_kd_preultra, 0x00FFFFFF);
 	}
 
 	/* Write frame Y pitch */
@@ -732,9 +977,102 @@ static int config_wrot_frame(struct mdp_comp_ctx *ctx,
 		reg = CFG_COMP(MT8195, ctx->param, wrot.mat_ctrl);
 	MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_MAT_CTRL, reg, 0xF3);
 
+	/* WROT programmable external color-correction matrix (CCM). Drives the WROT
+	 * *programmable* external CSC in place of the built-in matrix_sel. Only when
+	 * the op engages the WROT matrix (mat_en, VIDO_MAT_CTRL bit0) -- i.e. an
+	 * RGB-output CSC such as the proven NV12->RGB24 (mat_ctrl=0x61). Sets ext_mat
+	 * (bit1) and writes the coeff regs. Coeff packing per the dpframework
+	 * DpEngine_WROT: RMY={c00,c01} RMV={c02,c10} GMY={c11,c12} BMY={c20,c21}
+	 * BMV={c22}, low<<0 / high<<16. mt8195 board-RE'd encoding: 1.0 = 0x1000 (Q12);
+	 * field->channel map [3]Y->R [4]Y->G [8]U->B [2]U->R [5]V->R [6]V->G [7]U->G,
+	 * [0]/[1] inert (B-row Y/V terms unwired).
+	 *
+	 * SOURCE (default off => production byte-identical):
+	 *  1. the per-context V4L2 control V4L2_CID_MTK_MDP_CCM (cmd->ccm.en) -- the
+	 *     real UAPI, per-job, no leaked global; OR
+	 *  2. the mdp_kd_ccm module params (debug/RE fallback only) when no control
+	 *     is set. The control takes precedence. */
+	if (CFG_CHECK(MT8195, p_id) && !mdp_cfg->wrot_mt8183_gen) {
+		struct mdp_ccm_cfg mp;
+		const struct mdp_ccm_cfg *ccm = NULL;
+
+		if (cmd->ccm.en) {
+			ccm = &cmd->ccm;		/* per-context V4L2 control */
+		} else if (mdp_kd_ccm) {		/* debug-only module-param path */
+			int i;
+
+			mp.en = true;
+			for (i = 0; i < 9; i++)
+				mp.coef[i] = mdp_kd_ccm_coef[i];
+			mp.preadd = (u32)mdp_kd_ccm_preadd;
+			mp.postadd = (u32)mdp_kd_ccm_postadd;
+			ccm = &mp;
+		}
+
+		if (ccm) {
+			u32 mc = CFG_COMP(MT8195, ctx->param, wrot.mat_ctrl);
+
+			if (mc & BIT(0)) {
+				const s32 *c = ccm->coef;
+#define CCM13(x) ((u32)((x) & 0x1FFF))
+				/* enable external matrix (ext_mat = bit1) */
+				MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_MAT_CTRL,
+						  mc | BIT(1), 0xF3);
+				MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_MAT_RMY,
+						  CCM13(c[0]) | (CCM13(c[1]) << 16),
+						  VIDO_MAT_RMY_MASK);
+				MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_MAT_RMV,
+						  CCM13(c[2]) | (CCM13(c[3]) << 16),
+						  VIDO_MAT_RMV_MASK);
+				MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_MAT_GMY,
+						  CCM13(c[4]) | (CCM13(c[5]) << 16),
+						  VIDO_MAT_GMY_MASK);
+				MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_MAT_BMY,
+						  CCM13(c[6]) | (CCM13(c[7]) << 16),
+						  VIDO_MAT_BMY_MASK);
+				MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_MAT_BMV,
+						  CCM13(c[8]), VIDO_MAT_BMV_MASK);
+				MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_MAT_PREADD,
+						  ccm->preadd, VIDO_MAT_PREADD_MASK);
+				MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_MAT_POSTADD,
+						  ccm->postadd, VIDO_MAT_POSTADD_MASK);
+#undef CCM13
+			}
+		}
+	}
+
 	/* Set the fixed ALPHA as 0xFF */
 	MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_DITHER, 0xFF000000,
 			  0xFF000000);
+
+	/* TRIAGE PROTOTYPE: mt8195 WROT output dither (default off). Transcribed
+	 * verbatim from the SCP's DpEngine_WROT.cpp #if 0 "Dithering Enable" block
+	 * (the firmware's own intended config). Only meaningful for <8bpc output
+	 * (RGB565); gate the test on RGB565 dst. */
+	if (mdp_kd_dither && CFG_CHECK(MT8195, p_id)) {
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_DITHER_06,
+				  (0x1 << 19) | (0x0 << 12) | (0x0 << 8) |
+				  (0x0 << 4) | (0x1 << 0), 0x00087773);
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_DITHER_07,
+				  (0x5 << 12) | (0x0 << 8) | (0x5 << 4) |
+				  (0x0 << 0), 0x00007777);
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_DITHER_08,
+				  (0x4 << 12) | (0x0 << 8) | (0x4 << 4) |
+				  (0x0 << 0), 0x00007777);
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_DITHER_09,
+				  (0x5 << 12) | (0x0 << 8) | (0x5 << 4) |
+				  (0x0 << 0), 0x00007777);
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_DITHER_02,
+				  (0x0 << 13) | (0x1 << 12) | (0x0 << 11) |
+				  (0x0 << 10) | (0x1 << 7) | (0x1 << 6),
+				  0x00003CC0);
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_DITHER_05,
+				  (0x1 << 14) | (0x0 << 0), 0x00004003);
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_DITHER_00,
+				  (0x0 << 1) | (0x1 << 0), 0x00000003);
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_DITHER, 0x1,
+				  0x00000001);
+	}
 
 	/* Set VIDO_EOL_SEL */
 	MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_RSV_1, BIT(31), BIT(31));
@@ -763,6 +1101,12 @@ static int config_wrot_frame(struct mdp_comp_ctx *ctx,
 			MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_ROT_EN,
 					  (0x1 << 23) + (0x1 << 20), 0x900000);
 	}
+
+	/* mt8183 WROT DMA DCM off (rotate chroma-into-luma bleed fix; the
+	 * dpframework does this unconditionally, the kernel-direct path skips it). */
+	if (CFG_CHECK(MT8183, p_id) && mdp_kd_wrot_dcm_off)
+		MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_ROT_EN,
+				  (0x1 << 23) | (0x1 << 20), 0x900000);
 
 	return 0;
 }
@@ -825,6 +1169,18 @@ static int config_wrot_subfrm(struct mdp_comp_ctx *ctx,
 
 	/* Enable WROT */
 	MM_REG_WRITE_MASK(cmd, subsys_id, base, VIDO_ROT_EN, BIT(0), BIT(0));
+
+	if (mdp_kd_debug_on() && CFG_CHECK(MT8195, p_id))
+		dev_info(&ctx->comp->mdp_dev->pdev->dev,
+			 "MDPKD-WROT-SUB index=%u ofst=[%#x,%#x] src=%#x clip=%#x clip_ofst=%#x main_buf=%#x out=[%d..%d]\n",
+			 index, CFG_COMP(MT8195, ctx->param, wrot.subfrms[index].offset[0]),
+			 CFG_COMP(MT8195, ctx->param, wrot.subfrms[index].offset[1]),
+			 CFG_COMP(MT8195, ctx->param, wrot.subfrms[index].src),
+			 CFG_COMP(MT8195, ctx->param, wrot.subfrms[index].clip),
+			 CFG_COMP(MT8195, ctx->param, wrot.subfrms[index].clip_ofst),
+			 CFG_COMP(MT8195, ctx->param, wrot.subfrms[index].main_buf),
+			 CFG_COMP(MT8195, ctx->param, subfrms[index].out.left),
+			 CFG_COMP(MT8195, ctx->param, subfrms[index].out.right));
 
 	return 0;
 }
@@ -1327,6 +1683,138 @@ static int init_fg(struct mdp_comp_ctx *ctx, struct mdp_cmdq_cmd *cmd)
 	return 0;
 }
 
+/*
+ * Grain mode: the tables are copied into this engine's buffer, its bases and
+ * the per-picture registers are written, and the packet waits for the table
+ * load before the frame starts (the register map: "Before load table is
+ * triggered, pic_info0 must be configured").
+ */
+/* Probe only: one raw register operation on this FG engine. */
+static void config_fg_op(struct mdp_comp *comp, struct mdp_cmdq_cmd *cmd,
+			 const struct mtk_mdp3_fg_op *o)
+{
+	phys_addr_t a = comp->reg_base + o->off;
+	u8 id = comp->subsys_id;
+	u32 v = o->val, m = o->mask;
+
+	switch (o->op) {
+	case MTK_MDP3_FG_OP_TBL:
+		if (m >= MTK_MDP3_FG_TBLS)
+			return;
+		v += (u32)(comp->fg_tbl_dma + m * MTK_MDP3_FG_TBL_MAX);
+		fallthrough;
+	case MTK_MDP3_FG_OP_WRITE:
+		m = 0xffffffff;
+		fallthrough;
+	case MTK_MDP3_FG_OP_WRITE_MASK:
+		if (id == CMDQ_SUBSYS_INVALID)
+			cmdq_pkt_write_mask_pa(&cmd->pkt, id, a, a, v, m);
+		else
+			cmdq_pkt_write_mask(&cmd->pkt, id, a, v, m);
+		break;
+	case MTK_MDP3_FG_OP_POLL:
+		if (id == CMDQ_SUBSYS_INVALID)
+			cmdq_pkt_poll_addr(&cmd->pkt, a, v, m);
+		else
+			cmdq_pkt_poll_mask(&cmd->pkt, id, a, v, m);
+		break;
+	}
+}
+
+static void config_fg_ops(struct mdp_comp *comp, struct mdp_cmdq_cmd *cmd,
+			  const struct mtk_mdp3_fg *fg)
+{
+	u32 i;
+
+	for (i = 0; i < fg->num_ops && i < MTK_MDP3_FG_OPS_MAX; i++)
+		config_fg_op(comp, cmd, &fg->ops[i]);
+}
+
+static void config_fg_grain(struct mdp_comp *comp, struct mdp_cmdq_cmd *cmd,
+			    const struct mtk_mdp3_fg *fg)
+{
+	static const u32 tbl_reg[MTK_MDP3_FG_TBLS] = {
+		MDP_FG_LUMA_TBL_BASE, MDP_FG_CB_TBL_BASE,
+		MDP_FG_CR_TBL_BASE, MDP_FG_LUT_BASE,
+	};
+	phys_addr_t base = comp->reg_base;
+	u16 subsys_id = comp->subsys_id;
+	int i;
+
+	for (i = 0; i < MTK_MDP3_FG_TBLS; i++) {
+		void *dst = comp->fg_tbl + i * MTK_MDP3_FG_TBL_MAX;
+
+		memset(dst, 0, MTK_MDP3_FG_TBL_MAX);
+		if (fg->tbl[i])
+			memcpy(dst, fg->tbl[i], min_t(u32, fg->tbl_size[i],
+						      MTK_MDP3_FG_TBL_MAX));
+	}
+	if (fg->ops_flags & (MTK_MDP3_FG_OPS_BEFORE | MTK_MDP3_FG_OPS_ONLY))
+		config_fg_ops(comp, cmd, fg);
+	if (fg->ops_flags & MTK_MDP3_FG_OPS_ONLY) {
+		comp->mdp_dev->fg_programmed++;
+		return;
+	}
+	for (i = 0; i < MTK_MDP3_FG_TBLS; i++)
+		MM_REG_WRITE(cmd, subsys_id, base, tbl_reg[i],
+			     (u32)(comp->fg_tbl_dma + i * MTK_MDP3_FG_TBL_MAX));
+	MM_REG_WRITE(cmd, subsys_id, base, MDP_FG_PIC_INFO_0, fg->pic_info[0]);
+	MM_REG_WRITE(cmd, subsys_id, base, MDP_FG_PIC_INFO_1, fg->pic_info[1]);
+	MM_REG_WRITE(cmd, subsys_id, base, MDP_FG_PPS_0, fg->pps[0]);
+	MM_REG_WRITE(cmd, subsys_id, base, MDP_FG_PPS_1, fg->pps[1]);
+	MM_REG_WRITE(cmd, subsys_id, base, MDP_FG_PPS_2, fg->pps[2]);
+	MM_REG_WRITE(cmd, subsys_id, base, MDP_FG_PPS_3, fg->pps[3]);
+	MM_REG_WRITE(cmd, subsys_id, base, MDP_FG_FG_CTRL_0, fg->ctrl_0);
+	MM_REG_WRITE(cmd, subsys_id, base, MDP_FG_FG_CK_EN, 0xf);
+	MM_REG_WRITE(cmd, subsys_id, base, MDP_FG_TRIGGER, MDP_FG_LOAD_TABLE);
+	MM_REG_POLL_MASK(cmd, subsys_id, base, MDP_FG_STATUS, 0,
+			 MDP_FG_LOAD_TABLE_BUSY);
+	if (fg->trig_after) {
+		MM_REG_WRITE(cmd, subsys_id, base, MDP_FG_TRIGGER, fg->trig_after);
+		MM_REG_WRITE(cmd, subsys_id, base, MDP_FG_TRIGGER, 0);
+	}
+	if (!(fg->ops_flags & MTK_MDP3_FG_OPS_BEFORE))
+		config_fg_ops(comp, cmd, fg);
+	comp->mdp_dev->fg_programmed++;
+}
+
+int mdp_fg_tables_get(struct mdp_dev *mdp)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(mdp->comp); i++) {
+		struct mdp_comp *comp = mdp->comp[i];
+
+		if (!comp || comp->type != MDP_COMP_TYPE_FG || comp->fg_tbl)
+			continue;
+		/* the tables are read through the engine's own port */
+		if (!comp->comp_dev || !device_iommu_mapped(comp->comp_dev))
+			return -ENODEV;
+		comp->fg_tbl = dma_alloc_coherent(comp->comp_dev,
+						  MTK_MDP3_FG_TBLS * MTK_MDP3_FG_TBL_MAX,
+						  &comp->fg_tbl_dma, GFP_KERNEL);
+		if (!comp->fg_tbl)
+			return -ENOMEM;
+	}
+	return 0;
+}
+
+void mdp_fg_tables_put(struct mdp_dev *mdp)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(mdp->comp); i++) {
+		struct mdp_comp *comp = mdp->comp[i];
+
+		if (!comp || !comp->fg_tbl)
+			continue;
+		dma_free_coherent(comp->comp_dev,
+				  MTK_MDP3_FG_TBLS * MTK_MDP3_FG_TBL_MAX,
+				  comp->fg_tbl, comp->fg_tbl_dma);
+		comp->fg_tbl = NULL;
+	}
+}
+
 static int config_fg_frame(struct mdp_comp_ctx *ctx,
 			   struct mdp_cmdq_cmd *cmd,
 			   const struct v4l2_rect *compose)
@@ -1334,6 +1822,11 @@ static int config_fg_frame(struct mdp_comp_ctx *ctx,
 	phys_addr_t base = ctx->comp->reg_base;
 	u16 subsys_id = ctx->comp->subsys_id;
 	u32 reg = 0;
+
+	if (cmd->fg && ctx->comp->fg_tbl) {
+		config_fg_grain(ctx->comp, cmd, cmd->fg);
+		return 0;
+	}
 
 	if (CFG_CHECK(MT8195, p_id))
 		reg = CFG_COMP(MT8195, ctx->param, fg.ctrl_0);
@@ -1355,6 +1848,18 @@ static int config_fg_subfrm(struct mdp_comp_ctx *ctx,
 
 	if (CFG_CHECK(MT8195, p_id))
 		reg = CFG_COMP(MT8195, ctx->param, fg.subfrms[index].info_0);
+	/*
+	 * Grain mode: TILE_INFO_0 is the tile's left column (15:0) and its width
+	 * (31:16), as the vendor BSP's fg_config_tile programs it; the engine
+	 * places the AV1 grain blocks from them. The subframe carries the SCP's
+	 * relay form (right edge + 1 in 31:16, 0 below), which equals it only on
+	 * the first tile; relay jobs keep it. The width is what this subframe's
+	 * RDMA hands downstream (its clip): the engine counts exactly that many
+	 * pixels a line, and a wider TILE_WIDTH waits forever for the rest.
+	 */
+	if (cmd->fg && cmd->rdma_tile_w && (reg >> 16) >= cmd->rdma_tile_w)
+		reg = (cmd->rdma_tile_w << 16) |
+		      (((reg >> 16) - cmd->rdma_tile_w) & 0xffff);
 	MM_REG_WRITE(cmd, subsys_id, base, MDP_FG_TILE_INFO_0, reg);
 
 	if (CFG_CHECK(MT8195, p_id))
@@ -1532,6 +2037,9 @@ static const struct of_device_id mdp_comp_dt_ids[] __maybe_unused = {
 		.data = (void *)MDP_COMP_TYPE_TCC,
 	}, {
 		.compatible = "mediatek,mt8188-mdp3-rdma",
+		.data = (void *)MDP_COMP_TYPE_RDMA,
+	}, {
+		.compatible = "mediatek,mt8189-mdp3-rdma",
 		.data = (void *)MDP_COMP_TYPE_RDMA,
 	},
 	{}
@@ -1901,7 +2409,8 @@ void mdp_comp_destroy(struct mdp_dev *mdp)
 			if (is_dma_capable(mdp->comp[i]->type))
 				pm_runtime_disable(mdp->comp[i]->comp_dev);
 			mdp_comp_deinit(mdp->comp[i]);
-			devm_kfree(mdp->comp[i]->comp_dev, mdp->comp[i]);
+			/* mdp_comp_create() allocated it on the MDP device, not the component's. */
+			devm_kfree(&mdp->pdev->dev, mdp->comp[i]);
 			mdp->comp[i] = NULL;
 		}
 	}

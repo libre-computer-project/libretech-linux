@@ -54,6 +54,7 @@
  */
 enum cmdq_code {
 	CMDQ_CODE_MASK = 0x02,
+	CMDQ_CODE_MOVE = 0x02,
 	CMDQ_CODE_WRITE = 0x04,
 	CMDQ_CODE_POLL = 0x08,
 	CMDQ_CODE_JUMP = 0x10,
@@ -75,12 +76,16 @@ struct cmdq_mbox_priv {
 	dma_addr_t mminfra_offset;
 };
 
+struct cmdq_task;
+
 struct cmdq_pkt {
 	void			*va_base;
 	dma_addr_t		pa_base;
 	size_t			cmd_buf_size; /* command occupied size */
 	size_t			buf_size; /* real buffer size */
 	struct cmdq_mbox_priv	priv; /* for generating instruction */
+	void			*cl; /* cmdq_client owning this pkt (OOT VCU) */
+	struct cmdq_task	*prealloc_task;
 };
 
 /**
@@ -107,5 +112,25 @@ void cmdq_get_mbox_priv(struct mbox_chan *chan, struct cmdq_mbox_priv *priv);
  * Return: the shift bits of physical address
  */
 u8 cmdq_get_shift_pa(struct mbox_chan *chan);
+
+/**
+ * cmdq_pkt_attach_task() - pre-allocate the mailbox cmdq_task on a packet
+ * @pkt:	CMDQ packet to attach a pre-allocated task to
+ * @gfp:	allocation flags (e.g. GFP_KERNEL in prepare_job)
+ *
+ * Allows cmdq_mbox_send_data() to submit @pkt in atomic context without any
+ * GFP_ATOMIC allocation. The attached task is reused across re-submissions
+ * and freed by cmdq_pkt_detach_task() (called automatically by
+ * cmdq_pkt_destroy()).
+ *
+ * Return: 0 on success, -ENOMEM on allocation failure, -EINVAL if @pkt is NULL.
+ */
+int cmdq_pkt_attach_task(struct cmdq_pkt *pkt, gfp_t gfp);
+
+/**
+ * cmdq_pkt_detach_task() - free any pre-allocated cmdq_task on a packet
+ * @pkt:	CMDQ packet
+ */
+void cmdq_pkt_detach_task(struct cmdq_pkt *pkt);
 
 #endif /* __MTK_CMDQ_MAILBOX_H__ */

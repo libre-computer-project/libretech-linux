@@ -73,6 +73,13 @@ properties:
       on the supply.
     $ref: /schemas/types.yaml#/definitions/uint32
 
+  regulator-off-on-delay-us:
+    description: The minimum time, in microseconds, the regulator has to stay
+      disabled before it may be enabled again, as required by the board
+      design (for example to let the rail and the devices it supplies fully
+      discharge). If the regulator driver also specifies such a delay, the
+      larger of the two applies.
+
   regulator-settling-time-us:
     description: Settling time, in microseconds, for voltage change if regulator
       have the constant time for any level voltage change. This is useful

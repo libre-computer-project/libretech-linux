@@ -24,6 +24,8 @@
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/videodev2.h>
+#include <linux/workqueue.h>
+#include <media/mipi-csi2.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -55,11 +57,66 @@
 #define OV5647_REG_VTS			CCI_REG16(0x380e)
 #define OV5647_REG_TIMING_TC_V		CCI_REG8(0x3820)
 #define OV5647_REG_TIMING_TC_H		CCI_REG8(0x3821)
+/* BLC CTRL02 (datasheet v1.0 table 7-10): b6 blc_auto_en, b5:0 reset_frame_num */
+#define OV5647_REG_BLC_CTRL02		CCI_REG8(0x4002)
+#define OV5647_BLC_CTRL02_AUTO_EN	BIT(6)
+#define OV5647_BLC_CTRL02_DEFAULT	0x45
+/*
+ * BLC CTRL05: b4 remove_none_imagedata, b3 blc_man_1_en. With b3 set (the
+ * default 0x18) the manual level is MAN0 for every channel, whatever MAN1-3
+ * hold; with it clear each channel takes its own (measured: +4/+8/+12/+0 on
+ * MAN0-3 lowered B/Gb/Gr/R by 20/37/50/0 codes at 10 bits).
+ */
+#define OV5647_REG_BLC_CTRL05		CCI_REG8(0x4005)
+#define OV5647_BLC_CTRL05_PER_CHANNEL	0x10
+/*
+ * BLC MAN0-3 (0x400c-0x4013), 16 bits each, high byte first: the black level
+ * of B, Gb, Gr and R, used while blc_auto_en is clear. Only bits [9:0] are
+ * kept, and the sensor's own estimate in BLACK_LEVEL00-11 (0x402c-0x4033)
+ * reads 8x this scale.
+ */
+#define OV5647_REG_BLC_MAN(ch)		CCI_REG16(0x400c + 2 * (ch))
+/*
+ * Group hold (datasheet v1.0 section 6.3, table 4-5): 0x00 starts recording
+ * group 0, 0x10 ends it, 0xa0 launches it; up to 16 registers a group.
+ */
+#define OV5647_REG_GROUP_ACCESS		CCI_REG8(0x3208)
+#define OV5647_GROUP0_START		0x00
+#define OV5647_GROUP0_END		0x10
+#define OV5647_GROUP0_LAUNCH		0xa0
+/*
+ * BLACK LEVEL (0x4009, blc_blackleveltarget0, default 0x10): the pedestal the
+ * sensor leaves under black. 0x58 puts it about 4.5 sigma above 0 for a
+ * covered lens at gain 64 in the unbinned modes (sigma 15-17 codes at 10 bits;
+ * the binned ones about 11), where 0x10 clips the noise and 0x50 still left
+ * about 1.1e-3 of the samples at 0.
+ */
+#define OV5647_REG_BLC_TARGET		CCI_REG8(0x4009)
+#define OV5647_BLC_TARGET		0x58
 #define OV5647_REG_FRAME_OFF_NUMBER	CCI_REG8(0x4202)
+#define OV5647_REG_PLL_CTRL0		CCI_REG8(0x3034)	/* [3:0] MIPI bit mode: 0x8 8-bit, 0xa 10-bit */
+#define OV5647_REG_PLL_MULT		CCI_REG8(0x3036)	/* PLL multiplier: pixel clock and lanes scale with it */
 #define OV5647_REG_MIPI_CTRL00		CCI_REG8(0x4800)
-#define OV5647_REG_MIPI_CTRL14		CCI_REG8(0x4814)
+/*
+ * MIPI CTRL01 bit 7 (OV5647DS table 6-9, "long packet data type manual
+ * enable"): 0 labels long packets with the mode's own data type, 1 with
+ * MIPI CTRL14 [5:0].  The payload is unchanged.
+ */
+#define OV5647_REG_MIPI_CTRL01		CCI_REG8(0x4801)
+#define MIPI_CTRL01_LONG_DT_MANUAL	BIT(7)
+#define OV5647_REG_MIPI_CTRL14		CCI_REG8(0x4814)	/* [7:6] virtual channel, [5:0] manual data type */
 #define OV5647_REG_MIPI_CTRL14_CHANNEL_MASK	GENMASK(7, 6)
 #define OV5647_REG_MIPI_CTRL14_CHANNEL_SHIFT	6
+#define MIPI_CTRL14_DT_MASK		0x3f
+/* 0x4818 bits [1:0] = hs_zero_min[9:8], 0x4819 = hs_zero_min[7:0], ns */
+#define OV5647_REG_HS_ZERO_MIN		CCI_REG16(0x4818)
+/*
+ * Minimum HS-zero, ns.  The default (150 ns + 5 UI) meets the D-PHY minimum
+ * but is too short for the Amlogic SM1 CSI-2 receiver, which fails
+ * start-of-transmission sync on every lane at 150 and 300 ns and receives
+ * cleanly at 500 ns.  A longer HS-zero stays within the specification.
+ */
+#define OV5647_HS_ZERO_MIN_NS		500
 #define OV5647_REG_AWB			CCI_REG8(0x5001)
 #define OV5647_REG_ISPCTRL3D		CCI_REG8(0x503d)
 
@@ -96,12 +153,25 @@ static const char * const ov5647_supply_names[] = {
 
 #define OV5647_NUM_SUPPLIES ARRAY_SIZE(ov5647_supply_names)
 
+/*
+ * The link frequencies the tables run at: pixel rate x bits per pixel /
+ * (2 lanes x 2, DDR), the same for a 10-bit table and its 8-bit variant.
+ */
 #define FREQ_INDEX_FULL		0
 #define FREQ_INDEX_VGA		1
 static const s64 ov5647_link_freqs[] = {
 	[FREQ_INDEX_FULL]	= 218750000,
 	[FREQ_INDEX_VGA]	= 145833300,
 };
+
+/*
+ * The 8-bit modes run their 10-bit table's PLL with only the MIPI bit mode
+ * changed (PLL_CTRL0 0x3034 = 0x18): the lane rate stays, so 10/8 as many
+ * pixels pass.  Measured on an SM1 Solitude: every 8-bit mode's frame rate
+ * is 1.25x its 10-bit table's (75.00 against 59.81 fps at 640x480, 36.63
+ * against 29.50 at 1920x1080).
+ */
+#define OV5647_RAW8_RATE(rate10)	((rate10) * 10 / 8)	/* exact for both */
 
 struct ov5647_mode {
 	struct v4l2_mbus_framefmt	format;
@@ -112,7 +182,24 @@ struct ov5647_mode {
 	int				vts;
 	const struct reg_sequence	*reg_list;
 	unsigned int			num_regs;
+	/* nonzero: written to PLL_CTRL0 (0x3034) after reg_list -- MIPI bit mode */
+	u8				pll_ctrl0;
+	/* written after reg_list: a mode that is a table plus a few overrides */
+	const struct reg_sequence	*extra_regs;
+	unsigned int			num_extra;
 };
+
+/*
+ * Diagnosis of receivers that mangle some line lengths: with diag_width set,
+ * an 8-bit request of exactly that width gets a centred crop of the full
+ * array at that width and 1920 lines, on the 2560x1920 mode's timing.
+ */
+static unsigned int diag_width;
+module_param(diag_width, uint, 0644);
+MODULE_PARM_DESC(diag_width,
+		 "8-bit crop width offered for diagnosis (640-2592, a multiple of 8; 0 = off)");
+
+#define OV5647_DIAG_HEIGHT		1920
 
 struct ov5647 {
 	struct v4l2_subdev		sd;
@@ -122,6 +209,13 @@ struct ov5647 {
 	struct gpio_desc		*pwdn;
 	struct regulator_bulk_data	supplies[OV5647_NUM_SUPPLIES];
 	bool				clock_ncont;
+	/*
+	 * DT "libretech,manual-black-level": the manual black level per mode,
+	 * gain and channel, and the 0x58 pedestal. Without it the sensor keeps
+	 * its own black-level calibration (auto, target 0x10) and the driver
+	 * writes none of the BLC registers.
+	 */
+	bool				manual_blc;
 	struct v4l2_ctrl_handler	ctrls;
 	const struct ov5647_mode	*mode;
 	struct v4l2_ctrl		*pixel_rate;
@@ -131,6 +225,37 @@ struct ov5647 {
 	struct v4l2_ctrl		*hflip;
 	struct v4l2_ctrl		*vflip;
 	struct v4l2_ctrl		*link_freq;
+	/*
+	 * the diag_width crop, built under diag_lock from the 2560x1920 mode;
+	 * its own lock, since set_fmt runs with or without the subdev state
+	 * lock held depending on the caller
+	 */
+	struct mutex			diag_lock;
+	struct ov5647_mode		diag_mode;
+	struct reg_sequence		diag_regs[8];
+	/*
+	 * Data type on the long packets, set by the receiver through
+	 * set_frame_desc; 0 sends the mode's own.  A receiver with no RAW10
+	 * unpack asks for RAW8 and takes the packed RAW10 payload as bytes.
+	 * Under dt_lock: the receiver calls set_frame_desc without the subdev
+	 * state lock.
+	 */
+	struct mutex			dt_lock;
+	u8				long_pkt_dt;
+	/*
+	 * Manual black level only: the analogue gain lands a frame after its
+	 * write, a launched register group at once. So each gain's MAN0-3
+	 * level is held and launched at the next gain write (the one that
+	 * comes with the frame the held gain lands on), or by blc_hold_work
+	 * 2.5 frame periods on when no write follows. blc_last is the level
+	 * the sensor holds. Under the control handler's lock, which is also
+	 * the subdev state lock the stream operations run under.
+	 */
+	struct delayed_work		blc_hold_work;
+	int				blc_held[4];
+	bool				blc_held_valid;
+	int				blc_last[4];
+	bool				streaming;
 };
 
 static inline struct ov5647 *to_sensor(struct v4l2_subdev *sd)
@@ -336,6 +461,13 @@ static const struct reg_sequence ov5647_640x480_10bpp[] = {
 	{0x3820, 0x41},
 	{0x3612, 0x59},
 	{0x3618, 0x00},
+	/*
+	 * AGC gain ceiling 0x3ff (63.9x), the analogue_gain control's own
+	 * maximum; 0x0f8 (15.5x, ov5647_common_regs) pinned the AGC in a dim
+	 * room.  Written here so it overrides the common value for VGA only.
+	 */
+	{0x3a18, 0x03},
+	{0x3a19, 0xff},
 	{0x3814, 0x35},
 	{0x3815, 0x35},
 	{0x3708, 0x64},
@@ -355,11 +487,43 @@ static const struct reg_sequence ov5647_640x480_10bpp[] = {
 	{0x3a09, 0x2e},
 	{0x3a0a, 0x00},
 	{0x3a0b, 0xfb},
-	{0x3a0d, 0x02},
-	{0x3a0e, 0x01},
+	/*
+	 * AEC band maxima: 8 bands of the 0x12e (60 Hz) and 0xfb (50 Hz)
+	 * steps, about 2400 and 2000 lines, so AEC can expose a whole frame
+	 * when vertical_blanking lengthens it. 2 and 1 bands held it at 502
+	 * lines whatever the frame length.
+	 */
+	{0x3a0d, 0x08},
+	{0x3a0e, 0x08},
 	{0x4004, 0x02},
 	{0x4800, 0x34},
 	{0x0100, 0x01},
+};
+
+/*
+ * Centre crops of the full mode: its input window, a smaller ISP output
+ * (0x3808-0x380b) moved by the output offset (0x3810-0x3813) so the crop
+ * stays centred: X offset 16 + (2592 - w) / 2, Y offset 6 + (1944 - h) / 2.
+ */
+static const struct reg_sequence ov5647_2048x1536_crop[] = {
+	{0x3808, 0x08}, {0x3809, 0x00},		/* output width 2048 */
+	{0x380a, 0x06}, {0x380b, 0x00},		/* output height 1536 */
+	{0x3810, 0x01}, {0x3811, 0x20},		/* X offset 288 */
+	{0x3812, 0x00}, {0x3813, 0xd2},		/* Y offset 210 */
+};
+
+static const struct reg_sequence ov5647_2560x1920_crop[] = {
+	{0x3808, 0x0a}, {0x3809, 0x00},		/* output width 2560 */
+	{0x380a, 0x07}, {0x380b, 0x80},		/* output height 1920 */
+	{0x3810, 0x00}, {0x3811, 0x20},		/* X offset 32 */
+	{0x3812, 0x00}, {0x3813, 0x12},		/* Y offset 18 */
+};
+
+static const struct reg_sequence ov5647_2304x1728_crop[] = {
+	{0x3808, 0x09}, {0x3809, 0x00},		/* output width 2304 */
+	{0x380a, 0x06}, {0x380b, 0xc0},		/* output height 1728 */
+	{0x3810, 0x00}, {0x3811, 0xa0},		/* X offset 160 */
+	{0x3812, 0x00}, {0x3813, 0x72},		/* Y offset 114 */
 };
 
 static const struct ov5647_mode ov5647_modes[] = {
@@ -451,6 +615,187 @@ static const struct ov5647_mode ov5647_modes[] = {
 		.reg_list	= ov5647_640x480_10bpp,
 		.num_regs	= ARRAY_SIZE(ov5647_640x480_10bpp)
 	},
+	/*
+	 * No YUV mode: the OV5647 outputs RAW only.  A "YUV422" table here
+	 * (0x4300 = 0x30) streamed Bayer bytes under the YUYV label: its colour
+	 * bars read Y = U = V per bar (255, 127.5, 0), with U = 255 on white.
+	 */
+	/*
+	 * 8-bit VGA: the 10-bit VGA mode with PLL_CTRL0 (0x3034) bit mode
+	 * 0x8 (8-bit MIPI) instead of 0xa, so each pixel is one RAW8 byte.
+	 * The same CFA order as the 10-bit modes: on 6.18, whose tables leave
+	 * the mirror bits at BGGR, the colour bars put the yellow bar dark only
+	 * at (0,0) (blue) and the cyan bar only at (1,1) (red), in the 8-bit
+	 * and 10-bit VGA and the 8-bit binned mode alike, on an SM1 Solitude
+	 * with its capture in stream byte order.  Here the order follows the
+	 * flips (ov5647_get_mbus_code8()); the table's code is the class only.
+	 */
+	{
+		.format = {
+			.code		= MEDIA_BUS_FMT_SBGGR8_1X8,
+			.colorspace	= V4L2_COLORSPACE_RAW,
+			.field		= V4L2_FIELD_NONE,
+			.width		= 640,
+			.height		= 480
+		},
+		.crop = {
+			.left		= 16 + OV5647_PIXEL_ARRAY_LEFT,
+			.top		= OV5647_PIXEL_ARRAY_TOP,
+			.width		= 2560,
+			.height		= 1920,
+		},
+		.pixel_rate	= OV5647_RAW8_RATE(58333000),
+		.link_freq_index = FREQ_INDEX_VGA,
+		.hts		= 1852,
+		.vts		= 0x1f8,
+		.reg_list	= ov5647_640x480_10bpp,
+		.num_regs	= ARRAY_SIZE(ov5647_640x480_10bpp),
+		.pll_ctrl0	= 0x18,
+	},
+	/*
+	 * 8-bit variants of the full, 1080p and 2x2-binned modes, as the 8-bit
+	 * VGA: the 10-bit tables with PLL_CTRL0 bit mode 0x8, at the tables'
+	 * own rates.  Bayer order as the 10-bit modes (see the 8-bit VGA).
+	 */
+	{
+		.format = {
+			.code		= MEDIA_BUS_FMT_SBGGR8_1X8,
+			.colorspace	= V4L2_COLORSPACE_RAW,
+			.field		= V4L2_FIELD_NONE,
+			.width		= 2592,
+			.height		= 1944
+		},
+		.crop = {
+			.left		= OV5647_PIXEL_ARRAY_LEFT,
+			.top		= OV5647_PIXEL_ARRAY_TOP,
+			.width		= 2592,
+			.height		= 1944
+		},
+		.pixel_rate	= OV5647_RAW8_RATE(87500000),
+		.link_freq_index = FREQ_INDEX_FULL,
+		.hts		= 2844,
+		.vts		= 0x7b0,
+		.reg_list	= ov5647_2592x1944_10bpp,
+		.num_regs	= ARRAY_SIZE(ov5647_2592x1944_10bpp),
+		.pll_ctrl0	= 0x18,
+	},
+	/* Centre crops of the full mode, same timing (see the crop tables). */
+	{
+		.format = {
+			.code		= MEDIA_BUS_FMT_SBGGR8_1X8,
+			.colorspace	= V4L2_COLORSPACE_RAW,
+			.field		= V4L2_FIELD_NONE,
+			.width		= 2560,
+			.height		= 1920
+		},
+		.crop = {
+			.left		= 16 + OV5647_PIXEL_ARRAY_LEFT,
+			.top		= 12 + OV5647_PIXEL_ARRAY_TOP,
+			.width		= 2560,
+			.height		= 1920
+		},
+		.pixel_rate	= OV5647_RAW8_RATE(87500000),
+		.link_freq_index = FREQ_INDEX_FULL,
+		.hts		= 2844,
+		.vts		= 0x7b0,
+		.reg_list	= ov5647_2592x1944_10bpp,
+		.num_regs	= ARRAY_SIZE(ov5647_2592x1944_10bpp),
+		.pll_ctrl0	= 0x18,
+		.extra_regs	= ov5647_2560x1920_crop,
+		.num_extra	= ARRAY_SIZE(ov5647_2560x1920_crop),
+	},
+	{
+		.format = {
+			.code		= MEDIA_BUS_FMT_SBGGR8_1X8,
+			.colorspace	= V4L2_COLORSPACE_RAW,
+			.field		= V4L2_FIELD_NONE,
+			.width		= 2304,
+			.height		= 1728
+		},
+		.crop = {
+			.left		= 144 + OV5647_PIXEL_ARRAY_LEFT,
+			.top		= 108 + OV5647_PIXEL_ARRAY_TOP,
+			.width		= 2304,
+			.height		= 1728
+		},
+		.pixel_rate	= OV5647_RAW8_RATE(87500000),
+		.link_freq_index = FREQ_INDEX_FULL,
+		.hts		= 2844,
+		.vts		= 0x7b0,
+		.reg_list	= ov5647_2592x1944_10bpp,
+		.num_regs	= ARRAY_SIZE(ov5647_2592x1944_10bpp),
+		.pll_ctrl0	= 0x18,
+		.extra_regs	= ov5647_2304x1728_crop,
+		.num_extra	= ARRAY_SIZE(ov5647_2304x1728_crop),
+	},
+	{
+		.format = {
+			.code		= MEDIA_BUS_FMT_SBGGR8_1X8,
+			.colorspace	= V4L2_COLORSPACE_RAW,
+			.field		= V4L2_FIELD_NONE,
+			.width		= 2048,
+			.height		= 1536
+		},
+		.crop = {
+			.left		= 272 + OV5647_PIXEL_ARRAY_LEFT,
+			.top		= 204 + OV5647_PIXEL_ARRAY_TOP,
+			.width		= 2048,
+			.height		= 1536
+		},
+		.pixel_rate	= OV5647_RAW8_RATE(87500000),
+		.link_freq_index = FREQ_INDEX_FULL,
+		.hts		= 2844,
+		.vts		= 0x7b0,
+		.reg_list	= ov5647_2592x1944_10bpp,
+		.num_regs	= ARRAY_SIZE(ov5647_2592x1944_10bpp),
+		.pll_ctrl0	= 0x18,
+		.extra_regs	= ov5647_2048x1536_crop,
+		.num_extra	= ARRAY_SIZE(ov5647_2048x1536_crop),
+	},
+	{
+		.format = {
+			.code		= MEDIA_BUS_FMT_SBGGR8_1X8,
+			.colorspace	= V4L2_COLORSPACE_RAW,
+			.field		= V4L2_FIELD_NONE,
+			.width		= 1920,
+			.height		= 1080
+		},
+		.crop = {
+			.left		= 348 + OV5647_PIXEL_ARRAY_LEFT,
+			.top		= 434 + OV5647_PIXEL_ARRAY_TOP,
+			.width		= 1928,
+			.height		= 1080,
+		},
+		.pixel_rate	= OV5647_RAW8_RATE(87500000),
+		.link_freq_index = FREQ_INDEX_FULL,
+		.hts		= 2416,
+		.vts		= 0x450,
+		.reg_list	= ov5647_1080p30_10bpp,
+		.num_regs	= ARRAY_SIZE(ov5647_1080p30_10bpp),
+		.pll_ctrl0	= 0x18,
+	},
+	{
+		.format = {
+			.code		= MEDIA_BUS_FMT_SBGGR8_1X8,
+			.colorspace	= V4L2_COLORSPACE_RAW,
+			.field		= V4L2_FIELD_NONE,
+			.width		= 1296,
+			.height		= 972
+		},
+		.crop = {
+			.left		= OV5647_PIXEL_ARRAY_LEFT,
+			.top		= OV5647_PIXEL_ARRAY_TOP,
+			.width		= 2592,
+			.height		= 1944,
+		},
+		.pixel_rate	= OV5647_RAW8_RATE(87500000),
+		.link_freq_index = FREQ_INDEX_FULL,
+		.hts		= 1896,
+		.vts		= 0x59b,
+		.reg_list	= ov5647_2x2binned_10bpp,
+		.num_regs	= ARRAY_SIZE(ov5647_2x2binned_10bpp),
+		.pll_ctrl0	= 0x18,
+	},
 };
 
 /* Default sensor mode is 2x2 binned 640x480 SBGGR10_1X10. */
@@ -465,6 +810,23 @@ static int ov5647_set_virtual_channel(struct v4l2_subdev *sd, int channel)
 			       OV5647_REG_MIPI_CTRL14_CHANNEL_MASK,
 			       channel << OV5647_REG_MIPI_CTRL14_CHANNEL_SHIFT,
 			       NULL);
+}
+
+/* dt 0: the mode's own data type; otherwise label long packets with dt */
+static int ov5647_set_long_pkt_dt(struct v4l2_subdev *sd, u8 dt)
+{
+	struct ov5647 *sensor = to_sensor(sd);
+	int ret = 0;
+
+	if (dt)
+		cci_update_bits(sensor->regmap, OV5647_REG_MIPI_CTRL14,
+				MIPI_CTRL14_DT_MASK, dt & MIPI_CTRL14_DT_MASK,
+				&ret);
+	cci_update_bits(sensor->regmap, OV5647_REG_MIPI_CTRL01,
+			MIPI_CTRL01_LONG_DT_MANUAL,
+			dt ? MIPI_CTRL01_LONG_DT_MANUAL : 0, &ret);
+
+	return ret;
 }
 
 static int ov5647_set_mode(struct v4l2_subdev *sd)
@@ -490,6 +852,38 @@ static int ov5647_set_mode(struct v4l2_subdev *sd)
 	if (ret < 0) {
 		dev_err(&client->dev, "write sensor default regs error\n");
 		return ret;
+	}
+
+	if (sensor->mode->pll_ctrl0) {
+		ret = cci_write(sensor->regmap, OV5647_REG_PLL_CTRL0,
+				sensor->mode->pll_ctrl0, NULL);
+		if (ret < 0)
+			return ret;
+	}
+
+	if (sensor->mode->extra_regs) {
+		ret = regmap_multi_reg_write(sensor->regmap,
+					     sensor->mode->extra_regs,
+					     sensor->mode->num_extra);
+		if (ret < 0)
+			return ret;
+	}
+
+	/*
+	 * With the manual black level selected in DT: the black level from the
+	 * gain (ov5647_blc_levels(), written with each gain), not the
+	 * sensor's once-per-stream estimate. Otherwise the sensor's defaults.
+	 */
+	if (sensor->manual_blc) {
+		ret = cci_write(sensor->regmap, OV5647_REG_BLC_CTRL02,
+				OV5647_BLC_CTRL02_DEFAULT &
+				~OV5647_BLC_CTRL02_AUTO_EN, NULL);
+		cci_write(sensor->regmap, OV5647_REG_BLC_CTRL05,
+			  OV5647_BLC_CTRL05_PER_CHANNEL, &ret);
+		cci_write(sensor->regmap, OV5647_REG_BLC_TARGET,
+			  OV5647_BLC_TARGET, &ret);
+		if (ret < 0)
+			return ret;
 	}
 
 	ret = ov5647_set_virtual_channel(sd, 0);
@@ -532,6 +926,7 @@ static int ov5647_enable_streams(struct v4l2_subdev *sd,
 	u8 val = MIPI_CTRL00_BUS_IDLE;
 	int ret;
 
+	sensor->blc_held_valid = false;
 	ret = pm_runtime_resume_and_get(&client->dev);
 	if (ret < 0)
 		return ret;
@@ -541,6 +936,22 @@ static int ov5647_enable_streams(struct v4l2_subdev *sd,
 		dev_err(&client->dev, "Failed to program sensor mode: %d\n", ret);
 		goto done;
 	}
+
+	/*
+	 * The mode table ends by leaving software standby, and the MIPI timing
+	 * takes effect when streaming starts: stop, set HS-zero, restart.
+	 */
+	cci_write(sensor->regmap, OV5647_SW_STANDBY, 0x00, &ret);
+	cci_write(sensor->regmap, OV5647_REG_HS_ZERO_MIN, OV5647_HS_ZERO_MIN_NS,
+		  &ret);
+	if (!ret) {
+		mutex_lock(&sensor->dt_lock);
+		ret = ov5647_set_long_pkt_dt(sd, sensor->long_pkt_dt);
+		mutex_unlock(&sensor->dt_lock);
+	}
+	cci_write(sensor->regmap, OV5647_SW_STANDBY, 0x01, &ret);
+	if (ret)
+		goto done;
 
 	/* Apply customized values from user when stream starts. */
 	ret =  __v4l2_ctrl_handler_setup(sd->ctrl_handler);
@@ -558,6 +969,8 @@ static int ov5647_enable_streams(struct v4l2_subdev *sd,
 done:
 	if (ret)
 		pm_runtime_put(&client->dev);
+	else
+		sensor->streaming = true;
 
 	return ret;
 }
@@ -570,6 +983,16 @@ static int ov5647_disable_streams(struct v4l2_subdev *sd,
 	struct ov5647 *sensor = to_sensor(sd);
 	int ret;
 
+	/*
+	 * No held black level past the stream. This runs under the state lock,
+	 * which blc_hold_work takes, so the work is not waited for here: one
+	 * already running finds streaming false and writes nothing.
+	 */
+	sensor->streaming = false;
+	sensor->blc_held_valid = false;
+	if (sensor->manual_blc)
+		cancel_delayed_work(&sensor->blc_hold_work);
+
 	ret = ov5647_stream_stop(sensor);
 
 	pm_runtime_put(&client->dev);
@@ -580,7 +1003,7 @@ static int ov5647_disable_streams(struct v4l2_subdev *sd,
 static int ov5647_power_on(struct device *dev)
 {
 	struct ov5647 *sensor = dev_get_drvdata(dev);
-	int ret;
+	int ret, i;
 
 	dev_dbg(dev, "OV5647 power on\n");
 
@@ -590,22 +1013,32 @@ static int ov5647_power_on(struct device *dev)
 		return ret;
 	}
 
+	/* XVCLK must run before PWDN is released (datasheet power-up order). */
+	ret = clk_prepare_enable(sensor->xclk);
+	if (ret < 0) {
+		dev_err(dev, "clk prepare enable failed\n");
+		goto error_reg_disable;
+	}
+
 	ret = gpiod_set_value_cansleep(sensor->pwdn, 0);
 	if (ret < 0) {
 		dev_err(dev, "pwdn gpio set value failed: %d\n", ret);
-		goto error_reg_disable;
+		goto error_clk_disable;
 	}
 
 	msleep(PWDN_ACTIVE_DELAY_MS);
 
-	ret = clk_prepare_enable(sensor->xclk);
-	if (ret < 0) {
-		dev_err(dev, "clk prepare enable failed\n");
-		goto error_pwdn;
+	/*
+	 * After PWDN deassert the sensor's I2C slave may need several
+	 * attempts before it answers.
+	 */
+	for (i = 0; i < 5; i++) {
+		ret = regmap_multi_reg_write(sensor->regmap, sensor_oe_enable_regs,
+					     ARRAY_SIZE(sensor_oe_enable_regs));
+		if (ret >= 0)
+			break;
+		msleep(10);
 	}
-
-	ret = regmap_multi_reg_write(sensor->regmap, sensor_oe_enable_regs,
-				     ARRAY_SIZE(sensor_oe_enable_regs));
 	if (ret < 0) {
 		dev_err(dev, "write sensor_oe_enable_regs error\n");
 		goto error_clk_disable;
@@ -621,9 +1054,8 @@ static int ov5647_power_on(struct device *dev)
 	return 0;
 
 error_clk_disable:
-	clk_disable_unprepare(sensor->xclk);
-error_pwdn:
 	gpiod_set_value_cansleep(sensor->pwdn, 1);
+	clk_disable_unprepare(sensor->xclk);
 error_reg_disable:
 	regulator_bulk_disable(OV5647_NUM_SUPPLIES, sensor->supplies);
 
@@ -730,35 +1162,131 @@ static u32 ov5647_get_mbus_code(struct v4l2_subdev *sd)
 	return codes[index];
 }
 
+/*
+ * The 8-bit Bayer order for the current flips.  The 8-bit modes are the
+ * 10-bit tables in 8-bit MIPI mode, with the same mirror and flip registers,
+ * so their CFA order is the 10-bit modes' order.
+ */
+static u32 ov5647_get_mbus_code8(struct v4l2_subdev *sd)
+{
+	switch (ov5647_get_mbus_code(sd)) {
+	case MEDIA_BUS_FMT_SGBRG10_1X10:
+		return MEDIA_BUS_FMT_SGBRG8_1X8;
+	case MEDIA_BUS_FMT_SRGGB10_1X10:
+		return MEDIA_BUS_FMT_SRGGB8_1X8;
+	case MEDIA_BUS_FMT_SGRBG10_1X10:
+		return MEDIA_BUS_FMT_SGRBG8_1X8;
+	default:
+		return MEDIA_BUS_FMT_SBGGR8_1X8;
+	}
+}
+
+/*
+ * Mode classes: the 10-bit Bayer modes and the 8-bit Bayer modes.  Both Bayer classes report the order for the current flips.
+ */
+enum ov5647_code_class {
+	OV5647_CLASS_RAW10,
+	OV5647_CLASS_RAW8,
+};
+
+/*
+ * Mode lookup key: the four Bayer orders of one depth are one class (the
+ * sensor has one CFA order, returned in fmt).
+ */
+static enum ov5647_code_class ov5647_code_class(u32 code)
+{
+	switch (code) {
+	case MEDIA_BUS_FMT_SBGGR8_1X8:
+	case MEDIA_BUS_FMT_SGBRG8_1X8:
+	case MEDIA_BUS_FMT_SGRBG8_1X8:
+	case MEDIA_BUS_FMT_SRGGB8_1X8:
+		return OV5647_CLASS_RAW8;
+	default:
+		return OV5647_CLASS_RAW10;
+	}
+}
+
+/*
+ * The mbus code a mode produces: the Bayer order of its depth for the
+ * current flips.
+ */
+static u32 ov5647_mode_code(struct v4l2_subdev *sd, u32 mode_code)
+{
+	switch (ov5647_code_class(mode_code)) {
+	case OV5647_CLASS_RAW10:
+		return ov5647_get_mbus_code(sd);
+	default:
+		return ov5647_get_mbus_code8(sd);
+	}
+}
+
 static int ov5647_enum_mbus_code(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *sd_state,
 				 struct v4l2_subdev_mbus_code_enum *code)
 {
-	if (code->index > 0)
+	switch (code->index) {
+	case 0:
+		code->code = ov5647_get_mbus_code(sd);
+		return 0;
+	case 1:
+		code->code = ov5647_get_mbus_code8(sd);
+		return 0;
+	default:
 		return -EINVAL;
-
-	code->code = ov5647_get_mbus_code(sd);
-
-	return 0;
+	}
 }
 
 static int ov5647_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *sd_state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
+	enum ov5647_code_class class = ov5647_code_class(fse->code);
 	const struct v4l2_mbus_framefmt *fmt;
+	unsigned int i, n = 0;
 
-	if (fse->code != ov5647_get_mbus_code(sd) ||
-	    fse->index >= ARRAY_SIZE(ov5647_modes))
+	if (fse->code != ov5647_mode_code(sd, fse->code))
 		return -EINVAL;
 
-	fmt = &ov5647_modes[fse->index].format;
-	fse->min_width = fmt->width;
-	fse->max_width = fmt->width;
-	fse->min_height = fmt->height;
-	fse->max_height = fmt->height;
+	/* Modes of the requested class, in table order. */
+	for (i = 0; i < ARRAY_SIZE(ov5647_modes); i++) {
+		fmt = &ov5647_modes[i].format;
+		if (ov5647_code_class(fmt->code) != class)
+			continue;
+		if (n++ != fse->index)
+			continue;
+		fse->min_width = fmt->width;
+		fse->max_width = fmt->width;
+		fse->min_height = fmt->height;
+		fse->max_height = fmt->height;
+		return 0;
+	}
 
-	return 0;
+	return -EINVAL;
+}
+
+/* Nearest-size mode of the class (10-bit Bayer, 8-bit Bayer) of @code. */
+static const struct ov5647_mode *ov5647_find_mode(u32 code, u32 width,
+						  u32 height)
+{
+	const struct ov5647_mode *best = NULL;
+	u32 best_dist = U32_MAX;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(ov5647_modes); i++) {
+		const struct v4l2_mbus_framefmt *f = &ov5647_modes[i].format;
+		u32 dist;
+
+		if (ov5647_code_class(f->code) != ov5647_code_class(code))
+			continue;
+		dist = abs((int)f->width - (int)width) +
+		       abs((int)f->height - (int)height);
+		if (dist < best_dist) {
+			best_dist = dist;
+			best = &ov5647_modes[i];
+		}
+	}
+
+	return best ? best : OV5647_DEFAULT_MODE;
 }
 
 static int ov5647_get_pad_fmt(struct v4l2_subdev *sd,
@@ -780,8 +1308,8 @@ static int ov5647_get_pad_fmt(struct v4l2_subdev *sd,
 	}
 
 	*fmt = *sensor_format;
-	/* The code we pass back must reflect the current h/vflips. */
-	fmt->code = ov5647_get_mbus_code(sd);
+	/* A Bayer code we pass back must reflect the current h/vflips. */
+	fmt->code = ov5647_mode_code(sd, sensor_format->code);
 
 	return 0;
 }
@@ -795,9 +1323,46 @@ static int ov5647_set_pad_fmt(struct v4l2_subdev *sd,
 	struct ov5647 *sensor = to_sensor(sd);
 	const struct ov5647_mode *mode;
 
-	mode = v4l2_find_nearest_size(ov5647_modes, ARRAY_SIZE(ov5647_modes),
-				      format.width, format.height,
-				      fmt->width, fmt->height);
+	mode = ov5647_find_mode(fmt->code, fmt->width, fmt->height);
+
+	/* diag_width: the same timing as the 2560x1920 crop, another width */
+	if (diag_width >= 640 && diag_width <= OV5647_PIXEL_ARRAY_WIDTH &&
+	    !(diag_width % 8) && fmt->width == diag_width && mode->pll_ctrl0) {
+		const struct ov5647_mode *base = NULL;
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(ov5647_modes); i++)
+			if (ov5647_modes[i].pll_ctrl0 &&
+			    ov5647_modes[i].format.width == 2560)
+				base = &ov5647_modes[i];
+		if (base) {
+			unsigned int w = diag_width, h = OV5647_DIAG_HEIGHT;
+			unsigned int xoff = 16 + (OV5647_PIXEL_ARRAY_WIDTH - w) / 2;
+			unsigned int yoff = 6 + (1944 - h) / 2;
+			struct reg_sequence *r = sensor->diag_regs;
+
+			mutex_lock(&sensor->diag_lock);
+			sensor->diag_mode = *base;
+			sensor->diag_mode.format.width = w;
+			sensor->diag_mode.format.height = h;
+			sensor->diag_mode.crop.left = xoff + OV5647_PIXEL_ARRAY_LEFT;
+			sensor->diag_mode.crop.top = yoff + OV5647_PIXEL_ARRAY_TOP;
+			sensor->diag_mode.crop.width = w;
+			sensor->diag_mode.crop.height = h;
+			r[0] = (struct reg_sequence){ 0x3808, w >> 8 };
+			r[1] = (struct reg_sequence){ 0x3809, w & 0xff };
+			r[2] = (struct reg_sequence){ 0x380a, h >> 8 };
+			r[3] = (struct reg_sequence){ 0x380b, h & 0xff };
+			r[4] = (struct reg_sequence){ 0x3810, xoff >> 8 };
+			r[5] = (struct reg_sequence){ 0x3811, xoff & 0xff };
+			r[6] = (struct reg_sequence){ 0x3812, yoff >> 8 };
+			r[7] = (struct reg_sequence){ 0x3813, yoff & 0xff };
+			sensor->diag_mode.extra_regs = sensor->diag_regs;
+			sensor->diag_mode.num_extra = ARRAY_SIZE(sensor->diag_regs);
+			mutex_unlock(&sensor->diag_lock);
+			mode = &sensor->diag_mode;
+		}
+	}
 
 	/* Update the sensor mode and apply at it at streamon time. */
 	if (format->which == V4L2_SUBDEV_FORMAT_TRY) {
@@ -831,8 +1396,8 @@ static int ov5647_set_pad_fmt(struct v4l2_subdev *sd,
 		__v4l2_ctrl_s_ctrl(sensor->link_freq, mode->link_freq_index);
 	}
 	*fmt = mode->format;
-	/* The code we pass back must reflect the current h/vflips. */
-	fmt->code = ov5647_get_mbus_code(sd);
+	/* A Bayer code we pass back must reflect the current h/vflips. */
+	fmt->code = ov5647_mode_code(sd, mode->format.code);
 
 	return 0;
 }
@@ -873,12 +1438,83 @@ static int ov5647_get_selection(struct v4l2_subdev *sd,
 	return -EINVAL;
 }
 
+/* The CSI-2 data type the active mode sends by its own label */
+static u8 ov5647_native_dt(const struct ov5647_mode *mode)
+{
+	switch (mode->format.code) {
+	case MEDIA_BUS_FMT_SBGGR10_1X10:
+	case MEDIA_BUS_FMT_SGBRG10_1X10:
+	case MEDIA_BUS_FMT_SGRBG10_1X10:
+	case MEDIA_BUS_FMT_SRGGB10_1X10:
+		return MIPI_CSI2_DT_RAW10;
+	default:
+		return MIPI_CSI2_DT_RAW8;
+	}
+}
+
+static void ov5647_fill_frame_desc(struct ov5647 *sensor,
+				   struct v4l2_mbus_frame_desc *fd)
+{
+	memset(fd, 0, sizeof(*fd));
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 1;
+	fd->entry[0].stream = 0;
+	/* the code as sent: a 10-bit Bayer order follows the flips */
+	fd->entry[0].pixelcode = ov5647_mode_code(&sensor->sd,
+						  sensor->mode->format.code);
+	fd->entry[0].bus.csi2.vc = 0;
+	fd->entry[0].bus.csi2.dt = sensor->long_pkt_dt ? :
+				   ov5647_native_dt(sensor->mode);
+}
+
+static int ov5647_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *fd)
+{
+	struct ov5647 *sensor = to_sensor(sd);
+
+	mutex_lock(&sensor->dt_lock);
+	ov5647_fill_frame_desc(sensor, fd);
+	mutex_unlock(&sensor->dt_lock);
+
+	return 0;
+}
+
+/*
+ * The receiver may ask for the long packets to carry another data type.  The
+ * one relabelling offered is RAW10 as RAW8, for a receiver that has no RAW10
+ * unpack and takes the packed payload as bytes (Amlogic SM1).  Asking for the
+ * mode's own type, or 0, restores it.  fd returns what will be sent.
+ */
+static int ov5647_set_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *fd)
+{
+	struct ov5647 *sensor = to_sensor(sd);
+	u8 want, native;
+
+	if (fd->type != V4L2_MBUS_FRAME_DESC_TYPE_CSI2 || !fd->num_entries)
+		return -EINVAL;
+
+	mutex_lock(&sensor->dt_lock);
+	want = fd->entry[0].bus.csi2.dt;
+	native = ov5647_native_dt(sensor->mode);
+	if (!want || want == native)
+		sensor->long_pkt_dt = 0;
+	else if (want == MIPI_CSI2_DT_RAW8 && native == MIPI_CSI2_DT_RAW10)
+		sensor->long_pkt_dt = MIPI_CSI2_DT_RAW8;
+	ov5647_fill_frame_desc(sensor, fd);
+	mutex_unlock(&sensor->dt_lock);
+
+	return 0;
+}
+
 static const struct v4l2_subdev_pad_ops ov5647_subdev_pad_ops = {
 	.enum_mbus_code		= ov5647_enum_mbus_code,
 	.enum_frame_size	= ov5647_enum_frame_size,
 	.set_fmt		= ov5647_set_pad_fmt,
 	.get_fmt		= ov5647_get_pad_fmt,
 	.get_selection		= ov5647_get_selection,
+	.get_frame_desc		= ov5647_get_frame_desc,
+	.set_frame_desc		= ov5647_set_frame_desc,
 	.enable_streams		= ov5647_enable_streams,
 	.disable_streams	= ov5647_disable_streams,
 };
@@ -934,6 +1570,356 @@ static const struct v4l2_subdev_internal_ops ov5647_subdev_internal_ops = {
 	.open = ov5647_open,
 };
 
+/*
+ * The manual black level per mode, analogue gain (16 = 1x) and channel
+ * (MAN0-3 = B, Gb, Gr, R of the BGGR output), set so that a covered lens
+ * reads the same pedestal, about 76 at 10 bits under target 0x58, at every
+ * gain. The base depends on the readout (the unbinned full-array and 1080p
+ * modes about 25 levels below the binned ones). A higher level takes more
+ * off, and one level is worth more codes as the gain rises (about 1.0 to 8x,
+ * 4.0 at 32x, 4.8 at 64x). Inside each octave below 32x the pedestal grows
+ * with the gain and drops back at the next octave, so the level climbs
+ * through an octave and drops back. Between 1x and 3x the black also moves
+ * by up to 3 codes from one gain code to the next, the same way on every
+ * run, so the table has every code from 16 to 48, then 4 points an octave
+ * plus each octave's top code. Unbinned, the channels' black differs by up
+ * to 17 codes at high gain. On the 640x480 and full-array modes every point
+ * is set from a capped sweep on the previous table with the sensor's ISP
+ * off: the previous level plus the measured black's distance from 76 over
+ * the codes a level is worth at that gain. A level is worth about 1.0 code
+ * up to 8x, 4.0 at 32x and 4.8 at 64x, and 2.02 to 2.12 between 16x and 32x
+ * -- that last figure only from reading the black at ONE gain under two
+ * levels, because a line through black against level across a sweep mixes in
+ * the sensor's own dark-current rise (R2 0.92 there, 15-code residuals) and
+ * would have said 2.7 to 4.0. So the 16x octave now carries a point every 16
+ * codes: its black rises 73 codes from 75.7 at 16x to 148.8 at 31.9x and one
+ * point an octave cannot follow that. The 1296x972 and 1080p modes carry the
+ * same per-code steps, measured on 640x480 and not swept at 16x themselves.
+ * Each 16x row is then corrected once more from the capped black measured on the
+ * table itself -- the first pass left 416, 432, 464 and 496 reading 1.5 to 3.4 codes
+ * high -- by round(black - 76) over the same per-code sensitivity, one Newton step on
+ * a map whose slope is that sensitivity.
+ * A third pass repeats that step on each mode's own sweep: 640x480 for vga,
+ * 2592x1944 for full, binned and 1080p keeping the vga steps. Each mode then sits
+ * within half a level of 76 at every code this table samples; a level is worth
+ * 2.02-2.12 codes there, so half a level is about 1 code.
+ */
+static const u16 ov5647_blc_gains[] = {
+	16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
+	34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 56, 63, 64,
+	80, 96, 112, 127, 128, 160, 192, 224, 255, 256, 272, 288, 304, 320,
+	336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 511, 512, 640,
+	768, 896, 1023,
+};
+
+static const u8 ov5647_blc_levels_vga[67][4] = {
+	{ 0x89, 0x89, 0x89, 0x89 }, { 0x8d, 0x8d, 0x8d, 0x8d },
+	{ 0x92, 0x92, 0x92, 0x92 }, { 0x97, 0x97, 0x97, 0x97 },
+	{ 0x9b, 0x9c, 0x9b, 0x9c }, { 0x9f, 0x9f, 0x9f, 0x9f },
+	{ 0xa4, 0xa4, 0xa4, 0xa4 }, { 0xa8, 0xa9, 0xa8, 0xa9 },
+	{ 0xad, 0xae, 0xad, 0xae }, { 0xb2, 0xb2, 0xb1, 0xb2 },
+	{ 0xb7, 0xb7, 0xb7, 0xb7 }, { 0xbc, 0xbd, 0xbc, 0xbd },
+	{ 0xbe, 0xbf, 0xbe, 0xbe }, { 0xc5, 0xc5, 0xc5, 0xc5 },
+	{ 0xc7, 0xc7, 0xc7, 0xc7 }, { 0xcd, 0xce, 0xcd, 0xcd },
+	{ 0x89, 0x89, 0x89, 0x89 }, { 0x8b, 0x8b, 0x8b, 0x8b },
+	{ 0x8d, 0x8e, 0x8d, 0x8e }, { 0x8f, 0x90, 0x8f, 0x90 },
+	{ 0x92, 0x92, 0x92, 0x92 }, { 0x94, 0x94, 0x94, 0x94 },
+	{ 0x97, 0x97, 0x97, 0x97 }, { 0x99, 0x99, 0x99, 0x99 },
+	{ 0x9c, 0x9c, 0x9c, 0x9c }, { 0x9d, 0x9d, 0x9d, 0x9d },
+	{ 0x9f, 0xa0, 0x9f, 0xa0 }, { 0xa1, 0xa2, 0xa1, 0xa2 },
+	{ 0xa5, 0xa5, 0xa4, 0xa5 }, { 0xa5, 0xa6, 0xa5, 0xa6 },
+	{ 0xa9, 0xa9, 0xa9, 0xa9 }, { 0xaa, 0xab, 0xaa, 0xab },
+	{ 0xae, 0xae, 0xae, 0xae }, { 0xbf, 0xbf, 0xbf, 0xbf },
+	{ 0xcf, 0xcf, 0xcf, 0xcf }, { 0x8a, 0x8a, 0x8a, 0x8a },
+	{ 0x9d, 0x9d, 0x9c, 0x9d }, { 0xaf, 0xaf, 0xaf, 0xaf },
+	{ 0xc0, 0xc0, 0xbf, 0xc0 }, { 0xd0, 0xd1, 0xd0, 0xd0 },
+	{ 0x8b, 0x8b, 0x8b, 0x8b }, { 0x9e, 0x9e, 0x9e, 0x9e },
+	{ 0xb0, 0xb1, 0xb0, 0xb0 }, { 0xc2, 0xc2, 0xc2, 0xc2 },
+	{ 0xd4, 0xd4, 0xd3, 0xd4 }, { 0x85, 0x85, 0x85, 0x85 },
+	{ 0x89, 0x89, 0x88, 0x88 }, { 0x8e, 0x8e, 0x8d, 0x8e },
+	{ 0x93, 0x94, 0x93, 0x93 }, { 0x98, 0x98, 0x97, 0x97 },
+	{ 0x9c, 0x9c, 0x9b, 0x9b }, { 0xa0, 0xa1, 0xa0, 0xa0 },
+	{ 0xa5, 0xa5, 0xa4, 0xa5 }, { 0xaa, 0xaa, 0xa9, 0xa9 },
+	{ 0xae, 0xaf, 0xae, 0xaf }, { 0xb4, 0xb4, 0xb4, 0xb4 },
+	{ 0xba, 0xba, 0xba, 0xba }, { 0xbb, 0xbb, 0xbb, 0xbb },
+	{ 0xc2, 0xc2, 0xc2, 0xc2 }, { 0xc3, 0xc4, 0xc3, 0xc3 },
+	{ 0xcb, 0xcb, 0xca, 0xca }, { 0xcc, 0xcc, 0xcb, 0xcb },
+	{ 0x82, 0x82, 0x82, 0x82 }, { 0x94, 0x95, 0x94, 0x94 },
+	{ 0xa6, 0xa6, 0xa6, 0xa6 }, { 0xb7, 0xb8, 0xb7, 0xb7 },
+	{ 0xc8, 0xc8, 0xc7, 0xc7 }
+};
+
+static const u8 ov5647_blc_levels_binned[67][4] = {
+	{ 0x87, 0x87, 0x87, 0x87 }, { 0x8c, 0x8c, 0x8c, 0x8c },
+	{ 0x90, 0x90, 0x90, 0x90 }, { 0x95, 0x95, 0x95, 0x95 },
+	{ 0x99, 0x99, 0x99, 0x99 }, { 0x9e, 0x9e, 0x9e, 0x9e },
+	{ 0xa3, 0xa3, 0xa3, 0xa3 }, { 0xa7, 0xa7, 0xa7, 0xa7 },
+	{ 0xac, 0xac, 0xac, 0xac }, { 0xb1, 0xb1, 0xb1, 0xb1 },
+	{ 0xb5, 0xb5, 0xb5, 0xb5 }, { 0xba, 0xba, 0xba, 0xba },
+	{ 0xbe, 0xbe, 0xbe, 0xbe }, { 0xc3, 0xc3, 0xc3, 0xc3 },
+	{ 0xc8, 0xc8, 0xc8, 0xc8 }, { 0xcc, 0xcc, 0xcc, 0xcc },
+	{ 0x87, 0x87, 0x87, 0x87 }, { 0x89, 0x89, 0x89, 0x89 },
+	{ 0x8c, 0x8c, 0x8c, 0x8c }, { 0x8e, 0x8e, 0x8e, 0x8e },
+	{ 0x90, 0x90, 0x90, 0x90 }, { 0x93, 0x93, 0x93, 0x93 },
+	{ 0x95, 0x95, 0x95, 0x95 }, { 0x97, 0x97, 0x97, 0x97 },
+	{ 0x99, 0x99, 0x99, 0x99 }, { 0x9c, 0x9c, 0x9c, 0x9c },
+	{ 0x9e, 0x9e, 0x9e, 0x9e }, { 0xa0, 0xa0, 0xa0, 0xa0 },
+	{ 0xa3, 0xa3, 0xa3, 0xa3 }, { 0xa5, 0xa5, 0xa5, 0xa5 },
+	{ 0xa7, 0xa7, 0xa7, 0xa7 }, { 0xaa, 0xaa, 0xaa, 0xaa },
+	{ 0xac, 0xac, 0xac, 0xac }, { 0xbe, 0xbe, 0xbe, 0xbe },
+	{ 0xce, 0xce, 0xce, 0xce }, { 0x86, 0x86, 0x86, 0x86 },
+	{ 0x98, 0x98, 0x98, 0x98 }, { 0xab, 0xab, 0xab, 0xab },
+	{ 0xbd, 0xbd, 0xbd, 0xbd }, { 0xcf, 0xcf, 0xcf, 0xcf },
+	{ 0x85, 0x85, 0x85, 0x85 }, { 0x97, 0x97, 0x97, 0x97 },
+	{ 0xaa, 0xaa, 0xaa, 0xaa }, { 0xbc, 0xbc, 0xbc, 0xbc },
+	{ 0xce, 0xce, 0xce, 0xce }, { 0x83, 0x83, 0x83, 0x83 },
+	{ 0x83, 0x83, 0x83, 0x82 }, { 0x85, 0x85, 0x84, 0x85 },
+	{ 0x86, 0x87, 0x87, 0x86 }, { 0x88, 0x88, 0x88, 0x87 },
+	{ 0x8a, 0x8a, 0x89, 0x89 }, { 0x8a, 0x8b, 0x8b, 0x8a },
+	{ 0x8d, 0x8d, 0x8c, 0x8d }, { 0x90, 0x90, 0x8f, 0x8f },
+	{ 0x92, 0x93, 0x92, 0x93 }, { 0x96, 0x96, 0x96, 0x96 },
+	{ 0x9b, 0x9a, 0x9b, 0x9b }, { 0x9a, 0x99, 0x9a, 0x9a },
+	{ 0x9f, 0x9f, 0x9f, 0x9f }, { 0x9f, 0x9f, 0x9f, 0x9f },
+	{ 0xa5, 0xa5, 0xa4, 0xa4 }, { 0xa5, 0xa5, 0xa4, 0xa4 },
+	{ 0x82, 0x82, 0x82, 0x82 }, { 0x93, 0x93, 0x93, 0x93 },
+	{ 0xa4, 0xa4, 0xa4, 0xa4 }, { 0xb5, 0xb5, 0xb5, 0xb5 },
+	{ 0xc5, 0xc6, 0xc5, 0xc5 }
+};
+
+static const u8 ov5647_blc_levels_full[67][4] = {
+	{ 0x73, 0x73, 0x73, 0x73 }, { 0x77, 0x77, 0x77, 0x77 },
+	{ 0x7c, 0x7c, 0x7c, 0x7c }, { 0x81, 0x81, 0x81, 0x81 },
+	{ 0x86, 0x86, 0x86, 0x86 }, { 0x8a, 0x89, 0x89, 0x89 },
+	{ 0x8e, 0x8e, 0x8e, 0x8e }, { 0x93, 0x92, 0x93, 0x93 },
+	{ 0x98, 0x98, 0x98, 0x98 }, { 0x9c, 0x9c, 0x9c, 0x9c },
+	{ 0xa1, 0xa1, 0xa1, 0xa1 }, { 0xa7, 0xa7, 0xa7, 0xa7 },
+	{ 0xa9, 0xa9, 0xa9, 0xa9 }, { 0xaf, 0xaf, 0xaf, 0xaf },
+	{ 0xb1, 0xb1, 0xb1, 0xb1 }, { 0xb8, 0xb8, 0xb8, 0xb8 },
+	{ 0x73, 0x73, 0x73, 0x73 }, { 0x75, 0x75, 0x75, 0x75 },
+	{ 0x77, 0x77, 0x77, 0x77 }, { 0x7a, 0x79, 0x79, 0x79 },
+	{ 0x7c, 0x7c, 0x7c, 0x7c }, { 0x7e, 0x7e, 0x7e, 0x7e },
+	{ 0x81, 0x81, 0x81, 0x81 }, { 0x83, 0x83, 0x83, 0x83 },
+	{ 0x86, 0x86, 0x86, 0x86 }, { 0x88, 0x87, 0x87, 0x87 },
+	{ 0x8a, 0x89, 0x8a, 0x8a }, { 0x8c, 0x8c, 0x8c, 0x8c },
+	{ 0x8f, 0x8e, 0x8f, 0x8e }, { 0x90, 0x8f, 0x90, 0x8f },
+	{ 0x93, 0x93, 0x93, 0x93 }, { 0x94, 0x94, 0x94, 0x94 },
+	{ 0x98, 0x98, 0x98, 0x98 }, { 0xa9, 0xa9, 0xa9, 0xa9 },
+	{ 0xb9, 0xb9, 0xb9, 0xb9 }, { 0x73, 0x73, 0x73, 0x73 },
+	{ 0x86, 0x86, 0x86, 0x86 }, { 0x99, 0x98, 0x98, 0x98 },
+	{ 0xaa, 0xa9, 0xaa, 0xa9 }, { 0xba, 0xb9, 0xba, 0xb9 },
+	{ 0x75, 0x73, 0x74, 0x74 }, { 0x88, 0x86, 0x87, 0x86 },
+	{ 0x9a, 0x98, 0x99, 0x99 }, { 0xac, 0xaa, 0xab, 0xaa },
+	{ 0xbe, 0xbb, 0xbd, 0xbc }, { 0x6f, 0x6d, 0x6e, 0x6e },
+	{ 0x72, 0x71, 0x72, 0x71 }, { 0x78, 0x76, 0x77, 0x76 },
+	{ 0x7d, 0x7c, 0x7d, 0x7c }, { 0x82, 0x80, 0x81, 0x80 },
+	{ 0x85, 0x84, 0x85, 0x84 }, { 0x8a, 0x88, 0x8a, 0x88 },
+	{ 0x8e, 0x8c, 0x8e, 0x8c }, { 0x94, 0x91, 0x93, 0x92 },
+	{ 0x99, 0x96, 0x98, 0x96 }, { 0x9e, 0x9b, 0x9e, 0x9c },
+	{ 0xa4, 0xa1, 0xa4, 0xa2 }, { 0xa5, 0xa3, 0xa5, 0xa3 },
+	{ 0xad, 0xa9, 0xac, 0xaa }, { 0xae, 0xab, 0xad, 0xab },
+	{ 0xb5, 0xb2, 0xb5, 0xb2 }, { 0xb6, 0xb3, 0xb6, 0xb3 },
+	{ 0x6c, 0x6a, 0x6c, 0x6b }, { 0x7f, 0x7d, 0x7e, 0x7d },
+	{ 0x90, 0x8e, 0x90, 0x8e }, { 0xa2, 0x9f, 0xa2, 0x9f },
+	{ 0xb2, 0xaf, 0xb2, 0xaf }
+};
+
+static const u8 ov5647_blc_levels_1080p[67][4] = {
+	{ 0x73, 0x73, 0x73, 0x73 }, { 0x78, 0x78, 0x78, 0x78 },
+	{ 0x7c, 0x7c, 0x7c, 0x7c }, { 0x81, 0x81, 0x81, 0x81 },
+	{ 0x85, 0x85, 0x85, 0x85 }, { 0x8a, 0x8a, 0x8a, 0x8a },
+	{ 0x8f, 0x8f, 0x8f, 0x8f }, { 0x93, 0x93, 0x93, 0x93 },
+	{ 0x98, 0x98, 0x98, 0x98 }, { 0x9d, 0x9d, 0x9d, 0x9d },
+	{ 0xa1, 0xa1, 0xa1, 0xa1 }, { 0xa6, 0xa6, 0xa6, 0xa6 },
+	{ 0xaa, 0xaa, 0xaa, 0xaa }, { 0xaf, 0xaf, 0xaf, 0xaf },
+	{ 0xb4, 0xb4, 0xb4, 0xb4 }, { 0xb8, 0xb8, 0xb8, 0xb8 },
+	{ 0x72, 0x72, 0x72, 0x72 }, { 0x74, 0x74, 0x74, 0x74 },
+	{ 0x77, 0x77, 0x77, 0x77 }, { 0x79, 0x79, 0x79, 0x79 },
+	{ 0x7b, 0x7b, 0x7b, 0x7b }, { 0x7e, 0x7e, 0x7e, 0x7e },
+	{ 0x80, 0x80, 0x80, 0x80 }, { 0x82, 0x82, 0x82, 0x82 },
+	{ 0x84, 0x84, 0x84, 0x84 }, { 0x87, 0x87, 0x87, 0x87 },
+	{ 0x89, 0x89, 0x89, 0x89 }, { 0x8b, 0x8b, 0x8b, 0x8b },
+	{ 0x8e, 0x8e, 0x8e, 0x8e }, { 0x90, 0x90, 0x90, 0x90 },
+	{ 0x92, 0x92, 0x92, 0x92 }, { 0x95, 0x95, 0x95, 0x95 },
+	{ 0x97, 0x97, 0x97, 0x97 }, { 0xa9, 0xa9, 0xa9, 0xa9 },
+	{ 0xb9, 0xb9, 0xb9, 0xb9 }, { 0x71, 0x71, 0x71, 0x71 },
+	{ 0x83, 0x83, 0x83, 0x83 }, { 0x96, 0x96, 0x96, 0x96 },
+	{ 0xa8, 0xa8, 0xa8, 0xa8 }, { 0xba, 0xba, 0xba, 0xba },
+	{ 0x70, 0x70, 0x70, 0x70 }, { 0x82, 0x82, 0x82, 0x82 },
+	{ 0x95, 0x95, 0x95, 0x95 }, { 0xa7, 0xa7, 0xa7, 0xa7 },
+	{ 0xb9, 0xb9, 0xb9, 0xb9 }, { 0x6d, 0x6d, 0x6d, 0x6d },
+	{ 0x6d, 0x6d, 0x6d, 0x6c }, { 0x6f, 0x6f, 0x6e, 0x6f },
+	{ 0x70, 0x71, 0x71, 0x70 }, { 0x72, 0x72, 0x72, 0x71 },
+	{ 0x74, 0x74, 0x73, 0x73 }, { 0x75, 0x76, 0x76, 0x75 },
+	{ 0x78, 0x78, 0x77, 0x78 }, { 0x7b, 0x7b, 0x7a, 0x7a },
+	{ 0x7d, 0x7e, 0x7d, 0x7e }, { 0x81, 0x81, 0x81, 0x81 },
+	{ 0x86, 0x85, 0x86, 0x86 }, { 0x85, 0x84, 0x85, 0x85 },
+	{ 0x8a, 0x8a, 0x8a, 0x8a }, { 0x8a, 0x8a, 0x8a, 0x8a },
+	{ 0x90, 0x90, 0x8f, 0x8f }, { 0x90, 0x90, 0x8f, 0x8f },
+	{ 0x6d, 0x6d, 0x6d, 0x6d }, { 0x7d, 0x7e, 0x7d, 0x7e },
+	{ 0x8d, 0x8e, 0x8d, 0x8e }, { 0x9e, 0x9f, 0x9d, 0x9f },
+	{ 0xae, 0xaf, 0xad, 0xaf }
+};
+
+/*
+ * The black level for an analogue gain in the current mode, for each channel:
+ * linear between the table's two points around the gain. Below 32x the gain
+ * is an octave stage times a fine factor, and inside an octave the sensor's
+ * pedestal grows with the fine factor, so the level climbs through an octave
+ * and drops back at the next one; the table carries each octave's top code
+ * (31, 63, 127, 255, 511) so that drop falls between adjacent codes and the
+ * line never crosses it.
+ * The sensor's own estimate, taken once per stream, lands a few codes either
+ * side of it at high gain and the image's black level moves with it from
+ * stream to stream; a fixed level per gain does not.
+ */
+static void ov5647_blc_levels(struct ov5647 *sensor, u32 gain, int cl[4])
+{
+	const struct reg_sequence *rl;
+	const u8 (*lv)[4];
+	const u16 *gn = ov5647_blc_gains;
+	u32 g = clamp(gain, 16U, 1023U);
+	unsigned int i, ch;
+
+	rl = sensor->mode->reg_list;
+	lv = rl == ov5647_2x2binned_10bpp ? ov5647_blc_levels_binned :
+	     rl == ov5647_2592x1944_10bpp ? ov5647_blc_levels_full :
+	     rl == ov5647_1080p30_10bpp ? ov5647_blc_levels_1080p :
+	     ov5647_blc_levels_vga;
+
+	/* gn[i - 1] < g <= gn[i], or g = gn[0] */
+	for (i = 1; i < ARRAY_SIZE(ov5647_blc_gains) - 1 && g > gn[i]; i++)
+		;
+
+	for (ch = 0; ch < 4; ch++)
+		cl[ch] = lv[i - 1][ch] +
+			 DIV_ROUND_CLOSEST((int)(g - gn[i - 1]) *
+					   (lv[i][ch] - lv[i - 1][ch]),
+					   (int)(gn[i] - gn[i - 1]));
+}
+
+/* MAN0-3 (0x400c-0x4013), one 16-bit register a channel */
+static int ov5647_write_blc_man(struct ov5647 *sensor, const int cl[4])
+{
+	unsigned int ch;
+	int ret = 0;
+
+	for (ch = 0; ch < 4; ch++)
+		cci_write(sensor->regmap, OV5647_REG_BLC_MAN(ch), cl[ch], &ret);
+
+	return ret;
+}
+
+/* MAN0-3 in register group 0, launched: the sensor takes them at once */
+static int ov5647_launch_blc_man(struct ov5647 *sensor, const int cl[4])
+{
+	int ret = 0;
+
+	cci_write(sensor->regmap, OV5647_REG_GROUP_ACCESS, OV5647_GROUP0_START,
+		  &ret);
+	if (!ret)
+		ret = ov5647_write_blc_man(sensor, cl);
+	cci_write(sensor->regmap, OV5647_REG_GROUP_ACCESS, OV5647_GROUP0_END,
+		  &ret);
+	cci_write(sensor->regmap, OV5647_REG_GROUP_ACCESS, OV5647_GROUP0_LAUNCH,
+		  &ret);
+	return ret;
+}
+
+/* 10 bits of gain, 2 in the high register */
+static int ov5647_write_gain_regs(struct ov5647 *sensor, u32 val)
+{
+	return cci_write(sensor->regmap, OV5647_REG_GAIN, val & 0x3ff, NULL);
+}
+
+/* one frame at the current mode and vertical blanking, in microseconds */
+static unsigned long ov5647_frame_us(struct ov5647 *sensor)
+{
+	u64 vts = sensor->mode->format.height + sensor->vblank->val;
+
+	return div_u64((u64)sensor->mode->hts * vts * USEC_PER_SEC,
+		       sensor->mode->pixel_rate);
+}
+
+/* under the handler lock: launch the held level if the sensor lacks it */
+static int ov5647_blc_hold_launch(struct ov5647 *sensor)
+{
+	int ret;
+
+	if (!sensor->blc_held_valid)
+		return 0;
+	sensor->blc_held_valid = false;
+	if (!memcmp(sensor->blc_held, sensor->blc_last, sizeof(sensor->blc_last)))
+		return 0;
+
+	ret = ov5647_launch_blc_man(sensor, sensor->blc_held);
+	if (!ret)
+		memcpy(sensor->blc_last, sensor->blc_held, sizeof(sensor->blc_last));
+	return ret;
+}
+
+/* a level still held 2.5 frame periods after its gain: no gain write followed */
+static void ov5647_blc_hold_work(struct work_struct *work)
+{
+	struct ov5647 *sensor = container_of(to_delayed_work(work),
+					     struct ov5647, blc_hold_work);
+	struct i2c_client *client = v4l2_get_subdevdata(&sensor->sd);
+
+	mutex_lock(sensor->ctrls.lock);
+	if (sensor->streaming && pm_runtime_get_if_in_use(&client->dev) > 0) {
+		if (ov5647_blc_hold_launch(sensor))
+			dev_err(&client->dev, "black level not written\n");
+		pm_runtime_put(&client->dev);
+	}
+	mutex_unlock(sensor->ctrls.lock);
+}
+
+static int ov5647_s_analogue_gain(struct ov5647 *sensor, u32 val)
+{
+	int cl[4];
+	int ret;
+
+	/* The sensor's own calibration unless DT selects the manual level */
+	if (!sensor->manual_blc)
+		return ov5647_write_gain_regs(sensor, val);
+
+	ov5647_blc_levels(sensor, val, cl);
+
+	/*
+	 * Outside a stream, the gain and its level together, so a stream
+	 * starts on the right level.
+	 */
+	if (!sensor->streaming) {
+		ret = ov5647_write_gain_regs(sensor, val);
+		if (!ret)
+			ret = ov5647_write_blc_man(sensor, cl);
+		if (!ret)
+			memcpy(sensor->blc_last, cl, sizeof(sensor->blc_last));
+		return ret;
+	}
+
+	/*
+	 * The gain lags the black level by a frame: written together, the
+	 * frame between reads off by the level difference (37 codes for
+	 * 1.25x -> 1.75x at 640x480). So the previous write's level goes out
+	 * now, with the frame its gain lands on, and this gain's level waits
+	 * for the next write (the control executes on every write, a repeated
+	 * value too) or for blc_hold_work.
+	 */
+	ret = ov5647_blc_hold_launch(sensor);
+	if (!ret)
+		ret = ov5647_write_gain_regs(sensor, val);
+	if (ret)
+		return ret;
+	if (memcmp(cl, sensor->blc_last, sizeof(sensor->blc_last))) {
+		memcpy(sensor->blc_held, cl, sizeof(sensor->blc_held));
+		sensor->blc_held_valid = true;
+		mod_delayed_work(system_wq, &sensor->blc_hold_work,
+				 usecs_to_jiffies(ov5647_frame_us(sensor) * 5 / 2));
+	}
+
+	return 0;
+}
+
 static int ov5647_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct ov5647 *sensor = container_of(ctrl->handler,
@@ -981,9 +1967,7 @@ static int ov5647_s_ctrl(struct v4l2_ctrl *ctrl)
 				      ctrl->val == V4L2_EXPOSURE_MANUAL ? BIT(0) : 0, NULL);
 		break;
 	case V4L2_CID_ANALOGUE_GAIN:
-		/* 10 bits of gain, 2 in the high register. */
-		ret = cci_write(sensor->regmap, OV5647_REG_GAIN,
-				ctrl->val & 0x3ff, NULL);
+		ret = ov5647_s_analogue_gain(sensor, ctrl->val);
 		break;
 	case V4L2_CID_EXPOSURE:
 		/*
@@ -1047,6 +2031,7 @@ static int ov5647_init_controls(struct ov5647 *sensor)
 	struct v4l2_fwnode_device_properties props;
 	int hblank, exposure_max, exposure_def;
 	struct device *dev = &client->dev;
+	struct v4l2_ctrl *ctrl;
 
 	v4l2_ctrl_handler_init(&sensor->ctrls, 14);
 
@@ -1069,8 +2054,14 @@ static int ov5647_init_controls(struct ov5647 *sensor)
 					     exposure_def);
 
 	/* min: 16 = 1.0x; max (10 bits); default: 32 = 2.0x. */
-	v4l2_ctrl_new_std(&sensor->ctrls, &ov5647_ctrl_ops,
-			  V4L2_CID_ANALOGUE_GAIN, 16, 1023, 1, 32);
+	ctrl = v4l2_ctrl_new_std(&sensor->ctrls, &ov5647_ctrl_ops,
+				 V4L2_CID_ANALOGUE_GAIN, 16, 1023, 1, 32);
+	/*
+	 * Manual black level: every gain write launches the previous gain's
+	 * level (ov5647_s_analogue_gain()), so a repeated value runs it too.
+	 */
+	if (ctrl && sensor->manual_blc)
+		ctrl->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
 
 	/* By default, PIXEL_RATE is read only, but it does change per mode */
 	sensor->pixel_rate = v4l2_ctrl_new_std(&sensor->ctrls, NULL,
@@ -1151,6 +2142,9 @@ static int ov5647_parse_dt(struct ov5647 *sensor, struct device_node *np)
 	sensor->clock_ncont = bus_cfg.bus.mipi_csi2.flags &
 			      V4L2_MBUS_CSI2_NONCONTINUOUS_CLOCK;
 
+	sensor->manual_blc = of_property_read_bool(np,
+						   "libretech,manual-black-level");
+
 	return 0;
 }
 
@@ -1167,6 +2161,14 @@ static int ov5647_probe(struct i2c_client *client)
 	if (!sensor)
 		return -ENOMEM;
 
+	ret = devm_mutex_init(dev, &sensor->diag_lock);
+	if (ret)
+		return ret;
+
+	ret = devm_mutex_init(dev, &sensor->dt_lock);
+	if (ret)
+		return ret;
+
 	if (IS_ENABLED(CONFIG_OF) && np) {
 		ret = ov5647_parse_dt(sensor, np);
 		if (ret) {
@@ -1181,7 +2183,8 @@ static int ov5647_probe(struct i2c_client *client)
 				     "could not get xclk\n");
 
 	xclk_freq = clk_get_rate(sensor->xclk);
-	if (xclk_freq != 25000000) {
+	/* The mode tables assume 25 MHz; boards with 6-27 MHz XVCLK still probe. */
+	if (xclk_freq < 6000000 || xclk_freq > 27000000) {
 		dev_err(dev, "Unsupported clock frequency: %u\n", xclk_freq);
 		return -EINVAL;
 	}
@@ -1196,6 +2199,9 @@ static int ov5647_probe(struct i2c_client *client)
 	ret = ov5647_configure_regulators(dev, sensor);
 	if (ret)
 		dev_err_probe(dev, ret, "Failed to get power regulators\n");
+
+	if (sensor->manual_blc)
+		INIT_DELAYED_WORK(&sensor->blc_hold_work, ov5647_blc_hold_work);
 
 	sensor->mode = OV5647_DEFAULT_MODE;
 
@@ -1268,6 +2274,12 @@ static void ov5647_remove(struct i2c_client *client)
 	struct ov5647 *sensor = to_sensor(sd);
 
 	v4l2_async_unregister_subdev(&sensor->sd);
+	/*
+	 * No stream or control write can queue the held black level any more;
+	 * the work takes the handler's lock, so it goes before the handler.
+	 */
+	if (sensor->manual_blc)
+		cancel_delayed_work_sync(&sensor->blc_hold_work);
 	v4l2_subdev_cleanup(sd);
 	media_entity_cleanup(&sensor->sd.entity);
 	v4l2_ctrl_handler_free(&sensor->ctrls);

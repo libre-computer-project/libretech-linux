@@ -1404,6 +1404,20 @@ static int machine_constraints_current(struct regulator_dev *rdev,
 
 static int _regulator_do_enable(struct regulator_dev *rdev);
 
+/*
+ * Minimum off time (in us) before the regulator may be enabled again: the
+ * larger of what the driver requires and what the board constraints require.
+ */
+static unsigned int _regulator_get_off_on_delay(struct regulator_dev *rdev)
+{
+	unsigned int delay = rdev->desc->off_on_delay;
+
+	if (rdev->constraints)
+		delay = max(delay, rdev->constraints->off_on_delay);
+
+	return delay;
+}
+
 static int notif_set_limit(struct regulator_dev *rdev,
 			   int (*set)(struct regulator_dev *, int, int, bool),
 			   int limit, int severity)
@@ -1697,7 +1711,7 @@ static int set_machine_constraints(struct regulator_dev *rdev,
 
 		if (rdev->constraints->always_on)
 			rdev->use_count++;
-	} else if (rdev->desc->off_on_delay) {
+	} else if (_regulator_get_off_on_delay(rdev)) {
 		rdev->last_off = ktime_get();
 	}
 
@@ -2987,6 +3001,7 @@ static inline int _regulator_check_status_enabled(struct regulator_dev *rdev)
 
 static int _regulator_do_enable(struct regulator_dev *rdev)
 {
+	unsigned int off_on_delay;
 	int ret, delay;
 
 	/* Query before enabling in case configuration dependent.  */
@@ -3000,11 +3015,12 @@ static int _regulator_do_enable(struct regulator_dev *rdev)
 
 	trace_regulator_enable(rdev_get_name(rdev));
 
-	if (rdev->desc->off_on_delay) {
+	off_on_delay = _regulator_get_off_on_delay(rdev);
+	if (off_on_delay) {
 		/* if needed, keep a distance of off_on_delay from last time
 		 * this regulator was disabled.
 		 */
-		ktime_t end = ktime_add_us(rdev->last_off, rdev->desc->off_on_delay);
+		ktime_t end = ktime_add_us(rdev->last_off, off_on_delay);
 		s64 remaining = ktime_us_delta(end, ktime_get_boottime());
 
 		if (remaining > 0)
@@ -3246,7 +3262,7 @@ static int _regulator_do_disable(struct regulator_dev *rdev)
 			return ret;
 	}
 
-	if (rdev->desc->off_on_delay)
+	if (_regulator_get_off_on_delay(rdev))
 		rdev->last_off = ktime_get_boottime();
 
 	trace_regulator_disable_complete(rdev_get_name(rdev));
@@ -3712,6 +3728,19 @@ unsigned int regulator_get_linear_step(struct regulator *regulator)
 	return rdev->desc->uV_step;
 }
 EXPORT_SYMBOL_GPL(regulator_get_linear_step);
+
+/**
+ * regulator_get_off_on_delay - return the minimum off time of a regulator
+ * @regulator: regulator source
+ *
+ * Return: The time in microseconds the regulator stays off before it may be
+ *	   enabled again, or 0 if none is required.
+ */
+unsigned int regulator_get_off_on_delay(struct regulator *regulator)
+{
+	return _regulator_get_off_on_delay(regulator->rdev);
+}
+EXPORT_SYMBOL_GPL(regulator_get_off_on_delay);
 
 /**
  * regulator_is_supported_voltage - check if a voltage range can be supported
@@ -4578,6 +4607,69 @@ int regulator_suspend_disable(struct regulator_dev *rdev,
 	return regulator_suspend_toggle(rdev, state, false);
 }
 EXPORT_SYMBOL_GPL(regulator_suspend_disable);
+
+/**
+ * regulator_suspend_hold - keep a regulator on through the coming suspend
+ * @regulator: regulator source
+ *
+ * A counted vote, for a consumer that is a wakeup source for this suspend
+ * (a PHY armed for wake-on-LAN): while any vote is held, a regulator whose
+ * suspend state for the target sleep is "disabled" is kept enabled in that
+ * sleep instead. The vote also holds the supply chain. It does not change
+ * the stored suspend state, and lasts until regulator_suspend_release().
+ * Call it from the consumer's .suspend, which the device link created by
+ * regulator_get() orders before the regulator's own suspend.
+ *
+ * Return: 0 on success, -EPERM if the target sleep would turn the regulator
+ * off and its suspend state is not regulator-changeable-in-suspend.
+ */
+int regulator_suspend_hold(struct regulator *regulator)
+{
+	struct regulator_dev *rdev = regulator->rdev;
+	struct regulator_state *rstate;
+	int ret;
+
+	rstate = regulator_get_suspend_state(rdev, pm_suspend_target_state);
+	if (rstate && rstate->enabled == DISABLE_IN_SUSPEND &&
+	    !rstate->changeable)
+		return -EPERM;
+
+	if (rdev->supply) {
+		ret = regulator_suspend_hold(rdev->supply);
+		if (ret)
+			return ret;
+	}
+
+	regulator_lock(rdev);
+	regulator->suspend_holds++;
+	rdev->suspend_holds++;
+	regulator_unlock(rdev);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(regulator_suspend_hold);
+
+/**
+ * regulator_suspend_release - withdraw a regulator_suspend_hold() vote
+ * @regulator: regulator source
+ */
+void regulator_suspend_release(struct regulator *regulator)
+{
+	struct regulator_dev *rdev = regulator->rdev;
+
+	regulator_lock(rdev);
+	if (WARN_ON(!regulator->suspend_holds)) {
+		regulator_unlock(rdev);
+		return;
+	}
+	regulator->suspend_holds--;
+	rdev->suspend_holds--;
+	regulator_unlock(rdev);
+
+	if (rdev->supply)
+		regulator_suspend_release(rdev->supply);
+}
+EXPORT_SYMBOL_GPL(regulator_suspend_release);
 
 static int _regulator_set_suspend_voltage(struct regulator *regulator,
 					  int min_uV, int max_uV,
@@ -6347,7 +6439,17 @@ static int regulator_suspend(struct device *dev)
 		return 0;
 
 	regulator_lock(rdev);
-	ret = __suspend_set_state(rdev, rstate);
+	if (rstate->enabled == DISABLE_IN_SUSPEND && rdev->suspend_holds) {
+		struct regulator_state held = *rstate;
+
+		/* a wakeup consumer holds it on for this suspend */
+		rdev_info(rdev, "kept on in suspend for %u wakeup consumer(s)\n",
+			  rdev->suspend_holds);
+		held.enabled = ENABLE_IN_SUSPEND;
+		ret = __suspend_set_state(rdev, &held);
+	} else {
+		ret = __suspend_set_state(rdev, rstate);
+	}
 	regulator_unlock(rdev);
 
 	return ret;

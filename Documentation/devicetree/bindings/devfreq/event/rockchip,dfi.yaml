@@ -12,6 +12,7 @@ maintainers:
 properties:
   compatible:
     enum:
+      - rockchip,rk3328-dfi
       - rockchip,rk3399-dfi
       - rockchip,rk3568-dfi
       - rockchip,rk3588-dfi
@@ -33,7 +34,8 @@ properties:
   rockchip,pmu:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
-      Phandle to the syscon managing the "PMU general register files".
+      Phandle to the syscon managing the "PMU general register files", or on
+      the RK3328, which keeps the DRAM information there, the GRF.
 
 required:
   - compatible

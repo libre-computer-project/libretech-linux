@@ -96,6 +96,19 @@ struct xe_bo {
 	/** @ccs_cleared: true means that CCS region of BO is already cleared */
 	bool ccs_cleared;
 
+	/**
+	 * @p2p_import_freq: this imported BO holds one import-side GT min
+	 * reference. Set when its dma-buf attachment is mapped, cleared on
+	 * unmap, so a move cannot put twice.
+	 */
+	bool p2p_import_freq;
+
+	/**
+	 * @p2p_import_pinned: dma_buf_pin() is held for this import. The
+	 * exporter raises peer clocks from its pin op; a map alone does not.
+	 */
+	bool p2p_import_pinned;
+
 	/** @bb_ccs: BB instructions of CCS read/write. Valid only for VF */
 	struct xe_mem_pool_node *bb_ccs[XE_SRIOV_VF_CCS_CTX_COUNT];
 

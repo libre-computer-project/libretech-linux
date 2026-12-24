@@ -258,6 +258,11 @@ struct mt7615_dev {
 
 	struct work_struct mcu_work;
 
+	/* mt7663s: SDIO card reset + re-probe after a bus hang (sdio.c) */
+	struct work_struct card_reset_work;
+	atomic_t card_reset_queued;
+	u32 bind_gen;
+
 	struct work_struct reset_work;
 	wait_queue_head_t reset_wait;
 	u32 reset_state;

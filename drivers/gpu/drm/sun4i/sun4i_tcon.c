@@ -18,6 +18,7 @@
 
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_bridge.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_encoder.h>
@@ -239,6 +240,36 @@ void sun4i_tcon_enable_vblank(struct sun4i_tcon *tcon, bool enable)
 	regmap_update_bits(tcon->regs, SUN4I_TCON_GINT0_REG, mask, val);
 }
 EXPORT_SYMBOL(sun4i_tcon_enable_vblank);
+
+void sun4i_tcon_set_gamma(struct sun4i_tcon *tcon, struct drm_color_lut *lut)
+{
+	int i;
+
+	if (!tcon->quirks->has_gamma)
+		return;
+
+	/* As the BSP's tcon_gamma(): the table is written with the LUT off. */
+	regmap_update_bits(tcon->regs, SUN4I_TCON_GCTL_REG,
+			   SUN4I_TCON_GCTL_GAMMA_EN, 0);
+
+	if (lut) {
+		for (i = 0; i < SUN4I_TCON_GAMMA_TABLE_SIZE; i++) {
+			u32 val;
+
+			val = drm_color_lut_extract(lut[i].red, 8) << 16 |
+			      drm_color_lut_extract(lut[i].green, 8) << 8 |
+			      drm_color_lut_extract(lut[i].blue, 8);
+
+			regmap_write(tcon->regs,
+				     SUN4I_TCON1_GAMMA_TABLE_REG + i * 4,
+				     val);
+		}
+
+		regmap_update_bits(tcon->regs, SUN4I_TCON_GCTL_REG,
+				   SUN4I_TCON_GCTL_GAMMA_EN,
+				   SUN4I_TCON_GCTL_GAMMA_EN);
+	}
+}
 
 /*
  * This function is a helper for TCON output muxing. The TCON output
@@ -596,16 +627,25 @@ static void sun4i_tcon0_mode_set_rgb(struct sun4i_tcon *tcon,
 }
 
 static void sun4i_tcon1_mode_set(struct sun4i_tcon *tcon,
+				 const struct drm_encoder *encoder,
 				 const struct drm_display_mode *mode)
 {
 	unsigned int bp, hsync, vsync, vtotal;
+	unsigned long rate = mode->crtc_clock * 1000UL;
 	u8 clk_delay;
 	u32 val;
 
 	WARN_ON(!tcon->quirks->has_channel_1);
 
-	/* Configure the dot clock */
-	clk_set_rate(tcon->sclk1, mode->crtc_clock * 1000);
+	/*
+	 * Configure the dot clock. The H3/H5 TV encoder's clock is 8 times
+	 * the TCON's pixel rate: 216 MHz, the BSP's pixel_clk for every TV
+	 * mode, for the 27 MHz progressive feed it takes for 480i and 576i.
+	 */
+	if (encoder->encoder_type == DRM_MODE_ENCODER_TVDAC &&
+	    tcon->quirks->tvdac_clk_mult)
+		rate *= tcon->quirks->tvdac_clk_mult;
+	clk_set_rate(tcon->sclk1, rate);
 
 	/* Adjust clock delay */
 	clk_delay = sun4i_tcon_get_clk_delay(mode, 1);
@@ -729,7 +769,7 @@ void sun4i_tcon_mode_set(struct sun4i_tcon *tcon,
 		break;
 	case DRM_MODE_ENCODER_TVDAC:
 	case DRM_MODE_ENCODER_TMDS:
-		sun4i_tcon1_mode_set(tcon, mode);
+		sun4i_tcon1_mode_set(tcon, encoder, mode);
 		sun4i_tcon_set_mux(tcon, 1, encoder);
 		break;
 	default:
@@ -750,6 +790,27 @@ static void sun4i_tcon_finish_page_flip(struct drm_device *dev,
 		scrtc->event = NULL;
 	}
 	spin_unlock_irqrestore(&dev->event_lock, flags);
+}
+
+/*
+ * Once a frame: a scanout FIFO that ran dry leaves its sticky flag in the
+ * debug register. Count it, clear it, and say so: an underrun is a torn or
+ * black line on screen, and nothing else reports it.
+ */
+static void sun4i_tcon_check_underrun(struct sun4i_tcon *tcon)
+{
+	unsigned int dbg, ch;
+
+	regmap_read(tcon->regs, SUN4I_TCON_DEBUG_REG, &dbg);
+	for (ch = 0; ch < SUN4I_TCON_MAX_CHANNELS; ch++) {
+		u32 flag = SUN4I_TCON_DEBUG_FIFO_UNDERFLOW(ch);
+
+		if (!(dbg & flag))
+			continue;
+		regmap_update_bits(tcon->regs, SUN4I_TCON_DEBUG_REG, flag, 0);
+		atomic_inc(&tcon->underruns[ch]);
+		dev_warn_ratelimited(tcon->dev, "channel %u FIFO underrun\n", ch);
+	}
 }
 
 static irqreturn_t sun4i_tcon_handler(int irq, void *private)
@@ -776,6 +837,9 @@ static irqreturn_t sun4i_tcon_handler(int irq, void *private)
 			   SUN4I_TCON_GINT0_VBLANK_INT(1) |
 			   SUN4I_TCON_GINT0_TCON0_TRI_FINISH_INT,
 			   0);
+
+	if (tcon->quirks->has_fifo_underflow)
+		sun4i_tcon_check_underrun(tcon);
 
 	if (engine->ops->vblank_quirk)
 		engine->ops->vblank_quirk(engine);
@@ -1516,6 +1580,15 @@ static const struct sun4i_tcon_quirks sun8i_a83t_lcd_quirks = {
 
 static const struct sun4i_tcon_quirks sun8i_a83t_tv_quirks = {
 	.has_channel_1		= true,
+	.has_gamma		= true,
+	.has_fifo_underflow	= true,
+};
+
+static const struct sun4i_tcon_quirks sun8i_h3_tv_quirks = {
+	.has_channel_1		= true,
+	.has_gamma		= true,
+	.has_fifo_underflow	= true,
+	.tvdac_clk_mult		= 8,
 };
 
 static const struct sun4i_tcon_quirks sun8i_r40_tv_quirks = {
@@ -1559,6 +1632,7 @@ const struct of_device_id sun4i_tcon_of_table[] = {
 	{ .compatible = "allwinner,sun8i-a33-tcon", .data = &sun8i_a33_quirks },
 	{ .compatible = "allwinner,sun8i-a83t-tcon-lcd", .data = &sun8i_a83t_lcd_quirks },
 	{ .compatible = "allwinner,sun8i-a83t-tcon-tv", .data = &sun8i_a83t_tv_quirks },
+	{ .compatible = "allwinner,sun8i-h3-tcon-tv", .data = &sun8i_h3_tv_quirks },
 	{ .compatible = "allwinner,sun8i-r40-tcon-tv", .data = &sun8i_r40_tv_quirks },
 	{ .compatible = "allwinner,sun8i-v3s-tcon", .data = &sun8i_v3s_quirks },
 	{ .compatible = "allwinner,sun9i-a80-tcon-lcd", .data = &sun9i_a80_tcon_lcd_quirks },

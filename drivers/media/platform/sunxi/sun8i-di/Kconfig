@@ -6,8 +6,11 @@ config VIDEO_SUN8I_DEINTERLACE
 	depends on ARCH_SUNXI || COMPILE_TEST
 	depends on COMMON_CLK && RESET_CONTROLLER && OF
 	depends on PM
+	# the block is an engine of the 2D core, which sits under DRM
+	depends on DRM
 	select VIDEOBUF2_DMA_CONTIG
 	select V4L2_MEM2MEM_DEV
+	select DRM_TWOD
 	help
 	   Support for the Allwinner deinterlace unit with scaling
 	   capability found on some SoCs, like H3.

@@ -85,13 +85,28 @@ struct mtk_jpeg_variant {
 };
 
 struct mtk_jpeg_src_buf {
-	u32 frame_num;
+	/*
+	 * Layout is load-bearing. The m2m core treats every buffer as a
+	 * struct v4l2_m2m_buffer { struct vb2_v4l2_buffer vb; struct list_head list; },
+	 * via v4l2_m2m_buf_queue(... to_vb2_v4l2_buffer(vb) ...). So `b` and `list`
+	 * MUST be the first two members, in that order, to overlay v4l2_m2m_buffer's
+	 * {vb, list} -- `list` doubles as the m2m ready-list AND ctx->dst_done_queue.
+	 * `b` must also be first so mtk_jpeg_vb2_to_srcbuf()'s container_of(&b, ...)
+	 * returns the allocation base: any member BEFORE `b` makes that pointer land
+	 * offsetof(b) bytes before the allocation, so writing frame_num underflows the
+	 * slab and corrupts the neighbour's dma-contig cookie (mt8195 KI-E004: KASAN
+	 * slab-out-of-bounds in mtk_jpegenc_worker -> ___free_pages oops at
+	 * vb2_queue_release). frame_num therefore goes AFTER list, never between them.
+	 */
 	struct vb2_v4l2_buffer b;
 	struct list_head list;
+	u32 frame_num;
 	u32 bs_size;
 	struct mtk_jpeg_dec_param dec_param;
 
 	struct mtk_jpeg_ctx *curr_ctx;
+	/* multi-core: this CAPTURE buffer ends a drain (gets LAST) */
+	bool last;
 };
 
 enum mtk_jpeg_hw_state {
@@ -147,6 +162,8 @@ struct mtk_jpegdec_clk {
  * @venc_clk:		jpeg encode clock
  * @jpegenc_irq:	jpeg encode irq num
  * @job_timeout_work:	encode timeout workqueue
+ * @job_claim:		1 while a job is on the core and not yet completed;
+ *			the IRQ and the timeout each take it before completing
  * @hw_param:		jpeg encode hw parameters
  * @hw_state:		record hw state
  * @hw_lock:		spinlock protecting the hw device resource
@@ -159,6 +176,7 @@ struct mtk_jpegenc_comp_dev {
 	struct mtk_jpegenc_clk venc_clk;
 	int jpegenc_irq;
 	struct delayed_work job_timeout_work;
+	atomic_t job_claim;
 	struct mtk_jpeg_hw_param hw_param;
 	enum mtk_jpeg_hw_state hw_state;
 	/* spinlock protecting the hw device resource */
@@ -174,6 +192,9 @@ struct mtk_jpegenc_comp_dev {
  * @jdec_clk:			mtk_jpegdec_clk
  * @jpegdec_irq:		jpeg decode irq num
  * @job_timeout_work:		decode timeout workqueue
+ * @job_claim:			1 while a job is on the core and not yet
+ *				completed; the IRQ and the timeout each take
+ *				it before completing
  * @hw_param:			jpeg decode hw parameters
  * @hw_state:			record hw state
  * @hw_lock:			spinlock protecting hw
@@ -186,6 +207,7 @@ struct mtk_jpegdec_comp_dev {
 	struct mtk_jpegdec_clk jdec_clk;
 	int jpegdec_irq;
 	struct delayed_work job_timeout_work;
+	atomic_t job_claim;
 	struct mtk_jpeg_hw_param hw_param;
 	enum mtk_jpeg_hw_state hw_state;
 	/* spinlock protecting the hw device resource */
@@ -212,6 +234,7 @@ struct mtk_jpegdec_comp_dev {
  * @reg_decbase:	jpg decode register base addr
  * @dec_hw_dev:	jpg decode hardware device
  * @hw_index:		jpg hw index
+ * @job_done_wq:	woken when a context's in-flight job count drops
  */
 struct mtk_jpeg_dev {
 	struct mutex		lock;
@@ -234,6 +257,7 @@ struct mtk_jpeg_dev {
 	void __iomem *reg_decbase[MTK_JPEGDEC_HW_MAX];
 	struct mtk_jpegdec_comp_dev *dec_hw_dev[MTK_JPEGDEC_HW_MAX];
 	atomic_t hw_index;
+	wait_queue_head_t job_done_wq;
 };
 
 /**
@@ -286,6 +310,9 @@ struct mtk_jpeg_q_data {
  * @dst_done_queue:		encoded frame buffer queue
  * @done_queue_lock:		encoded frame operation spinlock
  * @last_done_frame_num:	the last encoded frame number
+ * @jobs_in_hw:			jobs handed to a hardware core and not yet completed
+ * @last_taken:			multi-core: the CAPTURE buffer of the frame handed
+ *				to a core last (under @done_queue_lock)
  */
 struct mtk_jpeg_ctx {
 	struct mtk_jpeg_dev		*jpeg;
@@ -304,6 +331,21 @@ struct mtk_jpeg_ctx {
 	/* spinlock protecting the encode done buffer */
 	spinlock_t done_queue_lock;
 	u32 last_done_frame_num;
+	atomic_t jobs_in_hw;
+	struct mtk_jpeg_src_buf *last_taken;
 };
+
+/*
+ * A multi-core job ends (IRQ or timeout) after the m2m job was finished, so
+ * nothing in m2m tracks it. The decrement must be the completion path's last
+ * access to @ctx: once it reads zero, stop_streaming may return and the
+ * context may be freed. The wait queue therefore lives in the device.
+ */
+static inline void mtk_jpeg_job_left_hw(struct mtk_jpeg_dev *jpeg,
+					struct mtk_jpeg_ctx *ctx)
+{
+	atomic_dec(&ctx->jobs_in_hw);
+	wake_up(&jpeg->job_done_wq);
+}
 
 #endif /* _MTK_JPEG_CORE_H */

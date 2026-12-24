@@ -30,6 +30,23 @@ static const unsigned int metering_space_addrs[] = {
 	[MALI_C55_CONFIG_PONG] = 0x2156c,
 };
 
+/*
+ * The Amlogic G12B ISP's statistics memories (BSP acamera.c metering DMA
+ * setup, acamera_aexp_hist_stats_mem_config.h, acamera_metering_stats_mem_config.h,
+ * acamera_isp_core_nomem_settings.h): the 1024-bin histogram at 0x24a8, and per
+ * config space a metering memory sized for 33x33 zones, its AE 5-bin, AWB and
+ * AF blocks at word offsets 0, 2192 and 4384 (the C55's are packed for 15x15
+ * zones). Each zone has the C55's two-word layout.
+ */
+#define MALI_C55_G12B_1024BIN_HIST		0x024a8
+#define MALI_C55_G12B_METERING_AWB_OFFSET	(2192 * 4)
+#define MALI_C55_G12B_METERING_AF_OFFSET	(4384 * 4)
+
+static const unsigned int g12b_metering_space_addrs[] = {
+	[MALI_C55_CONFIG_PING] = 0x044b0,
+	[MALI_C55_CONFIG_PONG] = 0x044b0 + 0x17fc0,
+};
+
 static int mali_c55_stats_enum_fmt_meta_cap(struct file *file, void *fh,
 					    struct v4l2_fmtdesc *f)
 {
@@ -209,12 +226,28 @@ static int mali_c55_stats_cpu_read(struct mali_c55_stats *stats,
 	size_t length;
 	void *dst;
 
-	src = mali_c55->base + MALI_C55_REG_1024BIN_HIST;
 	dst = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
-
 	if (!dst)
 		return -EFAULT;
 
+	if (mali_c55->hw->stats_g12b) {
+		struct mali_c55_stats_buffer *sb = dst;
+		const void __iomem *met =
+			mali_c55->base + g12b_metering_space_addrs[cfg_space];
+
+		/* The histogram, then each metering block where the C55 has it */
+		memset(sb, 0, sizeof(*sb));
+		memcpy_fromio(sb, mali_c55->base + MALI_C55_G12B_1024BIN_HIST,
+			      MALI_C55_1024BIN_HIST_SIZE);
+		memcpy_fromio(sb->ae_5bin_hists, met, sizeof(sb->ae_5bin_hists));
+		memcpy_fromio(sb->awb_ratios, met + MALI_C55_G12B_METERING_AWB_OFFSET,
+			      sizeof(sb->awb_ratios));
+		memcpy_fromio(sb->af_statistics, met + MALI_C55_G12B_METERING_AF_OFFSET,
+			      sizeof(sb->af_statistics));
+		return 0;
+	}
+
+	src = mali_c55->base + MALI_C55_REG_1024BIN_HIST;
 	memcpy_fromio(dst, src, MALI_C55_1024BIN_HIST_SIZE);
 
 	src = mali_c55->base + metering_space_addrs[cfg_space];

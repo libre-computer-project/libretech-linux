@@ -23,6 +23,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_encoder.h>
+#include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_print.h>
 
 #include "drm_crtc_internal.h"
@@ -541,6 +542,20 @@ static bool connector_has_possible_crtc(struct drm_connector *connector,
 	return false;
 }
 
+/*
+ * Whether the CRTC itself can drive the mode. Without this a connector can be
+ * given a CRTC that refuses its mode (RK3399: a 3440x1440 monitor on both DP
+ * and HDMI, HDMI placed on VOP_LIT, whose limit is 2560x1600); the commit then
+ * fails as a whole and the client lights nothing at all.
+ */
+static bool drm_client_crtc_mode_valid(struct drm_crtc *crtc,
+				       const struct drm_display_mode *mode)
+{
+	const struct drm_crtc_helper_funcs *funcs = crtc->helper_private;
+
+	return !funcs || !funcs->mode_valid || funcs->mode_valid(crtc, mode) == MODE_OK;
+}
+
 static int drm_client_pick_crtcs(struct drm_client_dev *client,
 				 struct drm_connector *connectors[],
 				 unsigned int connector_count,
@@ -585,7 +600,8 @@ static int drm_client_pick_crtcs(struct drm_client_dev *client,
 		struct drm_crtc *crtc = modeset->crtc;
 		int o;
 
-		if (!connector_has_possible_crtc(connector, crtc))
+		if (!connector_has_possible_crtc(connector, crtc) ||
+		    !drm_client_crtc_mode_valid(crtc, modes[n]))
 			continue;
 
 		for (o = 0; o < n; o++)

@@ -9,5 +9,6 @@ Compute Accelerators
 
    introduction
    amdxdna/index
+   gna
    qaic/index
    rocket/index

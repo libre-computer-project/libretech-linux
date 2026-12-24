@@ -29,6 +29,7 @@
 
 #include "cedrus.h"
 #include "cedrus_hw.h"
+#include "cedrus_h264_enc.h"
 #include "cedrus_regs.h"
 
 int cedrus_engine_enable(struct cedrus_ctx *ctx)
@@ -44,6 +45,8 @@ int cedrus_engine_enable(struct cedrus_ctx *ctx)
 
 	switch (ctx->src_fmt.pixelformat) {
 	case V4L2_PIX_FMT_MPEG2_SLICE:
+	case V4L2_PIX_FMT_JPEG:
+		/* JPEG shares the MPEG engine. */
 		reg |= VE_MODE_DEC_MPEG;
 		break;
 
@@ -79,8 +82,9 @@ void cedrus_engine_disable(struct cedrus_dev *dev)
 void cedrus_dst_format_set(struct cedrus_dev *dev,
 			   struct v4l2_pix_format *fmt)
 {
-	unsigned int width = fmt->width;
 	unsigned int height = fmt->height;
+	/* The format's stride, at least ALIGN(width, 16) (cedrus_prepare_format). */
+	unsigned int stride = fmt->bytesperline;
 	u32 chroma_size;
 	u32 reg;
 
@@ -89,7 +93,7 @@ void cedrus_dst_format_set(struct cedrus_dev *dev,
 	case V4L2_PIX_FMT_NV21:
 	case V4L2_PIX_FMT_YUV420:
 	case V4L2_PIX_FMT_YVU420:
-		chroma_size = ALIGN(width, 16) * ALIGN(height, 16) / 2;
+		chroma_size = stride * ALIGN(height, 16) / 2;
 
 		switch (fmt->pixelformat) {
 		case V4L2_PIX_FMT_NV12:
@@ -111,8 +115,8 @@ void cedrus_dst_format_set(struct cedrus_dev *dev,
 		reg = chroma_size / 2;
 		cedrus_write(dev, VE_PRIMARY_CHROMA_BUF_LEN, reg);
 
-		reg = VE_PRIMARY_FB_LINE_STRIDE_LUMA(ALIGN(width, 16)) |
-		      VE_PRIMARY_FB_LINE_STRIDE_CHROMA(ALIGN(width, 16) / 2);
+		reg = VE_PRIMARY_FB_LINE_STRIDE_LUMA(stride) |
+		      VE_PRIMARY_FB_LINE_STRIDE_CHROMA(stride / 2);
 		cedrus_write(dev, VE_PRIMARY_FB_LINE_STRIDE, reg);
 
 		break;
@@ -128,12 +132,47 @@ void cedrus_dst_format_set(struct cedrus_dev *dev,
 	}
 }
 
+/*
+ * A V4L2_DEC_CMD_STOP (JPEG, cedrus_decoder_cmd()) drains up to the last output
+ * buffer queued before it: the capture buffer that buffer fills is the last.
+ */
+void cedrus_mark_last_if_drained(struct cedrus_ctx *ctx)
+{
+	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
+	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(m2m_ctx);
+	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(m2m_ctx);
+
+	if (src && dst && v4l2_m2m_is_last_draining_src_buf(m2m_ctx, src)) {
+		dst->flags |= V4L2_BUF_FLAG_LAST;
+		v4l2_m2m_mark_stopped(m2m_ctx);
+	}
+}
+
 static irqreturn_t cedrus_irq(int irq, void *data)
 {
 	struct cedrus_dev *dev = data;
 	struct cedrus_ctx *ctx;
 	enum vb2_buffer_state state;
 	enum cedrus_irq_status status;
+	void *priv;
+
+	/*
+	 * The decoder and encoder share m2m_dev, so the running job's context
+	 * says which engine raised this.
+	 */
+	priv = v4l2_m2m_get_curr_priv(dev->m2m_dev);
+	if (priv && cedrus_priv_is_enc(dev, priv)) {
+		status = cedrus_h264_enc_irq_status(dev);
+		if (status == CEDRUS_IRQ_NONE)
+			return IRQ_NONE;
+
+		/* The watchdog already finished this job */
+		if (!cancel_delayed_work(&dev->enc_watchdog_work))
+			return IRQ_HANDLED;
+
+		cedrus_enc_irq_done(dev, status);
+		return IRQ_HANDLED;
+	}
 
 	/*
 	 * If cancel_delayed_work returns false it means watchdog already
@@ -161,6 +200,7 @@ static irqreturn_t cedrus_irq(int irq, void *data)
 	else
 		state = VB2_BUF_STATE_DONE;
 
+	cedrus_mark_last_if_drained(ctx);
 	v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx,
 					 state);
 
@@ -176,11 +216,14 @@ void cedrus_watchdog(struct work_struct *work)
 			   struct cedrus_dev, watchdog_work);
 
 	ctx = v4l2_m2m_get_curr_priv(dev->m2m_dev);
-	if (!ctx)
+	/* An encoder job now on the shared queue is not this watchdog's */
+	if (!ctx || cedrus_priv_is_enc(dev, ctx))
 		return;
 
 	v4l2_err(&dev->v4l2_dev, "frame processing timed out!\n");
 	reset_control_reset(dev->rstc);
+
+	cedrus_mark_last_if_drained(ctx);
 	v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx,
 					 VB2_BUF_STATE_ERROR);
 }
@@ -332,6 +375,17 @@ int cedrus_hw_probe(struct cedrus_dev *dev)
 		ret = cedrus_hw_resume(dev->dev);
 		if (ret)
 			goto err_pm;
+	}
+
+	/* Log VE hardware version for diagnostics. */
+	ret = pm_runtime_resume_and_get(dev->dev);
+	if (!ret) {
+		u32 ver = readl(dev->base + VE_VERSION);
+
+		dev_info(dev->dev,
+			 "Video Engine version 0x%04x (revision 0x%04x)\n",
+			 ver >> VE_VERSION_SHIFT, ver & 0xffff);
+		pm_runtime_put(dev->dev);
 	}
 
 	return 0;

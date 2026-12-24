@@ -9,6 +9,28 @@
 
 #include "vdec.h"
 
+struct firmware;
+
+/* amvdec_fw_identify() is in the amlogic-fw-id module, <media/amlogic-fw-id.h>. */
+
+/**
+ * amvdec_request_firmware - request_firmware(), preferring the vendor copy.
+ *
+ * @fw: as request_firmware()
+ * @name: the firmware name the driver's tables give ("meson/vdec/x.bin")
+ * @dev: as request_firmware()
+ *
+ * Tries "<name without extension>-libre-computer<extension>" first
+ * ("meson/vdec/x-libre-computer.bin"), quietly, then @name. A vendor firmware
+ * package installs its images under that name, beside the distribution's own
+ * and never over them, so a system without it loads the distribution's file
+ * unchanged. Which file was used is logged when it is the vendor copy.
+ *
+ * Return: as request_firmware() for @name when no vendor copy exists.
+ */
+int amvdec_request_firmware(const struct firmware **fw, const char *name,
+			    struct device *dev);
+
 /**
  * amvdec_set_canvases() - Map VB2 buffers to canvases
  *
@@ -19,6 +41,38 @@
 int amvdec_set_canvases(struct amvdec_session *sess,
 			u32 reg_base[], u32 reg_num[]);
 
+/**
+ * amvdec_set_scratch_canvases() - Program firmware canvas registers from raw
+ * bridge-owned scratch paddrs (NON-ZERO-COPY MPEG-1/2 bridge).
+ *
+ * @sess: current session
+ * @regs: array of canvas-ID register offsets (e.g. AV_SCRATCH_0 + i*4)
+ * @paddrs: array of contiguous NV12 scratch buffer physical addresses
+ * @count: number of canvases to program
+ */
+int amvdec_set_scratch_canvases(struct amvdec_session *sess,
+				u32 regs[], dma_addr_t paddrs[], u32 count);
+
+/**
+ * amvdec_bind_dst_canvas() - Bind one CAPTURE buffer's canvas + fw-index map
+ * on demand (for stateless clients that CREATE_BUFS buffers after STREAMON)
+ *
+ * @sess: current session
+ * @vb: the CAPTURE vb2 buffer to bind
+ * @reg_base: canvas-ID register block (e.g. AV_SCRATCH_0), 1 canvas per buffer
+ * @max_slots: capacity of that register block (e.g. 8 for AV_SCRATCH_0..7)
+ *
+ * Returns the firmware index (existing if already mapped, else newly assigned)
+ * or a negative errno.
+ */
+int amvdec_bind_dst_canvas(struct amvdec_session *sess, struct vb2_buffer *vb,
+			   u32 reg_base, u32 max_slots);
+
+void amvdec_flush_pending_frames(struct amvdec_session *sess);
+
+/* True if the session uses the LC stateless V4L2 Request API path. */
+bool amvdec_is_stateless(struct amvdec_session *sess);
+
 /* Helpers to read/write to the various IPs (DOS, PARSER) */
 u32 amvdec_read_dos(struct amvdec_core *core, u32 reg);
 void amvdec_write_dos(struct amvdec_core *core, u32 reg, u32 val);
@@ -27,9 +81,22 @@ void amvdec_clear_dos_bits(struct amvdec_core *core, u32 reg, u32 val);
 u32 amvdec_read_parser(struct amvdec_core *core, u32 reg);
 void amvdec_write_parser(struct amvdec_core *core, u32 reg, u32 val);
 
-u32 amvdec_am21c_body_size(u32 width, u32 height);
+/*
+ * FBC compressed body size per block.
+ *
+ * 8-bit decode uses "mem_saving_mode" which compresses each 64x32 block
+ * to 3200 bytes (enabled via SAO_CTRL5 BIT(9), already set by the HEVC
+ * codec init path).  10-bit decode uses 4096 bytes/block.  The allocator
+ * MUST match what the hardware actually writes; undersized buffers
+ * corrupt the next-adjacent allocation when decoding completes.
+ *
+ * When `is_10bit` is ignored or when you cannot cheaply know bit depth,
+ * pass true to get the conservative 4096-byte sizing (always large
+ * enough; wastes ~20% for 8-bit).
+ */
+u32 amvdec_am21c_body_size(u32 width, u32 height, bool is_10bit);
 u32 amvdec_am21c_head_size(u32 width, u32 height);
-u32 amvdec_am21c_size(u32 width, u32 height);
+u32 amvdec_am21c_size(u32 width, u32 height, bool is_10bit);
 
 /**
  * amvdec_dst_buf_done_idx() - Signal that a buffer is done decoding
@@ -43,6 +110,10 @@ void amvdec_dst_buf_done_idx(struct amvdec_session *sess, u32 buf_idx,
 			     u32 offset, u32 field);
 void amvdec_dst_buf_done(struct amvdec_session *sess,
 			 struct vb2_v4l2_buffer *vbuf, u32 field);
+void amvdec_dst_buf_done_ts(struct amvdec_session *sess,
+			    struct vb2_v4l2_buffer *vbuf, u32 field,
+			    u64 timestamp, struct v4l2_timecode timecode,
+			    u32 flags);
 void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
 				struct vb2_v4l2_buffer *vbuf,
 				u32 offset, u32 field, bool allow_drop);
@@ -59,6 +130,7 @@ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
 int amvdec_add_ts(struct amvdec_session *sess, u64 ts,
 		  struct v4l2_timecode tc, u32 offset, u32 flags);
 void amvdec_remove_ts(struct amvdec_session *sess, u64 ts);
+int amvdec_drop_stale_ts(struct amvdec_session *sess);
 
 /**
  * amvdec_set_par_from_dar() - Set Pixel Aspect Ratio from Display Aspect Ratio
@@ -87,4 +159,59 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
  * @sess: current session
  */
 void amvdec_abort(struct amvdec_session *sess);
+
+/**
+ * amvdec_complete_held_src() - complete sess->held_src and its Request
+ *
+ * @sess: current session
+ * @state: the source buffer's completion state
+ */
+void amvdec_complete_held_src(struct amvdec_session *sess,
+			      enum vb2_buffer_state state);
+
+/**
+ * amvdec_complete_src_req() - complete a source buffer taken from
+ * sess->held_src, then its Request
+ *
+ * @sess: current session
+ * @src: the source buffer (NULL: nothing to do)
+ * @state: the source buffer's completion state
+ */
+void amvdec_complete_src_req(struct amvdec_session *sess,
+			     struct vb2_v4l2_buffer *src,
+			     enum vb2_buffer_state state);
+
+/**
+ * amvdec_scratch_init() - Allocate scratch DMA buffer and canvas entries
+ *
+ * @core: amvdec core
+ *
+ * Allocates a shared scratch buffer used by decoder engines to prevent
+ * firmware from writing decoded frames to uninitialized canvas addresses
+ * (which default to canvas ID 0 = DRM framebuffer after engine reset).
+ */
+int amvdec_scratch_init(struct amvdec_core *core);
+void amvdec_scratch_free(struct amvdec_core *core);
+
+/**
+ * amvdec_fill_scratch_canvases() - Fill VDEC_1 canvas registers with scratch
+ *
+ * @core: amvdec core
+ *
+ * Writes the scratch canvas packed ID to all VDEC_1 output canvas registers
+ * (AV_SCRATCH_0..L, ANC0_CANVAS_ADDR..+23) so firmware has safe DMA targets
+ * before real capture buffers are configured.
+ */
+void amvdec_fill_scratch_canvases(struct amvdec_core *core);
+
+/**
+ * amvdec_fill_scratch_hevc() - Fill HEVC AXI table with scratch buffer
+ *
+ * @core: amvdec core
+ *
+ * Fills the HEVC ANC2AXI table and canvas data with safe scratch addresses
+ * so the firmware doesn't write to uninitialized locations before real
+ * capture buffers are configured via codec_hevc_setup_buffers().
+ */
+void amvdec_fill_scratch_hevc(struct amvdec_core *core);
 #endif

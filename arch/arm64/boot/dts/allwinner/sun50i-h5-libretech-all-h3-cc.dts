@@ -8,10 +8,68 @@
 #include <arm/allwinner/sunxi-libretech-all-h3-cc.dtsi>
 
 / {
-	model = "Libre Computer Board ALL-H3-CC H5";
+	model = "Libre Computer ALL-H3-CC H5";
 	compatible = "libretech,all-h3-cc-h5", "allwinner,sun50i-h5";
+
+	/*
+	 * crust's SCMI server: msgbox channel 2 carries commands, channel 3
+	 * the completion doorbell; one shared-memory area. BASE reports
+	 * vendor "libre-computer". Protocols: 0x81 lc-wake-cfg, 0x85
+	 * lc-power-event.
+	 */
+	firmware {
+		scmi {
+			compatible = "arm,scmi";
+			mboxes = <&msgbox 2>, <&msgbox 3>;
+			shmem = <&scmi_shmem>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			protocol@81 {
+				reg = <0x81>;
+			};
+
+			protocol@85 {
+				reg = <0x85>;
+			};
+		};
+	};
+
+	/* The top of SRAM A2 that crust gives the OS: its SCMI area */
+	sram@53c00 {
+		compatible = "mmio-sram";
+		reg = <0x00053c00 0x200>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0 0x00053c00 0x200>;
+
+		scmi_shmem: scmi-sram@0 {
+			compatible = "arm,scmi-shmem";
+			reg = <0x0 0x200>;
+		};
+	};
 };
 
 &mmc2 {
 	mmc-ddr-3_3v;
 };
+
+/* Composite video: the TV encoder's DAC is wired to the 3.5 mm combo jack */
+&mixer1 {
+	status = "okay";
+};
+
+&tcon1 {
+	status = "okay";
+};
+
+&tve {
+	status = "okay";
+};
+
+/*
+ * crust's R_WDOG and PL9 are kept from the OS in the board dtsi. On the H5
+ * the OS also reaches crust through PSCI (TF-A talks to it over msgbox
+ * channels 0/1) and through SCMI (channels 2/3, the msgbox's only OS client:
+ * /firmware/scmi).
+ */

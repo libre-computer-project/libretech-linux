@@ -10,10 +10,12 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/ioport.h>
 #include <linux/of.h>
+#include <linux/property.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -538,6 +540,24 @@ static int mali_c55_check_hwcfg(struct mali_c55 *mali_c55)
 	capabilities = mali_c55_read(mali_c55,
 				     MALI_C55_REG_GLOBAL_PARAMETER_STATUS);
 
+	if (mali_c55->hw->gps_removed) {
+		u32 removed = capabilities;
+
+		/*
+		 * This ISP lists the blocks removed from it, and always has
+		 * the pong config space. Its FR pipe has no scaler coefficient
+		 * memory and its vendor driver never programs the FR scaler,
+		 * so report the FR scaler as not fitted.
+		 */
+		capabilities = MALI_C55_GPS_PONG_FITTED;
+		if (!(removed & MALI_C55_GPS_REMOVED_DS_PIPE))
+			capabilities |= MALI_C55_GPS_DS_PIPE_FITTED;
+
+		dev_info(mali_c55->dev,
+			 "removed-block status 0x%02x: capabilities 0x%04x\n",
+			 removed, capabilities);
+	}
+
 	/*
 	 * In its current iteration, the driver only supports inline mode. Given
 	 * we cannot control input data timing in this mode, we cannot guarantee
@@ -556,12 +576,42 @@ static int mali_c55_check_hwcfg(struct mali_c55 *mali_c55)
 	return 0;
 }
 
+/*
+ * The per-frame work: queue the next buffers, copy the config for the
+ * **next** frame and read out the metering stats for the **last** frame.
+ */
+static void mali_c55_frame_start(struct mali_c55 *mali_c55)
+{
+	u32 curr_config;
+
+	mali_c55_isp_queue_event_sof(mali_c55);
+
+	mali_c55_set_next_buffer(&mali_c55->cap_devs[MALI_C55_CAP_DEV_FR]);
+	if (mali_c55->capabilities & MALI_C55_GPS_DS_PIPE_FITTED)
+		mali_c55_set_next_buffer(&mali_c55->cap_devs[MALI_C55_CAP_DEV_DS]);
+
+	curr_config = mali_c55_read(mali_c55, MALI_C55_REG_PING_PONG_READ);
+	curr_config &= MALI_C55_REG_PING_PONG_READ_MASK;
+	curr_config >>= ffs(MALI_C55_REG_PING_PONG_READ_MASK) - 1;
+	mali_c55->next_config = curr_config ^ 1;
+
+	/*
+	 * Write the configuration parameters received from userspace into the
+	 * configuration buffer, which will be transferred to the 'next' active
+	 * config space by mali_c55_swap_next_config().
+	 */
+	mali_c55_params_write_config(mali_c55);
+
+	mali_c55_stats_fill_buffer(mali_c55, mali_c55->next_config ^ 1);
+
+	mali_c55_swap_next_config(mali_c55);
+}
+
 static irqreturn_t mali_c55_isr(int irq, void *context)
 {
 	struct device *dev = context;
 	struct mali_c55 *mali_c55 = dev_get_drvdata(dev);
 	unsigned long interrupt_status;
-	u32 curr_config;
 	unsigned int i;
 
 	interrupt_status = mali_c55_read(mali_c55,
@@ -577,38 +627,7 @@ static irqreturn_t mali_c55_isr(int irq, void *context)
 	for_each_set_bit(i, &interrupt_status, MALI_C55_NUM_IRQ_BITS) {
 		switch (i) {
 		case MALI_C55_IRQ_ISP_START:
-			mali_c55_isp_queue_event_sof(mali_c55);
-
-			mali_c55_set_next_buffer(&mali_c55->cap_devs[MALI_C55_CAP_DEV_FR]);
-			if (mali_c55->capabilities & MALI_C55_GPS_DS_PIPE_FITTED)
-				mali_c55_set_next_buffer(&mali_c55->cap_devs[MALI_C55_CAP_DEV_DS]);
-
-			/*
-			 * When the ISP starts a frame we have some work to do:
-			 *
-			 * 1. Copy over the config for the **next** frame
-			 * 2. Read out the metering stats for the **last** frame
-			 */
-
-			curr_config = mali_c55_read(mali_c55,
-						    MALI_C55_REG_PING_PONG_READ);
-			curr_config &= MALI_C55_REG_PING_PONG_READ_MASK;
-			curr_config >>= ffs(MALI_C55_REG_PING_PONG_READ_MASK) - 1;
-			mali_c55->next_config = curr_config ^ 1;
-
-			/*
-			 * Write the configuration parameters received from
-			 * userspace into the configuration buffer, which will
-			 * be transferred to the 'next' active config space at
-			 * by mali_c55_swap_next_config().
-			 */
-			mali_c55_params_write_config(mali_c55);
-
-			mali_c55_stats_fill_buffer(mali_c55,
-						   mali_c55->next_config ^ 1);
-
-			mali_c55_swap_next_config(mali_c55);
-
+			mali_c55_frame_start(mali_c55);
 			break;
 		case MALI_C55_IRQ_ISP_DONE:
 			/*
@@ -690,7 +709,6 @@ static int __maybe_unused mali_c55_runtime_suspend(struct device *dev)
 static int __mali_c55_power_on(struct mali_c55 *mali_c55)
 {
 	int ret;
-	u32 val;
 
 	ret = clk_bulk_prepare_enable(ARRAY_SIZE(mali_c55->clks),
 				      mali_c55->clks);
@@ -707,6 +725,16 @@ static int __mali_c55_power_on(struct mali_c55 *mali_c55)
 					   mali_c55->clks);
 		return ret;
 	}
+
+	/*
+	 * The clocks are up; let them settle before anything touches the window.
+	 * On the G12B the block's APB clock ("hclk", CLKID_MIPI_ISP_GATE, shared
+	 * with the CSI adapter) is gated by this driver's own runtime suspend, so
+	 * the writes below are the first the block ever sees after a power-down --
+	 * the same case the bridge's runtime resume settled for before pulsing the
+	 * adapter's reset (meson_csi_cap_runtime_resume()).
+	 */
+	usleep_range(2000, 3000);
 
 	/* Use "software only" context management. */
 	mali_c55_update_bits(mali_c55, MALI_C55_REG_MCU_CONFIG,
@@ -733,17 +761,53 @@ static int __mali_c55_power_on(struct mali_c55 *mali_c55)
 			     0x00);
 
 	/* Set safe stop to ensure we're in a non-streaming state */
-	mali_c55_write(mali_c55, MALI_C55_REG_INPUT_MODE_REQUEST,
-		       MALI_C55_INPUT_SAFE_STOP);
-	ret = readl_poll_timeout(mali_c55->base + MALI_C55_REG_MODE_STATUS,
-				 val, !val, 10 * USEC_PER_MSEC, 250 * USEC_PER_MSEC);
+	ret = mali_c55_safe_stop(mali_c55);
 	if (ret) {
-		dev_err(mali_c55->dev, "safe stop timed out\n");
 		__mali_c55_power_off(mali_c55);
 		return ret;
 	}
 
 	return 0;
+}
+
+/*
+ * Safe-stop the input port, and recover it if it does not stop.
+ *
+ * A safe stop completes at the end of the frame in flight, so it never
+ * completes if the input stopped mid-frame. Where the ISP has no reset line
+ * and its power domain stays on (the G12B: the CSI adapter shares it), only
+ * the global FSM reset gets the input port out of that state; the vendor's
+ * error routine pulses it the same way.
+ */
+int mali_c55_safe_stop(struct mali_c55 *mali_c55)
+{
+	u32 val;
+	int ret;
+
+	mali_c55_write(mali_c55, MALI_C55_REG_INPUT_MODE_REQUEST,
+		       MALI_C55_INPUT_SAFE_STOP);
+	ret = readl_poll_timeout(mali_c55->base + MALI_C55_REG_MODE_STATUS,
+				 val, !val, 10 * USEC_PER_MSEC, 250 * USEC_PER_MSEC);
+	if (!ret)
+		return 0;
+
+	dev_warn(mali_c55->dev,
+		 "safe stop timed out (mode %#x irq %#x monitor %#x), resetting\n",
+		 val, mali_c55_read(mali_c55, MALI_C55_REG_INTERRUPT_STATUS_VECTOR),
+		 mali_c55_read(mali_c55, MALI_C55_REG_GLOBAL_MONITOR));
+
+	mali_c55_update_bits(mali_c55, MALI_C55_REG_GLOBAL_FSM_RESET,
+			     MALI_C55_GLOBAL_FSM_RESET, MALI_C55_GLOBAL_FSM_RESET);
+	mali_c55_update_bits(mali_c55, MALI_C55_REG_GLOBAL_FSM_RESET,
+			     MALI_C55_GLOBAL_FSM_RESET, 0);
+
+	ret = readl_poll_timeout(mali_c55->base + MALI_C55_REG_MODE_STATUS,
+				 val, !val, 1 * USEC_PER_MSEC, 50 * USEC_PER_MSEC);
+	if (ret)
+		dev_err(mali_c55->dev, "safe stop timed out after reset (mode %#x)\n",
+			val);
+
+	return ret;
 }
 
 static int __maybe_unused mali_c55_runtime_resume(struct device *dev)
@@ -790,7 +854,12 @@ static int mali_c55_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mali_c55->dev = dev;
+	mali_c55->hw = device_get_match_data(dev);
 	platform_set_drvdata(pdev, mali_c55);
+
+	ret = devm_mutex_init(dev, &mali_c55->temper_lock);
+	if (ret)
+		return ret;
 
 	mali_c55->base = devm_platform_get_and_ioremap_resource(pdev, 0,
 								&res);
@@ -801,7 +870,12 @@ static int mali_c55_probe(struct platform_device *pdev)
 	for (unsigned int i = 0; i < ARRAY_SIZE(mali_c55_clk_names); i++)
 		mali_c55->clks[i].id = mali_c55_clk_names[i];
 
-	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(mali_c55->clks), mali_c55->clks);
+	if (mali_c55->hw->optional_clks)
+		ret = devm_clk_bulk_get_optional(dev, ARRAY_SIZE(mali_c55->clks),
+						 mali_c55->clks);
+	else
+		ret = devm_clk_bulk_get(dev, ARRAY_SIZE(mali_c55->clks),
+					mali_c55->clks);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to acquire clocks\n");
 
@@ -816,47 +890,77 @@ static int mali_c55_probe(struct platform_device *pdev)
 	devm_of_reserved_mem_device_init(dev);
 	vb2_dma_contig_set_max_seg_size(dev, UINT_MAX);
 
-	ret = __mali_c55_power_on(mali_c55);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to power on\n");
-
-	ret = mali_c55_check_hwcfg(mali_c55);
-	if (ret)
-		goto err_power_off;
-
-	ret = mali_c55_init_context(mali_c55, res);
-	if (ret)
-		goto err_power_off;
-
-	mali_c55->media_dev.dev = dev;
+	/*
+	 * The IRQ is requested by the runtime resume below, so it has to be known
+	 * before the first one (mali_c55_runtime_suspend() frees it through
+	 * irq_has_action(), which reads this field).
+	 */
+	mali_c55->irqnum = platform_get_irq(pdev, 0);
+	if (mali_c55->irqnum < 0)
+		return dev_err_probe(dev, mali_c55->irqnum, "failed to get IRQ\n");
 
 	pm_runtime_set_autosuspend_delay(&pdev->dev, 2000);
 	pm_runtime_use_autosuspend(&pdev->dev);
-	pm_runtime_set_active(&pdev->dev);
 	pm_runtime_enable(&pdev->dev);
+
+	/*
+	 * Power up through runtime PM rather than by calling __mali_c55_power_on()
+	 * from probe.
+	 *
+	 * That direct call took the ISP's own clocks and then polled its registers,
+	 * which is enough only while something else happens to have left the block
+	 * up.  The register window sits inside PWRC_G12A_ISP_ID, whose only power-on
+	 * path is genpd's ->runtime_resume(), and behind the MIPI-ISP block's APB
+	 * clock (drivers/clk/meson/g12a.c:4787, g12b_mipi_isp_gate, HHI_GCLK_MPEG2
+	 * bit 17), which this part's DT gave only to the CSI adapter -- so after one
+	 * unload, which runtime-suspends both devices and drops the domain, the next
+	 * probe reads a dead window: MODE_STATUS, the interrupt status vector,
+	 * GLOBAL_MONITOR, GEN_VIDEO and REVISION all answer with the same value, the
+	 * safe stop's two polls both time out and probe returns -ETIMEDOUT.  The
+	 * first probe of a boot cannot see that, because nothing has gated anything
+	 * yet -- which is why it reads as a reload bug.  The same dead-window read is
+	 * what the runtime path produced before the bridge was made the ISP's
+	 * runtime-PM supplier; this
+	 * is that signature at the probe layer, where no PM edge is involved at all.
+	 *
+	 *
+	 * Starting suspended and taking the reference lets the PM core raise the
+	 * domain, then run ->runtime_resume(), which is what makes the window answer.
+	 */
+	ret = pm_runtime_resume_and_get(&pdev->dev);
+	if (ret) {
+		dev_err_probe(dev, ret, "failed to power on\n");
+		goto err_pm_disable;
+	}
+
+	ret = mali_c55_check_hwcfg(mali_c55);
+	if (ret)
+		goto err_put;
+
+	ret = mali_c55_init_context(mali_c55, res);
+	if (ret)
+		goto err_put;
+
+	mali_c55->media_dev.dev = dev;
 
 	ret = mali_c55_media_frameworks_init(mali_c55);
 	if (ret)
-		goto err_pm_runtime_disable;
+		goto err_put;
 
-	pm_runtime_idle(&pdev->dev);
-
-	mali_c55->irqnum = platform_get_irq(pdev, 0);
-	if (mali_c55->irqnum < 0) {
-		ret = mali_c55->irqnum;
-		goto err_deinit_media_frameworks;
-	}
+	pm_runtime_mark_last_busy(&pdev->dev);
+	pm_runtime_put_autosuspend(&pdev->dev);
 
 	return 0;
 
-err_deinit_media_frameworks:
-	mali_c55_media_frameworks_deinit(mali_c55);
-err_pm_runtime_disable:
+err_put:
+	/* Runs the suspend path: frees the IRQ and powers the block back off. */
+	pm_runtime_put_sync(&pdev->dev);
+err_pm_disable:
 	pm_runtime_set_suspended(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 	kfree(mali_c55->context.registers);
-err_power_off:
-	__mali_c55_power_off(mali_c55);
+	of_reserved_mem_device_release(dev);
+
 	return ret;
 }
 
@@ -864,17 +968,151 @@ static void mali_c55_remove(struct platform_device *pdev)
 {
 	struct mali_c55 *mali_c55 = platform_get_drvdata(pdev);
 
-	mali_c55_media_frameworks_deinit(mali_c55);
-	if (!pm_runtime_suspended(&pdev->dev)) {
-		__mali_c55_power_off(mali_c55);
-		pm_runtime_set_suspended(&pdev->dev);
-	}
+	/*
+	 * The IRQ is requested on runtime resume and freed on runtime
+	 * suspend. A device still active here (within its autosuspend delay
+	 * of the last stream) must go through the suspend path, or its
+	 * threaded handler stays registered past the module's unload.
+	 * Disable runtime PM first so a pending autosuspend cannot race it.
+	 */
 	pm_runtime_disable(&pdev->dev);
+	if (!pm_runtime_status_suspended(&pdev->dev))
+		mali_c55_runtime_suspend(&pdev->dev);
+	pm_runtime_set_suspended(&pdev->dev);
+
+	mali_c55_media_frameworks_deinit(mali_c55);
+	mali_c55_temper_free(mali_c55);
 	kfree(mali_c55->context.registers);
 }
 
+/*
+ * Temper keeps the previous output in a DDR frame buffer, three bytes a pixel,
+ * read and written in place through the LSB bank (temper2). Only an ISP whose
+ * temper DMA layout the driver knows has one; elsewhere temper stays bypassed.
+ *
+ * The buffer costs width * height * 3 bytes, so it is allocated only when a
+ * parameters buffer first enables temper (mali_c55_temper_request(), from
+ * .buf_prepare), not at every ISP start. It is never freed while the ISP may
+ * stream: mali_c55_temper_resize() replaces a too-small one at ISP start,
+ * before the hardware runs, and remove frees it.
+ */
+static int __mali_c55_temper_alloc(struct mali_c55 *mali_c55, u32 width,
+				   u32 height)
+{
+	u32 line = width * MALI_C55_G12B_TEMPER_BYTES_PER_PIXEL;
+	size_t size = (size_t)line * height;
+	dma_addr_t dma;
+	void *buf;
+
+	lockdep_assert_held(&mali_c55->temper_lock);
+
+	buf = dma_alloc_coherent(mali_c55->dev, size, &dma, GFP_KERNEL);
+	if (!buf) {
+		dev_warn(mali_c55->dev,
+			 "no %zu bytes for temper, temper stays off\n", size);
+		return -ENOMEM;
+	}
+
+	mali_c55->temper_dma = dma;
+	mali_c55->temper_size = size;
+	mali_c55->temper_line = line;
+	/* The parameters handler sees the buffer only with its fields set */
+	smp_store_release(&mali_c55->temper_buf, buf);
+
+	return 0;
+}
+
+static void __mali_c55_temper_free(struct mali_c55 *mali_c55)
+{
+	void *buf = mali_c55->temper_buf;
+
+	if (!buf)
+		return;
+
+	WRITE_ONCE(mali_c55->temper_buf, NULL);
+	dma_free_coherent(mali_c55->dev, mali_c55->temper_size, buf,
+			  mali_c55->temper_dma);
+	mali_c55->temper_size = 0;
+}
+
+/* A parameters buffer enables temper: have its frame buffer from now on */
+int mali_c55_temper_request(struct mali_c55 *mali_c55)
+{
+	const struct v4l2_rect *crop;
+	struct v4l2_subdev_state *state;
+	u32 width, height;
+
+	if (!mali_c55->hw->temper_g12b || READ_ONCE(mali_c55->temper_buf))
+		return 0;
+
+	state = v4l2_subdev_lock_and_get_active_state(&mali_c55->isp.sd);
+	crop = v4l2_subdev_state_get_crop(state, MALI_C55_ISP_PAD_SINK_VIDEO);
+	width = crop->width;
+	height = crop->height;
+	v4l2_subdev_unlock_state(state);
+
+	guard(mutex)(&mali_c55->temper_lock);
+	if (mali_c55->temper_buf)
+		return 0;
+
+	return __mali_c55_temper_alloc(mali_c55, width, height);
+}
+
+/* ISP start, before the hardware runs: fit an existing buffer to the crop */
+void mali_c55_temper_resize(struct mali_c55 *mali_c55, u32 width, u32 height)
+{
+	u32 line = width * MALI_C55_G12B_TEMPER_BYTES_PER_PIXEL;
+
+	guard(mutex)(&mali_c55->temper_lock);
+	if (!mali_c55->temper_buf)
+		return;
+
+	if (mali_c55->temper_size >= (size_t)line * height) {
+		mali_c55->temper_line = line;
+		return;
+	}
+
+	__mali_c55_temper_free(mali_c55);
+	__mali_c55_temper_alloc(mali_c55, width, height);
+}
+
+void mali_c55_temper_free(struct mali_c55 *mali_c55)
+{
+	guard(mutex)(&mali_c55->temper_lock);
+	__mali_c55_temper_free(mali_c55);
+}
+
+static const struct mali_c55_hw mali_c55_hw = { };
+
+/* Amlogic G12B (A311D) ISP: product 2658 at 0x04, the C55 register map */
+static const struct mali_c55_hw mali_c55_hw_g12b = {
+	.gps_removed = true,
+	.optional_clks = true,
+	.input_port_g12b = true,
+	.bayer_post_mirror = true,
+	.sensor_offs_base = MALI_C55_G12B_REG_SENSOR_OFF_PRE_SHA_00,
+	.stats_g12b = true,
+	/*
+	 * Not programmed by the driver: CA correction (its mesh), the mirror,
+	 * the RGBIr demosaic, the 3D LUT and the non-equidistant gamma
+	 */
+	.bypass_2_extra = MALI_C55_G12B_BYPASS_2_CA_CORRECTION,
+	.bypass_4_extra = MALI_C55_G12B_BYPASS_4_MIRROR |
+			  MALI_C55_G12B_BYPASS_4_DEMOSAIC_RGBIR |
+			  MALI_C55_G12B_BYPASS_4_3D_LUT |
+			  MALI_C55_G12B_BYPASS_4_NONEQU_GAMMA,
+	.fr_bypass_g12b = true,
+	.nonequ_gamma_g12b = true,
+	.pf_correction_g12b = true,
+	.ca_correction_g12b = true,
+	.lut3d_g12b = true,
+	.temper_g12b = true,
+	.radial_shading_g12b = true,
+};
+
 static const struct of_device_id mali_c55_of_match[] = {
-	{ .compatible = "arm,mali-c55", },
+	{ .compatible = "arm,mali-c55", .data = &mali_c55_hw },
+	{ .compatible = "amlogic,g12b-isp", .data = &mali_c55_hw_g12b },
 	{ /* Sentinel */ },
 };
 MODULE_DEVICE_TABLE(of, mali_c55_of_match);

@@ -25,6 +25,9 @@ enum mtk_ddp_comp_id {
 	DDP_COMPONENT_AAL1,
 	DDP_COMPONENT_BLS,
 	DDP_COMPONENT_CCORR,
+	DDP_COMPONENT_CCORR1,
+	DDP_COMPONENT_CCORR2,
+	DDP_COMPONENT_CCORR3,
 	DDP_COMPONENT_COLOR0,
 	DDP_COMPONENT_COLOR1,
 	DDP_COMPONENT_DITHER0,
@@ -39,8 +42,11 @@ enum mtk_ddp_comp_id {
 	DDP_COMPONENT_DSI1,
 	DDP_COMPONENT_DSI2,
 	DDP_COMPONENT_DSI3,
+	DDP_COMPONENT_DVO0,
+	DDP_COMPONENT_DVO1,
 	DDP_COMPONENT_ETHDR_MIXER,
 	DDP_COMPONENT_GAMMA,
+	DDP_COMPONENT_GAMMA1,
 	DDP_COMPONENT_MDP_RDMA0,
 	DDP_COMPONENT_MDP_RDMA1,
 	DDP_COMPONENT_MDP_RDMA2,
@@ -100,12 +106,24 @@ void mtk_mmsys_merge_async_config(struct device *dev, int idx, int width,
 void mtk_mmsys_hdr_config(struct device *dev, int be_width, int be_height,
 			  struct cmdq_pkt *cmdq_pkt);
 
+void mtk_mmsys_cross_sys_config(struct device *main_dev, struct device *cross_dev,
+				int width, int height, struct cmdq_pkt *cmdq_pkt);
+
+int mtk_mmsys_cross_sys_clk_enable(struct device *main_dev, struct device *cross_dev);
+
+void mtk_mmsys_cross_sys_clk_disable(struct device *main_dev, struct device *cross_dev);
+void mtk_mmsys_cross_sys_link_reset(struct device *main_dev,
+				    struct device *cross_dev);
+
 void mtk_mmsys_mixer_in_config(struct device *dev, int idx, bool alpha_sel, u16 alpha,
 			       u8 mode, u32 biwidth, struct cmdq_pkt *cmdq_pkt);
 
 void mtk_mmsys_mixer_in_channel_swap(struct device *dev, int idx, bool channel_swap,
 				     struct cmdq_pkt *cmdq_pkt);
 
+/* @id: the MERGE the RSZ feeds, by its id within the MERGE type (0 = SVPP2's,
+ * 1 = SVPP3's) -- not the RSZ's alias, which differs between SoCs.
+ */
 void mtk_mmsys_vpp_rsz_merge_config(struct device *dev, u32 id, bool enable,
 				    struct cmdq_pkt *cmdq_pkt);
 

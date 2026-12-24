@@ -110,6 +110,7 @@ struct led_classdev {
 #define LED_REJECT_NAME_CONFLICT BIT(24)
 #define LED_MULTI_COLOR		BIT(25)
 #define LED_TRIG_HW_CHANGED	BIT(26)
+#define LED_ON_AT_SUSPEND	BIT(27)
 
 	/* set_brightness_work / blink_timer flags, atomic, private. */
 	unsigned long		work_flags;

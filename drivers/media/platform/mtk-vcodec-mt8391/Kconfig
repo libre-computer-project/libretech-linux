@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_MEDIATEK_VCODEC_MT8391
+	tristate "Mediatek video codec for MT8189 / MT8391 over the vendor VCU (Genio 720, Kompanio 540)"
+	depends on MTK_IOMMU || COMPILE_TEST
+	depends on VIDEO_DEV
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on VIDEO_MEDIATEK_VCU_MT8391
+	depends on m
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	help
+	    Vendor MT8189 / MT8391 V4L2 decoder and encoder, imported from the
+	    MediaTek AIoT mtk-vcodec-driver repo (branch mtk-v6.6-mt8391). The
+	    codec work runs in the proprietary userspace daemon (vpud) through
+	    the VCU (CONFIG_VIDEO_MEDIATEK_VCU_MT8391); this is the route that
+	    decodes and encodes HEVC on these SoCs.
+
+	    Module only, like its VCU provider.

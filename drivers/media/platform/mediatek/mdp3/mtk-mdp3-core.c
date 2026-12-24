@@ -5,6 +5,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/debugfs.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
@@ -15,19 +16,45 @@
 
 #include "mtk-mdp3-core.h"
 #include "mtk-mdp3-cfg.h"
+#include "mtk-mdp3-cmdq.h"
 #include "mtk-mdp3-m2m.h"
 
 static const struct of_device_id mdp_of_ids[] = {
 	{ .compatible = "mediatek,mt8183-mdp3-rdma",
 	  .data = &mt8183_mdp_driver_data,
 	},
+	/*
+	 * Stubs (probe's success_return): the MT8183 WROT and WDMA nodes carry
+	 * a power domain, and with no driver bound fw_devlink kept the power
+	 * controller's sync_state() pending, so unused domains stayed on.
+	 */
+	{ .compatible = "mediatek,mt8183-mdp3-wrot",
+	  .data = &mt8183_mdp_driver_data,
+	},
+	{ .compatible = "mediatek,mt8183-mdp3-wdma",
+	  .data = &mt8183_mdp_driver_data,
+	},
+	{ .compatible = "mediatek,mt8186-mdp3-rdma",
+	  .data = &mt8186_mdp_driver_data,
+	},
 	{ .compatible = "mediatek,mt8188-mdp3-rdma",
 	  .data = &mt8188_mdp_driver_data,
+	},
+	{ .compatible = "mediatek,mt8189-mdp3-rdma",
+	  .data = &mt8189_mdp_driver_data,
 	},
 	{ .compatible = "mediatek,mt8195-mdp3-rdma",
 	  .data = &mt8195_mdp_driver_data,
 	},
 	{ .compatible = "mediatek,mt8195-mdp3-wrot",
+	  .data = &mt8195_mdp_driver_data,
+	},
+	/*
+	 * Bound as stubs like the second-pipe RDMA/WROT nodes, so the driver
+	 * core configures their DMA: the FG engine reads its grain tables
+	 * through its own IOMMU port (see mdp_fg_tables_get()).
+	 */
+	{ .compatible = "mediatek,mt8195-mdp3-fg",
 	  .data = &mt8195_mdp_driver_data,
 	},
 	{},
@@ -61,8 +88,14 @@ static struct platform_device *__get_pdev_by_id(struct platform_device *pdev,
 	if (strlen(compat) == 0)
 		return NULL;
 
+	/*
+	 * of_find_compatible_node() drops a reference on @from's node, so
+	 * take one for it: without it every probe that chains from a first
+	 * MMSYS lost one reference on that MMSYS node, and the third probe
+	 * of a boot freed it.
+	 */
 	if (from)
-		f = from->dev.of_node;
+		f = of_node_get(from->dev.of_node);
 	node = of_find_compatible_node(f, NULL, compat);
 	if (WARN_ON(!node)) {
 		dev_err(&pdev->dev, "find node from id %d failed\n", id);
@@ -79,46 +112,54 @@ static struct platform_device *__get_pdev_by_id(struct platform_device *pdev,
 	return mdp_pdev;
 }
 
+/*
+ * The fully initialized MDP3 instance (the one that registered the m2m node;
+ * the other RDMA/WROT nodes bound by this driver only carry a stub), with a
+ * device reference the caller drops with put_device(). NULL if not probed.
+ */
+struct mdp_dev *mdp_find_main_dev(void)
+{
+	struct device_node *np;
+
+	for_each_matching_node(np, mdp_of_ids) {
+		struct platform_device *pdev = of_find_device_by_node(np);
+		struct mdp_dev *mdp;
+
+		if (!pdev)
+			continue;
+		mdp = platform_get_drvdata(pdev);
+		if (mdp && mdp->m2m_dev) {
+			of_node_put(np);
+			return mdp;
+		}
+		put_device(&pdev->dev);
+	}
+	return NULL;
+}
+
 int mdp_vpu_get_locked(struct mdp_dev *mdp)
 {
 	int ret = 0;
 
+	/* Open in kernel-direct mode: no SCP boot, no INIT handshake. The SCP
+	 * is attached only when a frame reaches the SCP config fallback
+	 * (mdp_vpu_scp_attach), so a board whose ops are all kernel-direct
+	 * runs MDP without any SCP firmware. */
 	if (mdp->vpu_count++ == 0) {
-		ret = rproc_boot(mdp->rproc_handle);
-		if (ret) {
-			dev_err(&mdp->pdev->dev,
-				"vpu_load_firmware failed %d\n", ret);
-			goto err_load_vpu;
-		}
-		ret = mdp_vpu_register(mdp);
-		if (ret) {
-			dev_err(&mdp->pdev->dev,
-				"mdp_vpu register failed %d\n", ret);
-			goto err_reg_vpu;
-		}
-		ret = mdp_vpu_dev_init(&mdp->vpu, mdp->scp, &mdp->vpu_lock);
+		ret = mdp_vpu_dev_init(&mdp->vpu, NULL, &mdp->vpu_lock);
 		if (ret) {
 			dev_err(&mdp->pdev->dev,
 				"mdp_vpu device init failed %d\n", ret);
-			goto err_init_vpu;
+			mdp->vpu_count--;
 		}
 	}
-	return 0;
-
-err_init_vpu:
-	mdp_vpu_unregister(mdp);
-err_reg_vpu:
-err_load_vpu:
-	mdp->vpu_count--;
 	return ret;
 }
 
 void mdp_vpu_put_locked(struct mdp_dev *mdp)
 {
-	if (--mdp->vpu_count == 0) {
-		mdp_vpu_dev_deinit(&mdp->vpu);
-		mdp_vpu_unregister(mdp);
-	}
+	if (--mdp->vpu_count == 0)
+		mdp_vpu_scp_detach(&mdp->vpu);
 }
 
 void mdp_video_device_release(struct video_device *vdev)
@@ -126,17 +167,31 @@ void mdp_video_device_release(struct video_device *vdev)
 	struct mdp_dev *mdp = (struct mdp_dev *)video_get_drvdata(vdev);
 	int i;
 
+	/*
+	 * mdp_remove() cancels the GCE watchdog before the node is
+	 * unregistered, and a file still open then can queue a job that
+	 * re-arms it; job completion cancels it without waiting. Make sure it
+	 * is neither pending nor running before mdp is freed.
+	 */
+	cancel_delayed_work_sync(&mdp->timeout_work);
+
 	for (i = 0; i < mdp->mdp_data->pp_used; i++)
 		if (mdp->cmdq_clt[i])
 			cmdq_mbox_destroy(mdp->cmdq_clt[i]);
 
-	scp_put(mdp->scp);
+	if (mdp->scp)
+		scp_put(mdp->scp);
 
 	destroy_workqueue(mdp->job_wq);
 	destroy_workqueue(mdp->clock_wq);
 
-	pm_runtime_disable(&mdp->pdev->dev);
-
+	/*
+	 * No pm_runtime_disable() of mdp->pdev here: this device is also the
+	 * RDMA0 component, whose runtime PM mdp_comp_config() enabled once and
+	 * mdp_comp_destroy() below disables once. A second disable here left the
+	 * count unbalanced, so after a reload every job failed to power RDMA0
+	 * with -EACCES.
+	 */
 	vb2_dma_contig_clear_max_seg_size(&mdp->pdev->dev);
 
 	mdp_comp_destroy(mdp);
@@ -288,24 +343,32 @@ static int mdp_probe(struct platform_device *pdev)
 	mdp->scp = scp_get(pdev);
 	if (!mdp->scp) {
 		mm_pdev = __get_pdev_by_id(pdev, NULL, MDP_INFRA_SCP);
-		if (WARN_ON(!mm_pdev)) {
-			dev_err(&pdev->dev, "Could not get scp device\n");
-			ret = -ENODEV;
-			goto err_destroy_clock_wq;
+		if (mm_pdev) {
+			/* Keep the reference: scp_put() drops it. */
+			mdp->scp = platform_get_drvdata(mm_pdev);
+			if (!mdp->scp)
+				put_device(&mm_pdev->dev);
 		}
-		mdp->scp = platform_get_drvdata(mm_pdev);
 	}
 
-	if (!mdp->scp) {
-		ret = -EPROBE_DEFER;
-		goto err_destroy_clock_wq;
+	/* The SCP is OPTIONAL. It only computes the img_config for the SCP-path ops
+	 * (scale / rotate / CSC). The MM21->NV12 detile is kernel-direct: it
+	 * computes its config in-kernel and drives the MDP engines straight through
+	 * the GCE, with zero SCP involvement. So a missing or un-bootable SCP is
+	 * non-fatal -- we probe and run in kernel-direct-only mode. */
+	if (mdp->scp) {
+		mdp->rproc_handle = scp_get_rproc(mdp->scp);
+		dev_dbg(&pdev->dev, "MDP rproc_handle: %p", mdp->rproc_handle);
+	} else {
+		dev_info(&pdev->dev,
+			 "no SCP; kernel-direct-only mode (MM21 detile, no SCP ops)\n");
 	}
-
-	mdp->rproc_handle = scp_get_rproc(mdp->scp);
-	dev_dbg(&pdev->dev, "MDP rproc_handle: %p", mdp->rproc_handle);
 
 	mutex_init(&mdp->vpu_lock);
+	mutex_init(&mdp->vpu.attach_lock);
 	mutex_init(&mdp->m2m_lock);
+	mutex_init(&mdp->job_lock);
+	init_waitqueue_head(&mdp->kapi_wq);
 
 	for (i = 0; i < mdp->mdp_data->pp_used; i++) {
 		mdp->cmdq_clt[i] = cmdq_mbox_create(dev, i);
@@ -318,6 +381,9 @@ static int mdp_probe(struct platform_device *pdev)
 	}
 
 	init_waitqueue_head(&mdp->callback_wq);
+	/* Per-job GCE watchdog (see mtk-mdp3-cmdq.c mdp_gce_timeout_work). */
+	INIT_DELAYED_WORK(&mdp->timeout_work, mdp_gce_timeout_work);
+	atomic_set(&mdp->job_done, 1);
 	ida_init(&mdp->mdp_ida);
 	platform_set_drvdata(pdev, mdp);
 
@@ -335,6 +401,10 @@ static int mdp_probe(struct platform_device *pdev)
 		v4l2_err(&mdp->v4l2_dev, "Failed to register m2m device\n");
 		goto err_unregister_device;
 	}
+	ret = mdp_twod_register(mdp);
+	if (ret)
+		dev_warn(dev, "Failed to register twod ring engine: %d\n", ret);
+	mdp_kapi_debugfs_init(mdp);
 
 success_return:
 	dev_dbg(dev, "mdp-%d registered successfully\n", pdev->id);
@@ -345,7 +415,8 @@ err_unregister_device:
 err_mbox_destroy:
 	while (--i >= 0)
 		cmdq_mbox_destroy(mdp->cmdq_clt[i]);
-	scp_put(mdp->scp);
+	if (mdp->scp)
+		scp_put(mdp->scp);
 err_destroy_clock_wq:
 	destroy_workqueue(mdp->clock_wq);
 err_destroy_job_wq:
@@ -374,9 +445,31 @@ static void mdp_remove(struct platform_device *pdev)
 {
 	struct mdp_dev *mdp = platform_get_drvdata(pdev);
 
+	debugfs_remove_recursive(mdp->kapi_dbg);
+	/* A secondary instance (probe's success_return) set up no work, node or channels. */
+	if (mdp->m2m_vdev)
+		cancel_delayed_work_sync(&mdp->timeout_work);
+	/* The step-0 GCE dispatch bench runs on a workqueue (mdp_step0_worker) and a
+	 * work item takes no module reference, so an rmmod while an arm executes would
+	 * free the module's text from under it -- and the arm holds the comp clocks and
+	 * a PM reference while it lasts. Cancel beside the watchdog's own cancel above;
+	 * on a module that was never kicked this is a no-op. */
+	mdp_cmdq_step0_shutdown();
+	mdp_twod_unregister(mdp);
+	if (mdp->m2m_dev)
+		mdp_fg_tables_put(mdp);
 	v4l2_device_unregister(&mdp->v4l2_dev);
-
 	dev_dbg(&pdev->dev, "%s driver unloaded\n", pdev->name);
+
+	/*
+	 * Last: the video device's release callback (mdp_video_device_release)
+	 * frees the GCE mailbox channels, the workqueues and mdp itself, and runs
+	 * from here when no file holds the node open. Without this the node was
+	 * never unregistered, so the channels stayed requested and the next probe
+	 * failed cmdq_mbox_create() with -EBUSY.
+	 */
+	if (mdp->m2m_vdev)
+		mdp_m2m_device_unregister(mdp);
 }
 
 static int __maybe_unused mdp_suspend(struct device *dev)
@@ -429,3 +522,6 @@ module_platform_driver(mdp_driver);
 MODULE_AUTHOR("Ping-Hsun Wu <ping-hsun.wu@mediatek.com>");
 MODULE_DESCRIPTION("MediaTek image processor 3 driver");
 MODULE_LICENSE("GPL");
+/* dma_buf_put() -- the imported-source RDMA pin drop (mtk-mdp3-cmdq.c) -- lives
+ * in the DMA_BUF symbol namespace. */
+MODULE_IMPORT_NS("DMA_BUF");

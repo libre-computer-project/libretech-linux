@@ -18,16 +18,21 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_color_mgmt.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 
+#include "sun4i_crtc.h"
 #include "sun4i_drv.h"
+#include "sun8i_fce.h"
 #include "sun8i_mixer.h"
 #include "sun8i_ui_layer.h"
 #include "sun8i_vi_layer.h"
+#include "sun8i_wb.h"
 #include "sunxi_engine.h"
 
 struct de2_fmt_info {
@@ -251,6 +256,175 @@ int sun8i_mixer_drm_format_to_hw(u32 format, u32 *hw_format)
 	return -EINVAL;
 }
 
+/* The CRTC's CTM into the DE2 output matrix, or the matrix off without one. */
+static void sun8i_mixer_set_ctm(struct sun8i_mixer *mixer,
+				const struct drm_property_blob *blob)
+{
+	struct regmap *regs = mixer->engine.regs;
+	const struct drm_color_ctm *ctm;
+	int row, col;
+
+	if (!blob) {
+		regmap_write(regs, SUN8I_MIXER_DCSC_EN, 0);
+		return;
+	}
+
+	ctm = blob->data;
+	for (row = 0; row < 3; row++) {
+		for (col = 0; col < 3; col++)
+			regmap_write(regs, SUN8I_MIXER_DCSC_COEF(row, col),
+				     drm_color_ctm_s31_32_to_qm_n(ctm->matrix[row * 3 + col],
+								  3, 10));
+		regmap_write(regs, SUN8I_MIXER_DCSC_COEF(row, 3), 0);
+	}
+	regmap_write(regs, SUN8I_MIXER_DCSC_EN, SUN8I_MIXER_DCSC_EN_ENABLE);
+}
+
+/*
+ * The CRTC's SHARPNESS_STRENGTH into the LTI of VI channel 0, sized to that
+ * channel's output (w x h, 0 when the VI plane is off). Strength 0 or no VI
+ * plane turns the block off; 1-255 maps linearly onto FIR gain 1-15. The
+ * other parameters are the Allwinner BSP's (de_lti.c, de_lti_set_para).
+ * UI planes, the usual primary, are not sharpened: the block is VI-only.
+ */
+static void sun8i_mixer_set_lti(struct sun8i_mixer *mixer, u8 strength,
+				u32 w, u32 h)
+{
+	struct regmap *regs = mixer->engine.regs;
+
+	if (!strength || !w || !h) {
+		regmap_write(regs, SUN8I_MIXER_LTI_EN, 0);
+		return;
+	}
+
+	regmap_write(regs, SUN8I_MIXER_LTI_SIZE, SUN8I_MIXER_LTI_SIZE_VAL(w, h));
+	/* high-pass taps 127, 64, -32, -64, -32, as 8-bit two's complement */
+	regmap_write(regs, SUN8I_MIXER_LTI_FIR_COEF0, 127 | (64 << 16));
+	regmap_write(regs, SUN8I_MIXER_LTI_FIR_COEF1, 0xe0 | (0xc0 << 16));
+	regmap_write(regs, SUN8I_MIXER_LTI_FIR_COEF2, 0xe0);
+	regmap_write(regs, SUN8I_MIXER_LTI_FIR_GAIN,
+		     DIV_ROUND_UP(strength * SUN8I_MIXER_LTI_FIR_GAIN_MAX, 255));
+	regmap_write(regs, SUN8I_MIXER_LTI_COR_TH, 4);
+	regmap_write(regs, SUN8I_MIXER_LTI_DIFF_CTL, 32 | (4 << 16));
+	regmap_write(regs, SUN8I_MIXER_LTI_EDGE_GAIN, 1);
+	regmap_write(regs, SUN8I_MIXER_LTI_OS_CON, (40 << 16) | (1 << 28));
+	regmap_write(regs, SUN8I_MIXER_LTI_WIN_EXPANSION, 2);
+	regmap_write(regs, SUN8I_MIXER_LTI_EDGE_LEVEL_TH, 32);
+	regmap_write(regs, SUN8I_MIXER_LTI_EN, SUN8I_MIXER_LTI_EN_ENABLE);
+}
+
+/*
+ * The CRTC's SATURATION_BOOST into the ASE of VI channel 0, sized like the
+ * LTI. 0 or no VI plane turns the block off; 1-31 is the ASE gain (the
+ * Allwinner BSP's "auto colour" uses 12, de_ase.c de_ase_info2para).
+ */
+static void sun8i_mixer_set_ase(struct sun8i_mixer *mixer, u8 gain,
+				u32 w, u32 h)
+{
+	struct regmap *regs = mixer->engine.regs;
+
+	if (!gain || !w || !h) {
+		regmap_write(regs, SUN8I_MIXER_ASE_EN, 0);
+		return;
+	}
+
+	regmap_write(regs, SUN8I_MIXER_ASE_SIZE, SUN8I_MIXER_ASE_SIZE_VAL(w, h));
+	regmap_write(regs, SUN8I_MIXER_ASE_GAIN,
+		     min_t(u32, gain, SUN8I_MIXER_ASE_GAIN_MAX));
+	regmap_write(regs, SUN8I_MIXER_ASE_EN, SUN8I_MIXER_ASE_EN_ENABLE);
+}
+
+/*
+ * The CRTC's BLACK_WHITE_STRETCH into the BWS of VI channel 0. On is the
+ * Allwinner BSP's curve: de_bws.c de_bws_tasklet computes a model and then
+ * always programs these constants. Off or no VI plane turns the block off.
+ */
+static void sun8i_mixer_set_bws(struct sun8i_mixer *mixer, u8 mode,
+				u32 w, u32 h)
+{
+	struct regmap *regs = mixer->engine.regs;
+
+	if (mode != SUN4I_CRTC_BW_STRETCH_ON || !w || !h) {
+		regmap_write(regs, SUN8I_MIXER_BWS_EN, 0);
+		return;
+	}
+
+	regmap_write(regs, SUN8I_MIXER_BWS_SIZE, SUN8I_MIXER_BWS_SIZE_VAL(w, h));
+	regmap_write(regs, SUN8I_MIXER_BWS_BLACK_THR, SUN8I_MIXER_BWS_PAIR(32, 64));
+	regmap_write(regs, SUN8I_MIXER_BWS_WHITE_THR, SUN8I_MIXER_BWS_PAIR(224, 240));
+	regmap_write(regs, SUN8I_MIXER_BWS_BLACK_SLOPE,
+		     SUN8I_MIXER_BWS_PAIR(192, 320));
+	regmap_write(regs, SUN8I_MIXER_BWS_WHITE_SLOPE,
+		     SUN8I_MIXER_BWS_PAIR(384, 128));
+	regmap_write(regs, SUN8I_MIXER_BWS_EN, SUN8I_MIXER_BWS_EN_ENABLE);
+}
+
+/*
+ * The CRTC's PEAKING into the PEAK of VI channel 0: the Allwinner BSP's
+ * modes 1 and 2 (de_peak.c de_peak_info2para's gain / high-pass / band-pass
+ * table, de_peak_set_para's fixed controls). Off or no VI plane turns the
+ * block off.
+ */
+static void sun8i_mixer_set_peak(struct sun8i_mixer *mixer, u8 mode,
+				 u32 w, u32 h)
+{
+	static const u8 gain[] = { 0, 36, 48 }, hp[] = { 0, 4, 14 },
+			bp0[] = { 0, 12, 2 };
+	struct regmap *regs = mixer->engine.regs;
+
+	if (!mode || mode >= ARRAY_SIZE(gain) || !w || !h) {
+		regmap_write(regs, SUN8I_MIXER_PEAK_EN, 0);
+		return;
+	}
+
+	regmap_write(regs, SUN8I_MIXER_PEAK_SIZE, SUN8I_MIXER_PEAK_SIZE_VAL(w, h));
+	regmap_write(regs, SUN8I_MIXER_PEAK_FILTER,
+		     SUN8I_MIXER_PEAK_FILTER_VAL(hp[mode], bp0[mode]));
+	regmap_write(regs, SUN8I_MIXER_PEAK_GAIN, gain[mode]);
+	regmap_write(regs, SUN8I_MIXER_PEAK_GAINCTRL,
+		     SUN8I_MIXER_PEAK_GAINCTRL_VAL(128));
+	regmap_write(regs, SUN8I_MIXER_PEAK_SHOOTCTRL, 31);
+	regmap_write(regs, SUN8I_MIXER_PEAK_CORING, 4);
+	regmap_write(regs, SUN8I_MIXER_PEAK_EN, SUN8I_MIXER_PEAK_EN_ENABLE);
+}
+
+/*
+ * The CRTC's FANCY_COLOR_RED/GREEN/BLUE into the FCC of VI channel 0: the
+ * Allwinner BSP's fancycolor settings (de_fcc.c de_fcc_info2para: the
+ * saturation gains of hue ranges 0-2 at levels 1 and 2, the ranges of
+ * de_vep_table.c fcc_range_gain). All Off or no VI plane turns the block
+ * off, since an enabled FCC nudges chroma even at gain 0. The global alpha
+ * register is left alone.
+ */
+static void sun8i_mixer_set_fcc(struct sun8i_mixer *mixer, const u8 *mode,
+				u32 w, u32 h)
+{
+	static const u32 range[6] = {
+		0x01550eaa, 0x070503f3, 0x0bdd084f,
+		0x0a000705, 0x0eaa0bdd, 0x03330155,
+	};
+	static const u8 gain[3][3] = { { 0, 5, 10 }, { 0, 12, 24 }, { 0, 4, 8 } };
+	struct regmap *regs = mixer->engine.regs;
+	bool on = false;
+	int i;
+
+	for (i = 0; i < 3; i++)
+		on |= mode[i] && mode[i] < ARRAY_SIZE(gain[i]);
+	if (!on || !w || !h) {
+		regmap_write(regs, SUN8I_MIXER_FCC_EN, 0);
+		return;
+	}
+
+	regmap_write(regs, SUN8I_MIXER_FCC_SIZE, SUN8I_MIXER_FCC_SIZE_VAL(w, h));
+	for (i = 0; i < 6; i++) {
+		regmap_write(regs, SUN8I_MIXER_FCC_RANGE(i), range[i]);
+		regmap_write(regs, SUN8I_MIXER_FCC_GAIN(i),
+			     i < 3 && mode[i] < ARRAY_SIZE(gain[i]) ?
+			     gain[i][mode[i]] : 0);
+	}
+	regmap_write(regs, SUN8I_MIXER_FCC_EN, SUN8I_MIXER_FCC_EN_ENABLE);
+}
+
 static void sun8i_mixer_commit(struct sunxi_engine *engine,
 			       struct drm_crtc *crtc,
 			       struct drm_atomic_commit *state)
@@ -260,7 +434,7 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
 	struct regmap *bld_regs = sun8i_blender_regmap(mixer);
 	struct drm_plane_state *plane_state;
 	struct drm_plane *plane;
-	u32 route = 0, pipe_en = 0;
+	u32 route = 0, pipe_en = 0, premul = 0, vi_w = 0, vi_h = 0;
 
 	DRM_DEBUG_DRIVER("Committing changes\n");
 
@@ -290,6 +464,11 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
 		if (!enable)
 			continue;
 
+		if (layer->type == SUN8I_LAYER_TYPE_VI && layer->channel == 0) {
+			vi_w = drm_rect_width(&plane_state->dst);
+			vi_h = drm_rect_height(&plane_state->dst);
+		}
+
 		/* Route layer to pipe based on zpos */
 		route |= layer->index << SUN8I_MIXER_BLEND_ROUTE_PIPE_SHIFT(zpos);
 		pipe_en |= SUN8I_MIXER_BLEND_PIPE_CTL_EN(zpos);
@@ -300,12 +479,57 @@ static void sun8i_mixer_commit(struct sunxi_engine *engine,
 		regmap_write(bld_regs,
 			     SUN8I_MIXER_BLEND_ATTR_INSIZE(bld_base, zpos),
 			     SUN8I_MIXER_SIZE(w, h));
+
+		/*
+		 * Every blend register stays source-over (MODE_DEF), which
+		 * multiplies the source by its alpha unless its pipe is marked
+		 * premultiplied. "None" is the UI layer's alpha mode. A plane
+		 * without the property keeps the old behaviour (Coverage).
+		 */
+		if (plane->blend_mode_property &&
+		    plane_state->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI)
+			premul |= BIT(zpos);
 	}
 
+	regmap_write(bld_regs, SUN8I_MIXER_BLEND_PREMULTIPLY(bld_base), premul);
 	regmap_write(bld_regs, SUN8I_MIXER_BLEND_ROUTE(bld_base), route);
 	regmap_write(bld_regs, SUN8I_MIXER_BLEND_PIPE_CTL(bld_base),
 		     pipe_en | SUN8I_MIXER_BLEND_PIPE_CTL_FC_EN(0));
 
+	if (mixer->cfg->has_dcsc) {
+		struct drm_crtc_state *crtc_state =
+			drm_atomic_get_new_crtc_state(state, crtc);
+
+		if (crtc_state && crtc_state->color_mgmt_changed)
+			sun8i_mixer_set_ctm(mixer, crtc_state->ctm);
+	}
+
+	/* every commit: the VI plane's size or visibility may have changed */
+	if (mixer->cfg->has_lti)
+		sun8i_mixer_set_lti(mixer, crtc->state->sharpness_strength,
+				    vi_w, vi_h);
+	if (mixer->cfg->has_ase)
+		sun8i_mixer_set_ase(mixer,
+				    to_sun4i_crtc_state(crtc->state)->saturation,
+				    vi_w, vi_h);
+	if (mixer->fce)
+		sun8i_fce_set(mixer,
+			      to_sun4i_crtc_state(crtc->state)->auto_contrast,
+			      vi_w, vi_h);
+	if (mixer->cfg->has_bws)
+		sun8i_mixer_set_bws(mixer,
+				    to_sun4i_crtc_state(crtc->state)->bw_stretch,
+				    vi_w, vi_h);
+	if (mixer->cfg->has_peak)
+		sun8i_mixer_set_peak(mixer,
+				     to_sun4i_crtc_state(crtc->state)->peaking,
+				     vi_w, vi_h);
+	if (mixer->cfg->has_fcc)
+		sun8i_mixer_set_fcc(mixer,
+				    to_sun4i_crtc_state(crtc->state)->fancy_color,
+				    vi_w, vi_h);
+
+	/* latches the double-buffered registers, the matrix included */
 	if (mixer->cfg->de_type != SUN8I_MIXER_DE33)
 		regmap_write(engine->regs, SUN8I_MIXER_GLOBAL_DBUFF,
 			     SUN8I_MIXER_GLOBAL_DBUFF_ENABLE);
@@ -355,6 +579,8 @@ static struct drm_plane **sun8i_layers_init(struct drm_device *drm,
 
 		if (i == 0)
 			type = DRM_PLANE_TYPE_PRIMARY;
+		else if (i == mixer->cfg->ui_num - 1 && mixer->cfg->ui_num > 2)
+			type = DRM_PLANE_TYPE_CURSOR;
 		else
 			type = DRM_PLANE_TYPE_OVERLAY;
 
@@ -412,10 +638,120 @@ static void sun8i_mixer_mode_set(struct sunxi_engine *engine,
 			 interlaced ? "on" : "off");
 }
 
+static void sun8i_mixer_wb_reset_put(void *rst)
+{
+	reset_control_assert(rst);
+	reset_control_put(rst);
+}
+
+/*
+ * The DE2 writeback block: its registers ("wb", DE_BASE + 0x10000), its two
+ * clocks ("bus-wb", "wb") and its reset (the node's second reset). Without
+ * all of them in the device tree the block cannot run (unclocked, it drops
+ * every write), so no connector is registered. The reset is shared: on the
+ * H3 and A83T mixer 1 sits on the same line (ccu-sun8i-de2.c).
+ */
+static int sun8i_mixer_wb_bind(struct device *dev, struct drm_device *drm,
+			       struct sun8i_mixer *mixer)
+{
+	struct platform_device *pdev = to_platform_device(dev);
+	struct reset_control *rst;
+	void __iomem *regs;
+	struct clk *clk;
+	int ret;
+
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "wb") == NULL)
+		return -ENODEV;
+	regs = devm_platform_ioremap_resource_byname(pdev, "wb");
+	if (IS_ERR(regs))
+		return PTR_ERR(regs);
+
+	rst = of_reset_control_get_shared_by_index(dev->of_node, 1);
+	if (IS_ERR(rst))
+		return PTR_ERR(rst);
+	ret = reset_control_deassert(rst);
+	if (ret) {
+		reset_control_put(rst);
+		return ret;
+	}
+	ret = devm_add_action_or_reset(dev, sun8i_mixer_wb_reset_put, rst);
+	if (ret)
+		return ret;
+
+	clk = devm_clk_get_enabled(dev, "bus-wb");
+	if (IS_ERR(clk))
+		return PTR_ERR(clk);
+	clk = devm_clk_get_enabled(dev, "wb");
+	if (IS_ERR(clk))
+		return PTR_ERR(clk);
+
+	return sun8i_wb_init(drm, mixer, regs);
+}
+
+static void sun8i_mixer_vblank_quirk(struct sunxi_engine *engine)
+{
+	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
+
+	if (mixer->wb)
+		sun8i_wb_finish(mixer->wb);
+	if (mixer->fce)
+		sun8i_fce_vblank(mixer);
+}
+
+/* The CRTC went off or came up: a writeback capture node learns it */
+static void sun8i_mixer_crtc_changed(struct sunxi_engine *engine, bool on,
+				     const struct drm_display_mode *mode)
+{
+	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
+
+	if (mixer->wb)
+		sun8i_wb_crtc_changed(mixer->wb, on, on ? mode->hdisplay : 0,
+				      on ? mode->vdisplay : 0);
+}
+
+/*
+ * RGB to BT.601 limited-range YCbCr for a TV encoder, rows Y, Cb, Cr in the
+ * DCSC's format (0x400 = 1.0, 13-bit two's complement; the constant 16.5 and
+ * 128.5 with rounding): the A10 backend's sunxi_rgb2yuv_coef at DE2 scale.
+ */
+static const u32 sun8i_mixer_rgb2yuv_bt601[3][4] = {
+	{ 0x00107, 0x00204, 0x00064, 0x04200 },
+	{ 0x01f68, 0x01ed6, 0x001c2, 0x20200 },
+	{ 0x001c2, 0x01e87, 0x01fb7, 0x20200 },
+};
+
+static void sun8i_mixer_apply_color_correction(struct sunxi_engine *engine)
+{
+	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
+	int row, col;
+
+	if (!mixer->cfg->has_tv_csc)
+		return;
+
+	for (row = 0; row < 3; row++)
+		for (col = 0; col < 4; col++)
+			regmap_write(engine->regs, SUN8I_MIXER_DCSC_COEF(row, col),
+				     sun8i_mixer_rgb2yuv_bt601[row][col]);
+	regmap_write(engine->regs, SUN8I_MIXER_DCSC_EN,
+		     SUN8I_MIXER_DCSC_EN_ENABLE);
+}
+
+static void sun8i_mixer_disable_color_correction(struct sunxi_engine *engine)
+{
+	struct sun8i_mixer *mixer = engine_to_sun8i_mixer(engine);
+
+	if (mixer->cfg->has_tv_csc)
+		regmap_write(engine->regs, SUN8I_MIXER_DCSC_EN, 0);
+}
+
 static const struct sunxi_engine_ops sun8i_engine_ops = {
-	.commit		= sun8i_mixer_commit,
-	.layers_init	= sun8i_layers_init,
-	.mode_set	= sun8i_mixer_mode_set,
+	.commit				= sun8i_mixer_commit,
+	.layers_init			= sun8i_layers_init,
+	.mode_set			= sun8i_mixer_mode_set,
+	.vblank_quirk			= sun8i_mixer_vblank_quirk,
+	.crtc_changed			= sun8i_mixer_crtc_changed,
+	.apply_color_correction		= sun8i_mixer_apply_color_correction,
+	.disable_color_correction	= sun8i_mixer_disable_color_correction,
 };
 
 static const struct regmap_config sun8i_mixer_regmap_config = {
@@ -565,6 +901,19 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
 	mixer->cfg = of_device_get_match_data(dev);
 	if (!mixer->cfg)
 		return -EINVAL;
+	mixer->engine.has_ctm = mixer->cfg->has_dcsc;
+	mixer->engine.has_sharpness = mixer->cfg->has_lti;
+	mixer->engine.has_saturation = mixer->cfg->has_ase;
+	mixer->engine.has_bw_stretch = mixer->cfg->has_bws;
+	mixer->engine.has_peaking = mixer->cfg->has_peak;
+	mixer->engine.has_fancy_color = mixer->cfg->has_fcc;
+	if (mixer->cfg->has_fce) {
+		mixer->fce = devm_kzalloc(dev, sizeof(*mixer->fce), GFP_KERNEL);
+		if (!mixer->fce)
+			return -ENOMEM;
+		spin_lock_init(&mixer->fce->lock);
+		mixer->engine.has_auto_contrast = true;
+	}
 
 	regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(regs))
@@ -601,7 +950,8 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
 		}
 	}
 
-	mixer->reset = devm_reset_control_get(dev, NULL);
+	/* Shared: the H3's and A83T's mixer 1 is reset with the writeback unit */
+	mixer->reset = devm_reset_control_get_shared(dev, NULL);
 	if (IS_ERR(mixer->reset)) {
 		dev_err(dev, "Couldn't get our reset line\n");
 		return PTR_ERR(mixer->reset);
@@ -669,6 +1019,13 @@ static int sun8i_mixer_bind(struct device *dev, struct device *master,
 	}
 
 	sun8i_mixer_init(mixer);
+
+	/* The writeback connector, when the device tree describes the block */
+	if (mixer->cfg->has_wb) {
+		ret = sun8i_mixer_wb_bind(dev, drm, mixer);
+		if (ret)
+			dev_info(dev, "no writeback connector: %d\n", ret);
+	}
 
 	return 0;
 
@@ -747,6 +1104,34 @@ static const struct sun8i_mixer_cfg sun8i_h3_mixer0_cfg = {
 	.mod_rate	= 432000000,
 	.ui_num		= 3,
 	.vi_num		= 1,
+	.has_wb		= true,
+	.has_dcsc	= true,
+	.has_lti	= true,
+	.has_ase	= true,
+	.has_fce	= true,
+	.has_bws	= true,
+	.has_peak	= true,
+	.has_fcc	= true,
+};
+
+/*
+ * H3/H5 DE2 mixer 1: one VI and one UI channel, both scaled, the BSP's
+ * second (TV) mixer. Its output matrix serves the TV encoder.
+ */
+static const struct sun8i_mixer_cfg sun8i_h3_mixer1_cfg = {
+	.lay_cfg = {
+		.ccsc		= CCSC_MIXER1_LAYOUT,
+		.de_type	= SUN8I_MIXER_DE2,
+		.vi_scaler_num	= 1,
+		.scaler_mask	= 0x3,
+		.scanline_yuv	= 2048,
+		.de2_fcc_alpha	= 1,
+	},
+	.de_type	= SUN8I_MIXER_DE2,
+	.mod_rate	= 432000000,
+	.ui_num		= 1,
+	.vi_num		= 1,
+	.has_tv_csc	= true,
 };
 
 static const struct sun8i_mixer_cfg sun8i_r40_mixer0_cfg = {
@@ -891,6 +1276,10 @@ static const struct of_device_id sun8i_mixer_of_table[] = {
 	{
 		.compatible = "allwinner,sun8i-h3-de2-mixer-0",
 		.data = &sun8i_h3_mixer0_cfg,
+	},
+	{
+		.compatible = "allwinner,sun8i-h3-de2-mixer-1",
+		.data = &sun8i_h3_mixer1_cfg,
 	},
 	{
 		.compatible = "allwinner,sun8i-r40-de2-mixer-0",

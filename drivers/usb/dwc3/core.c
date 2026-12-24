@@ -19,6 +19,7 @@
 #include <linux/interrupt.h>
 #include <linux/ioport.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/list.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -1844,6 +1845,8 @@ static void dwc3_get_properties(struct dwc3 *dwc)
 				"snps,dis-u2-freeclk-exists-quirk");
 	dwc->dis_del_phy_power_chg_quirk = device_property_read_bool(dev,
 				"snps,dis-del-phy-power-chg-quirk");
+	dwc->host_reset_on_resume_quirk = device_property_read_bool(dev,
+				"snps,host-reset-on-resume-quirk");
 	dwc->dis_tx_ipgap_linecheck_quirk = device_property_read_bool(dev,
 				"snps,dis-tx-ipgap-linecheck-quirk");
 	dwc->resume_hs_terminations = device_property_read_bool(dev,
@@ -2514,6 +2517,42 @@ static void dwc3_remove(struct platform_device *pdev)
 }
 
 #ifdef CONFIG_PM
+/*
+ * Reset the xHCI host block (USBCMD.HCRST) of a halted xHC.
+ *
+ * dwc3_core_soft_reset() leaves the host block to the xHCI driver, which resets
+ * it only in its own resume, after this core's resume has brought the PHYs up
+ * again. A resume that follows a suspend in which the controller kept its power
+ * (one that was aborted, say) then brings the PHYs up under a host block still
+ * holding its ports' state. The RK3399 Type-C PHY's USB3 PIPE does not come
+ * ready that way: its start-up sequence wants the controller idle. After the
+ * reset the xHCI driver finds its state lost and re-initialises, as it does
+ * after a suspend in which the controller lost power.
+ */
+static void dwc3_host_block_reset(struct dwc3 *dwc)
+{
+	void __iomem *base;
+	u32 oper, cmd;
+
+	base = ioremap(dwc->xhci_resources[0].start,
+		       resource_size(&dwc->xhci_resources[0]));
+	if (!base)
+		return;
+
+	oper = readl(base) & 0xff;			/* CAPLENGTH */
+	if (readl(base + oper + 0x04) & BIT(0)) {	/* USBSTS.HCHalted */
+		cmd = readl(base + oper);		/* USBCMD */
+		writel(cmd | BIT(1), base + oper);	/* HCRST */
+		/* issued: xhci must re-initialise, even if the poll times out */
+		dwc->xhci_state_lost = true;
+		if (readl_poll_timeout(base + oper, cmd, !(cmd & BIT(1)),
+				       100, 100 * USEC_PER_MSEC))
+			dev_warn(dwc->dev, "xHCI host block reset timed out\n");
+	}
+
+	iounmap(base);
+}
+
 static int dwc3_core_init_for_resume(struct dwc3 *dwc)
 {
 	int ret;
@@ -2525,6 +2564,12 @@ static int dwc3_core_init_for_resume(struct dwc3 *dwc)
 	ret = dwc3_clk_enable(dwc);
 	if (ret)
 		goto assert_reset;
+
+	if (dwc->host_reset_on_resume_quirk &&
+	    (dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST ||
+	     (dwc->current_dr_role == DWC3_GCTL_PRTCAP_OTG &&
+	      dwc->current_otg_role == DWC3_OTG_ROLE_HOST)))
+		dwc3_host_block_reset(dwc);
 
 	ret = dwc3_core_init(dwc);
 	if (ret)
@@ -2624,6 +2669,9 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg)
 	u32		reg;
 	int		i;
 
+	/* set by dwc3_host_block_reset() in this resume only */
+	dwc->xhci_state_lost = false;
+
 	switch (dwc->current_dr_role) {
 	case DWC3_GCTL_PRTCAP_DEVICE:
 		ret = dwc3_core_init_for_resume(dwc);
@@ -2640,8 +2688,11 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg)
 			if (ret)
 				return ret;
 			dwc3_set_prtcap(dwc, DWC3_GCTL_PRTCAP_HOST, true);
+			dwc3_host_resume_state_lost(dwc, dwc->xhci_state_lost);
 			break;
 		}
+		/* no core re-init, so no host block reset in this resume */
+		dwc3_host_resume_state_lost(dwc, false);
 		/* Restore GUSB2PHYCFG bits that were modified in suspend */
 		for (i = 0; i < dwc->num_usb2_ports; i++) {
 			reg = dwc3_readl(dwc, DWC3_GUSB2PHYCFG(i));
@@ -2673,6 +2724,7 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg)
 		dwc3_otg_init(dwc);
 		if (dwc->current_otg_role == DWC3_OTG_ROLE_HOST) {
 			dwc3_otg_host_init(dwc);
+			dwc3_host_resume_state_lost(dwc, dwc->xhci_state_lost);
 		} else if (dwc->current_otg_role == DWC3_OTG_ROLE_DEVICE) {
 			dwc3_gadget_resume(dwc);
 		}

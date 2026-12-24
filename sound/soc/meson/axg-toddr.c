@@ -15,6 +15,7 @@
 #include <sound/soc-dai.h>
 
 #include "axg-fifo.h"
+#include "meson-resample.h"
 
 #define CTRL0_TODDR_SEL_RESAMPLE	BIT(30)
 #define CTRL0_TODDR_EXT_SIGNED		BIT(29)
@@ -24,6 +25,7 @@
 #define CTRL0_TODDR_MSB_POS		GENMASK(12, 8)
 #define CTRL0_TODDR_LSB_POS		GENMASK(7, 3)
 #define CTRL1_TODDR_FORCE_FINISH	BIT(25)
+#define CTRL1_TODDR_SEL_RESAMPLE_A	BIT(27)	/* SM1 */
 #define CTRL1_SEL_SHIFT			28
 
 #define TODDR_MSB_POS	31
@@ -50,12 +52,44 @@ static int g12a_toddr_dai_prepare(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+/*
+ * The rate the FIFO's source runs at: that of its back-ends, which a link's
+ * be_hw_params_fixup may have set apart from the stream's. 0 when the FIFO
+ * has no back-end, -EINVAL when its back-ends disagree.
+ */
+static int axg_toddr_source_rate(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_dpcm *dpcm;
+	unsigned int rate = 0, be_rate;
+
+	for_each_dpcm_be(rtd, substream->stream, dpcm) {
+		be_rate = params_rate(&dpcm->be->dpcm[substream->stream].hw_params);
+		if (rate && be_rate != rate)
+			return -EINVAL;
+		rate = be_rate;
+	}
+
+	return rate;
+}
+
 static int axg_toddr_dai_hw_params(struct snd_pcm_substream *substream,
 				   struct snd_pcm_hw_params *params,
 				   struct snd_soc_dai *dai)
 {
 	struct axg_fifo *fifo = snd_soc_dai_get_drvdata(dai);
 	unsigned int type, width;
+	int src_rate;
+
+	/* Without a resampler, the source must run at the stream's rate */
+	src_rate = axg_toddr_source_rate(substream);
+	if (src_rate < 0)
+		return src_rate;
+	if (src_rate && src_rate != params_rate(params) && !fifo->rsamp) {
+		dev_err(dai->dev, "source at %d Hz, stream at %u Hz, no resampler\n",
+			src_rate, params_rate(params));
+		return -EINVAL;
+	}
 
 	switch (params_physical_width(params)) {
 	case 8:
@@ -180,6 +214,7 @@ static const struct snd_soc_component_driver axg_toddr_component_drv = {
 	.close			= axg_fifo_pcm_close,
 	.hw_params		= axg_fifo_pcm_hw_params,
 	.hw_free		= axg_fifo_pcm_hw_free,
+	.prepare		= axg_fifo_pcm_capture_prepare,
 	.pointer		= axg_fifo_pcm_pointer,
 	.trigger		= axg_fifo_pcm_trigger,
 	.legacy_dai_naming	= 1,
@@ -212,11 +247,105 @@ static int g12a_toddr_dai_startup(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+static void axg_toddr_resample_off(struct axg_fifo *fifo)
+{
+	if (!fifo->rsamp_on)
+		return;
+
+	regmap_update_bits(fifo->map, fifo->rsamp_sel_reg, fifo->rsamp_sel_mask, 0);
+	meson_resample_stop(fifo->rsamp);
+	fifo->rsamp_on = false;
+}
+
+static int g12a_toddr_dai_hw_params(struct snd_pcm_substream *substream,
+				   struct snd_pcm_hw_params *params,
+				   struct snd_soc_dai *dai)
+{
+	struct axg_fifo *fifo = snd_soc_dai_get_drvdata(dai);
+	unsigned int rate = params_rate(params);
+	int src_rate, ret;
+
+	ret = axg_toddr_dai_hw_params(substream, params, dai);
+	if (ret)
+		return ret;
+
+	src_rate = axg_toddr_source_rate(substream);
+	if (!fifo->rsamp || !src_rate || src_rate == rate) {
+		axg_toddr_resample_off(fifo);
+		return 0;
+	}
+
+	/*
+	 * Measured on SM1 (P4 step 4): with 32-bit samples the converted tone
+	 * reads THD+N -107 dB, but when the FIFO keeps fewer bits of the
+	 * block's output it carries spurious tones: -88 dB in S24_LE, -42 dB
+	 * in S16_LE. Take only 32-bit samples until that is understood.
+	 */
+	if (params_width(params) != 32) {
+		dev_err(dai->dev, "resampling needs 32-bit samples, not %d\n",
+			params_width(params));
+		axg_toddr_resample_off(fifo);
+		return -EINVAL;
+	}
+
+	ret = meson_resample_start(fifo->rsamp, fifo->rsamp_src, src_rate,
+				   rate, params_channels(params));
+	if (ret) {
+		dev_err(dai->dev, "resampler %d -> %u Hz failed: %d\n",
+			src_rate, rate, ret);
+		regmap_update_bits(fifo->map, fifo->rsamp_sel_reg,
+				   fifo->rsamp_sel_mask, 0);
+		fifo->rsamp_on = false;
+		return ret;
+	}
+
+	/* Take the resampler's output instead of the source */
+	regmap_update_bits(fifo->map, fifo->rsamp_sel_reg, fifo->rsamp_sel_mask,
+			   fifo->rsamp_sel_mask);
+	fifo->rsamp_on = true;
+
+	return 0;
+}
+
+static int g12a_toddr_dai_hw_free(struct snd_pcm_substream *substream,
+				 struct snd_soc_dai *dai)
+{
+	axg_toddr_resample_off(snd_soc_dai_get_drvdata(dai));
+
+	return 0;
+}
+
+static int g12a_rsamp_toddr_dai_startup(struct snd_pcm_substream *substream,
+				 struct snd_soc_dai *dai)
+{
+	struct axg_fifo *fifo = snd_soc_dai_get_drvdata(dai);
+	int ret;
+
+	ret = g12a_toddr_dai_startup(substream, dai);
+	if (ret)
+		return ret;
+
+	/* Select the source until hw_params says otherwise */
+	if (fifo->rsamp_sel_mask)
+		regmap_update_bits(fifo->map, fifo->rsamp_sel_reg,
+				   fifo->rsamp_sel_mask, 0);
+
+	return 0;
+}
+
+static void g12a_toddr_dai_shutdown(struct snd_pcm_substream *substream,
+				   struct snd_soc_dai *dai)
+{
+	axg_toddr_resample_off(snd_soc_dai_get_drvdata(dai));
+	axg_toddr_dai_shutdown(substream, dai);
+}
+
 static const struct snd_soc_dai_ops g12a_toddr_ops = {
 	.prepare	= g12a_toddr_dai_prepare,
-	.hw_params	= axg_toddr_dai_hw_params,
-	.startup	= g12a_toddr_dai_startup,
-	.shutdown	= axg_toddr_dai_shutdown,
+	.hw_params	= g12a_toddr_dai_hw_params,
+	.hw_free	= g12a_toddr_dai_hw_free,
+	.startup	= g12a_rsamp_toddr_dai_startup,
+	.shutdown	= g12a_toddr_dai_shutdown,
 	.pcm_new	= axg_toddr_pcm_new,
 };
 
@@ -234,6 +363,18 @@ static struct snd_soc_dai_driver g12a_toddr_dai_drv = {
 	.ops		= &g12a_toddr_ops,
 };
 
+static int g12a_toddr_init(struct device *dev, struct axg_fifo *fifo)
+{
+	fifo->rsamp_sel_reg = FIFO_CTRL0;
+	fifo->rsamp_sel_mask = CTRL0_TODDR_SEL_RESAMPLE;
+	fifo->rsamp = devm_meson_resample_get(dev, &fifo->rsamp_src);
+	if (IS_ERR(fifo->rsamp))
+		return dev_err_probe(dev, PTR_ERR(fifo->rsamp),
+				     "failed to get resampler\n");
+
+	return 0;
+}
+
 static const struct snd_soc_component_driver g12a_toddr_component_drv = {
 	.dapm_widgets		= axg_toddr_dapm_widgets,
 	.num_dapm_widgets	= ARRAY_SIZE(axg_toddr_dapm_widgets),
@@ -243,6 +384,7 @@ static const struct snd_soc_component_driver g12a_toddr_component_drv = {
 	.close			= axg_fifo_pcm_close,
 	.hw_params		= g12a_fifo_pcm_hw_params,
 	.hw_free		= axg_fifo_pcm_hw_free,
+	.prepare		= axg_fifo_pcm_capture_prepare,
 	.pointer		= axg_fifo_pcm_pointer,
 	.trigger		= axg_fifo_pcm_trigger,
 	.legacy_dai_naming	= 1,
@@ -251,8 +393,22 @@ static const struct snd_soc_component_driver g12a_toddr_component_drv = {
 static const struct axg_fifo_match_data g12a_toddr_match_data = {
 	.field_threshold	= REG_FIELD(FIFO_CTRL1, 16, 23),
 	.component_drv		= &g12a_toddr_component_drv,
-	.dai_drv		= &g12a_toddr_dai_drv
+	.dai_drv		= &g12a_toddr_dai_drv,
+	.init			= g12a_toddr_init,
 };
+
+/* SM1 takes the resampler's output on CTRL1 (asrc_src_sel_ctrl chips) */
+static int sm1_toddr_init(struct device *dev, struct axg_fifo *fifo)
+{
+	fifo->rsamp_sel_reg = FIFO_CTRL1;
+	fifo->rsamp_sel_mask = CTRL1_TODDR_SEL_RESAMPLE_A;
+	fifo->rsamp = devm_meson_resample_get(dev, &fifo->rsamp_src);
+	if (IS_ERR(fifo->rsamp))
+		return dev_err_probe(dev, PTR_ERR(fifo->rsamp),
+				     "failed to get resampler\n");
+
+	return 0;
+}
 
 static const char * const sm1_toddr_sel_texts[] = {
 	"IN 0", "IN 1", "IN 2",  "IN 3",  "IN 4",  "IN 5",  "IN 6",  "IN 7",
@@ -314,6 +470,7 @@ static const struct snd_soc_component_driver sm1_toddr_component_drv = {
 	.close			= axg_fifo_pcm_close,
 	.hw_params		= g12a_fifo_pcm_hw_params,
 	.hw_free		= axg_fifo_pcm_hw_free,
+	.prepare		= axg_fifo_pcm_capture_prepare,
 	.pointer		= axg_fifo_pcm_pointer,
 	.trigger		= axg_fifo_pcm_trigger,
 	.legacy_dai_naming	= 1,
@@ -322,7 +479,8 @@ static const struct snd_soc_component_driver sm1_toddr_component_drv = {
 static const struct axg_fifo_match_data sm1_toddr_match_data = {
 	.field_threshold	= REG_FIELD(FIFO_CTRL1, 12, 23),
 	.component_drv		= &sm1_toddr_component_drv,
-	.dai_drv		= &g12a_toddr_dai_drv
+	.dai_drv		= &g12a_toddr_dai_drv,
+	.init			= sm1_toddr_init,
 };
 
 static const struct of_device_id axg_toddr_of_match[] = {

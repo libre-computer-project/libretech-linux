@@ -14,6 +14,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mc146818rtc.h>
+#include <linux/mutex.h>
 
 #include "../internal.h"
 
@@ -55,6 +56,22 @@ static acpi_status acpi_cmos_rtc_space_handler(u32 function,
 	return AE_BAD_PARAMETER;
 }
 
+/**
+ * acpi_install_cmos_rtc_space_handler - install the SystemCMOS handler
+ * @handle: the CMOS RTC or ACPI TAD device asking for it; unused, see below
+ *
+ * The handler is installed once, at the namespace root, rather than on
+ * @handle. ACPICA serves a region only from a handler on the region's own
+ * scope or an ancestor of it, and firmware declares SystemCMOS regions
+ * outside the RTC device (e.g. under the EC), which a handler on the RTC or
+ * TAD device never reaches. A device that installs its own SystemCMOS
+ * handler would still take precedence for its subtree; none does. Only this
+ * file's scan handler calls it, serialized by the ACPI scan lock, and the
+ * handler is never removed.
+ *
+ * Return: 1 if installed by this call, 0 if already installed, -ENODEV on
+ * failure.
+ */
 static int acpi_install_cmos_rtc_space_handler(acpi_handle handle)
 {
 	static bool cmos_rtc_space_handler_present __read_mostly;
@@ -63,7 +80,7 @@ static int acpi_install_cmos_rtc_space_handler(acpi_handle handle)
 	if (cmos_rtc_space_handler_present)
 		return 0;
 
-	status = acpi_install_address_space_handler(handle,
+	status = acpi_install_address_space_handler(ACPI_ROOT_OBJECT,
 						    ACPI_ADR_SPACE_CMOS,
 						    acpi_cmos_rtc_space_handler,
 						    NULL, NULL);

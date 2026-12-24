@@ -88,6 +88,7 @@ struct mmc_fixup {
 #define CID_MANFID_GIGASTONE    0x12
 #define CID_MANFID_MICRON       0x13
 #define CID_MANFID_SAMSUNG      0x15
+#define CID_MANFID_SAMSUNG_SD   0x1B
 #define CID_MANFID_APACER       0x27
 #define CID_MANFID_SANDISK_MMC  0x45
 #define CID_MANFID_SWISSBIT     0x5D
@@ -285,6 +286,21 @@ static inline int mmc_card_broken_hpi(const struct mmc_card *c)
 static inline int mmc_card_broken_sd_discard(const struct mmc_card *c)
 {
 	return c->quirks & MMC_QUIRK_BROKEN_SD_DISCARD;
+}
+
+static inline int mmc_card_broken_sd_erase(const struct mmc_card *c)
+{
+	return c->quirks & MMC_QUIRK_BROKEN_SD_ERASE;
+}
+
+static inline int mmc_card_broken_sd_erase_busy(const struct mmc_card *c)
+{
+	return c->quirks & MMC_QUIRK_BROKEN_SD_ERASE_BUSY;
+}
+
+static inline int mmc_card_sd_slow_erase(const struct mmc_card *c)
+{
+	return c->quirks & MMC_QUIRK_SD_SLOW_ERASE;
 }
 
 static inline int mmc_card_broken_sd_cache(const struct mmc_card *c)

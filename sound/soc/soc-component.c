@@ -1398,9 +1398,16 @@ static void snd_soc_component_set_name_prefix(struct snd_soc_component *componen
 	component->name_prefix = str;
 }
 
-void snd_soc_component_remove(struct snd_soc_component *component, int probed)
+void snd_soc_component_remove(struct snd_soc_component *component, struct snd_soc_card *card,
+			      int probed)
 {
-	if (!component->card)
+	/*
+	 * Only the card a component is bound to may remove it. When a card
+	 * fails to bind because one of its components is already bound to
+	 * another card, its cleanup still walks that component; removing it
+	 * would unlink it from the other card and free its DAPM context.
+	 */
+	if (component->card != card)
 		return;
 
 	if (probed && component->driver->remove)
@@ -1501,7 +1508,7 @@ int snd_soc_component_probe(struct snd_soc_component *component, struct snd_soc_
 
 err_probe:
 	if (ret < 0)
-		snd_soc_component_remove(component, probed);
+		snd_soc_component_remove(component, card, probed);
 
 	return ret;
 }

@@ -95,11 +95,11 @@ static int simple_parse_dai(struct simple_util_priv *priv,
 		dlc->dai_name = snd_soc_dai_name(dai);
 		dlc->dai_args = snd_soc_copy_dai_args(dev, &args);
 		if (!dlc->dai_args)
-			goto end;
+			goto put;
 	} else {
 		ret = snd_soc_get_dlc(&args, &resolved_dlc);
 		if (ret < 0)
-			goto end;
+			goto put;
 
 		/* Keep fallback dai_name valid across component rebind */
 		fallback_dai_name = resolved_dlc.dai_name;
@@ -107,10 +107,8 @@ static int simple_parse_dai(struct simple_util_priv *priv,
 			fallback_dai_name = devm_kstrdup_const(dev, fallback_dai_name,
 							       GFP_KERNEL);
 			ret = -ENOMEM;
-			if (!fallback_dai_name) {
-				of_node_put(resolved_dlc.of_node);
-				goto end;
-			}
+			if (!fallback_dai_name)
+				goto put;	/* resolved_dlc.of_node is args.np */
 		}
 
 		dlc->of_node = resolved_dlc.of_node;
@@ -121,6 +119,16 @@ static int simple_parse_dai(struct simple_util_priv *priv,
 	if (is_single_link)
 		*is_single_link = !args.args_count;
 	ret = 0;
+	goto end;
+put:
+	/*
+	 * of_parse_phandle_with_args() took a reference on args.np that only
+	 * dlc->of_node keeps (put by simple_util_clean_reference()). On a
+	 * failure nothing keeps it: drop it here, or every probe deferral --
+	 * a card whose codec has not registered yet -- leaks one on the codec's
+	 * node, which an overlay's removal then reports as unbalanced.
+	 */
+	of_node_put(args.np);
 end:
 	return simple_ret(priv, ret);
 }

@@ -4,7 +4,11 @@
  * Author: Jacob Chen <jacob-chen@iotwrt.com>
  */
 
+#include <linux/bitfield.h>
+#include <linux/delay.h>
 #include <linux/pm_runtime.h>
+
+#include <media/v4l2-common.h>
 
 #include "rga-hw.h"
 #include "rga.h"
@@ -37,7 +41,7 @@ static unsigned int rga_get_scaling(unsigned int src, unsigned int dst)
 }
 
 static struct rga_corners_addrs
-rga_get_corner_addrs(struct rga_frame *frm, struct rga_addrs *addrs,
+rga_get_corner_addrs(const struct rga_frame *frm, const struct rga_addrs *addrs,
 		     unsigned int x, unsigned int y, unsigned int w, unsigned int h)
 {
 	struct rga_corners_addrs corner_addrs;
@@ -55,15 +59,11 @@ rga_get_corner_addrs(struct rga_frame *frm, struct rga_addrs *addrs,
 	/* x_div is only used for the u/v planes.
 	 * When the format doesn't have these, use 1 to avoid a division by zero.
 	 */
-	if (format_info->bpp[1])
-		x_div = format_info->hdiv * format_info->bpp_div[1] /
-			format_info->bpp[1];
-	else
-		x_div = 1;
+	x_div = rga_info_chroma_xdiv(format_info);
 	y_div = format_info->vdiv;
 	y_stride = frm->pix.plane_fmt[0].bytesperline;
 	uv_stride = y_stride / x_div;
-	pixel_width = y_stride / frm->pix.width;
+	pixel_width = rga_info_pixel_bytes(format_info);
 
 	lt->y_addr = addrs->y_addr + y * y_stride + x * pixel_width;
 	lt->u_addr = addrs->u_addr + (y / y_div) * uv_stride + x / x_div;
@@ -120,45 +120,52 @@ static struct rga_addrs *rga_lookup_draw_pos(struct rga_corners_addrs *corner_ad
 	return NULL;
 }
 
-static void rga_cmd_set_src_addr(struct rga_ctx *ctx, dma_addr_t dma_addr)
+/*
+ * Each surface's MMU_CTRL1 nibble: the enable bit alone, as the vendor driver
+ * programs it (librga's mmu_flag gives src0/dst_mmu_flag = 1, and
+ * rga2_set_mmu_reg_info() writes that nibble). With flush and prefetch set as
+ * well (0x7), RK3328 returned a quarter of its frames as done without writing
+ * them, its chains timed out several times a minute, and the engine wrote its
+ * output into kernel memory
+ * (B277).
+ */
+#define RGA_MMU_SURFACE_EN	0x1
+
+static void rga_cmd_set_src_addr(u32 *dest, dma_addr_t dma_addr)
 {
-	u32 *dest = ctx->cmdbuf_virt;
 	unsigned int reg;
 
 	reg = RGA_MMU_SRC_BASE - RGA_MODE_BASE_REG;
 	dest[reg >> 2] = dma_addr >> 4;
 
 	reg = RGA_MMU_CTRL1 - RGA_MODE_BASE_REG;
-	dest[reg >> 2] |= 0x7;
+	dest[reg >> 2] |= RGA_MMU_SURFACE_EN;
 }
 
-static void rga_cmd_set_src1_addr(struct rga_ctx *ctx, dma_addr_t dma_addr)
+static void rga_cmd_set_src1_addr(u32 *dest, dma_addr_t dma_addr)
 {
-	u32 *dest = ctx->cmdbuf_virt;
 	unsigned int reg;
 
 	reg = RGA_MMU_SRC1_BASE - RGA_MODE_BASE_REG;
 	dest[reg >> 2] = dma_addr >> 4;
 
 	reg = RGA_MMU_CTRL1 - RGA_MODE_BASE_REG;
-	dest[reg >> 2] |= 0x7 << 4;
+	dest[reg >> 2] |= RGA_MMU_SURFACE_EN << 4;
 }
 
-static void rga_cmd_set_dst_addr(struct rga_ctx *ctx, dma_addr_t dma_addr)
+static void rga_cmd_set_dst_addr(u32 *dest, dma_addr_t dma_addr)
 {
-	u32 *dest = ctx->cmdbuf_virt;
 	unsigned int reg;
 
 	reg = RGA_MMU_DST_BASE - RGA_MODE_BASE_REG;
 	dest[reg >> 2] = dma_addr >> 4;
 
 	reg = RGA_MMU_CTRL1 - RGA_MODE_BASE_REG;
-	dest[reg >> 2] |= 0x7 << 8;
+	dest[reg >> 2] |= RGA_MMU_SURFACE_EN << 8;
 }
 
-static void rga_cmd_set_trans_info(struct rga_ctx *ctx)
+static void rga_cmd_set_trans_info(u32 *dest, const struct rga_params *p)
 {
-	u32 *dest = ctx->cmdbuf_virt;
 	unsigned int scale_dst_w, scale_dst_h;
 	unsigned int src_h, src_w, dst_h, dst_w;
 	union rga_src_info src_info;
@@ -170,13 +177,13 @@ static void rga_cmd_set_trans_info(struct rga_ctx *ctx)
 	union rga_dst_vir_info dst_vir_info;
 	union rga_dst_act_info dst_act_info;
 	u32 in_stride, out_stride;
-	struct rga_fmt *in_fmt = ctx->in.fmt;
-	struct rga_fmt *out_fmt = ctx->out.fmt;
+	struct rga_fmt *in_fmt = p->in.fmt;
+	struct rga_fmt *out_fmt = p->out.fmt;
 
-	src_h = ctx->in.crop.height;
-	src_w = ctx->in.crop.width;
-	dst_h = ctx->out.crop.height;
-	dst_w = ctx->out.crop.width;
+	src_h = p->in.crop.height;
+	src_w = p->in.crop.width;
+	dst_h = p->out.crop.height;
+	dst_w = p->out.crop.width;
 
 	src_info.val = dest[(RGA_SRC_INFO - RGA_MODE_BASE_REG) >> 2];
 	dst_info.val = dest[(RGA_DST_INFO - RGA_MODE_BASE_REG) >> 2];
@@ -199,35 +206,52 @@ static void rga_cmd_set_trans_info(struct rga_ctx *ctx)
 
 	if (RGA_COLOR_FMT_IS_YUV(in_fmt->hw_format) &&
 	    RGA_COLOR_FMT_IS_RGB(out_fmt->hw_format)) {
-		switch (ctx->in.pix.colorspace) {
-		case V4L2_COLORSPACE_REC709:
+		/*
+		 * Measured on the RK3328 RGA2 (a fit of the RGB output on Y, Cb,
+		 * Cr): the source BT601_R0 and BT709_R0 decode LIMITED-range
+		 * BT.601 / BT.709.  BT601_R1 takes full-range BT.601; the 2-bit
+		 * field has no full-range BT.709 (RGA_SRC_CSC_MODE_BT709_R1 does
+		 * not fit), so rga_adjust_and_map_format() answers that with
+		 * limited range.
+		 */
+		if (p->in.pix.colorspace == V4L2_COLORSPACE_REC709)
 			src_info.data.csc_mode = RGA_SRC_CSC_MODE_BT709_R0;
-			break;
-		default:
+		else if (p->in.pix.quantization == V4L2_QUANTIZATION_FULL_RANGE)
+			src_info.data.csc_mode = RGA_SRC_CSC_MODE_BT601_R1;
+		else
 			src_info.data.csc_mode = RGA_SRC_CSC_MODE_BT601_R0;
-			break;
-		}
 	}
 
 	if (RGA_COLOR_FMT_IS_RGB(in_fmt->hw_format) &&
 	    RGA_COLOR_FMT_IS_YUV(out_fmt->hw_format)) {
-		switch (ctx->out.pix.colorspace) {
-		case V4L2_COLORSPACE_REC709:
-			dst_info.data.csc_mode = RGA_SRC_CSC_MODE_BT709_R0;
-			break;
-		default:
+		/*
+		 * Measured on the RK3328 RGA2: BT601_R0 writes full-range BT.601
+		 * and BT601_R1 limited-range BT.601 (each within 1 code value).
+		 * Mode 3 (BT709_R0) is neither BT.709 range: full-range BT.709
+		 * coefficients with the output clipped to 16-235/240 (13-14 code
+		 * values off on saturated colours), so RGB -> YUV is always
+		 * BT.601, and rga_adjust_and_map_format() never reports REC709
+		 * for it.  Program the range the capture format reports: full
+		 * only when it says so, otherwise limited (a YUV format's
+		 * default quantization).
+		 */
+		if (p->out.pix.quantization == V4L2_QUANTIZATION_FULL_RANGE)
 			dst_info.data.csc_mode = RGA_DST_CSC_MODE_BT601_R0;
-			break;
-		}
+		else
+			dst_info.data.csc_mode = RGA_DST_CSC_MODE_BT601_R1;
 	}
 
-	if (ctx->vflip)
+	/*
+	 * MIRR_MODE_X mirrors along x (a horizontal flip), MIRR_MODE_Y along y,
+	 * as the start-corner table in rga_lookup_draw_pos() assumes.
+	 */
+	if (p->hflip)
 		src_info.data.mir_mode |= RGA_SRC_MIRR_MODE_X;
 
-	if (ctx->hflip)
+	if (p->vflip)
 		src_info.data.mir_mode |= RGA_SRC_MIRR_MODE_Y;
 
-	switch (ctx->rotate) {
+	switch (p->rotate) {
 	case 90:
 		src_info.data.rot_mode = RGA_SRC_ROT_MODE_90_DEGREE;
 		break;
@@ -287,14 +311,14 @@ static void rga_cmd_set_trans_info(struct rga_ctx *ctx)
 	 * Calculate the framebuffer virtual strides and active size,
 	 * note that the step of vir_stride / vir_width is 4 byte words
 	 */
-	in_stride = ctx->in.pix.plane_fmt[0].bytesperline;
+	in_stride = p->in.pix.plane_fmt[0].bytesperline;
 	src_vir_info.data.vir_stride = in_stride >> 2;
 	src_vir_info.data.vir_width = in_stride >> 2;
 
 	src_act_info.data.act_height = src_h - 1;
 	src_act_info.data.act_width = src_w - 1;
 
-	out_stride = ctx->out.pix.plane_fmt[0].bytesperline;
+	out_stride = p->out.pix.plane_fmt[0].bytesperline;
 	dst_vir_info.data.vir_stride = out_stride >> 2;
 	dst_act_info.data.act_height = dst_h - 1;
 	dst_act_info.data.act_width = dst_w - 1;
@@ -312,22 +336,21 @@ static void rga_cmd_set_trans_info(struct rga_ctx *ctx)
 	dest[(RGA_DST_INFO - RGA_MODE_BASE_REG) >> 2] = dst_info.val;
 }
 
-static void rga_cmd_set_src_info(struct rga_ctx *ctx,
-				 struct rga_addrs *addrs)
+static void rga_cmd_set_src_info(u32 *dest, const struct rga_params *p,
+				 const struct rga_addrs *addrs)
 {
 	struct rga_corners_addrs src_corner_addrs;
-	u32 *dest = ctx->cmdbuf_virt;
 	unsigned int src_h, src_w, src_x, src_y;
 
-	src_h = ctx->in.crop.height;
-	src_w = ctx->in.crop.width;
-	src_x = ctx->in.crop.left;
-	src_y = ctx->in.crop.top;
+	src_h = p->in.crop.height;
+	src_w = p->in.crop.width;
+	src_x = p->in.crop.left;
+	src_y = p->in.crop.top;
 
 	/*
 	 * Calculate the source framebuffer base address with offset pixel.
 	 */
-	src_corner_addrs = rga_get_corner_addrs(&ctx->in, addrs,
+	src_corner_addrs = rga_get_corner_addrs(&p->in, addrs,
 						src_x, src_y, src_w, src_h);
 
 	dest[(RGA_SRC_Y_RGB_BASE_ADDR - RGA_MODE_BASE_REG) >> 2] =
@@ -338,27 +361,26 @@ static void rga_cmd_set_src_info(struct rga_ctx *ctx,
 		src_corner_addrs.left_top.v_addr;
 }
 
-static void rga_cmd_set_dst_info(struct rga_ctx *ctx,
-				 struct rga_addrs *addrs)
+static void rga_cmd_set_dst_info(u32 *dest, const struct rga_params *p,
+				 const struct rga_addrs *addrs)
 {
 	struct rga_addrs *dst_addrs;
 	struct rga_corners_addrs corner_addrs;
-	u32 *dest = ctx->cmdbuf_virt;
 	unsigned int dst_h, dst_w, dst_x, dst_y;
 	unsigned int mir_mode = 0;
 	unsigned int rot_mode = 0;
 
-	dst_h = ctx->out.crop.height;
-	dst_w = ctx->out.crop.width;
-	dst_x = ctx->out.crop.left;
-	dst_y = ctx->out.crop.top;
+	dst_h = p->out.crop.height;
+	dst_w = p->out.crop.width;
+	dst_x = p->out.crop.left;
+	dst_y = p->out.crop.top;
 
-	if (ctx->vflip)
+	if (p->hflip)
 		mir_mode |= RGA_SRC_MIRR_MODE_X;
-	if (ctx->hflip)
+	if (p->vflip)
 		mir_mode |= RGA_SRC_MIRR_MODE_Y;
 
-	switch (ctx->rotate) {
+	switch (p->rotate) {
 	case 90:
 		rot_mode = RGA_SRC_ROT_MODE_90_DEGREE;
 		break;
@@ -376,20 +398,27 @@ static void rga_cmd_set_dst_info(struct rga_ctx *ctx,
 	/*
 	 * Configure the dest framebuffer base address with pixel offset.
 	 */
-	corner_addrs = rga_get_corner_addrs(&ctx->out, addrs, dst_x, dst_y, dst_w, dst_h);
+	corner_addrs = rga_get_corner_addrs(&p->out, addrs, dst_x, dst_y, dst_w, dst_h);
 	dst_addrs = rga_lookup_draw_pos(&corner_addrs, rot_mode, mir_mode);
 
 	dest[(RGA_DST_Y_RGB_BASE_ADDR - RGA_MODE_BASE_REG) >> 2] =
 		dst_addrs->y_addr;
+	/*
+	 * The destination UV-swap bit is ignored for planar YUV420 (measured on
+	 * the RK3328: a YVU420 capture came out in YUV420 plane order with the bit
+	 * set or clear), so write YVU420's V plane through the Cb base address and
+	 * its U plane through the Cr base address instead.
+	 */
+	if (p->out.pix.pixelformat == V4L2_PIX_FMT_YVU420)
+		swap(dst_addrs->u_addr, dst_addrs->v_addr);
 	dest[(RGA_DST_CB_BASE_ADDR - RGA_MODE_BASE_REG) >> 2] =
 		dst_addrs->u_addr;
 	dest[(RGA_DST_CR_BASE_ADDR - RGA_MODE_BASE_REG) >> 2] =
 		dst_addrs->v_addr;
 }
 
-static void rga_cmd_set_mode(struct rga_ctx *ctx)
+static void rga_cmd_set_mode(u32 *dest, const struct rga_params *p)
 {
-	u32 *dest = ctx->cmdbuf_virt;
 	union rga_mode_ctrl mode;
 	union rga_alpha_ctrl0 alpha_ctrl0;
 	union rga_alpha_ctrl1 alpha_ctrl1;
@@ -402,59 +431,195 @@ static void rga_cmd_set_mode(struct rga_ctx *ctx)
 	mode.data.render = RGA_MODE_RENDER_BITBLT;
 	mode.data.bitblt = RGA_MODE_BITBLT_MODE_SRC_TO_DST;
 
-	/* disable alpha blending */
+	if (p->alpha < 255) {
+		/*
+		 * Enable global alpha blending.  Program the alpha/ROP block
+		 * to multiply source pixels by the global alpha value.
+		 *
+		 * ALPHA_CTRL0: enable the alpha/ROP block, select alpha mode
+		 * (not ROP), and set the source global alpha value.
+		 *
+		 * ALPHA_CTRL1: configure source channel for global alpha
+		 * blend with color pre-multiplication.  Destination channel
+		 * is unused in SRC_TO_DST bitblt mode.
+		 */
+		alpha_ctrl0.data.rop_en = 1;
+		alpha_ctrl0.data.rop_select = RGA_ALPHA_SELECT_ALPHA;
+		alpha_ctrl0.data.src_fading_val = p->alpha;
+
+		alpha_ctrl1.data.src_blend_m0 = RGA_ALPHA_BLEND_GLOBAL;
+		alpha_ctrl1.data.src_alpha_m0 = RGA_ALPHA_NORMAL;
+		alpha_ctrl1.data.src_factor_m0 = RGA_ALPHA_FACTOR_ONE;
+		alpha_ctrl1.data.src_alpha_cal_m0 = RGA_ALPHA_CAL_NORMAL;
+		alpha_ctrl1.data.src_color_m0 = RGA_ALPHA_COLOR_MULTIPLY_CAL;
+	}
+
 	dest[(RGA_ALPHA_CTRL0 - RGA_MODE_BASE_REG) >> 2] = alpha_ctrl0.val;
 	dest[(RGA_ALPHA_CTRL1 - RGA_MODE_BASE_REG) >> 2] = alpha_ctrl1.val;
 
 	dest[(RGA_MODE_CTRL - RGA_MODE_BASE_REG) >> 2] = mode.val;
 }
 
-static void rga_cmd_set(struct rga_ctx *ctx,
-			struct rga_vb_buffer *src, struct rga_vb_buffer *dst)
+/*
+ * Build one job's command at slot @idx of the command buffer (each slot
+ * one 32-word command, RGA_CMDBUF_SIZE): memory only, no engine register
+ * written. @src and @dst are the buffers' RGA MMU tables, the addresses
+ * each plane's start in its mapping.
+ */
+static void rga_hw_build(struct rockchip_rga *rga, unsigned int idx,
+			 const struct rga_params *p,
+			 dma_addr_t src, const struct rga_addrs *src_addrs,
+			 dma_addr_t dst, const struct rga_addrs *dst_addrs)
 {
-	struct rockchip_rga *rga = ctx->rga;
+	u32 *dest = rga->cmdbuf_virt + idx * RGA_CMDBUF_SIZE;
 
-	rga_cmd_set_src_addr(ctx, src->dma_desc_pa);
-	/*
-	 * Due to hardware bug,
-	 * src1 mmu also should be configured when using alpha blending.
-	 */
-	rga_cmd_set_src1_addr(ctx, dst->dma_desc_pa);
+	memset(dest, 0, RGA_CMDBUF_SIZE);
 
-	rga_cmd_set_dst_addr(ctx, dst->dma_desc_pa);
+	if (src)
+		rga_cmd_set_src_addr(dest, src);
+	if (dst) {
+		/*
+		 * Due to hardware bug,
+		 * src1 mmu also should be configured when using alpha blending.
+		 */
+		rga_cmd_set_src1_addr(dest, dst);
+		rga_cmd_set_dst_addr(dest, dst);
+	}
+	rga_cmd_set_mode(dest, p);
 
-	rga_cmd_set_src_info(ctx, &src->dma_addrs);
-	rga_cmd_set_dst_info(ctx, &dst->dma_addrs);
+	rga_cmd_set_src_info(dest, p, src_addrs);
+	rga_cmd_set_dst_info(dest, p, dst_addrs);
+	rga_cmd_set_trans_info(dest, p);
+}
 
-	rga_write(rga, RGA_CMD_BASE, ctx->cmdbuf_phy);
+/*
+ * Run the first @n commands of the command buffer as one chain: CMD_BASE at
+ * the buffer, then CMD_CTRL with INCR_NUM = n - 1 (bits 12:3) and
+ * CMD_LINE_ST_P (bit 0). One interrupt (ALL_CMD_DONE) ends the chain;
+ * RGA_STATUS1 counts the finished commands (rga_hw_chain_progress()).
+ */
+/*
+ * The block's own protected soft reset, the one the BSP issues (rga3/rga2_reg_info.c
+ * rga2_soft_reset()): both clock domains, with RST_PROTECT_P, then wait for
+ * SYS_CTRL bit 0 to fall. Callable in atomic context: it busy-waits at most
+ * RGA_SOFT_RESET_TIMEOUT_US. Returns true when the reset completed.
+ */
+static bool rga_hw_soft_reset(struct rockchip_rga *rga)
+{
+	unsigned int i;
+
+	rga_write(rga, RGA_SYS_CTRL, RGA_SYS_CTRL_ACLK_SRESET_P |
+		  RGA_SYS_CTRL_CCLK_SRESET_P | RGA_SYS_CTRL_RST_PROTECT_P);
+
+	for (i = 0; i < RGA_SOFT_RESET_TIMEOUT_US; i++) {
+		if (!(rga_read(rga, RGA_SYS_CTRL) & RGA_SYS_CTRL_OP_ST_P))
+			return true;
+		udelay(1);
+	}
+	return false;
+}
+
+/* The block still reports a chain running (RGA_STATUS1 SW_RGA_STA) */
+static bool rga_hw_running(struct rockchip_rga *rga)
+{
+	return rga_read(rga, RGA_STATUS1) & RGA_STATUS1_SW_RGA_STA;
+}
+
+/*
+ * The start sequence, as the BSP runs it for RGA 3.2.63318 (rga3/rga_drv.c sets
+ * RGA_HW_ISSUE_DIS_AUTO_RST for that version; rga2_reg_info.c rga2_set_reg()):
+ * AUTO_RST is never enabled on this block. Instead, with the interrupt enables
+ * and the mode control cleared, a protected soft reset precedes every start;
+ * then master mode with automatic clock gating, the done and error interrupts,
+ * and the BSP's read-outstanding limit.
+ *
+ * B263/B277: the driver used to start with SYS_CTRL 0x22 -- CMD_MODE|AUTO_RST,
+ * without RST_PROTECT_P -- and a chain kicked after a timeout's reset then ran
+ * with none of its command loaded, until the RGA's bus could no longer idle and
+ * the machine stopped.
+ *
+ *
+ * A soft reset that does not complete leaves the block still running whatever
+ * it was on, so the chain is not started over it: its jobs stay unstarted, and
+ * the core's watchdog ends them through rga_be_reset(), which goes on to the CRU
+ * lines and marks the engine dead if they fail too.
+ */
+static void rga_hw_kick_chain(struct rockchip_rga *rga, unsigned int n)
+{
+	rga_write(rga, RGA_INT, 0);
+	rga_write(rga, RGA_MODE_BASE_REG, 0);
+	if (!rga_hw_soft_reset(rga)) {
+		dev_err_ratelimited(rga->dev,
+				    "soft reset before start did not complete: chain not started\n");
+		return;
+	}
+
+	rga_write(rga, RGA_CMD_BASE, rga->cmdbuf_phy);
 
 	/* sync CMD buf for RGA */
-	dma_sync_single_for_device(rga->dev, ctx->cmdbuf_phy,
-				   PAGE_SIZE, DMA_BIDIRECTIONAL);
+	dma_sync_single_for_device(rga->dev, rga->cmdbuf_phy,
+				   n * RGA_CMDBUF_SIZE, DMA_BIDIRECTIONAL);
+
+	rga_write(rga, RGA_SYS_CTRL, RGA_SYS_CTRL_AUTO_CKG | RGA_SYS_CTRL_CMD_MODE);
+
+	rga_write(rga, RGA_INT, RGA_INT_ALL_CMD_DONE_EN | RGA_INT_MMU_EN |
+		  RGA_INT_ERROR_EN);
+
+	rga_write(rga, RGA_CMD_CTRL,
+		  FIELD_PREP(RGA_CMD_CTRL_MAX_RD_OUTSTANDING, 0x3f) |
+		  FIELD_PREP(RGA_CMD_CTRL_INCR_NUM, n - 1) | RGA_CMD_CTRL_CMD_LINE_ST_P);
 }
 
-static void rga_hw_setup_cmdbuf(struct rga_ctx *ctx)
+/* How many commands of the running (or last) chain have finished */
+static unsigned int rga_hw_chain_progress(struct rockchip_rga *rga)
 {
-	memset(ctx->cmdbuf_virt, 0, RGA_CMDBUF_SIZE);
-
-	rga_cmd_set_mode(ctx);
-	rga_cmd_set_trans_info(ctx);
+	return FIELD_GET(RGA_STATUS1_SW_CMD_CUR_NUM, rga_read(rga, RGA_STATUS1));
 }
 
-static void rga_hw_start(struct rockchip_rga *rga,
-			 struct rga_vb_buffer *src,  struct rga_vb_buffer *dst)
+/*
+ * The chain's interrupt: clear what it raised, and say whether the chain ended
+ * and how many of its commands finished.
+ *
+ * B261: an error or MMU fault ends the chain here, as the BSP's rga2_irq() does.
+ * The block stays running after one and raises it again, so a handler that only
+ * clears the flag and waits for ALL_CMD_DONE turns a faulting block into an
+ * interrupt storm (RCU stalled for 190 s). Read the progress first,
+ * then stop the block with its protected soft reset. The command it was on is
+ * the failing one, so it does not count as finished.
+ */
+static bool rga_hw_chain_irq(struct rockchip_rga *rga, unsigned int *finished,
+			     int *err_status)
 {
-	struct rga_ctx *ctx = rga->curr;
+	unsigned int cur;
+	int intr;
 
-	rga_cmd_set(ctx, src, dst);
+	intr = rga_read(rga, RGA_INT) & 0xf;
 
-	rga_write(rga, RGA_SYS_CTRL, 0x00);
+	rga_mod(rga, RGA_INT, intr << 4, 0xf << 4);
 
-	rga_write(rga, RGA_SYS_CTRL, 0x22);
+	if (intr & (RGA_INT_ERROR_FLAG | RGA_INT_MMU_FLAG)) {
+		cur = rga_hw_chain_progress(rga);
+		/*
+		 * D1 (R2-RM-7): mask RGA interrupts immediately and defer soft
+		 * reset to twod_core's process-context reset worker instead of
+		 * busy-waiting up to 1000 us in hard IRQ.
+		 */
+		rga_write(rga, RGA_INT, 0);
+		dev_err_ratelimited(rga->dev, "%s interrupt after %u commands: scheduling reset\n",
+				    intr & RGA_INT_ERROR_FLAG ? "bus error" : "MMU fault", cur);
+		*finished = cur ? cur - 1 : 0;
+		*err_status = (intr & RGA_INT_MMU_FLAG) ? -EFAULT : -EIO;
+		return true;
+	}
 
-	rga_write(rga, RGA_INT, 0x600);
+	/* ALL_CMD_DONE: the chain ended; STATUS1 says how many commands finished */
+	if (intr & RGA_INT_ALL_CMD_DONE_FLAG) {
+		*finished = rga_hw_chain_progress(rga);
+		*err_status = 0;
+		return true;
+	}
 
-	rga_write(rga, RGA_CMD_CTRL, 0x1);
+	return false;
 }
 
 static bool rga_handle_irq(struct rockchip_rga *rga)
@@ -500,15 +665,35 @@ static struct rga_fmt formats[] = {
 		.color_swap = RGA_COLOR_RB_SWAP,
 		.hw_format = RGA_COLOR_FMT_RGB888,
 	},
+	/*
+	 * The 16-bit ARGB formats are not symmetric. With the same format and
+	 * swap the engine WRITES A,R,G,B (ARGB444 / ARGB555) but READS R,G,B,A
+	 * (RGBA444 / RGBA555), and no source swap value reads A,R,G,B (all eight
+	 * measured on the RK3328). So each fourcc is offered on one queue only.
+	 */
 	{
 		.fourcc = V4L2_PIX_FMT_ARGB444,
 		.color_swap = RGA_COLOR_RB_SWAP,
 		.hw_format = RGA_COLOR_FMT_ABGR4444,
+		.dir = RGA_FMT_DST,
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_ARGB555,
 		.color_swap = RGA_COLOR_RB_SWAP,
 		.hw_format = RGA_COLOR_FMT_ABGR1555,
+		.dir = RGA_FMT_DST,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_RGBA444,
+		.color_swap = RGA_COLOR_RB_SWAP,
+		.hw_format = RGA_COLOR_FMT_ABGR4444,
+		.dir = RGA_FMT_SRC,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_RGBA555,
+		.color_swap = RGA_COLOR_RB_SWAP,
+		.hw_format = RGA_COLOR_FMT_ABGR1555,
+		.dir = RGA_FMT_SRC,
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_RGB565,
@@ -557,17 +742,48 @@ static struct rga_fmt formats[] = {
 	},
 };
 
+static bool rga_fmt_dir_ok(const struct rga_fmt *fmt, bool is_output)
+{
+	return !fmt->dir || (fmt->dir & (is_output ? RGA_FMT_SRC : RGA_FMT_DST));
+}
+
 static void *rga_adjust_and_map_format(struct rga_ctx *ctx,
 				       struct v4l2_pix_format_mplane *format,
 				       bool is_output)
 {
+	const struct v4l2_pix_format_mplane *other_format;
+	const struct v4l2_format_info *format_info, *other_format_info;
 	unsigned int i;
 
 	if (!format)
 		return &formats[0];
 
+	/*
+	 * The RGA2's colour conversions, as measured on the RK3328 (see
+	 * rga_cmd_set_trans_info()): RGB -> YUV writes BT.601 only, and
+	 * YUV -> RGB has no full-range BT.709 decode.  Report what the
+	 * engine does; YUV -> YUV converts no colour and is left alone.
+	 *
+	 * A YUV capture of an RGB source keeps the source's colorspace (the
+	 * core copies it there, and the primaries are the source's), so the
+	 * encoding is what says BT.601: set it explicitly.  Left at DEFAULT,
+	 * a REC709 colorspace implies BT.709, and a SET_CSC request for
+	 * BT.709 or BT.2020 would be granted while BT.601 is written.
+	 */
+	format_info = v4l2_format_info(format->pixelformat);
+	other_format = is_output ? &ctx->out.pix : &ctx->in.pix;
+	other_format_info = v4l2_format_info(other_format->pixelformat);
+	if (v4l2_is_format_yuv(format_info) &&
+	    v4l2_is_format_rgb(other_format_info)) {
+		if (!is_output)
+			format->ycbcr_enc = V4L2_YCBCR_ENC_601;
+		else if (format->colorspace == V4L2_COLORSPACE_REC709)
+			format->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+	}
+
 	for (i = 0; i < ARRAY_SIZE(formats); i++) {
-		if (formats[i].fourcc == format->pixelformat)
+		if (formats[i].fourcc == format->pixelformat &&
+		    rga_fmt_dir_ok(&formats[i], is_output))
 			return &formats[i];
 	}
 
@@ -577,11 +793,19 @@ static void *rga_adjust_and_map_format(struct rga_ctx *ctx,
 
 static int rga_enum_format(struct v4l2_fmtdesc *f)
 {
-	if (f->index >= ARRAY_SIZE(formats))
-		return -EINVAL;
+	bool is_output = V4L2_TYPE_IS_OUTPUT(f->type);
+	unsigned int i, n = 0;
 
-	f->pixelformat = formats[f->index].fourcc;
-	return 0;
+	for (i = 0; i < ARRAY_SIZE(formats); i++) {
+		if (!rga_fmt_dir_ok(&formats[i], is_output))
+			continue;
+		if (n++ == f->index) {
+			f->pixelformat = formats[i].fourcc;
+			return 0;
+		}
+	}
+
+	return -EINVAL;
 }
 
 const struct rga_hw rga2_hw = {
@@ -598,10 +822,17 @@ const struct rga_hw rga2_hw = {
 		  | RGA_FEATURE_ROTATE
 		  | RGA_FEATURE_BG_COLOR,
 
-	.setup_cmdbuf = rga_hw_setup_cmdbuf,
-	.start = rga_hw_start,
 	.handle_irq = rga_handle_irq,
 	.get_version = rga_get_version,
 	.adjust_and_map_format = rga_adjust_and_map_format,
 	.enum_format = rga_enum_format,
+
+	/* RGA2 runs its jobs through the twod core, in chains */
+	.chain_depth = RGA_CHAIN_DEPTH,
+	.build = rga_hw_build,
+	.kick_chain = rga_hw_kick_chain,
+	.chain_progress = rga_hw_chain_progress,
+	.chain_irq = rga_hw_chain_irq,
+	.soft_reset = rga_hw_soft_reset,
+	.running = rga_hw_running,
 };

@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: GPL-2.0
+// Appended to QEMU virt's own device tree by run-qemu.sh.
+
+/ {
+	null2d_slot: twod-null-0 {
+		compatible = "libre,twod-null";
+	};
+
+	null2d_chain: twod-null-1 {
+		compatible = "libre,twod-null";
+		chain-depth = <4>;
+	};
+
+	null2d_ring: twod-null-2 {
+		compatible = "libre,twod-null";
+		ring-depth = <8>;
+	};
+
+	twod-null-client-0 {
+		compatible = "libre,twod-null-client";
+		twod-engine = <&null2d_slot>;
+	};
+
+	twod-null-client-1 {
+		compatible = "libre,twod-null-client";
+		twod-engine = <&null2d_chain>;
+	};
+
+	twod-null-client-2 {
+		compatible = "libre,twod-null-client";
+		twod-engine = <&null2d_ring>;
+	};
+};

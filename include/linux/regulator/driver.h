@@ -625,6 +625,7 @@ struct regulator_dev {
 	u32 use_count;
 	u32 open_count;
 	u32 bypass_count;
+	u32 suspend_holds;	/* consumer votes to stay on in system suspend */
 
 	/* lists we belong to */
 	struct list_head list; /* list of all regulators */

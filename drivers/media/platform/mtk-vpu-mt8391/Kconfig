@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_MEDIATEK_VCU_MT8391
+	tristate "Mediatek VCU for the MT8189 / MT8391 vendor vcodec (Genio 720, Kompanio 540)"
+	depends on VIDEO_DEV
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on m
+	help
+	    Vendor MT8189 / MT8391 VCU (/dev/vcu) provider, imported from the
+	    MediaTek AIoT mtk-vcu-driver repo (branch mtk-v6.6-mt8391). It is
+	    the char device the proprietary userspace codec daemon (vpud) opens
+	    and the channel the mtk-vcodec-mt8391 V4L2 driver talks through.
+
+	    Module only: its globals are not prefixed for the other vendor VCU
+	    stacks, so it must not be linked into vmlinux beside them.

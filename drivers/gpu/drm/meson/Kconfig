@@ -12,7 +12,21 @@ config DRM_MESON
 	select VIDEOMODE_HELPERS
 	select REGMAP_MMIO
 	select MESON_CANVAS
+	select DRM_TWOD
 	select CEC_CORE if CEC_NOTIFIER
+
+config DRM_MESON_WRITEBACK_V4L2
+	tristate "Meson display writeback as a V4L2 capture device"
+	depends on DRM_MESON && VIDEO_DEV
+	depends on DRM_MESON=y || DRM_MESON=VIDEO_DEV
+	select VIDEOBUF2_DMA_CONTIG
+	default m if DRM_MESON
+	help
+	  A video capture node that delivers the display's output (every
+	  plane, after the blend) as NV12 frames through the writeback
+	  connector's VDIN backend (SM1, G12B, GXL), without DRM master.
+	  For a USB camera gadget or a stream of the desktop under any
+	  compositor.
 
 config DRM_MESON_DW_HDMI
 	tristate "HDMI Synopsys Controller support for Amlogic Meson Display"

@@ -239,6 +239,7 @@ struct pcie_link_state {
 	u32 aspm_default:7;		/* Default ASPM state by BIOS or
 					   override */
 	u32 aspm_disable:7;		/* Disabled ASPM state */
+	unsigned int l1_hold;		/* pcie_aspm_l1_hold() count */
 
 	/* Clock PM state */
 	u32 clkpm_capable:1;		/* Clock PM capable? */
@@ -1055,6 +1056,10 @@ static void pcie_config_aspm_link(struct pcie_link_state *link, u32 state)
 	/* Enable only the states that were not explicitly disabled */
 	state &= (link->aspm_capable & ~link->aspm_disable);
 
+	/* A driver holds L1 off for now; the policy comes back on release */
+	if (link->l1_hold)
+		state &= ~PCIE_LINK_STATE_L1;
+
 	/* Can't enable any substates if L1 is not enabled */
 	if (!(state & PCIE_LINK_STATE_L1))
 		state &= ~PCIE_LINK_STATE_L1SS;
@@ -1708,6 +1713,59 @@ bool pcie_aspm_enabled(struct pci_dev *pdev)
 	return link->aspm_enabled;
 }
 EXPORT_SYMBOL_GPL(pcie_aspm_enabled);
+
+/**
+ * pcie_aspm_l1_hold - Keep ASPM L1 off on a device's upstream link for now
+ * @pdev: Downstream device of the link
+ *
+ * Unlike pci_disable_link_state(), which is permanent, this is a counted
+ * hold: the link leaves L1 (and L1 substates) while any hold is live, and
+ * pcie_aspm_l1_release() of the last one reapplies the current policy, so
+ * a policy or sysfs change made meanwhile is honoured, not overwritten.
+ * For a device whose wake-up from L1 costs more than its idle gaps.
+ *
+ * Return: 0, -EINVAL if the link has no ASPM state, or -EPERM if the OS
+ * does not control ASPM (the core does not program the link then).
+ */
+int pcie_aspm_l1_hold(struct pci_dev *pdev)
+{
+	struct pcie_link_state *link;
+	int ret = 0;
+
+	if (aspm_disabled)
+		return -EPERM;
+
+	down_read(&pci_bus_sem);
+	mutex_lock(&aspm_lock);
+	link = pcie_aspm_get_link(pdev);
+	if (!link)
+		ret = -EINVAL;
+	else if (link->l1_hold++ == 0)
+		pcie_config_aspm_link(link, policy_to_aspm_state(link));
+	mutex_unlock(&aspm_lock);
+	up_read(&pci_bus_sem);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pcie_aspm_l1_hold);
+
+/**
+ * pcie_aspm_l1_release - Drop a hold taken by pcie_aspm_l1_hold()
+ * @pdev: Downstream device of the link
+ */
+void pcie_aspm_l1_release(struct pci_dev *pdev)
+{
+	struct pcie_link_state *link;
+
+	down_read(&pci_bus_sem);
+	mutex_lock(&aspm_lock);
+	link = pcie_aspm_get_link(pdev);
+	if (link && !WARN_ON(!link->l1_hold) && --link->l1_hold == 0)
+		pcie_config_aspm_link(link, policy_to_aspm_state(link));
+	mutex_unlock(&aspm_lock);
+	up_read(&pci_bus_sem);
+}
+EXPORT_SYMBOL_GPL(pcie_aspm_l1_release);
 
 static ssize_t aspm_attr_show_common(struct device *dev,
 				     struct device_attribute *attr,

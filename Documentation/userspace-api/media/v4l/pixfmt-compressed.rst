@@ -134,6 +134,22 @@ Compressed Formats
       - ``V4L2_PIX_FMT_MPEG4``
       - 'MPG4'
       - MPEG4 video elementary stream.
+    * .. _V4L2-PIX-FMT-MPEG4-SLICE:
+
+      - ``V4L2_PIX_FMT_MPEG4_SLICE``
+      - 'MG4S'
+      - MPEG-4 Part 2 parsed video object plane (VOP) data, for stateless
+	video decoders that implement an MPEG-4 Part 2 pipeline with the
+	:ref:`stateless_decoder`. Libre Computer's kernel only; not an
+	upstream format. Metadata for the VOP is passed through the
+	``V4L2_CID_STATELESS_MPEG4_SEQUENCE``,
+	``V4L2_CID_STATELESS_MPEG4_PICTURE`` and
+	``V4L2_CID_STATELESS_MPEG4_QUANTISATION`` controls.
+	See the :ref:`associated Codec Control IDs <v4l2-codec-stateless-mpeg4>`.
+	Exactly one output and one capture buffer must be provided for use with
+	this pixel format. The output buffer holds one VOP's macroblock data,
+	optionally preceded by the VOP header; ``vop_header_size_bits`` gives
+	the bit offset of the first macroblock.
     * .. _V4L2-PIX-FMT-XVID:
 
       - ``V4L2_PIX_FMT_XVID``

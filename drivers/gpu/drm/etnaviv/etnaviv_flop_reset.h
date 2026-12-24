@@ -18,4 +18,10 @@ int etnaviv_flop_reset_ppu_init(struct etnaviv_drm_private *priv);
 
 void etnaviv_flop_reset_ppu_run(struct etnaviv_gpu *gpu);
 
+void etnaviv_flop_reset_nn_run(struct etnaviv_gpu *gpu);
+
+void etnaviv_flop_reset_tp_run(struct etnaviv_gpu *gpu);
+
+void etnaviv_flop_reset_npu_fini(struct etnaviv_gpu *gpu);
+
 #endif

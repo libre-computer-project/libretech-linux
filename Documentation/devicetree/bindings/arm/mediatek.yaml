@@ -256,6 +256,10 @@ properties:
           - enum:
               - mediatek,mt8183-pumpkin
           - const: mediatek,mt8183
+      - description: Libre Computer MED-MT83-ACE
+        items:
+          - const: libretech,med-mt83-ace
+          - const: mediatek,mt8183
       - description: Google Chinchou (Asus Chromebook CZ1104CM2A/CZ1204CM2A)
         items:
           - const: google,chinchou-sku0
@@ -390,6 +394,19 @@ properties:
           - enum:
               - mediatek,mt8188-evb
           - const: mediatek,mt8188
+      - description: Google Quigon (Obiwan)
+        items:
+          - const: google,obiwan-sku196608
+          - const: google,obiwan-sku196611
+          - const: google,obiwan-sku196618
+          - const: google,obiwan-sku196619
+          - const: google,obiwan-sku196620
+          - const: google,obiwan-sku196621
+          - const: google,obiwan-sku196632
+          - const: google,obiwan-sku196633
+          - const: google,obiwan-sku2147483647
+          - const: google,obiwan
+          - const: mediatek,mt8189
       - description: Google Hayato
         items:
           - const: google,hayato-rev1
@@ -445,10 +462,20 @@ properties:
           - const: mediatek,mt8370
           - const: mediatek,mt8188
       - items:
+          - const: libretech,med-mt88-mx-g5
+          - const: libretech,med-mt88-mx
+          - const: mediatek,mt8370
+          - const: mediatek,mt8188
+      - items:
           - enum:
               - ezurio,mt8390-tungsten-smarc
               - grinn,genio-700-sbc
               - mediatek,mt8390-evk
+          - const: mediatek,mt8390
+          - const: mediatek,mt8188
+      - items:
+          - const: libretech,med-mt88-mx-g7
+          - const: libretech,med-mt88-mx
           - const: mediatek,mt8390
           - const: mediatek,mt8188
       - items:

@@ -22,6 +22,10 @@ enum iio_backend_data_source {
 	IIO_BACKEND_INTERNAL_CONTINUOUS_WAVE,
 	IIO_BACKEND_EXTERNAL,
 	IIO_BACKEND_INTERNAL_RAMP_16BIT,
+	/* constant zero samples */
+	IIO_BACKEND_INTERNAL_ZERO,
+	/* what the backend's paired ADC receives, looped back out */
+	IIO_BACKEND_INTERNAL_LOOPBACK,
 	IIO_BACKEND_DATA_SOURCE_MAX
 };
 
@@ -61,6 +65,11 @@ enum iio_backend_test_pattern {
 	IIO_BACKEND_ADI_PRBS_9A = 32,
 	/* modified prbs23 */
 	IIO_BACKEND_ADI_PRBS_23A,
+	/*
+	 * the pattern an ADI AXI DAC core sends in its "PN custom" data
+	 * select, checked on the ADC side of a loopback (AXI AD9361)
+	 */
+	IIO_BACKEND_ADI_PN_CUSTOM,
 	IIO_BACKEND_TEST_PATTERN_MAX
 };
 
@@ -140,6 +149,9 @@ enum iio_backend_capabilities {
  * @data_stream_enable: Enable data stream.
  * @data_stream_disable: Disable data stream.
  * @data_transfer_addr: Set data address.
+ * @r1_mode_set: Select single channel-pair (1RX/1TX, "R1") framing on cores
+ *		 that multiplex channel pairs onto one interface.
+ * @interface_rate_set: Set how many interface clock cycles carry one sample.
  **/
 struct iio_backend_ops {
 	int (*enable)(struct iio_backend *back);
@@ -198,6 +210,8 @@ struct iio_backend_ops {
 	int (*data_stream_enable)(struct iio_backend *back);
 	int (*data_stream_disable)(struct iio_backend *back);
 	int (*data_transfer_addr)(struct iio_backend *back, u32 address);
+	int (*r1_mode_set)(struct iio_backend *back, bool enable);
+	int (*interface_rate_set)(struct iio_backend *back, unsigned int cycles);
 };
 
 /**
@@ -248,6 +262,9 @@ int iio_backend_ddr_disable(struct iio_backend *back);
 int iio_backend_data_stream_enable(struct iio_backend *back);
 int iio_backend_data_stream_disable(struct iio_backend *back);
 int iio_backend_data_transfer_addr(struct iio_backend *back, u32 address);
+int iio_backend_r1_mode_set(struct iio_backend *back, bool enable);
+int iio_backend_interface_rate_set(struct iio_backend *back,
+				   unsigned int cycles);
 ssize_t iio_backend_ext_info_set(struct iio_dev *indio_dev, uintptr_t private,
 				 const struct iio_chan_spec *chan,
 				 const char *buf, size_t len);

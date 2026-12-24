@@ -113,6 +113,11 @@ struct sun4i_usb_phy_data {
 	void __iomem *base;
 	const struct sun4i_usb_phy_cfg *cfg;
 	enum usb_dr_mode dr_mode;
+	/*
+	 * PHY0's fixed role: the DT's, until the OTG controller's role switch
+	 * sets another (sun4i_usb_phy_set_fixed_role())
+	 */
+	enum usb_dr_mode fixed_dr_mode;
 	spinlock_t reg_lock; /* guard access to phyctl reg */
 	int num_phys;
 	struct sun4i_usb_phy {
@@ -513,6 +518,7 @@ static int sun4i_usb_phy_set_mode(struct phy *_phy,
 {
 	struct sun4i_usb_phy *phy = phy_get_drvdata(_phy);
 	struct sun4i_usb_phy_data *data = to_sun4i_usb_phy_data(phy);
+	enum usb_dr_mode fixed;
 	int new_mode;
 
 	if (phy->index != 0) {
@@ -535,6 +541,24 @@ static int sun4i_usb_phy_set_mode(struct phy *_phy,
 		return -EINVAL;
 	}
 
+	/*
+	 * PHY0 is shared by the MUSB and HCI0 (EHCI0/OHCI0), and the USB core
+	 * sets every HCD's PHYs to host mode when it adds the HCD. When the DT
+	 * fixes the OTG controller's role, that role owns PHY0: a host request
+	 * on a peripheral port (or the reverse) is not a role switch, and
+	 * taking it would route the port away from the MUSB gadget. A fixed
+	 * port changes role only through its controller's role switch, which
+	 * moves the fixed role first; an OTG (or undeclared) port follows
+	 * every request.
+	 */
+	fixed = READ_ONCE(data->fixed_dr_mode);
+	if ((fixed == USB_DR_MODE_HOST || fixed == USB_DR_MODE_PERIPHERAL) &&
+	    new_mode != fixed) {
+		dev_dbg(&_phy->dev, "dr_mode %d kept, fixed; %d ignored\n",
+			fixed, new_mode);
+		return 0;
+	}
+
 	if (new_mode != data->dr_mode) {
 		dev_info(&_phy->dev, "Changing dr_mode to %d\n", new_mode);
 		data->dr_mode = new_mode;
@@ -554,6 +578,19 @@ void sun4i_usb_phy_set_squelch_detect(struct phy *_phy, bool enabled)
 	sun4i_usb_phy_write(phy, PHY_SQUELCH_DETECT, enabled ? 0 : 2, 2);
 }
 EXPORT_SYMBOL_GPL(sun4i_usb_phy_set_squelch_detect);
+
+void sun4i_usb_phy_set_fixed_role(struct phy *_phy, enum phy_mode mode)
+{
+	struct sun4i_usb_phy *phy = phy_get_drvdata(_phy);
+	struct sun4i_usb_phy_data *data = to_sun4i_usb_phy_data(phy);
+
+	if (phy->index != 0)
+		return;
+
+	WRITE_ONCE(data->fixed_dr_mode, mode == PHY_MODE_USB_HOST ?
+		   USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL);
+}
+EXPORT_SYMBOL_GPL(sun4i_usb_phy_set_fixed_role);
 
 static const struct phy_ops sun4i_usb_phy_ops = {
 	.init		= sun4i_usb_phy_init,
@@ -766,6 +803,7 @@ static int sun4i_usb_phy_probe(struct platform_device *pdev)
 	}
 
 	data->dr_mode = of_usb_get_dr_mode_by_phy(np, 0);
+	data->fixed_dr_mode = data->dr_mode;
 
 	data->extcon = devm_extcon_dev_allocate(dev, sun4i_usb_phy0_cable);
 	if (IS_ERR(data->extcon)) {

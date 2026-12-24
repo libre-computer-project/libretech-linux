@@ -109,4 +109,24 @@
 #define MT8196_AP_BOT2                  6
 #define MT8196_AP_BOT3                  7
 
+#define MT8189_MCU_BIG_CPU0     0
+#define MT8189_MCU_BIG_CPU1     1
+#define MT8189_MCU_BIG_CPU2     2
+#define MT8189_MCU_BIG_CPU3     3
+#define MT8189_MCU_LITTLE_CPU0  4
+#define MT8189_MCU_LITTLE_CPU1  5
+#define MT8189_MCU_LITTLE_CPU2  6
+#define MT8189_MCU_LITTLE_CPU3  7
+#define MT8189_MCU_LITTLE_CPU4  8
+#define MT8189_MCU_LITTLE_CPU5  9
+#define MT8189_MCU_LITTLE_CPU6  10
+#define MT8189_MCU_LITTLE_CPU7  11
+
+#define MT8189_AP_SOC1  12
+#define MT8189_AP_SOC2  13
+#define MT8189_AP_SOC3  14
+#define MT8189_AP_APU   15
+#define MT8189_AP_GPU0  16
+#define MT8189_AP_GPU1  17
+
 #endif /* __MEDIATEK_LVTS_DT_H */

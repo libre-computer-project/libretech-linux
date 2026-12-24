@@ -67,11 +67,21 @@
 #define RTC_PDN2               0x002e
 #define RTC_PDN2_PWRON_ALARM   BIT(4)
 
+/*
+ * SPAR0 [15:8]: a pattern our set_time writes last, so a clock reads valid only
+ * once it was set. No firmware or driver uses that byte, and a loss of the
+ * RTC's supply clears it (the firmware's time-reset wipe writes SPAR0 = 0).
+ */
+#define RTC_SPAR0              0x0030
+#define RTC_SPAR0_LC_MASK      0xff00
+#define RTC_SPAR0_LC_VALID     0xa500
+
 #define MTK_RTC_POLL_DELAY_US  10
 #define MTK_RTC_POLL_TIMEOUT   (jiffies_to_usecs(HZ))
 
 struct mtk_rtc_data {
 	u32                     wrtgr;
+	bool                    valid_mark;	/* SPAR0 [15:8] carries RTC_SPAR0_LC_VALID */
 };
 
 struct mt6397_rtc {

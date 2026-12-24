@@ -16,6 +16,7 @@ properties:
       - allwinner,sun8i-a83t-de2-mixer-0
       - allwinner,sun8i-a83t-de2-mixer-1
       - allwinner,sun8i-h3-de2-mixer-0
+      - allwinner,sun8i-h3-de2-mixer-1
       - allwinner,sun8i-r40-de2-mixer-0
       - allwinner,sun8i-r40-de2-mixer-1
       - allwinner,sun8i-v3s-de2-mixer
@@ -31,20 +32,29 @@ properties:
   reg-names: true
 
   clocks:
+    minItems: 2
     items:
       - description: The mixer interface clock
       - description: The mixer module clock
+      - description: The writeback interface clock
+      - description: The writeback module clock
 
   clock-names:
+    minItems: 2
     items:
       - const: bus
       - const: mod
+      - const: bus-wb
+      - const: wb
 
   iommus:
     maxItems: 1
 
   resets:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: The mixer reset
+      - description: The writeback reset
 
   ports:
     $ref: /schemas/graph.yaml#/properties/ports
@@ -86,6 +96,42 @@ allOf:
       required:
         - reg-names
 
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: allwinner,sun8i-h3-de2-mixer-0
+    then:
+      description: |
+        The H3/H5 mixer 0 may also describe the DE2 writeback block, which
+        captures its blended output to memory: its registers ("wb", at
+        DE_BASE + 0x10000), its two clocks and its reset.
+      properties:
+        reg:
+          minItems: 1
+          maxItems: 2
+        reg-names:
+          minItems: 1
+          items:
+            - const: mixer
+            - const: wb
+    else:
+      properties:
+        clocks:
+          maxItems: 2
+        clock-names:
+          maxItems: 2
+        resets:
+          maxItems: 1
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - allwinner,sun50i-h616-de33-mixer-0
+              - allwinner,sun8i-h3-de2-mixer-0
+    then: {}
     else:
       properties:
         reg:

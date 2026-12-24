@@ -20,7 +20,11 @@
 #include <linux/regmap.h>
 #include <linux/reset.h>
 #include <linux/gpio/consumer.h>
+#include <linux/math64.h>
+#include <linux/mutex.h>
+#include <kunit/visibility.h>
 
+#include <sound/audiopp-chain.h>
 #include <sound/core.h>
 #include <sound/dmaengine_pcm.h>
 #include <sound/initval.h>
@@ -29,6 +33,8 @@
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/tlv.h>
+
+#include "sun8i-h3-codec-drc.h"
 
 /* Codec DAC digital controls and FIFO registers */
 #define SUN4I_CODEC_DAC_DPC			(0x00)
@@ -265,7 +271,34 @@
 #define SUN50I_H616_RAMP_STEP			(4)
 #define SUN50I_H616_RDEN			(0)
 
-/* TODO H3 DAP (Digital Audio Processing) bits */
+/*
+ * H3 DAP (Digital Audio Processing): the DAC's DRC (H3 datasheet v1.2,
+ * 4.21.5). Each DRC word is a High register (bits 31:16) and the Low
+ * register after it (bits 15:0).
+ */
+#define SUN8I_H3_CODEC_DAC_DAP_CTRL		(0x60)
+#define SUN8I_H3_CODEC_DAC_DAP_CTRL_DDAP_EN	(31)
+#define SUN8I_H3_CODEC_DAC_DAP_CTRL_DRC_EN	(15)
+#define SUN8I_H3_CODEC_DAC_DRC_CTRL		(0x108)
+#define SUN8I_H3_CODEC_DAC_DRC_CTRL_PEAK	(3)
+#define SUN8I_H3_CODEC_DAC_DRC_CTRL_LT_EN	(1)
+#define SUN8I_H3_CODEC_DAC_DRC_CTRL_ET_EN	(0)
+#define SUN8I_H3_CODEC_DAC_DRC_LRMSHAT		(0x12c)
+#define SUN8I_H3_CODEC_DAC_DRC_RRMSHAT		(0x134)
+#define SUN8I_H3_CODEC_DAC_DRC_HCT		(0x13c)
+#define SUN8I_H3_CODEC_DAC_DRC_HKC		(0x144)
+#define SUN8I_H3_CODEC_DAC_DRC_HOPC		(0x14c)
+#define SUN8I_H3_CODEC_DAC_DRC_SFHAT		(0x18c)
+#define SUN8I_H3_CODEC_DAC_DRC_SFHRT		(0x194)
+#define SUN8I_H3_CODEC_DAC_DRC_HPFLGAIN		(0x1bc)
+
+/* High halves: 8.24 words keep 16 bits, 3.24 time words 11 */
+#define SUN8I_H3_DRC_HIGH_LOG			GENMASK(15, 0)
+#define SUN8I_H3_DRC_HIGH_TIME			GENMASK(10, 0)
+
+/* The chains the DAP runs: the header and one full-band DRC stage */
+#define SUN8I_H3_DAP_CHAIN_MAX	(AUDIOPP_CHAIN_HDR + AUDIOPP_STAGE_HDR + \
+				 AUDIOPP_FULL_DRC_STAGE)
 
 #define SUN4I_DMA_MAX_BURST			(8)
 
@@ -341,7 +374,174 @@ struct sun4i_codec {
 
 	struct snd_dmaengine_dai_dma_data	capture_dma_data;
 	struct snd_dmaengine_dai_dma_data	playback_dma_data;
+
+	/*
+	 * H3 DAP: the audio-pp chain as written, and the playback rate its
+	 * words were last computed for (0 before the first stream)
+	 */
+	bool		has_dap;
+	struct mutex	dap_lock;
+	u8		dap_chain[SUN8I_H3_DAP_CHAIN_MAX];
+	unsigned int	dap_chain_len;
+	unsigned int	dap_rate;
 };
+
+#define LOG2_10_Q30	3566893132LL	/* round(log2(10) 2^30) */
+
+/* a Q30 value in the DRC's 24 fractional bits, rounded */
+static u32 sun8i_h3_drc_q24(s64 q30)
+{
+	return (u32)((q30 + 32) >> 6);
+}
+
+int sun8i_h3_drc_words(u32 rate_hz, const struct audiopp_drc *drc,
+		       struct sun8i_h3_drc_words *w)
+{
+	s32 ct;
+
+	if (rate_hz < AUDIOPP_RATE_MIN || rate_hz > AUDIOPP_RATE_MAX ||
+	    drc->threshold_mdb < AUDIOPP_DRC_THD_MIN ||
+	    drc->threshold_mdb > AUDIOPP_DRC_THD_MAX ||
+	    drc->ratio_milli < AUDIOPP_DRC_RATIO_MIN ||
+	    drc->ratio_milli > AUDIOPP_DRC_RATIO_MAX ||
+	    drc->attack_us < AUDIOPP_DRC_TIME_MIN ||
+	    drc->attack_us > AUDIOPP_DRC_TIME_MAX ||
+	    drc->release_us < AUDIOPP_DRC_TIME_MIN ||
+	    drc->release_us > AUDIOPP_DRC_TIME_MAX)
+		return -EINVAL;
+
+	/* -threshold in log2: mdB log2(10) / 20000, in Q24, rounded */
+	ct = (s32)div_s64(-(s64)drc->threshold_mdb * LOG2_10_Q30 + 640000,
+			  1280000);
+	w->ct = ct;
+	w->opc = (u32)-ct;
+	w->kc = (u32)div_u64((1000ULL << 24) + drc->ratio_milli / 2,
+			     drc->ratio_milli);
+	w->rms = sun8i_h3_drc_q24(audiopp_pole_q30(rate_hz,
+						   SUN8I_H3_DRC_RMS_US));
+	w->attack = sun8i_h3_drc_q24(audiopp_pole_q30(rate_hz,
+						      drc->attack_us));
+	w->release = sun8i_h3_drc_q24(audiopp_pole_q30(rate_hz,
+						       drc->release_us));
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(sun8i_h3_drc_words);
+
+/* The DAP runs the full-band DRC stage only: no EQ, no multiband DRC */
+static const struct audiopp_chain_caps sun8i_h3_dap_caps = {
+	.biquads	= 0,
+	.multiband	= false,
+	.fullband	= true,
+};
+
+struct sun8i_h3_dap_walk {
+	u32 rate_hz;
+	bool fdrc;
+	struct audiopp_drc drc;
+};
+
+static int sun8i_h3_dap_stage(void *ctx, const struct audiopp_chain_hdr *hdr,
+			      const struct audiopp_stage *st)
+{
+	struct sun8i_h3_dap_walk *dw = ctx;
+
+	/* the caps let only a full-band DRC stage through */
+	dw->rate_hz = hdr->rate_hz;
+	dw->fdrc = true;
+	dw->drc = st->full;
+	return 0;
+}
+
+/*
+ * The words of @chain at @rate (0: the chain's own), and whether it
+ * carries a DRC at all. Returns 0, or -EINVAL for a chain the DAP
+ * cannot run.
+ */
+static int sun8i_h3_dap_words(const u8 *chain, unsigned int len,
+			      unsigned int rate, bool *fdrc,
+			      struct sun8i_h3_drc_words *w)
+{
+	struct sun8i_h3_dap_walk dw = { };
+	int ret;
+
+	ret = audiopp_chain_walk(chain, len, rate, &sun8i_h3_dap_caps,
+				 sun8i_h3_dap_stage, &dw);
+	if (ret)
+		return ret;
+
+	*fdrc = dw.fdrc;
+	if (!dw.fdrc)
+		return 0;
+	return sun8i_h3_drc_words(dw.rate_hz, &dw.drc, w);
+}
+
+static void sun8i_h3_drc_write(struct regmap *map, unsigned int reg_high,
+			       u32 word, u32 high_mask)
+{
+	regmap_write(map, reg_high, (word >> 16) & high_mask);
+	regmap_write(map, reg_high + 4, word & 0xffff);
+}
+
+/* @w into the DRC and the DAP on, or (no DRC) the DAP off */
+static void sun8i_h3_dap_program(struct sun4i_codec *scodec, bool fdrc,
+				 const struct sun8i_h3_drc_words *w)
+{
+	const u32 en = BIT(SUN8I_H3_CODEC_DAC_DAP_CTRL_DDAP_EN) |
+		       BIT(SUN8I_H3_CODEC_DAC_DAP_CTRL_DRC_EN);
+	struct regmap *map = scodec->regmap;
+
+	if (!fdrc) {
+		regmap_update_bits(map, SUN8I_H3_CODEC_DAC_DAP_CTRL, en, 0);
+		return;
+	}
+
+	sun8i_h3_drc_write(map, SUN8I_H3_CODEC_DAC_DRC_LRMSHAT, w->rms,
+			   SUN8I_H3_DRC_HIGH_TIME);
+	sun8i_h3_drc_write(map, SUN8I_H3_CODEC_DAC_DRC_RRMSHAT, w->rms,
+			   SUN8I_H3_DRC_HIGH_TIME);
+	sun8i_h3_drc_write(map, SUN8I_H3_CODEC_DAC_DRC_HCT, w->ct,
+			   SUN8I_H3_DRC_HIGH_LOG);
+	sun8i_h3_drc_write(map, SUN8I_H3_CODEC_DAC_DRC_HKC, w->kc,
+			   SUN8I_H3_DRC_HIGH_LOG);
+	sun8i_h3_drc_write(map, SUN8I_H3_CODEC_DAC_DRC_HOPC, w->opc,
+			   SUN8I_H3_DRC_HIGH_LOG);
+	sun8i_h3_drc_write(map, SUN8I_H3_CODEC_DAC_DRC_SFHAT, w->attack,
+			   SUN8I_H3_DRC_HIGH_TIME);
+	sun8i_h3_drc_write(map, SUN8I_H3_CODEC_DAC_DRC_SFHRT, w->release,
+			   SUN8I_H3_DRC_HIGH_TIME);
+	/* the compressor alone, on the RMS detector */
+	regmap_update_bits(map, SUN8I_H3_CODEC_DAC_DRC_CTRL,
+			   BIT(SUN8I_H3_CODEC_DAC_DRC_CTRL_PEAK) |
+			   BIT(SUN8I_H3_CODEC_DAC_DRC_CTRL_LT_EN) |
+			   BIT(SUN8I_H3_CODEC_DAC_DRC_CTRL_ET_EN), 0);
+	regmap_update_bits(map, SUN8I_H3_CODEC_DAC_DAP_CTRL, en, en);
+}
+
+/*
+ * A playback stream at @rate: the chain's words for it. A chain that
+ * cannot run at this rate leaves the DAP off.
+ */
+static void sun8i_h3_dap_set_rate(struct sun4i_codec *scodec,
+				  unsigned int rate)
+{
+	struct sun8i_h3_drc_words w;
+	bool fdrc = false;
+	int ret = 0;
+
+	mutex_lock(&scodec->dap_lock);
+	if (scodec->dap_chain_len)
+		ret = sun8i_h3_dap_words(scodec->dap_chain,
+					 scodec->dap_chain_len, rate, &fdrc,
+					 &w);
+	if (ret) {
+		dev_warn(scodec->dev, "DAP chain refused at %u Hz (%d), off\n",
+			 rate, ret);
+		fdrc = false;
+	}
+	sun8i_h3_dap_program(scodec, fdrc, &w);
+	scodec->dap_rate = rate;
+	mutex_unlock(&scodec->dap_lock);
+}
 
 static void sun4i_codec_start_playback(struct sun4i_codec *scodec)
 {
@@ -644,6 +844,9 @@ static int sun4i_codec_hw_params_playback(struct sun4i_codec *scodec,
 
 		scodec->playback_dma_data.addr_width = DMA_SLAVE_BUSWIDTH_2_BYTES;
 	}
+
+	if (scodec->has_dap)
+		sun8i_h3_dap_set_rate(scodec, params_rate(params));
 
 	return 0;
 }
@@ -1309,6 +1512,98 @@ static const struct snd_soc_dapm_widget sun8i_a23_codec_codec_widgets[] = {
 static const struct snd_soc_component_driver sun8i_a23_codec_codec = {
 	.controls		= sun8i_a23_codec_codec_controls,
 	.num_controls		= ARRAY_SIZE(sun8i_a23_codec_codec_controls),
+	.dapm_widgets		= sun8i_a23_codec_codec_widgets,
+	.num_dapm_widgets	= ARRAY_SIZE(sun8i_a23_codec_codec_widgets),
+	.idle_bias_on		= 1,
+	.use_pmdown_time	= 1,
+	.endianness		= 1,
+};
+
+/* sun8i H3 codec: the A23's, with the DAP's DRC */
+static int sun8i_h3_dap_chain_get(struct snd_kcontrol *kcontrol,
+				  unsigned int __user *data,
+				  unsigned int size)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct sun4i_codec *scodec = snd_soc_card_get_drvdata(c->card);
+	unsigned int hdr[2];
+	int ret = 0;
+
+	/* the buffer starts with the TLV header: a type, then a length */
+	mutex_lock(&scodec->dap_lock);
+	hdr[0] = 0;
+	hdr[1] = scodec->dap_chain_len;
+	if (size < sizeof(hdr) + scodec->dap_chain_len)
+		ret = -ENOSPC;
+	else if (copy_to_user(data, hdr, sizeof(hdr)) ||
+		 copy_to_user(data + 2, scodec->dap_chain,
+			      scodec->dap_chain_len))
+		ret = -EFAULT;
+	mutex_unlock(&scodec->dap_lock);
+
+	return ret;
+}
+
+/*
+ * An audio-pp chain (<sound/audiopp-chain.h>) the DAP cannot run is
+ * refused with -EINVAL and leaves the old one in place; libaudiopp then
+ * runs it on the CPU. One with no stage turns the DAP off. After the
+ * first playback stream, a chain is written for that stream's rate at
+ * once.
+ */
+static int sun8i_h3_dap_chain_put(struct snd_kcontrol *kcontrol,
+				  const unsigned int __user *data,
+				  unsigned int size)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct sun4i_codec *scodec = snd_soc_card_get_drvdata(c->card);
+	struct sun8i_h3_drc_words w;
+	unsigned int hdr[2];
+	bool fdrc = false;
+	u8 *buf;
+	int ret;
+
+	if (size < sizeof(hdr))
+		return -EINVAL;
+	if (copy_from_user(hdr, data, sizeof(hdr)))
+		return -EFAULT;
+	size -= sizeof(hdr);
+	if (hdr[1] > size || hdr[1] > SUN8I_H3_DAP_CHAIN_MAX)
+		return -EINVAL;
+	size = hdr[1];
+
+	buf = memdup_user(data + 2, size);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	mutex_lock(&scodec->dap_lock);
+	ret = sun8i_h3_dap_words(buf, size, scodec->dap_rate, &fdrc, &w);
+	if (!ret) {
+		memcpy(scodec->dap_chain, buf, size);
+		scodec->dap_chain_len = size;
+		if (scodec->dap_rate)
+			sun8i_h3_dap_program(scodec, fdrc, &w);
+		ret = 1;	/* the value changed */
+	}
+	mutex_unlock(&scodec->dap_lock);
+
+	kfree(buf);
+	return ret;
+}
+
+static const struct snd_kcontrol_new sun8i_h3_codec_codec_controls[] = {
+	SOC_SINGLE_TLV("DAC Playback Volume", SUN4I_CODEC_DAC_DPC,
+		       SUN4I_CODEC_DAC_DPC_DVOL, 0x3f, 1,
+		       sun6i_codec_dvol_scale),
+	/* the audio-pp chain control's name, as on the Amlogic AED */
+	SND_SOC_BYTES_TLV("AED Chain",
+			  2 * sizeof(unsigned int) + SUN8I_H3_DAP_CHAIN_MAX,
+			  sun8i_h3_dap_chain_get, sun8i_h3_dap_chain_put),
+};
+
+static const struct snd_soc_component_driver sun8i_h3_codec_codec = {
+	.controls		= sun8i_h3_codec_codec_controls,
+	.num_controls		= ARRAY_SIZE(sun8i_h3_codec_codec_controls),
 	.dapm_widgets		= sun8i_a23_codec_codec_widgets,
 	.num_dapm_widgets	= ARRAY_SIZE(sun8i_a23_codec_codec_widgets),
 	.idle_bias_on		= 1,
@@ -2112,7 +2407,7 @@ static const struct regmap_config sun8i_h3_codec_regmap_config = {
 	.reg_bits	= 32,
 	.reg_stride	= 4,
 	.val_bits	= 32,
-	.max_register	= SUN8I_H3_CODEC_ADC_DBG,
+	.max_register	= SUN8I_H3_CODEC_DAC_DRC_HPFLGAIN,
 };
 
 static const struct regmap_config sun8i_v3s_codec_regmap_config = {
@@ -2147,6 +2442,7 @@ struct sun4i_codec_quirks {
 	unsigned int reg_adc_rxdata;	/* RX FIFO offset for DMA config */
 	bool has_reset;
 	bool playback_only;
+	bool has_dap;			/* the H3's DAC DRC */
 	u32 dma_max_burst;
 };
 
@@ -2198,18 +2494,14 @@ static const struct sun4i_codec_quirks sun8i_a23_codec_quirks = {
 
 static const struct sun4i_codec_quirks sun8i_h3_codec_quirks = {
 	.regmap_config	= &sun8i_h3_codec_regmap_config,
-	/*
-	 * TODO Share the codec structure with A23 for now.
-	 * This should be split out when adding digital audio
-	 * processing support for the H3.
-	 */
-	.codec		= &sun8i_a23_codec_codec,
+	.codec		= &sun8i_h3_codec_codec,
 	.create_card	= sun8i_h3_codec_create_card,
 	.reg_adc_fifoc	= REG_FIELD(SUN6I_CODEC_ADC_FIFOC, 0, 31),
 	.reg_dac_fifoc	= REG_FIELD(SUN4I_CODEC_DAC_FIFOC, 0, 31),
 	.reg_dac_txdata	= SUN8I_H3_CODEC_DAC_TXDATA,
 	.reg_adc_rxdata	= SUN6I_CODEC_ADC_RXDATA,
 	.has_reset	= true,
+	.has_dap	= true,
 	.dma_max_burst	= SUN4I_DMA_MAX_BURST,
 };
 
@@ -2319,6 +2611,11 @@ static int sun4i_codec_probe(struct platform_device *pdev)
 	if (IS_ERR(scodec->regmap))
 		return dev_err_probe(&pdev->dev, PTR_ERR(scodec->regmap),
 				     "Failed to create our regmap\n");
+
+	scodec->has_dap = quirks->has_dap;
+	ret = devm_mutex_init(&pdev->dev, &scodec->dap_lock);
+	if (ret)
+		return ret;
 
 	/* Get the clocks from the DT */
 	scodec->clk_apb = devm_clk_get_enabled(&pdev->dev, "apb");

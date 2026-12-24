@@ -264,6 +264,10 @@ mt7925_init_eht_caps(struct mt792x_phy *phy, enum nl80211_band band,
 	}
 }
 
+static bool mt7925_disable_mlo;
+module_param_named(disable_mlo, mt7925_disable_mlo, bool, 0644);
+MODULE_PARM_DESC(disable_mlo, "disable 802.11be MLO support");
+
 int mt7925_init_mlo_caps(struct mt792x_phy *phy)
 {
 	struct wiphy *wiphy = phy->mt76->hw->wiphy;
@@ -281,7 +285,7 @@ int mt7925_init_mlo_caps(struct mt792x_phy *phy)
 		},
 	};
 
-	if (!(phy->chip_cap & MT792x_CHIP_CAP_MLO_EN))
+	if (mt7925_disable_mlo || !(phy->chip_cap & MT792x_CHIP_CAP_MLO_EN))
 		return 0;
 
 	ext_capab[0].eml_capabilities = phy->eml_cap;
@@ -513,6 +517,20 @@ static void mt7925_roc_iter(void *priv, u8 *mac,
 	mt7925_mcu_abort_roc(phy, &mvif->bss_conf, phy->roc_token_id);
 }
 
+struct mt7925_roc_abort_data {
+	struct mt792x_phy *phy;
+	u8 token;
+};
+
+static void mt7925_roc_token_iter(void *priv, u8 *mac,
+				  struct ieee80211_vif *vif)
+{
+	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+	struct mt7925_roc_abort_data *data = priv;
+
+	mt7925_mcu_abort_roc(data->phy, &mvif->bss_conf, data->token);
+}
+
 void mt7925_roc_abort_sync(struct mt792x_dev *dev)
 {
 	struct mt792x_phy *phy = &dev->phy;
@@ -532,20 +550,26 @@ EXPORT_SYMBOL_GPL(mt7925_roc_abort_sync);
 
 void mt7925_roc_work(struct work_struct *work)
 {
+	struct mt7925_roc_abort_data data;
 	struct mt792x_phy *phy;
 
 	phy = (struct mt792x_phy *)container_of(work, struct mt792x_phy,
 						roc_work);
 
+	data.phy = phy;
+	data.token = phy->roc_token_id;
+
 	if (!test_and_clear_bit(MT76_STATE_ROC, &phy->mt76->state))
 		return;
+
+	/* Before the abort round trip, so that no mgmt_tx joins the dead ROC */
+	ieee80211_remain_on_channel_expired(phy->mt76->hw);
 
 	mt792x_mutex_acquire(phy->dev);
 	ieee80211_iterate_active_interfaces(phy->mt76->hw,
 					    IEEE80211_IFACE_ITER_RESUME_ALL,
-					    mt7925_roc_iter, phy);
+					    mt7925_roc_token_iter, &data);
 	mt792x_mutex_release(phy->dev);
-	ieee80211_remain_on_channel_expired(phy->mt76->hw);
 }
 
 static int mt7925_abort_roc(struct mt792x_phy *phy,
@@ -564,6 +588,32 @@ static int mt7925_abort_roc(struct mt792x_phy *phy,
 	return err;
 }
 
+/* Callers hold the mutex that mt7925_roc_work() takes, so no cancel_work_sync() */
+static void mt7925_roc_stale_reclaim(struct mt792x_phy *phy)
+{
+	struct mt7925_roc_abort_data data = {
+		.phy = phy,
+		.token = phy->roc_token_id,
+	};
+
+	if (!test_bit(MT76_STATE_ROC, &phy->mt76->state) ||
+	    timer_pending(&phy->roc_timer))
+		return;
+
+	timer_delete_sync(&phy->roc_timer);
+	cancel_work(&phy->roc_work);
+
+	if (!test_and_clear_bit(MT76_STATE_ROC, &phy->mt76->state))
+		return;
+
+	ieee80211_iterate_active_interfaces(phy->mt76->hw,
+					    IEEE80211_IFACE_ITER_RESUME_ALL,
+					    mt7925_roc_token_iter, &data);
+
+	if (phy->roc_notify)
+		ieee80211_remain_on_channel_expired(phy->mt76->hw);
+}
+
 static int mt7925_set_roc(struct mt792x_phy *phy,
 			  struct mt792x_bss_conf *mconf,
 			  struct ieee80211_channel *chan,
@@ -571,22 +621,27 @@ static int mt7925_set_roc(struct mt792x_phy *phy,
 			  enum mt7925_roc_req type)
 {
 	int err;
+	u8 token;
+
+	mt7925_roc_stale_reclaim(phy);
 
 	if (test_and_set_bit(MT76_STATE_ROC, &phy->mt76->state))
 		return -EBUSY;
 
+	token = ++phy->roc_token_id;
 	phy->roc_grant = false;
+	phy->roc_notify = type == MT7925_ROC_REQ_ROC;
 
-	err = mt7925_mcu_set_roc(phy, mconf, chan, duration, type,
-				 ++phy->roc_token_id);
+	err = mt7925_mcu_set_roc(phy, mconf, chan, duration, type, token);
 	if (err < 0) {
 		clear_bit(MT76_STATE_ROC, &phy->mt76->state);
 		goto out;
 	}
 
 	if (!wait_event_timeout(phy->roc_wait, phy->roc_grant, 4 * HZ)) {
-		mt7925_mcu_abort_roc(phy, mconf, phy->roc_token_id);
 		clear_bit(MT76_STATE_ROC, &phy->mt76->state);
+		timer_delete_sync(&phy->roc_timer);
+		mt7925_mcu_abort_roc(phy, mconf, phy->roc_token_id);
 		err = -ETIMEDOUT;
 	}
 
@@ -599,21 +654,25 @@ static int mt7925_set_mlo_roc(struct mt792x_phy *phy,
 			      u16 sel_links)
 {
 	int err;
+	u8 token;
 
 	if (WARN_ON_ONCE(test_and_set_bit(MT76_STATE_ROC, &phy->mt76->state)))
 		return -EBUSY;
 
+	token = ++phy->roc_token_id;
 	phy->roc_grant = false;
+	phy->roc_notify = false;
 
-	err = mt7925_mcu_set_mlo_roc(phy, mconf, sel_links, 5, ++phy->roc_token_id);
+	err = mt7925_mcu_set_mlo_roc(phy, mconf, sel_links, 5, token);
 	if (err < 0) {
 		clear_bit(MT76_STATE_ROC, &phy->mt76->state);
 		goto out;
 	}
 
 	if (!wait_event_timeout(phy->roc_wait, phy->roc_grant, 4 * HZ)) {
-		mt7925_mcu_abort_roc(phy, mconf, phy->roc_token_id);
 		clear_bit(MT76_STATE_ROC, &phy->mt76->state);
+		timer_delete_sync(&phy->roc_timer);
+		mt7925_mcu_abort_roc(phy, mconf, phy->roc_token_id);
 		err = -ETIMEDOUT;
 	}
 
@@ -707,8 +766,10 @@ static int mt7925_set_link_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	else
 		goto out;
 
-	mt76_wcid_key_setup(&dev->mt76, wcid,
-			    cmd == SET_KEY ? key : NULL);
+	/* a station keeps its RX PN check until its next key */
+	if (!sta || cmd == SET_KEY)
+		mt76_wcid_key_setup(&dev->mt76, wcid,
+				    cmd == SET_KEY ? key : NULL);
 
 	err = mt7925_mcu_add_key(&dev->mt76, vif, &mlink->bip,
 				 key, MCU_UNI_CMD(STA_REC_UPDATE),
@@ -735,7 +796,7 @@ static int mt7925_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	struct mt792x_sta *msta = sta ? (struct mt792x_sta *)sta->drv_priv :
 				  &mvif->sta;
 	struct mt792x_link_sta *mlink;
-	int err;
+	int err = 0;
 
 	/* The hardware does not support per-STA RX GTK, fallback
 	 * to software mode for these.
@@ -2099,6 +2160,9 @@ static void mt7925_mgd_prepare_tx(struct ieee80211_hw *hw,
 	u16 duration = info->duration ? info->duration :
 		       jiffies_to_msecs(HZ);
 
+	if (info->was_assoc)
+		return;
+
 	mt792x_mutex_acquire(dev);
 	mt7925_set_roc(mvif->phy, &mvif->bss_conf,
 		       mvif->bss_conf.mt76.ctx->def.chan, duration,
@@ -2111,6 +2175,9 @@ static void mt7925_mgd_complete_tx(struct ieee80211_hw *hw,
 				   struct ieee80211_prep_tx_info *info)
 {
 	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+
+	if (info->was_assoc)
+		return;
 
 	/* Keep the join ROC until the station is authorized, so that it
 	 * covers the 4-way handshake. mt7925_mac_sta_event() releases it.
@@ -2360,6 +2427,51 @@ free:
 	return err;
 }
 
+struct mt7925_key_iter_data {
+	struct ieee80211_sta *sta;
+	struct mt792x_link_sta *mlink;
+	unsigned int link_id;
+	int err;
+};
+
+static void
+mt7925_sta_key_iter(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+		    struct ieee80211_sta *sta, struct ieee80211_key_conf *key,
+		    void *data)
+{
+	struct mt7925_key_iter_data *it = data;
+
+	if (it->err || sta != it->sta || key->link_id >= 0)
+		return;
+
+	it->err = mt7925_set_link_key(hw, SET_KEY, vif, sta, key, it->link_id,
+				      it->mlink);
+}
+
+static void
+mt7925_mac_sta_links_set_keys(struct ieee80211_hw *hw,
+			      struct ieee80211_vif *vif,
+			      struct ieee80211_sta *sta, unsigned long links)
+{
+	struct mt792x_sta *msta = (struct mt792x_sta *)sta->drv_priv;
+	struct mt7925_key_iter_data it = {
+		.sta = sta,
+	};
+	unsigned int link_id;
+
+	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
+		it.link_id = link_id;
+		it.mlink = mt792x_sta_to_link(msta, link_id);
+		ieee80211_iter_keys(hw, vif, mt7925_sta_key_iter, &it);
+		if (it.err) {
+			dev_err(mt792x_hw_dev(hw)->mt76.dev,
+				"failed to set station keys on link %u: %d\n",
+				link_id, it.err);
+			return;
+		}
+	}
+}
+
 static int
 mt7925_change_sta_links(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			struct ieee80211_sta *sta, u16 old_links, u16 new_links)
@@ -2382,10 +2494,24 @@ mt7925_change_sta_links(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	if (err < 0)
 		goto out;
 
+	mt7925_mac_sta_links_set_keys(hw, vif, sta, add);
+
 out:
 	mt792x_mutex_release(dev);
 
 	return err;
+}
+
+static bool
+mt7925_can_activate_links(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			  u16 active_links)
+{
+	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+
+	if (!ieee80211_vif_is_mld(vif) || !vif->cfg.assoc)
+		return true;
+
+	return active_links & BIT(mvif->deflink_id);
 }
 
 static int
@@ -2754,6 +2880,7 @@ static void mt7925_stop(struct ieee80211_hw *hw, bool suspend)
 	cancel_delayed_work_sync(&dev->mlo_pm_work);
 
 	mt792x_stop(hw, suspend);
+	wiphy_work_cancel(hw->wiphy, &dev->reset_vif_work);
 }
 
 const struct ieee80211_ops mt7925_ops = {
@@ -2816,6 +2943,7 @@ const struct ieee80211_ops mt7925_ops = {
 	.mgd_complete_tx = mt7925_mgd_complete_tx,
 	.vif_cfg_changed = mt7925_vif_cfg_changed,
 	.link_info_changed = mt7925_link_info_changed,
+	.can_activate_links = mt7925_can_activate_links,
 	.change_vif_links = mt7925_change_vif_links,
 	.change_sta_links = mt7925_change_sta_links,
 	.rfkill_poll = mt7925_rfkill_poll,

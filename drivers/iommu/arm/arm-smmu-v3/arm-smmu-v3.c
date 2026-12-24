@@ -4570,6 +4570,17 @@ static void arm_smmu_get_resv_regions(struct device *dev,
 #define IS_HISI_PTT_DEVICE(pdev)	((pdev)->vendor == PCI_VENDOR_ID_HUAWEI && \
 					 (pdev)->device == 0xa12e)
 
+/*
+ * The DGX Spark (GB10) integrated GPU has no framebuffer: its GSP firmware
+ * runs from a system-memory heap the driver allocates page by page and then
+ * requires to be contiguous in the GPU's address space. Only a translating
+ * domain makes it so, so the GPU needs DMA translation even when the default
+ * domain is passthrough.
+ */
+#define IS_NVIDIA_GB10_IGPU(pdev)	((pdev)->vendor == PCI_VENDOR_ID_NVIDIA && \
+					 (pdev)->device >= 0x2e00 && \
+					 (pdev)->device <= 0x2e3f)
+
 static int arm_smmu_def_domain_type(struct device *dev)
 {
 	if (dev_is_pci(dev)) {
@@ -4577,6 +4588,9 @@ static int arm_smmu_def_domain_type(struct device *dev)
 
 		if (IS_HISI_PTT_DEVICE(pdev))
 			return IOMMU_DOMAIN_IDENTITY;
+
+		if (IS_NVIDIA_GB10_IGPU(pdev))
+			return IOMMU_DOMAIN_DMA;
 	}
 
 	return 0;

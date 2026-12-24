@@ -341,6 +341,20 @@ static int cdns_wdt_probe(struct platform_device *pdev)
 
 	spin_lock_init(&wdt->io_lock);
 
+	/*
+	 * A bootloader may hand the watchdog over running, to keep a hang
+	 * between it and userspace covered (U-Boot's wdt_handoff=1). Take it
+	 * over: restart it with this driver's timeout and reset setting, and
+	 * tell the core, which keeps it fed until userspace opens it.
+	 * Without this a running watchdog nobody opens resets the board one
+	 * timeout after the handover.
+	 */
+	if (readl_relaxed(wdt->regs + CDNS_WDT_ZMR_OFFSET) &
+	    CDNS_WDT_ZMR_WDEN_MASK) {
+		cdns_wdt_start(cdns_wdt_device);
+		set_bit(WDOG_HW_RUNNING, &cdns_wdt_device->status);
+	}
+
 	watchdog_stop_on_reboot(cdns_wdt_device);
 	watchdog_stop_on_unregister(cdns_wdt_device);
 	ret = devm_watchdog_register_device(dev, cdns_wdt_device);

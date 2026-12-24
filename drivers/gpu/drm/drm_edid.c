@@ -6321,6 +6321,49 @@ static void drm_parse_dsc_info(struct drm_hdmi_dsc_cap *hdmi_dsc,
 		hdmi_dsc->total_chunk_kbytes = hf_scds[13] & DRM_EDID_DSC_TOTAL_CHUNK_KBYTES;
 }
 
+/**
+ * drm_display_info_freesync_range - the AMD FreeSync range a sink declares
+ * @info: display info of a connector whose EDID has been parsed
+ * @range: set to the range, in Hz, when this returns true
+ *
+ * The range comes from the AMD FreeSync VSDB (&drm_display_info.amd_vsdb)
+ * alone. FreeSync over HDMI is signalled with AMD's vendor-specific InfoFrame,
+ * which any HDMI 1.4+ transmitter can send. HDMI 2.1 VRR, declared in the HDMI
+ * Forum VSDB/SCDB (&drm_hdmi_info.vrr_cap), is a different protocol signalled
+ * with VTEM extended metadata packets, so it is deliberately not merged in
+ * here: a source that cannot send VTEM must not vary the timing of a sink that
+ * only declared HDMI 2.1 VRR. A source that can send VTEM reads
+ * &drm_hdmi_info.vrr_cap itself.
+ *
+ * This, not &drm_display_info.monitor_range, is the signal that a sink
+ * tolerates a continuously varying frame rate: a monitor range descriptor
+ * describes only the modes it locks to. Driving a sink outside this range can
+ * drop the link, so a VRR implementation clamps to it.
+ *
+ * Returns: true if the sink declares a usable FreeSync range, false otherwise.
+ */
+bool drm_display_info_freesync_range(const struct drm_display_info *info,
+				     struct drm_monitor_range_info *range)
+{
+	const struct drm_amd_vsdb_info *amd = &info->amd_vsdb;
+
+	if (!amd->freesync_supported)
+		return false;
+
+	/* Versions 1-3 only: a later one is parsed "as v3" and may move it. */
+	if (amd->version < 1 || amd->version > 3)
+		return false;
+
+	/* A zero or inverted range is unusable. */
+	if (!amd->min_frame_rate || amd->min_frame_rate >= amd->max_frame_rate)
+		return false;
+
+	range->min_vfreq = amd->min_frame_rate;
+	range->max_vfreq = amd->max_frame_rate;
+	return true;
+}
+EXPORT_SYMBOL(drm_display_info_freesync_range);
+
 /* Sink Capability Data Structure */
 static void drm_parse_hdmi_forum_scds(struct drm_connector *connector,
 				      const u8 *hf_scds)

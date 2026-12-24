@@ -13,6 +13,7 @@
 #include <linux/net_tstamp.h>
 #include <linux/interrupt.h>
 #include <linux/phy/phy.h>
+#include <linux/timecounter.h>
 #include <linux/workqueue.h>
 
 #define MACB_GREGS_NBR 16
@@ -785,6 +786,8 @@
 #define MACB_CAPS_USRIO_HAS_MII			BIT(26)
 #define MACB_CAPS_USRIO_HAS_REFCLK_SOURCE	BIT(27)
 #define MACB_CAPS_USRIO_HAS_TSUCLK_SOURCE	BIT(28)
+/* PTP through the event-frame registers; no timestamp in the descriptors */
+#define MACB_CAPS_PTP_EVENT_REGS		BIT(29)
 
 /* LSO settings */
 #define MACB_LSO_UFO_ENABLE			0x01
@@ -1244,11 +1247,34 @@ struct macb_config {
 	unsigned int		max_tx_length;
 	int	jumbo_max_len;
 	const struct macb_usrio_config *usrio;
+	/* Leave software IRQ coalescing off (napi_defer_hard_irqs 0) */
+	bool			no_sw_irq_coalesce;
 };
 
 struct tsu_incr {
 	u32 sub_ns;
 	u32 ns;
+};
+
+/* State of the event-register PTP clock (MACB_CAPS_PTP_EVENT_REGS) */
+struct macb_ptp_event {
+	struct macb		*bp;
+	struct cyclecounter	cc;
+	struct timecounter	tc;
+	struct notifier_block	nb;
+	bool			nb_ok;
+	bool			ready;		/* timer and timecounter run */
+	u32			nominal;	/* cc.mult with no adjustment */
+	long			scaled_ppm;
+	/* Each pair: event, peer event */
+	struct sk_buff		*tx_skb[2];	/* has the transmit registers */
+	unsigned long		tx_since[2];
+	bool			tx_spoiled[2];	/* another frame may have latched */
+	u64			last_tx[2];
+	u64			last_rx[2];
+	u64			rx_lost_raw;	/* frames were dropped until then */
+	bool			rx_restarted;	/* receive was, frames may be lost */
+	int			speed;		/* of the link, 0 when down */
 };
 
 struct macb_queue {
@@ -1379,6 +1405,7 @@ struct macb {
 	struct phylink_pcs	phylink_sgmii_pcs;
 
 	unsigned int		dma_burst_length;
+	bool			no_sw_irq_coalesce;
 
 	phy_interface_t		phy_interface;
 
@@ -1406,6 +1433,7 @@ struct macb {
 	struct ptp_clock *ptp_clock;
 	struct ptp_clock_info ptp_clock_info;
 	struct tsu_incr tsu_incr;
+	struct macb_ptp_event ptp_event;
 	struct kernel_hwtstamp_config tstamp_config;
 
 	/* RX queue filer rule set*/
@@ -1450,20 +1478,68 @@ void gem_ptp_init(struct net_device *netdev);
 void gem_ptp_remove(struct net_device *netdev);
 void gem_ptp_txstamp(struct macb *bp, struct sk_buff *skb, struct macb_dma_desc *desc);
 void gem_ptp_rxstamp(struct macb *bp, struct sk_buff *skb, struct macb_dma_desc *desc);
+extern struct macb_ptp_info gem_ev_ptp_info;
+bool gem_ev_tx_wanted(struct macb *bp, struct sk_buff *skb);
+void gem_ev_txstamp(struct macb *bp, struct sk_buff *skb);
+void gem_ev_rxstamp(struct macb *bp, struct sk_buff *skb,
+		    struct macb_queue *queue);
+void gem_ev_tx_untracked(struct macb *bp, struct sk_buff *skb);
+void gem_ev_tx_cancel(struct macb *bp, struct sk_buff *skb);
+bool gem_rx_event_pending(struct macb_queue *queue);
+void gem_ev_rx_check_lost(struct macb *bp);
+/* No PTP event frame is longer than this, its TLVs included */
+#define GEM_RX_EVENT_MAX_LEN	256
+
 static inline void gem_ptp_do_txstamp(struct macb *bp, struct sk_buff *skb, struct macb_dma_desc *desc)
 {
 	if (bp->tstamp_config.tx_type == TSTAMP_DISABLED)
 		return;
 
-	gem_ptp_txstamp(bp, skb, desc);
+	if (bp->caps & MACB_CAPS_PTP_EVENT_REGS)
+		gem_ev_txstamp(bp, skb);
+	else
+		gem_ptp_txstamp(bp, skb, desc);
 }
 
-static inline void gem_ptp_do_rxstamp(struct macb *bp, struct sk_buff *skb, struct macb_dma_desc *desc)
+static inline void gem_ptp_do_rxstamp(struct macb_queue *queue, struct sk_buff *skb, struct macb_dma_desc *desc)
 {
+	struct macb *bp = queue->bp;
+
 	if (bp->tstamp_config.rx_filter == TSTAMP_DISABLED)
 		return;
 
-	gem_ptp_rxstamp(bp, skb, desc);
+	if (bp->caps & MACB_CAPS_PTP_EVENT_REGS)
+		gem_ev_rxstamp(bp, skb, queue);
+	else
+		gem_ptp_rxstamp(bp, skb, desc);
+}
+
+/* Will the driver report a transmit timestamp for this frame? */
+static inline bool gem_ptp_tx_in_progress(struct macb *bp, struct sk_buff *skb)
+{
+	if (bp->caps & MACB_CAPS_PTP_EVENT_REGS)
+		return gem_ev_tx_wanted(bp, skb);
+
+	return bp->caps & MACB_CAPS_DMA_PTP;
+}
+
+static inline void gem_ptp_rx_poll(struct macb *bp)
+{
+	if ((bp->caps & MACB_CAPS_PTP_EVENT_REGS) &&
+	    bp->tstamp_config.rx_filter != HWTSTAMP_FILTER_NONE)
+		gem_ev_rx_check_lost(bp);
+}
+
+static inline void gem_ptp_tx_untracked(struct macb *bp, struct sk_buff *skb)
+{
+	if (bp->caps & MACB_CAPS_PTP_EVENT_REGS)
+		gem_ev_tx_untracked(bp, skb);
+}
+
+static inline void gem_ptp_tx_cancel(struct macb *bp, struct sk_buff *skb)
+{
+	if (bp->caps & MACB_CAPS_PTP_EVENT_REGS)
+		gem_ev_tx_cancel(bp, skb);
 }
 
 int gem_get_hwtst(struct net_device *netdev,
@@ -1476,7 +1552,11 @@ static inline void gem_ptp_init(struct net_device *netdev) { }
 static inline void gem_ptp_remove(struct net_device *netdev) { }
 
 static inline void gem_ptp_do_txstamp(struct macb *bp, struct sk_buff *skb, struct macb_dma_desc *desc) { }
-static inline void gem_ptp_do_rxstamp(struct macb *bp, struct sk_buff *skb, struct macb_dma_desc *desc) { }
+static inline void gem_ptp_do_rxstamp(struct macb_queue *queue, struct sk_buff *skb, struct macb_dma_desc *desc) { }
+static inline bool gem_ptp_tx_in_progress(struct macb *bp, struct sk_buff *skb) { return false; }
+static inline void gem_ptp_rx_poll(struct macb *bp) { }
+static inline void gem_ptp_tx_untracked(struct macb *bp, struct sk_buff *skb) { }
+static inline void gem_ptp_tx_cancel(struct macb *bp, struct sk_buff *skb) { }
 #endif
 
 static inline bool macb_is_gem(const struct macb_info *info)

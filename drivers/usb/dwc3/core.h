@@ -1158,6 +1158,10 @@ struct dwc3_glue_ops {
  *			provide a free-running PHY clock.
  * @dis_del_phy_power_chg_quirk: set if we disable delay phy power
  *			change quirk.
+ * @host_reset_on_resume_quirk: set if the xHCI host block must be reset
+ *			before the PHYs are brought up again at a system resume.
+ * @xhci_state_lost: this resume reset the xHCI host block (the quirk above);
+ *			handed to xhci-plat as power_lost.
  * @dis_tx_ipgap_linecheck_quirk: set if we disable u2mac linestate
  *			check during HS transmit.
  * @resume_hs_terminations: Set if we enable quirk for fixing improper crc
@@ -1421,6 +1425,8 @@ struct dwc3 {
 	unsigned		dis_rxdet_inp3_quirk:1;
 	unsigned		dis_u2_freeclk_exists_quirk:1;
 	unsigned		dis_del_phy_power_chg_quirk:1;
+	unsigned		host_reset_on_resume_quirk:1;
+	unsigned		xhci_state_lost:1;
 	unsigned		dis_tx_ipgap_linecheck_quirk:1;
 	unsigned		resume_hs_terminations:1;
 	unsigned		ulpi_ext_vbus_drv:1;
@@ -1678,10 +1684,13 @@ static inline void dwc3_pre_run_stop(struct dwc3 *dwc, bool is_on)
 #if IS_ENABLED(CONFIG_USB_DWC3_HOST) || IS_ENABLED(CONFIG_USB_DWC3_DUAL_ROLE)
 int dwc3_host_init(struct dwc3 *dwc);
 void dwc3_host_exit(struct dwc3 *dwc);
+void dwc3_host_resume_state_lost(struct dwc3 *dwc, bool lost);
 #else
 static inline int dwc3_host_init(struct dwc3 *dwc)
 { return 0; }
 static inline void dwc3_host_exit(struct dwc3 *dwc)
+{ }
+static inline void dwc3_host_resume_state_lost(struct dwc3 *dwc, bool lost)
 { }
 #endif
 

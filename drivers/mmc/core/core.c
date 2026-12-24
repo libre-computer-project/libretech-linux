@@ -25,6 +25,7 @@
 #include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/overflow.h>
+#include <linux/regulator/consumer.h>
 
 #include <linux/mmc/card.h>
 #include <linux/mmc/host.h>
@@ -147,8 +148,19 @@ void mmc_request_done(struct mmc_host *host, struct mmc_request *mrq)
 	    !host->retune_crc_disable &&
 	    (err == -EILSEQ || (mrq->sbc && mrq->sbc->error == -EILSEQ) ||
 	    (mrq->data && mrq->data->error == -EILSEQ) ||
-	    (mrq->stop && mrq->stop->error == -EILSEQ)))
+	    (mrq->stop && mrq->stop->error == -EILSEQ))) {
+		/* Count CRCs in this speed interval to drive the downgrade ladder */
+		host->crc_storm_cnt++;
 		mmc_retune_needed(host);
+	} else if (mrq->data && mrq->data->error == -ETIMEDOUT &&
+		   host->can_retune && !mmc_op_tuning(cmd->opcode)) {
+		/*
+		 * A data phase that stalled at a tuned speed: the same marginal
+		 * link, weighted heavier (see MMC_DATA_STALL_WEIGHT).
+		 */
+		host->crc_storm_cnt += MMC_DATA_STALL_WEIGHT;
+		mmc_retune_needed(host);
+	}
 
 	if (err && cmd->retries && mmc_host_is_spi(host)) {
 		if (cmd->resp[0] & R1_SPI_ILLEGAL_COMMAND)
@@ -1370,6 +1382,20 @@ void mmc_power_up(struct mmc_host *host, u32 ocr)
 	mmc_delay(host->ios.power_delay_ms);
 }
 
+/*
+ * How long the card's supply takes to fall once it is cut: what the board
+ * declares for it (off-on-delay-us), or the host's power delay if longer.
+ */
+static unsigned int mmc_power_fall_us(struct mmc_host *host)
+{
+	unsigned int us = host->ios.power_delay_ms * USEC_PER_MSEC;
+
+	if (!IS_ERR_OR_NULL(host->supply.vmmc))
+		us = max(us, regulator_get_off_on_delay(host->supply.vmmc));
+
+	return us;
+}
+
 void mmc_power_off(struct mmc_host *host)
 {
 	if (host->ios.power_mode == MMC_POWER_OFF)
@@ -1385,11 +1411,16 @@ void mmc_power_off(struct mmc_host *host)
 	mmc_set_initial_state(host);
 
 	/*
-	 * Some configurations, such as the 802.11 SDIO card in the OLPC
-	 * XO-1.5, require a short delay after poweroff before the card
-	 * can be successfully turned on again.
+	 * Leave the IO at 3.3 V for whoever reads the card next, a bootrom
+	 * after a reboot included, but only once the supply has fallen: IO
+	 * raised to 3.3 V first feeds a card at 1.8 V signalling through its
+	 * CMD and DAT lines, and it never loses its state (on RK3399 not in
+	 * 3 s with the supply off).  The wait also covers configurations such
+	 * as the 802.11 SDIO card in the OLPC XO-1.5, which require a short
+	 * delay after poweroff before the card can be turned on again.
 	 */
-	mmc_delay_us(host->ios.power_off_delay_us);
+	mmc_delay_us(max(mmc_power_fall_us(host), host->ios.power_off_delay_us));
+	mmc_set_initial_signal_voltage(host);
 }
 
 void mmc_power_cycle(struct mmc_host *host, u32 ocr)
@@ -1622,6 +1653,10 @@ static unsigned int mmc_sd_erase_timeout(struct mmc_card *card,
 	/* Must not be less than 1 second */
 	if (erase_timeout < 1000)
 		erase_timeout = 1000;
+
+	/* Some cards take seconds over a small erase now and then */
+	if (mmc_card_sd_slow_erase(card) && erase_timeout < 10000)
+		erase_timeout = 10000;
 
 	return erase_timeout;
 }
@@ -1871,7 +1906,8 @@ EXPORT_SYMBOL(mmc_erase);
 
 bool mmc_card_can_erase(struct mmc_card *card)
 {
-	return (card->csd.cmdclass & CCC_ERASE && card->erase_size);
+	return (card->csd.cmdclass & CCC_ERASE && card->erase_size &&
+		!mmc_card_broken_sd_erase(card));
 }
 EXPORT_SYMBOL(mmc_card_can_erase);
 

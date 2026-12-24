@@ -20,6 +20,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -37,7 +38,9 @@
 #include <linux/tcp.h>
 #include <linux/types.h>
 #include <linux/udp.h>
+#include <linux/unaligned.h>
 #include <linux/gcd.h>
+#include <net/ip.h>
 #include <net/pkt_sched.h>
 #include "macb.h"
 
@@ -847,6 +850,7 @@ static void macb_mac_link_down(struct phylink_config *config, unsigned int mode,
 	mutex_lock(&bp->mac_cfg_lock);
 
 	bp->link_up = false;
+	WRITE_ONCE(bp->ptp_event.speed, 0);
 
 	if (!(bp->caps & MACB_CAPS_MACB_IS_EMAC))
 		for (q = 0, queue = bp->queues; q < bp->num_queues; ++q, ++queue)
@@ -972,6 +976,7 @@ static void macb_mac_link_up(struct phylink_config *config,
 	spin_lock_irqsave(&bp->lock, flags);
 
 	bp->link_up = true;
+	WRITE_ONCE(bp->ptp_event.speed, speed);
 
 	ctrl = macb_or_gem_readl(bp, NCFGR);
 
@@ -1541,7 +1546,8 @@ static int macb_tx_complete(struct macb_queue *queue, int budget)
 			/* First, update TX stats if needed */
 			if (skb) {
 				if (unlikely(skb_shinfo(skb)->tx_flags & SKBTX_HW_TSTAMP) &&
-				    !ptp_one_step_sync(skb))
+				    ((bp->caps & MACB_CAPS_PTP_EVENT_REGS) ||
+				     !ptp_one_step_sync(skb)))
 					gem_ptp_do_txstamp(bp, skb, desc);
 
 				netdev_vdbg(bp->netdev, "skb %u (data %p) TX complete\n",
@@ -1691,6 +1697,90 @@ static void discard_partial_frame(struct macb_queue *queue, unsigned int begin,
 	 */
 }
 
+#ifdef CONFIG_MACB_USE_HWSTAMP
+/* How far to look, and how much of each frame */
+#define GEM_RX_EVENT_LOOKAHEAD	64
+#define GEM_RX_EVENT_PEEK	64
+
+/* Could this frame be a PTP event message? Only what certainly is not one says
+ * no: a Follow_Up is short and comes right behind its Sync, and must not cost
+ * it its timestamp. At least the minimum frame length is readable.
+ */
+static bool gem_rx_may_be_event(const u8 *data)
+{
+	const struct ipv6hdr *ip6 = (const void *)(data + ETH_HLEN);
+	const struct iphdr *ip = (const void *)(data + ETH_HLEN);
+	const struct ethhdr *eth = (const void *)data;
+
+	switch (ntohs(eth->h_proto)) {
+	case ETH_P_1588:
+		/* General messages have the top bit of the type set */
+		return !(data[ETH_HLEN] & BIT(3));
+	case ETH_P_IP:
+		if (ip->protocol != IPPROTO_UDP)
+			return false;
+		/* Options or a fragment: the port is not where it usually is */
+		if (ip->ihl != 5 || ip_is_fragment(ip))
+			return true;
+		return get_unaligned_be16(data + ETH_HLEN + sizeof(*ip) + 2) ==
+		       PTP_EV_PORT;
+	case ETH_P_IPV6:
+		if (ip6->nexthdr == IPPROTO_TCP || ip6->nexthdr == IPPROTO_ICMPV6)
+			return false;
+		if (ip6->nexthdr != IPPROTO_UDP)
+			return true;
+		return get_unaligned_be16(data + ETH_HLEN + sizeof(*ip6) + 2) ==
+		       PTP_EV_PORT;
+	case ETH_P_ARP:
+		return false;
+	}
+
+	return true;
+}
+
+/* Is a received frame that could be a PTP event message waiting behind the one
+ * gem_rx() is processing?
+ */
+bool gem_rx_event_pending(struct macb_queue *queue)
+{
+	unsigned int q = queue - queue->bp->queues;
+	struct macb_context *ctx = queue->bp->ctx;
+	struct macb_rxq *rxq = macb_rxq(queue);
+	struct macb_dma_desc *desc;
+	unsigned int i, tail;
+	struct sk_buff *skb;
+
+	for (i = 0; i < GEM_RX_EVENT_LOOKAHEAD; i++) {
+		tail = rxq->tail + i;
+		/* No armed descriptor is left: a frame may have been dropped */
+		if (tail == rxq->prepared_head)
+			return true;
+
+		desc = macb_rx_desc(ctx, q, tail);
+		if (!(READ_ONCE(desc->addr) & MACB_BIT(RX_USED)))
+			return false;
+
+		/* Ensure ctrl is at least as up-to-date as RX_USED */
+		dma_rmb();
+		if ((desc->ctrl & queue->bp->rx_frm_len_mask) > GEM_RX_EVENT_MAX_LEN)
+			continue;
+
+		skb = rxq->skbuff[macb_rx_ring_wrap(ctx, tail)];
+		if (!skb)
+			return true;
+
+		/* The buffer is unmapped when the frame's turn comes. */
+		dma_sync_single_for_cpu(&queue->bp->pdev->dev,
+					macb_get_addr(ctx, desc),
+					GEM_RX_EVENT_PEEK, DMA_FROM_DEVICE);
+		if (gem_rx_may_be_event(skb->data))
+			return true;
+	}
+
+	return true;
+}
+#endif
+
 static int gem_rx(struct macb_queue *queue, struct napi_struct *napi,
 		  int budget)
 {
@@ -1703,6 +1793,8 @@ static int gem_rx(struct macb_queue *queue, struct napi_struct *napi,
 	unsigned int entry;
 	unsigned int len;
 	int count = 0;
+
+	gem_ptp_rx_poll(bp);
 
 	while (count < budget) {
 		u32 ctrl;
@@ -1774,7 +1866,7 @@ static int gem_rx(struct macb_queue *queue, struct napi_struct *napi,
 		bp->netdev->stats.rx_bytes += skb->len;
 		queue->stats.rx_bytes += skb->len;
 
-		gem_ptp_do_rxstamp(bp, skb, desc);
+		gem_ptp_do_rxstamp(queue, skb, desc);
 
 #if defined(DEBUG) && defined(VERBOSE_DEBUG)
 		netdev_vdbg(bp->netdev, "received skb of length %u, csum: %08x\n",
@@ -2282,6 +2374,7 @@ static int macb_interrupt_misc(struct macb_queue *queue, u32 status)
 		macb_writel(bp, NCR, ctrl & ~MACB_BIT(RE));
 		wmb();
 		macb_writel(bp, NCR, ctrl | MACB_BIT(RE));
+		WRITE_ONCE(bp->ptp_event.rx_restarted, true);
 		macb_queue_isr_clear(bp, queue, MACB_BIT(RXUBR));
 	}
 
@@ -2778,12 +2871,14 @@ static netdev_tx_t macb_start_xmit(struct sk_buff *skb,
 		goto unlock;
 	}
 
-	if (macb_dma_ptp(&bp->info) &&
-	    (skb_shinfo(skb)->tx_flags & SKBTX_HW_TSTAMP))
+	if (!(skb_shinfo(skb)->tx_flags & SKBTX_HW_TSTAMP))
+		gem_ptp_tx_untracked(bp, skb);
+	else if (gem_ptp_tx_in_progress(bp, skb))
 		skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS;
 
 	/* Map socket buffer for DMA transfer */
 	if (macb_tx_map(bp, queue, skb, hdrlen, fcs_len)) {
+		gem_ptp_tx_cancel(bp, skb);
 		dev_kfree_skb_any(skb);
 		goto unlock;
 	}
@@ -5035,6 +5130,14 @@ static void macb_configure_caps(struct macb *bp,
 #endif
 			}
 		}
+#ifdef CONFIG_MACB_USE_HWSTAMP
+		if (bp->caps & MACB_CAPS_PTP_EVENT_REGS) {
+			if (GEM_BFEXT(TSU, gem_readl(bp, DCFG5)))
+				bp->ptp_info = &gem_ev_ptp_info;
+			else
+				bp->caps &= ~MACB_CAPS_PTP_EVENT_REGS;
+		}
+#endif
 	}
 
 	dev_dbg(&bp->pdev->dev, "Cadence caps 0x%08x\n", bp->caps);
@@ -5255,7 +5358,12 @@ static int macb_init_dflt(struct platform_device *pdev)
 		netdev->ethtool_ops = &macb_ethtool_ops;
 	}
 
-	netdev_sw_irq_coalesce_default_on(netdev);
+	/* Zynq-7000: the hard-IRQ deferral holds the receive interrupt off while
+	 * the GEM's receive FIFO fills, which overflows it (RXORCNT) and lowers
+	 * the receive rate; with deferral off the round trip is shorter too.
+	 */
+	if (!bp->no_sw_irq_coalesce)
+		netdev_sw_irq_coalesce_default_on(netdev);
 
 	netdev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
 
@@ -6120,9 +6228,11 @@ static const struct macb_config zynqmp_config = {
 static const struct macb_config zynq_config = {
 	.caps = MACB_CAPS_GIGABIT_MODE_AVAILABLE | MACB_CAPS_NO_GIGABIT_HALF |
 		MACB_CAPS_NEEDS_RSTONUBR |
+		MACB_CAPS_PTP_EVENT_REGS |
 		MACB_CAPS_USRIO_HAS_MII,
 	.dma_burst_length = 16,
 	.usrio = &at91_default_usrio,
+	.no_sw_irq_coalesce = true,
 };
 
 static const struct macb_config mpfs_config = {
@@ -6305,6 +6415,7 @@ static int macb_probe(struct platform_device *pdev)
 	}
 	bp->num_queues = num_queues;
 	bp->dma_burst_length = macb_config->dma_burst_length;
+	bp->no_sw_irq_coalesce = macb_config->no_sw_irq_coalesce;
 	bp->pclk = pclk;
 	bp->hclk = hclk;
 	bp->tx_clk = tx_clk;

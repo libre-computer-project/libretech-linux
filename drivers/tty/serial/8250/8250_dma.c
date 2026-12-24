@@ -148,6 +148,7 @@ err:
 	dma->tx_err = 1;
 	return ret;
 }
+EXPORT_SYMBOL_GPL(serial8250_tx_dma);
 
 void serial8250_tx_dma_flush(struct uart_8250_port *p)
 {

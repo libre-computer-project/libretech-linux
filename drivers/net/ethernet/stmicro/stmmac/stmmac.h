@@ -404,6 +404,24 @@ enum stmmac_state {
 
 extern const struct dev_pm_ops stmmac_simple_pm_ops;
 
+/*
+ * Whether the PHY wakes this suspend (no MAC WoL armed). Glue whose PHY owns
+ * the wake engine answers through phy_wol_armed(), so the MAC's speed-down
+ * and the glue's keep-the-PHY-up decision read one predicate; other glue
+ * keeps the PHY's own power/wakeup (phy_may_wakeup()), as upstream.
+ */
+static inline bool stmmac_wol_enabled_phy(struct stmmac_priv *priv)
+{
+	struct phy_device *phydev = priv->dev->phydev;
+
+	if (priv->wolopts)
+		return false;
+	if (priv->plat->phy_wol_armed)
+		return priv->plat->phy_wol_armed(priv->device,
+						 priv->plat->bsp_priv);
+	return phydev && phy_may_wakeup(phydev);
+}
+
 int stmmac_mdio_unregister(struct net_device *ndev);
 int stmmac_mdio_register(struct net_device *ndev);
 int stmmac_mdio_reset(struct mii_bus *mii);
@@ -412,6 +430,7 @@ void stmmac_mdio_unlock(struct stmmac_priv *priv);
 int stmmac_pcs_setup(struct net_device *ndev);
 void stmmac_pcs_clean(struct net_device *ndev);
 void stmmac_set_ethtool_ops(struct net_device *netdev);
+u32 stmmac_usec2riwt(u32 usec, struct stmmac_priv *priv);
 
 void stmmac_ptp_register(struct stmmac_priv *priv);
 void stmmac_ptp_unregister(struct stmmac_priv *priv);

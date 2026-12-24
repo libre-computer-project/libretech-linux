@@ -97,6 +97,14 @@ static struct meson_pwm_channel_data {
 
 struct meson_pwm_channel {
 	unsigned long rate;
+	/*
+	 * The last clk_round_rate() request and its answer. A pwm-regulator
+	 * changes only the duty cycle, so the period, and with it the rate to
+	 * round, repeats on every voltage step; rounding searches every divider
+	 * value across the mux inputs, which costs hundreds of microseconds.
+	 */
+	unsigned long round_req;
+	long round_rate;
 	unsigned int hi;
 	unsigned int lo;
 	bool constant;
@@ -181,11 +189,21 @@ static int meson_pwm_calc(struct pwm_chip *chip, struct pwm_device *pwm,
 	if (freq > ULONG_MAX)
 		freq = ULONG_MAX;
 
-	fin_freq = clk_round_rate(channel->clk, freq);
-	if (fin_freq <= 0) {
-		dev_err(pwmchip_parent(chip),
-			"invalid source clock frequency %llu\n", freq);
-		return fin_freq ? fin_freq : -EINVAL;
+	/*
+	 * The mux inputs are fixed-rate clocks, so the same request rounds to
+	 * the same rate: reuse the last answer.
+	 */
+	if (channel->round_rate > 0 && channel->round_req == freq) {
+		fin_freq = channel->round_rate;
+	} else {
+		fin_freq = clk_round_rate(channel->clk, freq);
+		if (fin_freq <= 0) {
+			dev_err(pwmchip_parent(chip),
+				"invalid source clock frequency %llu\n", freq);
+			return fin_freq ? fin_freq : -EINVAL;
+		}
+		channel->round_req = freq;
+		channel->round_rate = fin_freq;
 	}
 
 	dev_dbg(pwmchip_parent(chip), "fin_freq: %ld Hz\n", fin_freq);
@@ -480,6 +498,8 @@ static int meson_pwm_init_channels_meson8b_legacy(struct pwm_chip *chip)
 static int meson_pwm_init_channels_meson8b_v2(struct pwm_chip *chip)
 {
 	struct clk_parent_data mux_parent_data[MESON_NUM_MUX_PARENTS] = {};
+	struct device_node *np = pwmchip_parent(chip)->of_node;
+	struct of_phandle_args args;
 	int i;
 
 	/*
@@ -489,9 +509,20 @@ static int meson_pwm_init_channels_meson8b_v2(struct pwm_chip *chip)
 	 * For once, using input numbers actually makes more sense than names.
 	 * Also DT requires clock-names to be explicitly ordered, so there is
 	 * no point bothering with clock names in this case.
+	 *
+	 * An input the DT leaves out (a short "clocks" list) or marks absent
+	 * (a <0> entry) gets no index: the clock core does not cache a failed
+	 * parent lookup, so an indexed but missing input would be parsed from
+	 * the DT again on every rate determination.
 	 */
-	for (i = 0; i < MESON_NUM_MUX_PARENTS; i++)
+	for (i = 0; i < MESON_NUM_MUX_PARENTS; i++) {
+		mux_parent_data[i].index = -1;
+		if (of_parse_phandle_with_args(np, "clocks", "#clock-cells", i,
+					       &args))
+			continue;
+		of_node_put(args.np);
 		mux_parent_data[i].index = i;
+	}
 
 	return meson_pwm_init_clocks_meson8b(chip, mux_parent_data);
 }

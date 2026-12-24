@@ -548,6 +548,31 @@ struct xe_device {
 	/** @pxp: Encapsulate Protected Xe Path support */
 	struct xe_pxp *pxp;
 
+	/**
+	 * @p2p_freq: GT frequency hold for peer dma-buf traffic.
+	 * A peer read does not submit a job, so SLPC otherwise stays at RPn.
+	 * Pin holders request RP0 and block GuC RC. Import holders request the
+	 * operational maximum and leave RC alone. The saved minimum is taken
+	 * once, on the transition from no holders to one, so the two paths
+	 * cannot overwrite each other's restore value.
+	 */
+	struct {
+		/** @p2p_freq.lock: serializes holders and the program below */
+		struct mutex lock;
+		/** @p2p_freq.holders: live peer2peer VRAM pins */
+		unsigned int holders;
+		/** @p2p_freq.import_holders: imported dma-bufs mapped for device DMA */
+		unsigned int import_holders;
+		/** @p2p_freq.saved_min: min freq before the first hold, per GT id */
+		u32 saved_min[8];
+		/** @p2p_freq.saved: saved_min[id] is valid */
+		bool saved[8];
+		/** @p2p_freq.raised: this GT's min was moved up */
+		bool raised[8];
+		/** @p2p_freq.rc_blocked: GuC RC was taken off this GT for a pin */
+		bool rc_blocked[8];
+	} p2p_freq;
+
 	/** @needs_flr_on_fini: requests function-reset on fini */
 	bool needs_flr_on_fini;
 

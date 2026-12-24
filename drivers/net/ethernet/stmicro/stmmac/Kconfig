@@ -168,7 +168,7 @@ config DWMAC_RENESAS_GBETH
 config DWMAC_ROCKCHIP
 	tristate "Rockchip dwmac support"
 	default ARCH_ROCKCHIP
-	depends on OF && (ARCH_ROCKCHIP || COMPILE_TEST)
+	depends on OF && (ARCH_ROCKCHIP || ARCH_ROCKCHIP_RK182X || COMPILE_TEST)
 	select MFD_SYSCON
 	select PCS_XPCS_ROCKCHIP
 	help

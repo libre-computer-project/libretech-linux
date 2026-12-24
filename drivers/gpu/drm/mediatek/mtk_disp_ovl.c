@@ -7,6 +7,7 @@
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/component.h>
 #include <linux/module.h>
@@ -39,6 +40,9 @@
 #define OVL_PITCH_MSB_2ND_SUBBUF			BIT(16)
 #define DISP_REG_OVL_PITCH(n)			(0x0044 + 0x20 * (n))
 #define OVL_CONST_BLEND					BIT(28)
+#define DISP_REG_OVL_CLIP(n)			(0x004c + 0x20 * (n))
+#define OVL_L_CLIP_LEFT					GENMASK(7, 0)
+#define OVL_L_CLIP_RIGHT				GENMASK(15, 8)
 #define DISP_REG_OVL_RDMA_CTRL(n)		(0x00c0 + 0x20 * (n))
 #define DISP_REG_OVL_RDMA_GMC(n)		(0x00c8 + 0x20 * (n))
 #define DISP_REG_OVL_ADDR_MT2701		0x0040
@@ -165,6 +169,8 @@ struct mtk_disp_ovl {
 	const struct mtk_disp_ovl_data	*data;
 	void				(*vblank_cb)(void *data);
 	void				*vblank_cb_data;
+	/* bit n: layer n is split, layer n + 1 shows its right part */
+	unsigned int			afbc_split;
 };
 
 static irqreturn_t mtk_disp_ovl_irq_handler(int irq, void *dev_id)
@@ -486,12 +492,12 @@ static void mtk_ovl_afbc_layer_config(struct mtk_disp_ovl *ovl,
 	}
 }
 
-void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
-			  struct mtk_plane_state *state,
-			  struct cmdq_pkt *cmdq_pkt)
+static void __mtk_ovl_layer_config(struct device *dev, unsigned int idx,
+				   struct mtk_plane_state *state,
+				   struct mtk_plane_pending_state *pending,
+				   struct cmdq_pkt *cmdq_pkt)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
-	struct mtk_plane_pending_state *pending = &state->pending;
 	unsigned int addr = pending->addr;
 	unsigned int pitch_lsb = pending->pitch & GENMASK(15, 0);
 	unsigned int fmt = pending->format;
@@ -500,6 +506,7 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 	unsigned int src_size = (pending->height << 16) | pending->width;
 	unsigned int blend_mode = state->base.pixel_blend_mode;
 	unsigned int ignore_pixel_alpha = 0;
+	unsigned int clip = 0;
 	unsigned int con;
 
 	if (!pending->enable) {
@@ -546,6 +553,22 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 		addr += pending->pitch - 1;
 	}
 
+	/*
+	 * The AFBC decoder only finishes a frame whose source width is a whole
+	 * number of superblocks: at any other width the layer never completes
+	 * and the CRTC stops delivering vblanks. Decode from the superblock
+	 * holding the first visible pixel to the end of the one holding the
+	 * last, and crop the rest with the layer clip.
+	 */
+	if (pending->modifier != DRM_FORMAT_MOD_LINEAR) {
+		unsigned int left = pending->afbc_x_in_block;
+		unsigned int src_w = ALIGN(left + pending->width, AFBC_DATA_BLOCK_WIDTH);
+
+		clip = FIELD_PREP(OVL_L_CLIP_LEFT, left) |
+		       FIELD_PREP(OVL_L_CLIP_RIGHT, src_w - left - pending->width);
+		src_size = (pending->height << 16) | src_w;
+	}
+
 	if (ovl->data->supports_afbc)
 		mtk_ovl_set_afbc(ovl, cmdq_pkt, idx,
 				 pending->modifier != DRM_FORMAT_MOD_LINEAR);
@@ -561,11 +584,60 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 	mtk_ddp_write_relaxed(cmdq_pkt, addr, &ovl->cmdq_reg, ovl->regs,
 			      DISP_REG_OVL_ADDR(ovl, idx));
 
-	if (ovl->data->supports_afbc)
+	if (ovl->data->supports_afbc) {
+		mtk_ddp_write_relaxed(cmdq_pkt, clip, &ovl->cmdq_reg, ovl->regs,
+				      DISP_REG_OVL_CLIP(idx));
 		mtk_ovl_afbc_layer_config(ovl, idx, pending, cmdq_pkt);
+	}
 
 	mtk_ovl_set_bit_depth(dev, idx, fmt, cmdq_pkt);
 	mtk_ovl_layer_on(dev, idx, cmdq_pkt);
+}
+
+/*
+ * An AFBC layer wider than MTK_OVL_AFBC_MAX_WIDTH is shown by two adjacent
+ * hardware layers reading the same buffer: layer idx the left part, ending on a
+ * superblock boundary, and layer idx + 1 the rest, its header and body
+ * addresses advanced by the superblocks to its left. The atomic check
+ * (mtk_crtc_plane_afbc_split_check) keeps the plane on layer idx + 1 unused, so
+ * that layer's own config is skipped while it is borrowed.
+ */
+void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
+			  struct mtk_plane_state *state,
+			  struct cmdq_pkt *cmdq_pkt)
+{
+	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+	struct mtk_plane_pending_state *p = &state->pending;
+
+	if (idx && (ovl->afbc_split & BIT(idx - 1)))
+		return;
+
+	if (p->enable && idx + 1 < ovl->data->layer_nr && state->base.fb &&
+	    mtk_plane_afbc_needs_split(p->modifier, p->afbc_x_in_block, p->width)) {
+		struct mtk_plane_pending_state l = *p, r = *p;
+		unsigned int blocks = (p->afbc_x_in_block + p->width / 2) /
+				      AFBC_DATA_BLOCK_WIDTH;
+		unsigned int lw = blocks * AFBC_DATA_BLOCK_WIDTH - p->afbc_x_in_block;
+		unsigned int sb = AFBC_DATA_BLOCK_WIDTH * AFBC_DATA_BLOCK_HEIGHT *
+				  state->base.fb->format->cpp[0];
+
+		l.width = lw;
+		r.x += lw;
+		r.width -= lw;
+		r.afbc_x_in_block = 0;
+		r.addr += blocks * sb;
+		r.hdr_addr += blocks * AFBC_HEADER_BLOCK_SIZE;
+		__mtk_ovl_layer_config(dev, idx, state, &l, cmdq_pkt);
+		__mtk_ovl_layer_config(dev, idx + 1, state, &r, cmdq_pkt);
+		ovl->afbc_split |= BIT(idx);
+		return;
+	}
+
+	if (ovl->afbc_split & BIT(idx)) {
+		mtk_ovl_layer_off(dev, idx + 1, cmdq_pkt);
+		ovl->afbc_split &= ~BIT(idx);
+	}
+	__mtk_ovl_layer_config(dev, idx, state, p, cmdq_pkt);
 }
 
 void mtk_ovl_bgclr_in_on(struct device *dev)
@@ -751,6 +823,24 @@ static const struct mtk_disp_ovl_data mt8195_ovl_driver_data = {
 	.supports_clrfmt_ext = true,
 };
 
+/*
+ * MT8189 is the MT8195 OVL without the premultiplied colour formats: a layer
+ * programmed with OVL_CON_CLRFMT_MAN and per-pixel alpha comes out black, the
+ * same buffer in the coverage ARGB8888 format comes out right. The MediaTek
+ * AIoT kernel's MT8189 data has no blend modes either.
+ */
+static const struct mtk_disp_ovl_data mt8189_ovl_driver_data = {
+	.addr = DISP_REG_OVL_ADDR_MT8173,
+	.gmc_bits = 10,
+	.layer_nr = 4,
+	.fmt_rgb565_is_0 = true,
+	.smi_id_en = true,
+	.supports_afbc = true,
+	.formats = mt8195_formats,
+	.num_formats = ARRAY_SIZE(mt8195_formats),
+	.supports_clrfmt_ext = true,
+};
+
 static const struct of_device_id mtk_disp_ovl_driver_dt_match[] = {
 	{ .compatible = "mediatek,mt2701-disp-ovl",
 	  .data = &mt2701_ovl_driver_data},
@@ -762,6 +852,8 @@ static const struct of_device_id mtk_disp_ovl_driver_dt_match[] = {
 	  .data = &mt8183_ovl_driver_data},
 	{ .compatible = "mediatek,mt8183-disp-ovl-2l",
 	  .data = &mt8183_ovl_2l_driver_data},
+	{ .compatible = "mediatek,mt8189-disp-ovl",
+	  .data = &mt8189_ovl_driver_data},
 	{ .compatible = "mediatek,mt8192-disp-ovl",
 	  .data = &mt8192_ovl_driver_data},
 	{ .compatible = "mediatek,mt8192-disp-ovl-2l",

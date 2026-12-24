@@ -229,7 +229,6 @@ config RISCV
 	select VDSO_DATASTORE if MMU
 	select VDSO_GETRANDOM if MMU && 64BIT
 	select USER_STACKTRACE_SUPPORT
-	select ZONE_DMA32 if 64BIT
 
 config RUSTC_SUPPORTS_RISCV
 	def_bool y

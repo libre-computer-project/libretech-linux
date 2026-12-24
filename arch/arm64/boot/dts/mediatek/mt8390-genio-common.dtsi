@@ -643,7 +643,15 @@
 	pinctrl-0 = <&mmc1_default_pins>;
 	pinctrl-1 = <&mmc1_uhs_pins>;
 	bus-width = <4>;
-	max-frequency = <200000000>;
+	/*
+	 * Run SDR104 at the full 208 MHz msdc30_1 source (univpll_d6_d2), up from the
+	 * 192 MHz msdcpll_d2 default. The mtk-sd CRC-storm clock ladder backstops the
+	 * tighter 208 eye: a marginal card falls back 208->192->182->156 instead of
+	 * failing.
+	 */
+	max-frequency = <208000000>;
+	assigned-clocks = <&topckgen CLK_TOP_MSDC30_1>;
+	assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D6_D2>;
 	cap-sd-highspeed;
 	sd-uhs-sdr50;
 	sd-uhs-sdr104;
@@ -1353,6 +1361,18 @@
 };
 
 &scp_c0 {
+	/*
+	 * The codec SCP firmware (mediatek/mt8188/scp.img) is a single-core RISC-V
+	 * image that uses the whole 1 MB cluster SRAM (its IPI buffer lands at
+	 * offset 0xffb40). Only c0 is enabled here, so give c0 the full SRAM range
+	 * instead of the dual-core split (mt8188.dtsi: c0=0xd0000, c1=0x2f000) --
+	 * otherwise the SCP boot fails -EOVERFLOW ("IPI buffer does not fit in SRAM",
+	 * 0xffb40 > 0xd0000). firmware-name points the remoteproc at the right path
+	 * (the driver default is the bare "scp.img", which request_firmware can't
+	 * find under /lib/firmware). Together these bring up mtk-vcodec on MT8188.
+	 */
+	reg = <0x0 0x100000>;
+	firmware-name = "mediatek/mt8188/scp.img";
 	memory-region = <&scp_mem>;
 	status = "okay";
 };
@@ -1369,6 +1389,7 @@
 		"AP DMIC", "AUDGLB",
 		"AP DMIC", "MIC_BIAS_0",
 		"AP DMIC", "MIC_BIAS_2";
+	mediatek,accdet = <&accdet>;
 	mediatek,adsp = <&adsp>;
 	status = "okay";
 
@@ -1477,6 +1498,76 @@
 		vdosys0_ep_main: endpoint@0 {
 			reg = <0>;
 			remote-endpoint = <&ovl0_in>;
+		};
+	};
+};
+
+/*
+ * DisplayPort output (crtc 1, vdosys1 path) for the MT8390 EVK's USB-C
+ * DP-altmode, driven by dp_tx with a dedicated DP_TX_HPD line (GPIO46,
+ * &dptx_pins). The vdosys1 -> ethdr0 -> merge5 graph above routes merge5 to
+ * dpi1 (HDMI); this re-points merge5's output at dp_intf1 -> dp_tx instead.
+ * Without it the dp_intf/dp_tx nodes stay disabled and the kernel logs
+ * "Not creating crtc 1 because component ... is disabled or missing". The
+ * Genio-510 board dts re-points it back to dpi1 and disables dp_intf1/dp_tx.
+ */
+&merge5_out {
+	remote-endpoint = <&dp_intf1_in>;
+};
+
+&dp_intf1 {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			reg = <0>;
+
+			dp_intf1_in: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&merge5_out>;
+			};
+		};
+
+		port@1 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			reg = <1>;
+
+			dp_intf1_out: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&dptx_in>;
+			};
+		};
+	};
+};
+
+&dp_tx {
+	pinctrl-names = "default";
+	pinctrl-0 = <&dptx_pins>;
+	#sound-dai-cells = <0>;
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dptx_in: endpoint {
+				remote-endpoint = <&dp_intf1_out>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			dptx_out: endpoint {
+				data-lanes = <0 1 2 3>;
+			};
 		};
 	};
 };

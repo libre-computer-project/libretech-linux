@@ -116,6 +116,19 @@ config DRM_PANEL_BOE_TV101WUM_LL2
 	  Say Y here if you want to support for BOE TV101WUM-LL2
 	  WUXGA PANEL DSI Video Mode panel
 
+config DRM_PANEL_BOE_TV110XUM_LB0_IT6112
+	tristate "BOE TV110XUM-LB0 1600x2176 panel behind an ITE IT6112 bridge"
+	depends on OF
+	depends on I2C
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here to support the BOE TV110XUM-LB0 in-cell panel of the
+	  CHUWI HiPad Plus, driven through an ITE IT6112 DSI-to-dual-DSI
+	  bridge on I2C. The panel is 1600x2176 on an 8-lane dual DSI link;
+	  the bridge takes the SoC's 4-lane DSI stream and is programmed
+	  over I2C by this driver.
+
 config DRM_PANEL_CHIPONE_ICNA35XX
 	tristate "Chipone ICNA35XX panel driver"
 	depends on OF

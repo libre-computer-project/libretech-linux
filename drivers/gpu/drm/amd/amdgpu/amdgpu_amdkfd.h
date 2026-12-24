@@ -193,7 +193,7 @@ bool amdgpu_amdkfd_is_kfd_vmid(struct amdgpu_device *adev, u32 vmid);
 int amdgpu_amdkfd_pre_reset(struct amdgpu_device *adev,
 			    struct amdgpu_reset_context *reset_context);
 
-int amdgpu_amdkfd_post_reset(struct amdgpu_device *adev);
+int amdgpu_amdkfd_post_reset(struct amdgpu_device *adev, bool hw_reset_done);
 
 void amdgpu_amdkfd_gpu_reset(struct amdgpu_device *adev);
 
@@ -467,7 +467,7 @@ void kgd2kfd_suspend_process(struct kfd_dev *kfd);
 int kgd2kfd_resume_process(struct kfd_dev *kfd);
 int kgd2kfd_pre_reset(struct kfd_dev *kfd,
 		      struct amdgpu_reset_context *reset_context);
-int kgd2kfd_post_reset(struct kfd_dev *kfd);
+int kgd2kfd_post_reset(struct kfd_dev *kfd, bool hw_reset_done);
 void kgd2kfd_interrupt(struct kfd_dev *kfd, const void *ih_ring_entry);
 void kgd2kfd_set_sram_ecc_flag(struct kfd_dev *kfd);
 void kgd2kfd_smi_event_throttle(struct kfd_dev *kfd, uint64_t throttle_bitmask);
@@ -543,7 +543,7 @@ static inline int kgd2kfd_pre_reset(struct kfd_dev *kfd,
 	return 0;
 }
 
-static inline int kgd2kfd_post_reset(struct kfd_dev *kfd)
+static inline int kgd2kfd_post_reset(struct kfd_dev *kfd, bool hw_reset_done)
 {
 	return 0;
 }

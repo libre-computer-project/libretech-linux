@@ -12,6 +12,7 @@
 #include <linux/sched.h>
 #include <linux/module.h>
 #include <linux/log2.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
 
 #define CREATE_TRACE_POINTS
@@ -107,6 +108,34 @@ static int __rtc_read_time(struct rtc_device *rtc, struct rtc_time *tm)
 	return err;
 }
 
+/**
+ * rtc_below_build_floor - is @tm earlier than this kernel's build?
+ * @tm: a time read from an RTC
+ *
+ * No clock can be behind a build made before it, so such a reading is a reset
+ * date or a stopped clock, whatever the chip's own flag says (RTC_BUILD_FLOOR).
+ */
+bool rtc_below_build_floor(const struct rtc_time *tm)
+{
+	return rtc_tm_to_time64(tm) < rtc_build_floor();
+}
+EXPORT_SYMBOL_GPL(rtc_below_build_floor);
+
+/**
+ * rtc_build_floor - this kernel's build time, below which a reading is lost
+ *
+ * Return: seconds since the epoch, or 0 without RTC_BUILD_FLOOR.
+ */
+time64_t rtc_build_floor(void)
+{
+#ifdef CONFIG_RTC_BUILD_FLOOR
+	return RTC_BUILD_EPOCH;
+#else
+	return 0;
+#endif
+}
+EXPORT_SYMBOL_GPL(rtc_build_floor);
+
 int rtc_read_time(struct rtc_device *rtc, struct rtc_time *tm)
 {
 	int err;
@@ -117,6 +146,12 @@ int rtc_read_time(struct rtc_device *rtc, struct rtc_time *tm)
 
 	err = __rtc_read_time(rtc, tm);
 	mutex_unlock(&rtc->ops_lock);
+
+	/* a lost clock, as a driver that knows it lost the time answers */
+	if (!err && rtc_below_build_floor(tm)) {
+		dev_dbg(&rtc->dev, "read_time: %ptR is before this build: lost\n", tm);
+		err = -EINVAL;
+	}
 
 	trace_rtc_read_time(rtc_tm_to_time64(tm), err);
 	return err;
@@ -273,7 +308,24 @@ int __rtc_read_alarm(struct rtc_device *rtc, struct rtc_wkalrm *alarm)
 		if (err)
 			return err;
 
-		/* full-function RTCs won't have such missing fields */
+		/*
+		 * Full-function RTCs won't have such missing fields. Validate a
+		 * complete alarm in the system's time range, as __rtc_read_time()
+		 * does the time: on an RTC with an offset (start_secs) the raw
+		 * hardware year can sit before 1970, which rtc_valid_tm() rejects,
+		 * so an alarm armed before a reboot was dropped as invalid.
+		 */
+		if (alarm->time.tm_sec >= 0 && alarm->time.tm_min >= 0 &&
+		    alarm->time.tm_hour >= 0 && alarm->time.tm_mday >= 1 &&
+		    alarm->time.tm_mon >= 0 && alarm->time.tm_year >= 0) {
+			struct rtc_time shifted = alarm->time;
+
+			rtc_add_offset(rtc, &shifted);
+			if (!rtc_valid_tm(&shifted)) {
+				alarm->time = shifted;
+				return 0;
+			}
+		}
 		err = rtc_valid_tm(&alarm->time);
 		if (!err)
 			goto done;
@@ -741,6 +793,25 @@ enum hrtimer_restart rtc_pie_update_irq(struct hrtimer *timer)
 	return HRTIMER_RESTART;
 }
 
+/*
+ * Whether the alarm that just fired is a wake request rather than the emulated
+ * update interrupt's tick. The hardware alarm is programmed for the earliest
+ * queued timer, so it is a request unless that is uie_rtctimer and the alarm
+ * timer is not due with it. Called from the RTC's interrupt without ops_lock:
+ * the queue changes only under ops_lock in process context, and this reads
+ * only its head pointer and the two built-in timers, so a race with a
+ * reprogram can misjudge that one alarm but cannot fault.
+ */
+static bool rtc_alarm_is_wake_request(struct rtc_device *rtc)
+{
+	struct timerqueue_node *next = timerqueue_getnext(&rtc->timerqueue);
+
+	if (next != &rtc->uie_rtctimer.node)
+		return true;
+	return READ_ONCE(rtc->aie_timer.enabled) &&
+	       rtc->aie_timer.node.expires <= rtc->uie_rtctimer.node.expires;
+}
+
 /**
  * rtc_update_irq - Triggered when a RTC interrupt occurs.
  * @rtc: the rtc device
@@ -755,6 +826,16 @@ void rtc_update_irq(struct rtc_device *rtc,
 		return;
 
 	pm_stay_awake(rtc->dev.parent);
+	/*
+	 * An alarm on a wake-enabled RTC is a wake request: during a system
+	 * suspend it aborts the suspend, as alarmtimer_suspend() does for an
+	 * alarm due within two seconds; without this the alarm is consumed and
+	 * the system sleeps with no wake left. Not the emulated update
+	 * interrupt's 1 s tick, which also arrives as RTC_AF.
+	 */
+	if ((events & RTC_AF) && device_may_wakeup(rtc->dev.parent) &&
+	    rtc_alarm_is_wake_request(rtc))
+		pm_suspend_wake_request();
 	schedule_work(&rtc->irqwork);
 }
 EXPORT_SYMBOL_GPL(rtc_update_irq);
@@ -993,6 +1074,15 @@ again:
 		timerqueue_del(&rtc->timerqueue, &timer->node);
 		trace_rtc_timer_dequeue(timer);
 		timer->enabled = 0;
+		/*
+		 * An expiring alarm is a wake request (see rtc_update_irq()).
+		 * Checked here as well, under ops_lock, for a timer due in the
+		 * same second as a UIE tick, which the interrupt judges a tick,
+		 * and for one already past when it was armed (-ETIME).
+		 */
+		if (timer != &rtc->uie_rtctimer &&
+		    device_may_wakeup(rtc->dev.parent))
+			pm_suspend_wake_request();
 		if (timer->func)
 			timer->func(timer->rtc);
 

@@ -29,6 +29,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/suspend.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
 
@@ -1357,6 +1358,16 @@ static int mtk_pcie_suspend_noirq(struct device *dev)
 	struct mtk_gen3_pcie *pcie = dev_get_drvdata(dev);
 	int err;
 
+	/*
+	 * In suspend-to-idle the bridge stays in D0, and the PM core does not
+	 * restore its configuration space, so keep its power and clocks; the
+	 * wakeup path keeps its power domain on as well.
+	 */
+	if (pm_suspend_default_s2idle()) {
+		device_set_wakeup_path(dev);
+		return 0;
+	}
+
 	/* Trigger link to L2 state */
 	err = mtk_pcie_turn_off_link(pcie);
 	if (err) {
@@ -1377,6 +1388,9 @@ static int mtk_pcie_resume_noirq(struct device *dev)
 {
 	struct mtk_gen3_pcie *pcie = dev_get_drvdata(dev);
 	int err;
+
+	if (pm_suspend_default_s2idle())
+		return 0;
 
 	err = pcie->soc->power_up(pcie);
 	if (err)

@@ -141,5 +141,35 @@ config EC_QCOM_HAMOA
 	  reporting suspend entry/exit to the EC.
 
 	  This driver currently supports Hamoa/Purwa/Glymur reference devices.
+config EC_ASUS_VIVOBOOK_S15
+	tristate "ASUS Vivobook S15 Embedded Controller driver"
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on I2C
+	depends on HWMON || HWMON=n
+	depends on THERMAL || THERMAL=n
+	select ACPI_PLATFORM_PROFILE
+	help
+	  Driver for the Embedded Controller in the ASUS Vivobook S15
+	  (S5507QA) with Qualcomm Snapdragon X Elite (X1E80100). The EC
+	  communicates over I2C using a 2-byte-address protocol and provides
+	  fan RPM reporting and profile-based fan speed control (silent,
+	  balanced, performance, turbo).
+
+	  Say M or Y here to include this support.
+
+config NVIDIA_FFA_EC
+	tristate "NVIDIA FF-A EC services driver"
+	depends on ARM_FFA_TRANSPORT || COMPILE_TEST
+	depends on ACPI
+	depends on ACPI_FFH
+	help
+	  The EC services of the NVIDIA GB10 (DGX Spark) and similar SoCs,
+	  reached over Arm FF-A. The firmware's ACPI methods for the RTC
+	  (\_SB.RTC _GRT/_SRT), fan, battery and UCSI read and write the EC
+	  through a FunctionalFixedHW operation region; this driver owns
+	  that region's custom offset and forwards each access to the EC
+	  service over FF-A direct messaging.
+
+	  Say M or Y here to include this support.
 
 endif # ARM64_PLATFORM_DEVICES

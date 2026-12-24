@@ -43,6 +43,37 @@ struct mtk_mmsys_driver_data {
 	const struct mtk_drm_route *conn_routes;
 	unsigned int num_conn_routes;
 
+	/*
+	 * Writeback (WDMA) tap components. These bind to the main-path CRTC
+	 * (their writeback connector attaches there) but are NOT part of the
+	 * display pipe -- they are an opt-in OVL->WDMA fan-out, programmed only
+	 * when a writeback job is queued, so the normal scanout path is
+	 * untouched when idle.
+	 */
+	const unsigned int *wb_path;
+	unsigned int wb_len;
+	/* The main-path component whose output the tap copies (last blender) */
+	unsigned int wb_src;
+	/*
+	 * The ext path can carry the tap too, copying wb_src_ext (its last
+	 * blender): the writeback connector may then attach to either CRTC.
+	 */
+	bool wb_on_ext;
+	unsigned int wb_src_ext;
+	/*
+	 * The tap can also copy another mmsys' CRTC, through the cross-system
+	 * link (MT8188: vdosys1's MERGE5 into vdosys0's VPP_MERGE0 and on to
+	 * WDMA0). wb_cross_src is the component on that CRTC's path the link
+	 * leaves from, wb_cross_merge the merge here it enters through (a
+	 * wb_path entry, so it binds here), and wb_cross_skew the pixels by
+	 * which the link's frame leads the picture's: each frame starts with
+	 * the previous picture's last wb_cross_skew pixels.
+	 */
+	bool wb_cross;
+	unsigned int wb_cross_src;
+	unsigned int wb_cross_merge;
+	unsigned int wb_cross_skew;
+
 	bool shadow_register;
 	unsigned int mmsys_id;
 	unsigned int mmsys_dev_num;
@@ -50,6 +81,9 @@ struct mtk_mmsys_driver_data {
 	u16 max_width;
 	u16 min_width;
 	u16 min_height;
+
+	/* display registers come out of reset secure; ask TF-A to clear it */
+	bool default_sec_mode;
 };
 
 struct mtk_drm_private {
@@ -71,13 +105,17 @@ struct mtk_drm_private {
 extern struct platform_driver mtk_disp_aal_driver;
 extern struct platform_driver mtk_disp_ccorr_driver;
 extern struct platform_driver mtk_disp_color_driver;
+extern struct platform_driver mtk_disp_dither_driver;
 extern struct platform_driver mtk_disp_gamma_driver;
 extern struct platform_driver mtk_disp_merge_driver;
 extern struct platform_driver mtk_disp_ovl_adaptor_driver;
 extern struct platform_driver mtk_disp_ovl_driver;
+extern struct platform_driver mtk_disp_postmask_driver;
 extern struct platform_driver mtk_disp_rdma_driver;
+extern struct platform_driver mtk_disp_wdma_driver;
 extern struct platform_driver mtk_dpi_driver;
 extern struct platform_driver mtk_dsi_driver;
+extern struct platform_driver mtk_dvo_driver;
 extern struct platform_driver mtk_ethdr_driver;
 extern struct platform_driver mtk_mdp_rdma_driver;
 extern struct platform_driver mtk_padding_driver;

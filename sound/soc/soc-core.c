@@ -1252,7 +1252,7 @@ static void soc_remove_link_components(struct snd_soc_card *card)
 				if (component->driver->remove_order != order)
 					continue;
 
-				snd_soc_component_remove(component, 1);
+				snd_soc_component_remove(component, card, 1);
 			}
 		}
 	}
@@ -1287,7 +1287,8 @@ static void soc_unbind_aux_dev(struct snd_soc_card *card)
 	for_each_card_auxs_safe(card, component, _component) {
 		/* for snd_soc_component_init() */
 		snd_soc_component_set_aux(component, NULL);
-		list_del(&component->card_aux_list);
+		/* empty again, so soc_bind_aux_dev() can tell it is free */
+		list_del_init(&component->card_aux_list);
 	}
 }
 
@@ -1302,6 +1303,23 @@ static int soc_bind_aux_dev(struct snd_soc_card *card)
 		component = soc_find_component(&aux->dlc);
 		if (!component)
 			return -EPROBE_DEFER;
+
+		/*
+		 * card_aux_list holds one card's list at a time: a component
+		 * that is already another card's aux device cannot be added
+		 * to this card's list without corrupting that card's.
+		 * -EBUSY is not a deferral: a card refused here stays unbound
+		 * after the other card releases the component, until it is
+		 * bound again by hand.
+		 */
+		if (!list_empty(&component->card_aux_list) ||
+		    (component->card && component->card != card)) {
+			dev_err(card->dev,
+				"ASoC: aux device \"%s\" is already in use by card \"%s\"\n",
+				component->name,
+				component->card ? component->card->name : "(unbound)");
+			return -EBUSY;
+		}
 
 		/* for snd_soc_component_init() */
 		snd_soc_component_set_aux(component, aux);
@@ -1339,7 +1357,7 @@ static void soc_remove_aux_devices(struct snd_soc_card *card)
 	for_each_comp_order(order) {
 		for_each_card_auxs_safe(card, comp, _comp) {
 			if (comp->driver->remove_order == order)
-				snd_soc_component_remove(comp, 1);
+				snd_soc_component_remove(comp, card, 1);
 		}
 	}
 }
@@ -3107,7 +3125,17 @@ int snd_soc_of_get_dlc(struct device_node *of_node,
 	if (ret)
 		return ret;
 
-	return snd_soc_get_dlc(args, dlc);
+	/*
+	 * On success dlc->of_node keeps the reference the phandle parse
+	 * took, and the caller puts it. On failure (most often -EPROBE_DEFER,
+	 * the DAI's component not registered yet) nothing keeps it: put it
+	 * here, or every deferred probe leaks one.
+	 */
+	ret = snd_soc_get_dlc(args, dlc);
+	if (ret)
+		of_node_put(args->np);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(snd_soc_of_get_dlc);
 
@@ -3130,8 +3158,11 @@ int snd_soc_of_get_dai_name(struct device_node *of_node,
 	struct snd_soc_dai_link_component dlc;
 	int ret = snd_soc_of_get_dlc(of_node, NULL, &dlc, index);
 
-	if (ret == 0)
+	if (ret == 0) {
 		*dai_name = dlc.dai_name;
+		/* only the name is returned; nothing keeps the node */
+		of_node_put(dlc.of_node);
+	}
 
 	return ret;
 }

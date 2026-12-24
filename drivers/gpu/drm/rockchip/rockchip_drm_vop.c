@@ -6,7 +6,9 @@
 
 #include <linux/clk.h>
 #include <linux/component.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/devfreq.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/log2.h>
@@ -14,14 +16,22 @@
 #include <linux/of.h>
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
+#include <linux/pm_opp.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/seq_file.h>
+#include <linux/units.h>
 
 #include <drm/drm.h>
 #include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_color_mgmt.h>
+#include <drm/drm_drv.h>
 #include <drm/drm_crtc.h>
+#include <drm/drm_edid.h>
 #include <drm/drm_flip_work.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -29,8 +39,12 @@
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_property.h>
 #include <drm/drm_self_refresh_helper.h>
 #include <drm/drm_vblank.h>
+
+#include <soc/rockchip/rockchip_ddrclk.h>
+#include <drm/drm_writeback.h>
 
 #ifdef CONFIG_DRM_ANALOGIX_DP
 #include <drm/bridge/analogix_dp.h>
@@ -41,6 +55,7 @@
 #include "rockchip_drm_fb.h"
 #include "rockchip_drm_vop.h"
 #include "rockchip_rgb.h"
+#include "rockchip_vop_wb.h"
 
 #define VOP_WIN_SET(vop, win, name, v) \
 		vop_reg_set(vop, &win->phy->name, win->base, ~0, v, #name)
@@ -118,11 +133,31 @@
  * The format is S2.10 for the 3x3 part of the matrix, and S9.12 for the offsets.
  * They are all represented in two's complement.
  */
-static const uint32_t bt601_yuv2rgb[] = {
-	0x4A8, 0x0,    0x662,
-	0x4A8, 0x1E6F, 0x1CBF,
-	0x4A8, 0x812,  0x0,
-	0x321168, 0x0877CF, 0x2EB127
+static const uint32_t vop_yuv2rgb[][NUM_YUV2YUV_COEFFICIENTS] = {
+	[VOP_CSC_BT601L] = {
+		0x4A8, 0x0,    0x662,
+		0x4A8, 0x1E6F, 0x1CBF,
+		0x4A8, 0x812,  0x0,
+		0x321168, 0x0877CF, 0x2EB127
+	},
+	[VOP_CSC_BT709L] = {
+		0x4A8, 0x0,    0x72C,
+		0x4A8, 0x1F26, 0x1DDE,
+		0x4A8, 0x873,  0x0,
+		0x307E62, 0x04CE0D, 0x2DEFB8
+	},
+	[VOP_CSC_BT601F] = {
+		0x400, 0x0,    0x59C,
+		0x400, 0x1EA0, 0x1D25,
+		0x400, 0x717,  0x0,
+		0x34C8B4, 0x087758, 0x31D2F2
+	},
+	[VOP_CSC_BT2020L] = {
+		0x4A8, 0x0,    0x6B7,
+		0x4A8, 0x1F40, 0x1D66,
+		0x4A8, 0x891,  0x0,
+		0x3167FE, 0x0589A1, 0x2DB391
+	},
 };
 
 enum vop_pending {
@@ -137,6 +172,40 @@ struct vop_win {
 };
 
 struct rockchip_rgb;
+/*
+ * One writeback job captures one frame. QUEUED: the connector commit has
+ * programmed the block and set WB_EN. ARMED: the CRTC flush's cfg_done
+ * latches that at the next frame start, which begins the captured frame.
+ * RUNNING: at that frame start the IRQ latches WB_EN off for the frame
+ * after, or, for an external capture with another queued behind it, that
+ * one's buffer (vop_wb_ext_chain()), so captures run on consecutive frames.
+ * At the next frame start the DMA-finish bit is read and the job is
+ * signalled, so nothing writes the buffer once its fence has fired.
+ */
+/*
+ * External captures failed in a row before the writeback counts as stuck: a
+ * capture spans two frames, so 30 is about a second at 60 Hz. A healthy
+ * block fails one capture at most around a mode change; a stuck one fails
+ * every capture until a modeset.
+ */
+#define VOP_WB_STUCK_RUN	30
+
+/*
+ * Time after a CRTC enable before an external capture may start. A capture
+ * armed in the first frames after a full modeset sometimes leaves the block
+ * stuck (5 of 80 streams started at once after a mode change on RK3399,
+ * 0 of 40 started a second later). A capture queued sooner waits, and the
+ * first frame start past the deadline starts it.
+ */
+#define VOP_WB_SETTLE_MS	1000
+
+enum vop_wb_state {
+	VOP_WB_IDLE,
+	VOP_WB_QUEUED,
+	VOP_WB_ARMED,
+	VOP_WB_RUNNING,
+};
+
 struct vop {
 	struct drm_crtc crtc;
 	struct device *dev;
@@ -184,6 +253,69 @@ struct vop {
 
 	/* optional internal rgb encoder */
 	struct rockchip_rgb *rgb;
+
+	/* frames in which each FIFO underrun flag was seen, since boot */
+	unsigned int underrun_frames[VOP_UNDERRUN_NUM];
+	/* false until the first frame after a CRTC enable has been seen */
+	bool underrun_armed;
+
+	/* the DDR devfreq's device, once a floor request is registered on it */
+	struct device *ddr_dev;
+	struct dev_pm_qos_request ddr_floor;
+	/* on vop_ddr_list while ddr_dev is set; the CRTC holds the floor */
+	struct list_head ddr_node;
+	bool ddr_on;
+	/* the DDR devfreq's highest OPP, 0 if its table could not be read */
+	unsigned int ddr_top_khz;
+	/* DDR switch sync feedback: the correction, and the mode and lead it is for */
+	s64 ddr_sync_adj_ns;
+	s64 ddr_sync_frame_ns;
+	unsigned int ddr_sync_lead_us;
+
+	/* writeback connector, on a VOP whose data has .wb */
+	struct drm_writeback_connector wb_conn;
+	bool wb_inited;
+	/* protected by irq_lock */
+	enum vop_wb_state wb_state;
+	/*
+	 * Captures for a node outside DRM (rockchip_vop_wb_queue()), protected
+	 * by irq_lock: the queued ones and the one the block is on. They and
+	 * DRM writeback jobs take turns. While any is queued or running the
+	 * CRTC's vblank (the frame-start interrupt that drives them) is held.
+	 * wb_ext_gen counts the CRTC's disables: a job for an earlier mode is
+	 * refused. wb_ext_down is set from the disable's abort until the
+	 * enable has turned vblank back on: no capture is queued in between.
+	 */
+	struct list_head wb_ext_jobs;
+	struct rockchip_vop_wb_job *wb_ext_cur;
+	/*
+	 * The external capture latched for the frame after wb_ext_cur's, with
+	 * WB_EN left on (vop_wb_ext_chain()); set only while wb_ext_cur runs.
+	 */
+	struct rockchip_vop_wb_job *wb_ext_next;
+	bool wb_ext_vblank;
+	bool wb_ext_down;
+	u32 wb_ext_gen;
+	wait_queue_head_t wb_ext_wq;
+	void (*wb_ext_gone)(void *ctx);
+	void *wb_ext_gone_ctx;
+	/* told at each CRTC enable and disable (vop_wb_ext_notify()); vop_wb_ext_lock */
+	void (*wb_ext_changed)(void *ctx, bool on, u32 width, u32 height);
+	void *wb_ext_changed_ctx;
+
+	/*
+	 * A stuck writeback (no DMA finish on any capture, the output stage
+	 * underrunning every frame while it is enabled) is cleared only by a
+	 * CRTC off/on. wb_fail_run counts external captures failed in a row
+	 * (irq_lock); at VOP_WB_STUCK_RUN the recovery work commits a modeset
+	 * of this CRTC at its current mode, once per stuck spell.
+	 */
+	unsigned int wb_fail_run;
+	/* no external capture starts before this (irq_lock; VOP_WB_SETTLE_MS) */
+	ktime_t wb_settle_until;
+	bool wb_recover_pending;
+	struct work_struct wb_recover_work;
+	unsigned long wb_modeset_recovers;
 
 	struct vop_win win[];
 };
@@ -246,6 +378,174 @@ static inline uint32_t vop_get_intr_type(struct vop *vop,
 static inline void vop_cfg_done(struct vop *vop)
 {
 	VOP_REG_SET(vop, common, cfg_done, 1);
+}
+
+#define VOP_WB_SET(vop, name, v) \
+		vop_reg_set(vop, &(vop)->data->wb->name, 0, ~0, v, #name)
+
+/* The VOP whose writeback a capture node outside DRM uses (the first with one) */
+static DEFINE_MUTEX(vop_wb_ext_lock);
+static struct vop *vop_wb_ext_vop;
+
+/*
+ * Program one capture and set WB_EN; the caller's cfg_done latches it. @src_w
+ * x @src_h is the mode: the horizontal scaler takes it to @width (factor 1.0
+ * is the hand-verified 1:1 setting), and a @height of half of it keeps the
+ * even rows. NV12 converts the CRTC's RGB with BT.601 or BT.709 (@bt709),
+ * limited range. Called with irq_lock held.
+ */
+static void vop_wb_program(struct vop *vop, int hw_format, bool yuv, bool bt709,
+			   u32 src_w, u32 src_h, u32 width, u32 height,
+			   dma_addr_t y, dma_addr_t uv)
+{
+	VOP_WB_SET(vop, format, hw_format);
+	VOP_WB_SET(vop, rgb2yuv_en, yuv);
+	VOP_WB_SET(vop, rgb2yuv_mode, bt709);
+	VOP_WB_SET(vop, xpsd_bil_en, 1);
+	VOP_WB_SET(vop, xpsd_bil_factor, (src_w << 12) / width);
+	VOP_WB_SET(vop, ythrow_en, height != src_h);
+	VOP_WB_SET(vop, width, width);
+	VOP_WB_SET(vop, yrgb_mst, y);
+	VOP_WB_SET(vop, cbr_mst, uv);
+	VOP_WB_SET(vop, intr_clear, VOP_WB_INTR_MASK);
+	VOP_WB_SET(vop, enable, 1);
+}
+
+/* Whether the CRTC has run long enough since its enable for a capture (irq_lock held) */
+static bool vop_wb_settled(struct vop *vop)
+{
+	return ktime_compare(ktime_get(), vop->wb_settle_until) >= 0;
+}
+
+/*
+ * Start the next queued external capture (irq_lock held, the block idle): it
+ * is latched by this cfg_done at the next frame start, and that frame is
+ * the one captured (enum vop_wb_state).
+ */
+static void vop_wb_ext_start(struct vop *vop)
+{
+	struct rockchip_vop_wb_job *job;
+
+	job = list_first_entry_or_null(&vop->wb_ext_jobs,
+				       struct rockchip_vop_wb_job, list);
+	if (!job)
+		return;
+	list_del(&job->list);
+	vop->wb_ext_cur = job;
+	vop_wb_program(vop, VOP_WB_FMT_YUV420SP, true, true, job->src_width,
+		       job->src_height, job->width, job->height, job->y, job->uv);
+	vop_cfg_done(vop);
+	vop->wb_state = VOP_WB_ARMED;
+}
+
+/*
+ * At the frame start that begins wb_ext_cur's frame (irq_lock held): latch
+ * the next queued external capture of the same geometry for the frame after,
+ * leaving WB_EN on, so consecutive frames are captured; with none, latch
+ * WB_EN off. The block's buffer addresses are shadowed like WB_EN, so the
+ * ones written now take effect at the next frame start.
+ */
+static void vop_wb_ext_chain(struct vop *vop)
+{
+	struct rockchip_vop_wb_job *cur = vop->wb_ext_cur, *job;
+
+	job = list_first_entry_or_null(&vop->wb_ext_jobs,
+				       struct rockchip_vop_wb_job, list);
+	if (cur && job && job->width == cur->width &&
+	    job->height == cur->height && job->src_width == cur->src_width &&
+	    job->src_height == cur->src_height) {
+		list_del(&job->list);
+		vop->wb_ext_next = job;
+		VOP_WB_SET(vop, yrgb_mst, job->y);
+		VOP_WB_SET(vop, cbr_mst, job->uv);
+	} else {
+		VOP_WB_SET(vop, enable, 0);
+	}
+	vop_cfg_done(vop);
+}
+
+/* Complete external captures taken off the lists, outside irq_lock */
+static void vop_wb_ext_complete(struct list_head *jobs, int status)
+{
+	struct rockchip_vop_wb_job *job, *tmp;
+
+	list_for_each_entry_safe(job, tmp, jobs, list) {
+		list_del(&job->list);
+		job->done(job->ctx, status);
+	}
+}
+
+/*
+ * End a writeback job early (the CRTC is going down): stop the block and
+ * signal the job with an error. External captures, queued or running, fail
+ * with it, and later ones for this mode are refused (wb_ext_gen).
+ */
+static void vop_wb_abort(struct vop *vop)
+{
+	struct rockchip_vop_wb_job *ext;
+	unsigned long flags;
+	bool pending, put_ext;
+	LIST_HEAD(failed);
+
+	if (!vop->wb_inited)
+		return;
+
+	spin_lock_irqsave(&vop->irq_lock, flags);
+	pending = vop->wb_state != VOP_WB_IDLE;
+	if (pending) {
+		VOP_WB_SET(vop, enable, 0);
+		vop->wb_state = VOP_WB_IDLE;
+	}
+	ext = vop->wb_ext_cur;
+	vop->wb_ext_cur = NULL;
+	if (ext)
+		list_add(&ext->list, &failed);
+	if (vop->wb_ext_next) {
+		list_add_tail(&vop->wb_ext_next->list, &failed);
+		vop->wb_ext_next = NULL;
+	}
+	list_splice_tail_init(&vop->wb_ext_jobs, &failed);
+	put_ext = vop->wb_ext_vblank;
+	vop->wb_ext_vblank = false;
+	vop->wb_ext_gen++;
+	vop->wb_ext_down = true;
+	spin_unlock_irqrestore(&vop->irq_lock, flags);
+
+	if (pending && !ext) {
+		drm_writeback_signal_completion(&vop->wb_conn, -ETIMEDOUT);
+		drm_crtc_vblank_put(&vop->crtc);
+	}
+	vop_wb_ext_complete(&failed, -ETIMEDOUT);
+	if (put_ext)
+		drm_crtc_vblank_put(&vop->crtc);
+	wake_up_all(&vop->wb_ext_wq);
+}
+
+/*
+ * Tell a capture node outside DRM that its CRTC went off (@on false) or came
+ * up at its current mode, so it can report a source change without waiting
+ * for a capture to fail. Called from the CRTC's enable and disable, in
+ * process context.
+ */
+static void vop_wb_ext_notify(struct vop *vop, bool on)
+{
+	const struct drm_display_mode *mode = &vop->crtc.state->mode;
+
+	if (!vop->wb_inited)
+		return;
+	mutex_lock(&vop_wb_ext_lock);
+	if (vop->wb_ext_changed)
+		vop->wb_ext_changed(vop->wb_ext_changed_ctx, on,
+				    on ? mode->hdisplay : 0, on ? mode->vdisplay : 0);
+	mutex_unlock(&vop_wb_ext_lock);
+}
+
+/* The enable has turned vblank back on: external captures may queue again */
+static void vop_wb_up(struct vop *vop)
+{
+	spin_lock_irq(&vop->irq_lock);
+	vop->wb_ext_down = false;
+	spin_unlock_irq(&vop->irq_lock);
 }
 
 static bool has_rb_swapped(uint32_t version, uint32_t format)
@@ -684,6 +984,11 @@ static int vop_enable(struct drm_crtc *crtc, struct drm_crtc_state *old_state)
 
 	spin_unlock(&vop->reg_lock);
 
+	/* external captures wait for the CRTC to settle (VOP_WB_SETTLE_MS) */
+	spin_lock_irq(&vop->irq_lock);
+	vop->wb_settle_until = ktime_add_ms(ktime_get(), VOP_WB_SETTLE_MS);
+	spin_unlock_irq(&vop->irq_lock);
+
 	/*
 	 * At here, vop clock & iommu is enable, R/W vop regs would be safe.
 	 */
@@ -696,6 +1001,8 @@ static int vop_enable(struct drm_crtc *crtc, struct drm_crtc_state *old_state)
 	spin_unlock(&vop->reg_lock);
 
 	drm_crtc_vblank_on(crtc);
+	vop_wb_up(vop);
+	vop_wb_ext_notify(vop, true);
 
 	return 0;
 
@@ -727,12 +1034,393 @@ static void rockchip_drm_set_win_enabled(struct drm_crtc *crtc, bool enabled)
         spin_unlock(&vop->reg_lock);
 }
 
+/*
+ * A mode set or a resume loads the memory bus at once, and the DDR
+ * governor raises the DDR rate only at its next sample: at the lowest rate
+ * the first frames of a large mode run dry (RK3399, 3440x1440 at 200 MHz).
+ * Hold the DDR devfreq named by the VOP's "rockchip,dmc-devfreq" at the SoC's
+ * floor while the CRTC is on. The devfreq is looked up at the first enable,
+ * so a DDR driver that probes after the VOP still gets the request.
+ *
+ * By default the floor is the DDR's TOP rate, which stops DDR rate changes
+ * while a CRTC is on: an RK3399 DDR switch idles the VOPs' bus for longer
+ * than a frame's vertical blanking at large modes (3440x1440 at 60 Hz has
+ * about 460 us), so each switch costs a lost frame. ddr_pin_max=0 (writable
+ * at runtime) falls back to the SoC floor and lets the governor scale again.
+ */
+static bool vop_ddr_pin_max = true;
+static LIST_HEAD(vop_ddr_list);
+static DEFINE_MUTEX(vop_ddr_lock);
+
+static s32 vop_ddr_floor_value(struct vop *vop)
+{
+	if (!vop->ddr_on)
+		return PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE;
+	if (vop_ddr_pin_max && vop->ddr_top_khz)
+		return vop->ddr_top_khz;
+	return vop->data->ddr_floor_khz;
+}
+
+static int vop_ddr_pin_max_set(const char *val, const struct kernel_param *kp)
+{
+	struct vop *vop;
+	int ret;
+
+	mutex_lock(&vop_ddr_lock);
+	ret = param_set_bool(val, kp);
+	if (!ret)
+		list_for_each_entry(vop, &vop_ddr_list, ddr_node)
+			dev_pm_qos_update_request(&vop->ddr_floor,
+						  vop_ddr_floor_value(vop));
+	mutex_unlock(&vop_ddr_lock);
+	return ret;
+}
+
+static const struct kernel_param_ops vop_ddr_pin_max_ops = {
+	.set = vop_ddr_pin_max_set,
+	.get = param_get_bool,
+};
+module_param_cb(ddr_pin_max, &vop_ddr_pin_max_ops, &vop_ddr_pin_max, 0644);
+MODULE_PARM_DESC(ddr_pin_max,
+		 "Hold the DDR devfreq at its top rate while a CRTC is on (default: 1; 0: the SoC floor, the governor scales)");
+
+/*
+ * A BL31 built to time DDR switches into VOP_BIG's blanking waits for a line
+ * flag 100 lines before dsp_vact_end, with every CPU stopped -- on average
+ * half a frame. Called by the DDR clock before it stops the machine, this
+ * sleeps until ddr_sync_lead_us before the next dsp_vact_end instead, so
+ * BL31's wait shrinks to the lead. BL31 still waits for its own flag, so a
+ * wrong lead costs stall time, never a mistimed switch. 0 (the default) skips
+ * the sleep: a BL31 built without the vblank sync does not wait at all.
+ *
+ * The frame-start timestamp is not the scan's own: interrupt and idle-exit
+ * latency, and BL31's work before its wait, put the first arrival about a
+ * millisecond off at 3440x1440. So the lead only starts the loop: BL31
+ * reports each switch's wait, and the next sleep moves by half its error
+ * against ddr_sync_margin_us -- arriving that long before the flag leaves
+ * room for the jitter, since arriving after it costs a frame: a whole one
+ * spent stopped, or with a BL31 that refuses a late switch, a retry on the
+ * next. Against such a BL31, 150 us stalls less than 250 us, and below
+ * 100 us the retries climb.
+ */
+static unsigned int vop_ddr_sync_lead_us;
+module_param_named(ddr_sync_lead_us, vop_ddr_sync_lead_us, uint, 0644);
+MODULE_PARM_DESC(ddr_sync_lead_us,
+		 "Start a DDR switch this many us before VOP_BIG's active-video end, before feedback (default: 0, off)");
+/*
+ * 30 us goes with the scan-line spin below, the stop it starts early
+ * (ddr_sync_stop_lines) and that stop's deadline within a line
+ * (ddr_sync_stop_frac), which narrow the arrival spread, and with a BL31 that
+ * refuses an arrival past its anchor line, which turns a late one into a
+ * retry; with ddr_sync_stop_frac off set this to 40, with ddr_sync_stop_lines
+ * at 0 to 60, and with ddr_sync_scan_us at 0 to 150.
+ */
+static unsigned int vop_ddr_sync_margin_us = 30;
+module_param_named(ddr_sync_margin_us, vop_ddr_sync_margin_us, uint, 0644);
+MODULE_PARM_DESC(ddr_sync_margin_us,
+		 "BL31 line-flag wait the DDR switch sync aims for (default: 30; 40 without ddr_sync_stop_frac, 60 without ddr_sync_stop_lines, 150 without ddr_sync_scan_us)");
+/*
+ * The frame-start timestamp is taken in the vblank interrupt, so a CPU deep
+ * in idle stamps it late by its exit latency -- the same delay that wakes the
+ * sync's sleep a median ~260 us and up to 1.6 ms late -- and a late stamp moves
+ * the target as much. Holding the CPUs' exit latency down from before the
+ * fresh frame until the switch takes that jitter out of the stamp (at 0 us,
+ * 1 of 240 switches waited a frame against 3, mean stall 3803 against 4152
+ * us). It is held only while a lead is set; negative leaves CPU idle alone.
+ */
+static int vop_ddr_sync_cpu_latency_us;
+module_param_named(ddr_sync_cpu_latency_us, vop_ddr_sync_cpu_latency_us, int, 0644);
+MODULE_PARM_DESC(ddr_sync_cpu_latency_us,
+		 "CPU exit latency limit held over the DDR switch sync, in us (default: 0; negative: none)");
+/*
+ * The sleep's target is a time computed from the frame-start timestamp, and
+ * both that stamp and the timer's wake-up are late by a varying amount, so the
+ * arrival at BL31 spreads over about 200 us and the margin has to cover it.
+ * With a scan window set, the sync wakes that much earlier and spins on
+ * VOP_BIG's own scan line (VOP_STATUS) until it reaches the target's line,
+ * on this CPU only and preemptible, leaving the jitter of stop_machine's start.
+ */
+/* RK3399_VOP_STATUS: only RK3399's VOP_BIG sets ddr_switch_sync */
+#define VOP_DDR_SYNC_STATUS	0x02a4
+#define VOP_DDR_SYNC_LINE	GENMASK(12, 0)
+static unsigned int vop_ddr_sync_scan_us = 300;
+module_param_named(ddr_sync_scan_us, vop_ddr_sync_scan_us, uint, 0644);
+MODULE_PARM_DESC(ddr_sync_scan_us,
+		 "Wake this many us early and spin to the DDR switch sync's scan line (default: 300; 0: off)");
+/*
+ * A wake past the target line by more than half the margin goes to BL31
+ * late: after its line flag it is refused (a stall, then a retry), and in
+ * the blanking after vact_end BL31 holds every CPU a whole frame for the
+ * next flag (measured: scan line 1475 against 1443, vact_end 1478, then a
+ * 16.4 ms flag wait). Sleep to the target line of the next frame instead,
+ * with no CPU stopped; up to two tries.
+ */
+static bool vop_ddr_sync_late_resleep = true;
+module_param_named(ddr_sync_late_resleep, vop_ddr_sync_late_resleep, bool, 0644);
+MODULE_PARM_DESC(ddr_sync_late_resleep,
+		 "Sleep to the next frame when the DDR switch sync wakes past its scan line (default: on)");
+/*
+ * Spin only to this many lines before the target line and hand the DDR clock
+ * the target's time, from the line edge just seen: the machine stops in those
+ * lines, and the switching CPU spins out the rest inside the stop. The stop's
+ * launch, 24-87 us, then no longer moves the arrival at BL31. 8 lines (90 us
+ * at 3440x1440@60) cover the launch and the hook's own exit; 5 did not.
+ */
+static unsigned int vop_ddr_sync_stop_lines = 8;
+module_param_named(ddr_sync_stop_lines, vop_ddr_sync_stop_lines, uint, 0644);
+MODULE_PARM_DESC(ddr_sync_stop_lines,
+		 "Lines before the DDR switch sync's scan line to stop the machine, spinning to it inside the stop (default: 8; 0: off; needs ddr_sync_scan_us)");
+/*
+ * The scan line is a whole line, 11.258 us at 3440x1440@60, so a deadline at
+ * its edge moves only when the feedback crosses a line. With this on, the
+ * deadline also carries the target's place within its line, so every step of
+ * the feedback moves the arrival.
+ */
+static bool vop_ddr_sync_stop_frac = true;
+module_param_named(ddr_sync_stop_frac, vop_ddr_sync_stop_frac, bool, 0644);
+MODULE_PARM_DESC(ddr_sync_stop_frac,
+		 "Add the target's place within its scan line to the DDR switch sync's stop deadline (default: on; needs ddr_sync_stop_lines)");
+
+/*
+ * Spin until the scan reaches the target line. A first read at or past it (a
+ * late wake) does not spin; a line below the first read is the next frame's,
+ * and twice the window bounds a scan that stops.
+ */
+static u32 vop_ddr_sync_spin(struct vop *vop, u32 first_line, u32 target_line,
+			     ktime_t woke, unsigned int scan_us)
+{
+	ktime_t spin_end = ktime_add_us(woke, 2 * scan_us);
+	u32 line = first_line;
+
+	while (line < target_line && line >= first_line &&
+	       ktime_before(ktime_get(), spin_end)) {
+		cpu_relax();
+		line = readl(vop->regs + VOP_DDR_SYNC_STATUS) &
+		       VOP_DDR_SYNC_LINE;
+	}
+	return line;
+}
+
+static ktime_t vop_ddr_switch_sync(void *data, int last_wait_us)
+{
+	struct vop *vop = data;
+	struct drm_crtc *crtc = &vop->crtc;
+	unsigned int lead_us = READ_ONCE(vop_ddr_sync_lead_us);
+	s64 margin_ns = (s64)READ_ONCE(vop_ddr_sync_margin_us) * NSEC_PER_USEC;
+	int cpu_latency_us = READ_ONCE(vop_ddr_sync_cpu_latency_us);
+	unsigned int scan_us = READ_ONCE(vop_ddr_sync_scan_us);
+	unsigned int stop_lines = READ_ONCE(vop_ddr_sync_stop_lines);
+	bool stop_frac = READ_ONCE(vop_ddr_sync_stop_frac);
+	struct pm_qos_request cpu_qos = {};
+	struct drm_vblank_crtc *vblank;
+	const struct drm_display_mode *mode;
+	bool late_resleep = READ_ONCE(vop_ddr_sync_late_resleep);
+	ktime_t frame_start, target, earliest, woke, deadline = 0;
+	s64 frame_ns, line_ns, early_ns, frac_ns = 0;
+	u32 line = 0, first_line = 0, target_line = 0, frame_lines, resleeps = 0;
+	u32 stop = 0;
+	u64 count;
+
+	/* an error is a CRTC whose vblank is off: nothing to time against */
+	if (!lead_us || drm_crtc_vblank_get(crtc))
+		return 0;
+	if (cpu_latency_us >= 0)
+		cpu_latency_qos_add_request(&cpu_qos, cpu_latency_us);
+
+	/*
+	 * The interrupt may have been off until the get above, so wait for a
+	 * fresh frame-start timestamp. A frame takes at most tens of ms; a
+	 * CRTC that stops meanwhile just ends the wait.
+	 */
+	count = drm_crtc_vblank_count(crtc);
+	if (!wait_event_timeout(*drm_crtc_vblank_waitqueue(crtc),
+				drm_crtc_vblank_count(crtc) != count,
+				msecs_to_jiffies(100)))
+		goto out;
+	drm_crtc_vblank_count_and_time(crtc, &frame_start);
+
+	vblank = drm_crtc_vblank_crtc(crtc);
+	mode = &vblank->hwmode;
+	frame_ns = vblank->framedur_ns;
+	line_ns = vblank->linedur_ns;
+	if (frame_ns <= 0 || line_ns <= 0)
+		goto out;
+
+	/* a new mode or a new lead starts the loop again */
+	if (frame_ns != vop->ddr_sync_frame_ns ||
+	    lead_us != vop->ddr_sync_lead_us) {
+		vop->ddr_sync_frame_ns = frame_ns;
+		vop->ddr_sync_lead_us = lead_us;
+		vop->ddr_sync_adj_ns = 0;
+	} else if (last_wait_us == ROCKCHIP_DDRCLK_SYNC_LATE) {
+		/* refused as late, by an unknown amount: a margin earlier */
+		vop->ddr_sync_adj_ns = max(vop->ddr_sync_adj_ns - margin_ns,
+					   -frame_ns / 2);
+	} else if (last_wait_us >= 0) {
+		/* a wait past half a frame is an arrival after the flag */
+		early_ns = (s64)last_wait_us * NSEC_PER_USEC;
+		if (early_ns > frame_ns / 2)
+			early_ns -= frame_ns;
+		vop->ddr_sync_adj_ns = clamp(vop->ddr_sync_adj_ns +
+					     (early_ns - margin_ns) / 2,
+					     -frame_ns / 2, frame_ns / 2);
+	}
+
+	/* frame start is the vsync edge; dsp_vact_end is counted from it */
+	target = ktime_add_ns(frame_start,
+			      (s64)(mode->vtotal - mode->vsync_start +
+				    mode->vdisplay) * line_ns -
+			      (s64)lead_us * NSEC_PER_USEC +
+			      vop->ddr_sync_adj_ns);
+	earliest = ktime_add_us(ktime_get(), 50 + scan_us);
+	while (ktime_before(target, earliest))
+		target = ktime_add_ns(target, frame_ns);
+	if (scan_us) {
+		/* the target's scan line, counted from the vsync edge */
+		s64 in_frame = ktime_to_ns(ktime_sub(target, frame_start));
+		s32 rem;
+
+		div_s64_rem(in_frame, (s32)frame_ns, &rem);
+		target_line = div_s64(rem, line_ns);
+		target = ktime_sub_us(target, scan_us);
+		/* spin to the stop's line; the target is handed on below */
+		if (stop_lines < target_line) {
+			stop = stop_lines;
+			if (stop_frac)
+				frac_ns = rem - (s64)target_line * line_ns;
+		}
+		target_line -= stop;
+	}
+
+	set_current_state(TASK_UNINTERRUPTIBLE);
+	schedule_hrtimeout_range(&target, 20 * NSEC_PER_USEC, HRTIMER_MODE_ABS);
+	woke = ktime_get();
+	if (scan_us) {
+		first_line = readl(vop->regs + VOP_DDR_SYNC_STATUS) &
+			     VOP_DDR_SYNC_LINE;
+		/*
+		 * The timestamp can be a frame off, and then the wake lands
+		 * early in a frame, far below the target line: sleep again to
+		 * that line in this frame rather than spin out the window.
+		 */
+		if (first_line < target_line &&
+		    (s64)(target_line - first_line) * line_ns >
+		    2 * (s64)scan_us * NSEC_PER_USEC) {
+			ktime_t again = ktime_add_ns(woke,
+					(s64)(target_line - first_line) * line_ns -
+					(s64)scan_us * NSEC_PER_USEC);
+
+			set_current_state(TASK_UNINTERRUPTIBLE);
+			schedule_hrtimeout_range(&again, 20 * NSEC_PER_USEC,
+						 HRTIMER_MODE_ABS);
+			woke = ktime_get();
+			first_line = readl(vop->regs + VOP_DDR_SYNC_STATUS) &
+				     VOP_DDR_SYNC_LINE;
+		}
+		line = vop_ddr_sync_spin(vop, first_line, target_line, woke,
+					 scan_us);
+		/*
+		 * Past the target by more than half the margin: the next
+		 * frame's target line, timed from the scan line just read
+		 * (the frame-start stamp is what put this wake late).
+		 */
+		frame_lines = div_s64(frame_ns, line_ns);
+		while (late_resleep && resleeps < 2 && line > target_line &&
+		       line < frame_lines &&
+		       (s64)(line - target_line) * line_ns > margin_ns / 2) {
+			ktime_t again = ktime_add_ns(ktime_get(),
+					(s64)(frame_lines - line + target_line) *
+					line_ns - (s64)scan_us * NSEC_PER_USEC);
+
+			resleeps++;
+			set_current_state(TASK_UNINTERRUPTIBLE);
+			schedule_hrtimeout_range(&again, 20 * NSEC_PER_USEC,
+						 HRTIMER_MODE_ABS);
+			woke = ktime_get();
+			first_line = readl(vop->regs + VOP_DDR_SYNC_STATUS) &
+				     VOP_DDR_SYNC_LINE;
+			line = vop_ddr_sync_spin(vop, first_line, target_line,
+						 woke, scan_us);
+		}
+		/*
+		 * The target's time from the line just read: at the stop's
+		 * line edge, exactly stop lines on; read past it, what is
+		 * left to the target; with ddr_sync_stop_frac, plus the
+		 * target's place within its line. At or past the target, none.
+		 */
+		if (stop && line >= target_line && line < target_line + stop)
+			deadline = ktime_add_ns(ktime_get(),
+					(s64)(target_line + stop - line) *
+					line_ns + frac_ns);
+	}
+	dev_dbg(vop->dev, "ddr sync: last wait %d us, adjust %lld us, slept to %lld us after frame start, woke %lld us late (frame %lld ns, line %lld ns, vact_end line %d), scan line %u to %u for %u, spun %lld us, re-slept %u, stop %u lines early %lld us to the deadline\n",
+		last_wait_us, div_s64(vop->ddr_sync_adj_ns, NSEC_PER_USEC),
+		ktime_us_delta(target, frame_start),
+		ktime_us_delta(woke, target),
+		frame_ns, line_ns,
+		mode->vtotal - mode->vsync_start + mode->vdisplay,
+		first_line, line, target_line,
+		ktime_us_delta(ktime_get(), woke), resleeps, stop,
+		deadline ? ktime_us_delta(deadline, ktime_get()) : 0);
+out:
+	if (cpu_latency_qos_request_active(&cpu_qos))
+		cpu_latency_qos_remove_request(&cpu_qos);
+	drm_crtc_vblank_put(crtc);
+	return deadline;
+}
+
+static void vop_ddr_floor_set(struct vop *vop, bool on)
+{
+	struct devfreq *df;
+
+	if (!vop->data->ddr_floor_khz)
+		return;
+
+	mutex_lock(&vop_ddr_lock);
+	if (!vop->ddr_dev) {
+		if (!on)
+			goto out;
+		df = devfreq_get_devfreq_by_phandle(vop->dev,
+						    "rockchip,dmc-devfreq", 0);
+		if (IS_ERR(df))
+			goto out;
+		vop->ddr_dev = get_device(df->dev.parent);
+		if (dev_pm_qos_add_request(vop->ddr_dev, &vop->ddr_floor,
+					   DEV_PM_QOS_MIN_FREQUENCY,
+					   PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE) < 0) {
+			put_device(vop->ddr_dev);
+			vop->ddr_dev = NULL;
+			goto out;
+		}
+		list_add(&vop->ddr_node, &vop_ddr_list);
+		/* the DDR's top rate, from the OPP table its driver owns */
+		{
+			unsigned long f = ULONG_MAX;
+			struct dev_pm_opp *opp;
+
+			opp = dev_pm_opp_find_freq_floor(vop->ddr_dev, &f);
+			if (!IS_ERR(opp)) {
+				dev_pm_opp_put(opp);
+				vop->ddr_top_khz = f / HZ_PER_KHZ;
+			}
+		}
+	}
+
+	vop->ddr_on = on;
+	dev_pm_qos_update_request(&vop->ddr_floor, vop_ddr_floor_value(vop));
+out:
+	mutex_unlock(&vop_ddr_lock);
+}
+
 static void vop_crtc_atomic_disable(struct drm_crtc *crtc,
 				    struct drm_atomic_commit *state)
 {
 	struct vop *vop = to_vop(crtc);
 
 	WARN_ON(vop->event);
+
+	/* before vblank_off and the IOMMU detach: a capture must not outlive them */
+	vop_wb_abort(vop);
 
 	if (crtc->state->self_refresh_active) {
 		rockchip_drm_set_win_enabled(crtc, false);
@@ -776,7 +1464,10 @@ static void vop_crtc_atomic_disable(struct drm_crtc *crtc,
 	vop_core_clks_disable(vop);
 	pm_runtime_put(vop->dev);
 
+	vop_ddr_floor_set(vop, false);
+
 	mutex_unlock(&vop->vop_lock);
+	vop_wb_ext_notify(vop, false);
 
 out:
 	if (crtc->state->event && !crtc->state->active) {
@@ -806,6 +1497,34 @@ static bool rockchip_mod_supported(struct drm_plane *plane,
 	}
 
 	return vop_convert_afbc_format(format) >= 0;
+}
+
+/* A window whose YUV to RGB matrix can be chosen, by select field or by coefficients. */
+static bool vop_win_has_csc(const struct vop_win *vop_win)
+{
+	const struct vop_win_yuv2yuv_data *win_yuv2yuv = vop_win->yuv2yuv_data;
+
+	return VOP_WIN_HAS_REG(vop_win->data, csc_mode) ||
+	       (win_yuv2yuv && win_yuv2yuv->phy->y2r_coefficients[0].mask);
+}
+
+/* The hardware's matrix for a YUV plane state, or -EINVAL if it has none. */
+static int vop_plane_csc_mode(const struct drm_plane_state *state)
+{
+	if (state->color_range == DRM_COLOR_YCBCR_FULL_RANGE)
+		return state->color_encoding == DRM_COLOR_YCBCR_BT601 ?
+		       VOP_CSC_BT601F : -EINVAL;
+
+	switch (state->color_encoding) {
+	case DRM_COLOR_YCBCR_BT601:
+		return VOP_CSC_BT601L;
+	case DRM_COLOR_YCBCR_BT709:
+		return VOP_CSC_BT709L;
+	case DRM_COLOR_YCBCR_BT2020:
+		return VOP_CSC_BT2020L;
+	default:
+		return -EINVAL;
+	}
 }
 
 static int vop_plane_atomic_check(struct drm_plane *plane,
@@ -858,6 +1577,13 @@ static int vop_plane_atomic_check(struct drm_plane *plane,
 		return -EINVAL;
 	}
 
+	if (fb->format->is_yuv && vop_win_has_csc(vop_win) &&
+	    vop_plane_csc_mode(new_plane_state) < 0) {
+		DRM_DEBUG_KMS("No matrix for YUV encoding %d range %d\n",
+			      new_plane_state->color_encoding, new_plane_state->color_range);
+		return -EINVAL;
+	}
+
 	if (rockchip_afbc(fb->modifier)) {
 		struct vop *vop = to_vop(crtc);
 
@@ -869,6 +1595,20 @@ static int vop_plane_atomic_check(struct drm_plane *plane,
 		ret = vop_convert_afbc_format(fb->format->format);
 		if (ret < 0)
 			return ret;
+
+		/*
+		 * Past the decoder's width the scanout is noise, and it corrupts
+		 * the writeback the same way: a 3440 wide AFBC plane on the
+		 * RK3399 was noise from source pixel 2560 on.
+		 */
+		if (vop->data->afbc->max_width &&
+		    drm_rect_width(&new_plane_state->src) >> 16 >
+		    vop->data->afbc->max_width) {
+			DRM_DEBUG_KMS("AFBC source width %d > %u\n",
+				      drm_rect_width(&new_plane_state->src) >> 16,
+				      vop->data->afbc->max_width);
+			return -EINVAL;
+		}
 
 		if (new_plane_state->src.x1 || new_plane_state->src.y1) {
 			DRM_DEBUG_KMS("AFBC does not support offset display, " \
@@ -926,6 +1666,7 @@ static void vop_plane_atomic_update(struct drm_plane *plane,
 	struct rockchip_gem_object *rk_obj, *rk_uv_obj;
 	unsigned long offset;
 	dma_addr_t dma_addr;
+	int csc = VOP_CSC_BT601L;
 	uint32_t val;
 	bool rb_swap, uv_swap;
 	int win_index = VOP_WIN_TO_INDEX(vop_win);
@@ -1017,15 +1758,21 @@ static void vop_plane_atomic_update(struct drm_plane *plane,
 		VOP_WIN_SET(vop, win, uv_vir, DIV_ROUND_UP(fb->pitches[1], 4));
 		VOP_WIN_SET(vop, win, uv_mst, dma_addr);
 
+		if (vop_win_has_csc(vop_win))
+			csc = vop_plane_csc_mode(new_state);
+
 		for (i = 0; i < NUM_YUV2YUV_COEFFICIENTS; i++) {
 			VOP_WIN_YUV2YUV_COEFFICIENT_SET(vop,
 							win_yuv2yuv,
 							y2r_coefficients[i],
-							bt601_yuv2rgb[i]);
+							vop_yuv2rgb[csc][i]);
 		}
 
 		uv_swap = has_uv_swapped(fb->format->format);
 		VOP_WIN_SET(vop, win, uv_swap, uv_swap);
+
+		if (VOP_WIN_HAS_REG(win, csc_mode))
+			VOP_WIN_SET(vop, win, csc_mode, csc);
 	}
 
 	if (win->phy->scl)
@@ -1204,6 +1951,15 @@ static enum drm_mode_status vop_crtc_mode_valid(struct drm_crtc *crtc,
 	if (vop->data->max_output.width && mode->hdisplay > vop->data->max_output.width)
 		return MODE_BAD_HVALUE;
 
+	/* the tolerance dw_hdmi_rockchip_mode_valid() holds its reference clock to */
+	if (vop->data->feature & VOP_FEATURE_FIXED_DCLK) {
+		long want = mode->clock * 1000L;
+		long rate = clk_round_rate(vop->dclk, want);
+
+		if (rate <= 0 || abs(rate - want) > want / 1000)
+			return MODE_NOCLOCK;
+	}
+
 	return MODE_OK;
 }
 
@@ -1240,10 +1996,10 @@ static bool vop_crtc_mode_fixup(struct drm_crtc *crtc,
 	 * 4. Store the rounded up rate so that we don't need to worry about
 	 *    this in the actual clk_set_rate().
 	 */
-	rate = clk_round_rate(vop->dclk, adjusted_mode->clock * 1000);
+	rate = clk_round_rate(vop->dclk, adjusted_mode->clock * 1000UL);
 	if (rate / 1000 != adjusted_mode->clock)
 		rate = clk_round_rate(vop->dclk,
-				      adjusted_mode->clock * 1000 + 999);
+				      adjusted_mode->clock * 1000UL + 999);
 	adjusted_mode->clock = DIV_ROUND_UP(rate, 1000);
 
 	return true;
@@ -1384,6 +2140,7 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	if (old_state && old_state->self_refresh_active) {
 		drm_crtc_vblank_on(crtc);
+		vop_wb_up(vop);
 		rockchip_drm_set_win_enabled(crtc, true);
 		return;
 	}
@@ -1392,8 +2149,12 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	WARN_ON(vop->event);
 
+	/* before scan-out starts, so the DDR is up for the first frame */
+	vop_ddr_floor_set(vop, true);
+
 	ret = vop_enable(crtc, old_state);
 	if (ret) {
+		vop_ddr_floor_set(vop, false);
 		mutex_unlock(&vop->vop_lock);
 		DRM_DEV_ERROR(vop->dev, "Failed to enable vop (%d)\n", ret);
 		return;
@@ -1432,6 +2193,17 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 		VOP_REG_SET(vop, output, dp_dclk_pol, 0);
 		VOP_REG_SET(vop, output, dp_pin_pol, pin_pol);
 		VOP_REG_SET(vop, output, dp_en, 1);
+		break;
+	case DRM_MODE_CONNECTOR_TV:
+	case DRM_MODE_CONNECTOR_Composite:
+		/*
+		 * The TVE (TV Encoder) on RK3328 sits at VOP + 0x3e00 and
+		 * taps the VOP output data internally. Enable the RGB output
+		 * path to feed data to the TVE block.
+		 */
+		VOP_REG_SET(vop, output, rgb_dclk_pol, 1);
+		VOP_REG_SET(vop, output, rgb_pin_pol, pin_pol);
+		VOP_REG_SET(vop, output, rgb_en, 1);
 		break;
 	default:
 		DRM_DEV_ERROR(vop->dev, "unsupported connector_type [%d]\n",
@@ -1474,9 +2246,11 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	VOP_REG_SET(vop, intr, line_flag_num[0], vact_end);
 
-	clk_set_rate(vop->dclk, adjusted_mode->clock * 1000);
+	clk_set_rate(vop->dclk, adjusted_mode->clock * 1000UL);
 
 	VOP_REG_SET(vop, common, standby, 0);
+	/* the flags latched while the mode was being set are not a glitch */
+	vop->underrun_armed = false;
 	mutex_unlock(&vop->vop_lock);
 
 	/*
@@ -1582,6 +2356,16 @@ static void vop_crtc_atomic_flush(struct drm_crtc *crtc,
 	s = to_rockchip_crtc_state(crtc->state);
 	VOP_AFBC_SET(vop, enable, s->enable_afbc);
 	vop_cfg_done(vop);
+
+	/* a writeback job programmed by this commit is latched by that cfg_done */
+	if (vop->wb_inited) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&vop->irq_lock, flags);
+		if (vop->wb_state == VOP_WB_QUEUED)
+			vop->wb_state = VOP_WB_ARMED;
+		spin_unlock_irqrestore(&vop->irq_lock, flags);
+	}
 
 	/* Ack the DMA transfer of the previous frame (RK3066). */
 	if (VOP_HAS_REG(vop, common, dma_stop))
@@ -1734,6 +2518,8 @@ vop_crtc_verify_crc_source(struct drm_crtc *crtc, const char *source_name,
 }
 #endif
 
+static int vop_crtc_late_register(struct drm_crtc *crtc);
+
 static const struct drm_crtc_funcs vop_crtc_funcs = {
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
@@ -1745,6 +2531,7 @@ static const struct drm_crtc_funcs vop_crtc_funcs = {
 	.disable_vblank = vop_crtc_disable_vblank,
 	.set_crc_source = vop_crtc_set_crc_source,
 	.verify_crc_source = vop_crtc_verify_crc_source,
+	.late_register = vop_crtc_late_register,
 };
 
 static void vop_fb_unref_worker(struct drm_flip_work *work, void *val)
@@ -1772,6 +2559,647 @@ static void vop_handle_vblank(struct vop *vop)
 	if (test_and_clear_bit(VOP_PENDING_FB_UNREF, &vop->pending))
 		drm_flip_work_commit(&vop->fb_unref_work, system_dfl_wq);
 }
+
+static const char * const vop_underrun_names[VOP_UNDERRUN_NUM] = {
+	"win0", "win1", "win2", "win3", "hwc", "post_buf",
+};
+
+/*
+ * Once a frame, read and clear the latched FIFO underrun flags. An
+ * underrun is a visible glitch (flicker, a torn or blank line), so it is
+ * logged and counted rather than ignored; the counts are in debugfs.
+ */
+static void vop_check_underrun(struct vop *vop)
+{
+	uint32_t raw;
+	int i;
+
+	if (!VOP_HAS_REG(vop, intr, raw_status))
+		return;
+
+	spin_lock(&vop->irq_lock);
+	raw = VOP_INTR_GET_TYPE(vop, raw_status, UNDERRUN_INTR_MASK);
+	if (raw)
+		VOP_INTR_SET_TYPE(vop, clear, raw, 1);
+	spin_unlock(&vop->irq_lock);
+
+	if (!vop->underrun_armed) {
+		vop->underrun_armed = true;
+		return;
+	}
+	if (!raw)
+		return;
+
+	for (i = 0; i < VOP_UNDERRUN_NUM; i++)
+		if (raw & (WIN0_EMPTY_INTR << i))
+			vop->underrun_frames[i]++;
+
+	dev_warn_ratelimited(vop->dev, "FIFO underrun (flags %#x, post_buf frames %u)\n",
+			     raw, vop->underrun_frames[VOP_UNDERRUN_NUM - 1]);
+}
+
+static int vop_underrun_show(struct seq_file *s, void *data)
+{
+	struct vop *vop = s->private;
+	int i;
+
+	for (i = 0; i < VOP_UNDERRUN_NUM; i++)
+		seq_printf(s, "%s %u\n", vop_underrun_names[i],
+			   vop->underrun_frames[i]);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(vop_underrun);
+
+static int vop_crtc_late_register(struct drm_crtc *crtc)
+{
+	struct vop *vop = to_vop(crtc);
+
+	if (VOP_HAS_REG(vop, intr, raw_status))
+		debugfs_create_file("underrun", 0444, crtc->debugfs_entry, vop,
+				    &vop_underrun_fops);
+
+	return 0;
+}
+
+/* Advance the writeback job at a frame start (see enum vop_wb_state). */
+static void vop_wb_frame_start(struct vop *vop)
+{
+	struct rockchip_vop_wb_job *ext;
+	bool put_ext = false;
+	uint32_t raw;
+	int status;
+
+	if (!vop->wb_inited)
+		return;
+
+	spin_lock(&vop->irq_lock);
+	switch (vop->wb_state) {
+	case VOP_WB_ARMED:
+		/*
+		 * This frame is the captured one. For a DRM job, or an external
+		 * capture with none queued behind it, latch WB_EN off for the
+		 * next; else latch the next capture (vop_wb_ext_chain()).
+		 */
+		if (vop->wb_ext_cur) {
+			vop_wb_ext_chain(vop);
+		} else {
+			VOP_WB_SET(vop, enable, 0);
+			vop_cfg_done(vop);
+		}
+		vop->wb_state = VOP_WB_RUNNING;
+		spin_unlock(&vop->irq_lock);
+		return;
+	case VOP_WB_RUNNING:
+		raw = vop_read_reg(vop, 0, &vop->data->wb->intr_raw);
+		VOP_WB_SET(vop, intr_clear, VOP_WB_INTR_MASK);
+		vop->wb_state = VOP_WB_IDLE;
+		/*
+		 * An external capture: one latched at the last frame start is
+		 * capturing this frame, and the one after it is latched now;
+		 * with none latched, the next queued one starts now (this frame
+		 * start latches nothing more, so it captures the frame after);
+		 * with none queued, the vblank reference goes.
+		 */
+		ext = vop->wb_ext_cur;
+		vop->wb_ext_cur = NULL;
+		if (ext) {
+			if (raw & VOP_WB_DMA_FINISH) {
+				vop->wb_fail_run = 0;
+			} else if (++vop->wb_fail_run >= VOP_WB_STUCK_RUN &&
+				   !vop->wb_recover_pending) {
+				vop->wb_recover_pending = true;
+				schedule_work(&vop->wb_recover_work);
+			}
+			if (vop->wb_ext_next) {
+				vop->wb_ext_cur = vop->wb_ext_next;
+				vop->wb_ext_next = NULL;
+				vop_wb_ext_chain(vop);
+				vop->wb_state = VOP_WB_RUNNING;
+			} else {
+				vop_wb_ext_start(vop);
+			}
+			if (!vop->wb_ext_cur && vop->wb_ext_vblank) {
+				vop->wb_ext_vblank = false;
+				put_ext = true;
+			}
+		}
+		break;
+	case VOP_WB_IDLE:
+		/* a capture queued while the CRTC settled starts now */
+		if (!vop->wb_ext_cur && vop_wb_settled(vop))
+			vop_wb_ext_start(vop);
+		spin_unlock(&vop->irq_lock);
+		return;
+	default:
+		spin_unlock(&vop->irq_lock);
+		return;
+	}
+	spin_unlock(&vop->irq_lock);
+
+	if (raw & (VOP_WB_YRGB_FIFO_FULL | VOP_WB_UV_FIFO_FULL))
+		dev_warn_ratelimited(vop->dev, "writeback FIFO full (%#x)\n", raw);
+	status = raw & VOP_WB_DMA_FINISH ? 0 : -ETIMEDOUT;
+
+	if (ext) {
+		ext->done(ext->ctx, status);
+		if (put_ext)
+			drm_crtc_vblank_put(&vop->crtc);
+		wake_up_all(&vop->wb_ext_wq);
+		return;
+	}
+
+	drm_writeback_signal_completion(&vop->wb_conn, status);
+	drm_crtc_vblank_put(&vop->crtc);
+}
+
+static const u32 vop_wb_formats[] = {
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_RGB565,
+	DRM_FORMAT_NV12,
+};
+
+static int vop_wb_hw_format(u32 format)
+{
+	switch (format) {
+	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_ARGB8888:
+		return VOP_WB_FMT_ARGB8888;
+	case DRM_FORMAT_RGB565:
+		return VOP_WB_FMT_RGB565;
+	case DRM_FORMAT_NV12:
+		return VOP_WB_FMT_YUV420SP;
+	default:
+		return -EINVAL;
+	}
+}
+
+/*
+ * The block writes each plane's rows back to back: a plane's pitch must be its
+ * row exactly (NV12: width bytes for luma, and for the half-height chroma).
+ */
+static bool vop_wb_fb_packed(const struct drm_framebuffer *fb)
+{
+	int i;
+
+	for (i = 0; i < fb->format->num_planes; i++) {
+		unsigned int w = drm_format_info_plane_width(fb->format, fb->width, i);
+
+		if (fb->pitches[i] != drm_format_info_min_pitch(fb->format, i, w))
+			return false;
+	}
+	return true;
+}
+
+static inline struct vop *wb_conn_to_vop(struct drm_connector *connector)
+{
+	return container_of(drm_connector_to_writeback(connector), struct vop,
+			    wb_conn);
+}
+
+/*
+ * The output size the block writes as asked. Width: the mode's, or a
+ * downscale by the horizontal bilinear scaler to a multiple of 16 with a
+ * factor that fits its 14-bit field (under 4:1): of 3440, it wrote 1600
+ * and 1712 as asked and rounded 1704 and 1720 down to 1696 and 1712.
+ * Height: the mode's, or half of it by keeping the even rows; NV12 then
+ * writes a chroma plane of half that (360 rows for 720), as NV12 wants.
+ */
+static bool vop_wb_out_ok(u32 width, u32 height, u32 src_w, u32 src_h)
+{
+	bool hscale = width != src_w;
+	bool vhalf = height != src_h;
+
+	if (!width || !height)
+		return false;
+	if (hscale && (width > src_w || width % 16 ||
+		       (src_w << 12) / width > 0x3fff))
+		return false;
+	if (vhalf && (src_h & 1 || height != src_h / 2))
+		return false;
+	return true;
+}
+
+static bool vop_wb_size_ok(const struct drm_framebuffer *fb,
+			   const struct drm_display_mode *mode)
+{
+	return vop_wb_out_ok(fb->width, fb->height, mode->hdisplay,
+			     mode->vdisplay);
+}
+
+static int vop_wb_atomic_check(struct drm_connector *connector,
+			       struct drm_atomic_commit *state)
+{
+	struct drm_connector_state *conn_state =
+		drm_atomic_get_new_connector_state(state, connector);
+	struct vop *vop = wb_conn_to_vop(connector);
+	struct drm_crtc_state *crtc_state;
+	struct drm_framebuffer *fb;
+
+	if (!conn_state->writeback_job || !conn_state->writeback_job->fb)
+		return 0;
+
+	if (!conn_state->crtc)
+		return -EINVAL;
+	crtc_state = drm_atomic_get_new_crtc_state(state, conn_state->crtc);
+	if (!crtc_state || !crtc_state->active)
+		return -EINVAL;
+
+	/*
+	 * The block writes its output rows back to back to an IOVA with no
+	 * bounds check; a write past the buffer faults the IOMMU and leaves the
+	 * VOP underrunning until a power cycle. So the buffer must be exactly
+	 * the output, linear, with no row padding, and the output only a size
+	 * the scaler was measured to write as asked (vop_wb_size_ok()).
+	 */
+	fb = conn_state->writeback_job->fb;
+	if (vop_wb_hw_format(fb->format->format) < 0 ||
+	    fb->modifier != DRM_FORMAT_MOD_LINEAR ||
+	    !vop_wb_size_ok(fb, &crtc_state->mode) ||
+	    fb->width > vop->data->wb->max_width ||
+	    (fb->format->is_yuv && (fb->width & 1 || fb->height & 1)) ||
+	    !vop_wb_fb_packed(fb)) {
+		DRM_DEV_DEBUG_KMS(vop->dev, "writeback fb %ux%u %p4cc pitch %u refused\n",
+				  fb->width, fb->height, &fb->format->format,
+				  fb->pitches[0]);
+		return -EINVAL;
+	}
+
+	/*
+	 * One capture at a time: wait for the previous job's fence. A capture
+	 * node outside DRM holding the block (queued or running) refuses it too.
+	 */
+	if (READ_ONCE(vop->wb_state) != VOP_WB_IDLE ||
+	    READ_ONCE(vop->wb_ext_cur) || !list_empty_careful(&vop->wb_ext_jobs))
+		return -EBUSY;
+
+	return drm_atomic_helper_check_wb_connector_state(connector, state);
+}
+
+static void vop_wb_atomic_commit(struct drm_connector *connector,
+				 struct drm_atomic_commit *state)
+{
+	struct drm_connector_state *conn_state =
+		drm_atomic_get_new_connector_state(state, connector);
+	struct vop *vop = wb_conn_to_vop(connector);
+	const struct drm_display_mode *mode;
+	struct drm_framebuffer *fb;
+	unsigned long flags;
+	dma_addr_t addr, uv_addr;
+	bool yuv;
+
+	if (!conn_state->writeback_job || !conn_state->writeback_job->fb)
+		return;
+
+	fb = conn_state->writeback_job->fb;
+	mode = &drm_atomic_get_new_crtc_state(state, conn_state->crtc)->mode;
+	yuv = fb->format->is_yuv;
+	addr = to_rockchip_obj(fb->obj[0])->dma_addr + fb->offsets[0];
+	uv_addr = yuv ? to_rockchip_obj(fb->obj[1])->dma_addr + fb->offsets[1] : addr;
+
+	/* the frame-start interrupt drives the job */
+	WARN_ON(drm_crtc_vblank_get(&vop->crtc));
+
+	drm_writeback_queue_job(&vop->wb_conn, conn_state);
+
+	spin_lock(&vop->reg_lock);
+	spin_lock_irqsave(&vop->irq_lock, flags);
+	if (vop->wb_state != VOP_WB_IDLE || vop->wb_ext_cur) {
+		/* a capture node outside DRM took the block after the check */
+		spin_unlock_irqrestore(&vop->irq_lock, flags);
+		spin_unlock(&vop->reg_lock);
+		drm_writeback_signal_completion(&vop->wb_conn, -EBUSY);
+		drm_crtc_vblank_put(&vop->crtc);
+		return;
+	}
+	vop_wb_program(vop, vop_wb_hw_format(fb->format->format), yuv,
+		       conn_state->colorspace == DRM_MODE_COLORIMETRY_BT709_YCC,
+		       mode->hdisplay, mode->vdisplay, fb->width, fb->height,
+		       addr, uv_addr);
+	vop->wb_state = VOP_WB_QUEUED;
+	spin_unlock_irqrestore(&vop->irq_lock, flags);
+	spin_unlock(&vop->reg_lock);
+}
+
+static int vop_wb_get_modes(struct drm_connector *connector)
+{
+	struct drm_device *dev = connector->dev;
+
+	return drm_add_modes_noedid(connector, dev->mode_config.max_width,
+				    dev->mode_config.max_height);
+}
+
+static const struct drm_connector_helper_funcs vop_wb_conn_helper_funcs = {
+	.get_modes = vop_wb_get_modes,
+	.atomic_check = vop_wb_atomic_check,
+	.atomic_commit = vop_wb_atomic_commit,
+};
+
+static const struct drm_connector_funcs vop_wb_connector_funcs = {
+	.fill_modes = drm_helper_probe_single_connector_modes,
+	.destroy = drm_connector_cleanup,
+	.atomic_create_state = drm_atomic_helper_connector_create_state,
+	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+};
+
+/*
+ * Clear a stuck writeback the one way known to work: a modeset of the CRTC
+ * at its current mode (its clocks, power domain, IOMMU and registers go
+ * down and come back). The CRTC off aborts the stuck captures; the node's
+ * consumer takes up the new generation at its next queue.
+ */
+static void vop_wb_recover_work(struct work_struct *work)
+{
+	struct vop *vop = container_of(work, struct vop, wb_recover_work);
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_atomic_commit *state;
+	struct drm_crtc_state *crtc_state;
+	unsigned long flags;
+	int ret;
+
+	DRM_MODESET_LOCK_ALL_BEGIN(vop->drm_dev, ctx, 0, ret);
+	state = drm_atomic_commit_alloc(vop->drm_dev);
+	if (!state) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
+	state->acquire_ctx = &ctx;
+	crtc_state = drm_atomic_get_crtc_state(state, &vop->crtc);
+	if (IS_ERR(crtc_state)) {
+		ret = PTR_ERR(crtc_state);
+		goto put;
+	}
+	if (!crtc_state->active)
+		goto put;	/* already off: the next enable starts clean */
+	crtc_state->mode_changed = true;
+	ret = drm_atomic_commit(state);
+put:
+	drm_atomic_commit_put(state);
+unlock:
+	DRM_MODESET_LOCK_ALL_END(vop->drm_dev, ctx, ret);
+
+	spin_lock_irqsave(&vop->irq_lock, flags);
+	vop->wb_fail_run = 0;
+	vop->wb_recover_pending = false;
+	if (!ret)
+		vop->wb_modeset_recovers++;
+	spin_unlock_irqrestore(&vop->irq_lock, flags);
+	if (ret)
+		dev_warn(vop->dev, "writeback stuck; the CRTC modeset to clear it failed: %d\n", ret);
+	else
+		dev_warn(vop->dev, "writeback stuck (%u captures without DMA finish); cleared by a modeset\n",
+			 VOP_WB_STUCK_RUN);
+}
+
+static int vop_wb_init(struct vop *vop)
+{
+	int ret;
+
+	drm_connector_helper_add(&vop->wb_conn.base, &vop_wb_conn_helper_funcs);
+	ret = drm_writeback_connector_init(vop->drm_dev, &vop->wb_conn,
+					   &vop_wb_connector_funcs, NULL,
+					   vop_wb_formats,
+					   ARRAY_SIZE(vop_wb_formats),
+					   drm_crtc_mask(&vop->crtc));
+	if (ret)
+		return ret;
+
+	/*
+	 * The standard Colorspace property picks the RGB-to-YCbCr matrix of
+	 * NV12 output (wb_rgb2yuv_mode: 0 BT.601, 1 BT.709, both measured
+	 * limited range): Default and SMPTE_170M_YCC are BT.601, BT709_YCC is
+	 * BT.709. RGB output ignores it.
+	 */
+	ret = drm_mode_create_hdmi_colorspace_property(&vop->wb_conn.base,
+				BIT(DRM_MODE_COLORIMETRY_SMPTE_170M_YCC) |
+				BIT(DRM_MODE_COLORIMETRY_BT709_YCC));
+	if (!ret)
+		drm_connector_attach_colorspace_property(&vop->wb_conn.base);
+
+	vop->wb_state = VOP_WB_IDLE;
+	INIT_LIST_HEAD(&vop->wb_ext_jobs);
+	init_waitqueue_head(&vop->wb_ext_wq);
+	INIT_WORK(&vop->wb_recover_work, vop_wb_recover_work);
+	vop->wb_inited = true;
+
+	mutex_lock(&vop_wb_ext_lock);
+	if (!vop_wb_ext_vop)
+		vop_wb_ext_vop = vop;
+	mutex_unlock(&vop_wb_ext_lock);
+	return 0;
+}
+
+/* The writeback block for a capture node outside DRM (rockchip_vop_wb_v4l2.c) */
+struct vop *rockchip_vop_wb_get(void)
+{
+	struct vop *vop;
+
+	mutex_lock(&vop_wb_ext_lock);
+	vop = vop_wb_ext_vop;
+	mutex_unlock(&vop_wb_ext_lock);
+	return vop;
+}
+EXPORT_SYMBOL_GPL(rockchip_vop_wb_get);
+
+struct drm_device *rockchip_vop_wb_drm(struct vop *vop)
+{
+	return vop->drm_dev;
+}
+EXPORT_SYMBOL_GPL(rockchip_vop_wb_drm);
+
+/*
+ * The CRTC's active size and its mode's generation; -ENOLINK while it is off.
+ * Process context: it first waits for the CRTC's last commit to be done. A
+ * blocking commit holds the CRTC lock until then, but a nonblocking one runs
+ * its disable and enable without it, and its new state already reads active:
+ * a capture node asking for the generation after the commit's abort would
+ * get the new one and queue a capture between the abort and the enable, which
+ * arms the block while the CRTC goes down and skips the settle the enable
+ * sets (VOP_WB_SETTLE_MS). Waiting puts the answer after the enable.
+ */
+int rockchip_vop_wb_mode(struct vop *vop, u32 *width, u32 *height, u32 *gen)
+{
+	struct drm_crtc *crtc = &vop->crtc;
+	struct drm_crtc_commit *commit = NULL;
+	unsigned long flags;
+	int ret = 0;
+
+	drm_modeset_lock(&crtc->mutex, NULL);
+	if (crtc->state && crtc->state->commit)
+		commit = drm_crtc_commit_get(crtc->state->commit);
+	drm_modeset_unlock(&crtc->mutex);
+	if (commit) {
+		drm_crtc_commit_wait(commit);
+		drm_crtc_commit_put(commit);
+	}
+
+	drm_modeset_lock(&crtc->mutex, NULL);
+	if (!crtc->state || !crtc->state->active) {
+		ret = -ENOLINK;
+	} else {
+		*width = crtc->state->mode.hdisplay;
+		*height = crtc->state->mode.vdisplay;
+		spin_lock_irqsave(&vop->irq_lock, flags);
+		*gen = vop->wb_ext_gen;
+		spin_unlock_irqrestore(&vop->irq_lock, flags);
+	}
+	drm_modeset_unlock(&crtc->mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rockchip_vop_wb_mode);
+
+/* Whether the block writes @width x @height of a @src_width x @src_height mode as asked */
+bool rockchip_vop_wb_size_ok(struct vop *vop, u32 width, u32 height,
+			     u32 src_width, u32 src_height)
+{
+	return vop_wb_out_ok(width, height, src_width, src_height) &&
+	       width <= vop->data->wb->max_width && !(width & 1) && !(height & 1);
+}
+EXPORT_SYMBOL_GPL(rockchip_vop_wb_size_ok);
+
+/*
+ * Queue one capture. It starts when the block is free; one queued while
+ * another is capturing takes the next frame (vop_wb_ext_chain()), and one
+ * queued with the block idle is armed at a frame start and takes the frame
+ * after it. -EBUSY while a DRM writeback
+ * job holds the block, -ENOLINK with the CRTC off or between a disable's
+ * abort and its enable, -ESTALE for a job sized for an earlier mode.
+ */
+int rockchip_vop_wb_queue(struct vop *vop, struct rockchip_vop_wb_job *job)
+{
+	bool get = false, put = false;
+	unsigned long flags;
+	int ret = 0;
+
+	if (!rockchip_vop_wb_size_ok(vop, job->width, job->height,
+				     job->src_width, job->src_height))
+		return -EINVAL;
+
+	spin_lock_irqsave(&vop->irq_lock, flags);
+	if (!vop->is_enabled || vop->wb_ext_down)
+		ret = -ENOLINK;	/* off, or between a disable's abort and its enable */
+	else if (job->gen != vop->wb_ext_gen)
+		ret = -ESTALE;
+	else if (vop->wb_state != VOP_WB_IDLE && !vop->wb_ext_cur)
+		ret = -EBUSY;
+	else
+		get = !vop->wb_ext_vblank;
+	spin_unlock_irqrestore(&vop->irq_lock, flags);
+	if (ret)
+		return ret;
+
+	/* the frame-start interrupt drives the captures; it is on only with a reference */
+	if (get) {
+		ret = drm_crtc_vblank_get(&vop->crtc);
+		if (ret)
+			return ret;
+	}
+
+	spin_lock(&vop->reg_lock);
+	spin_lock_irqsave(&vop->irq_lock, flags);
+	if (!vop->is_enabled || vop->wb_ext_down) {
+		ret = -ENOLINK;	/* a disable began in between */
+		put = get;
+	} else if (job->gen != vop->wb_ext_gen ||
+		   (vop->wb_state != VOP_WB_IDLE && !vop->wb_ext_cur)) {
+		ret = -EAGAIN;	/* the CRTC or a DRM job moved in between */
+		put = get;
+	} else {
+		if (get) {
+			if (vop->wb_ext_vblank)
+				put = true;	/* another queue call took it first */
+			vop->wb_ext_vblank = true;
+		}
+		list_add_tail(&job->list, &vop->wb_ext_jobs);
+		if (!vop->wb_ext_cur && vop->wb_state == VOP_WB_IDLE &&
+		    vop_wb_settled(vop))
+			vop_wb_ext_start(vop);
+	}
+	spin_unlock_irqrestore(&vop->irq_lock, flags);
+	spin_unlock(&vop->reg_lock);
+
+	if (put)
+		drm_crtc_vblank_put(&vop->crtc);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rockchip_vop_wb_queue);
+
+/*
+ * Cancel every external capture. The queued ones fail at once; the one the
+ * block is on is let finish, since WB_EN off takes effect only at a frame
+ * start and the block writes its buffer until then, and fails only if no
+ * frame start comes (the CRTC stopped). Each job's done has run on return,
+ * so its buffer may be freed.
+ */
+void rockchip_vop_wb_cancel(struct vop *vop)
+{
+	struct rockchip_vop_wb_job *cur, *next;
+	unsigned long flags;
+	bool put = false;
+	LIST_HEAD(failed);
+
+	spin_lock_irqsave(&vop->irq_lock, flags);
+	list_splice_tail_init(&vop->wb_ext_jobs, &failed);
+	spin_unlock_irqrestore(&vop->irq_lock, flags);
+	vop_wb_ext_complete(&failed, -ECANCELED);
+
+	/* a capture already latched behind the running one runs too */
+	if (!wait_event_timeout(vop->wb_ext_wq, !READ_ONCE(vop->wb_ext_cur),
+				msecs_to_jiffies(500))) {
+		spin_lock_irqsave(&vop->irq_lock, flags);
+		cur = vop->wb_ext_cur;
+		next = vop->wb_ext_next;
+		vop->wb_ext_cur = NULL;
+		vop->wb_ext_next = NULL;
+		if (cur) {
+			VOP_WB_SET(vop, enable, 0);
+			vop->wb_state = VOP_WB_IDLE;
+		}
+		spin_unlock_irqrestore(&vop->irq_lock, flags);
+		if (cur)
+			cur->done(cur->ctx, -ETIMEDOUT);
+		if (next)
+			next->done(next->ctx, -ETIMEDOUT);
+	}
+
+	spin_lock_irqsave(&vop->irq_lock, flags);
+	if (vop->wb_ext_vblank && !vop->wb_ext_cur &&
+	    list_empty(&vop->wb_ext_jobs)) {
+		vop->wb_ext_vblank = false;
+		put = true;
+	}
+	spin_unlock_irqrestore(&vop->irq_lock, flags);
+	if (put)
+		drm_crtc_vblank_put(&vop->crtc);
+}
+EXPORT_SYMBOL_GPL(rockchip_vop_wb_cancel);
+
+/* @gone runs when the VOP unbinds, before its writeback goes away */
+void rockchip_vop_wb_set_gone(struct vop *vop, void (*gone)(void *ctx), void *ctx)
+{
+	mutex_lock(&vop_wb_ext_lock);
+	vop->wb_ext_gone = gone;
+	vop->wb_ext_gone_ctx = ctx;
+	mutex_unlock(&vop_wb_ext_lock);
+}
+EXPORT_SYMBOL_GPL(rockchip_vop_wb_set_gone);
+
+/*
+ * @changed runs at each enable of the CRTC (@on, with its mode's size) and
+ * each disable, in process context, under no DRM lock it may take.
+ */
+void rockchip_vop_wb_set_changed(struct vop *vop,
+				 void (*changed)(void *ctx, bool on, u32 width, u32 height),
+				 void *ctx)
+{
+	mutex_lock(&vop_wb_ext_lock);
+	vop->wb_ext_changed = changed;
+	vop->wb_ext_changed_ctx = ctx;
+	mutex_unlock(&vop_wb_ext_lock);
+}
+EXPORT_SYMBOL_GPL(rockchip_vop_wb_set_changed);
 
 static irqreturn_t vop_isr(int irq, void *data)
 {
@@ -1822,8 +3250,11 @@ static irqreturn_t vop_isr(int irq, void *data)
 	}
 
 	if (active_irqs & FS_INTR) {
+		/* before the flip event: its cfg_done must not race a new commit */
+		vop_wb_frame_start(vop);
 		drm_crtc_handle_vblank(crtc);
 		vop_handle_vblank(vop);
+		vop_check_underrun(vop);
 		active_irqs &= ~FS_INTR;
 		ret = IRQ_HANDLED;
 	}
@@ -1841,8 +3272,9 @@ out:
 }
 
 static void vop_plane_add_properties(struct drm_plane *plane,
-				     const struct vop_win_data *win_data)
+				     const struct vop_win *vop_win)
 {
+	const struct vop_win_data *win_data = vop_win->data;
 	unsigned int flags = 0;
 
 	flags |= VOP_WIN_HAS_REG(win_data, x_mir_en) ? DRM_MODE_REFLECT_X : 0;
@@ -1850,6 +3282,16 @@ static void vop_plane_add_properties(struct drm_plane *plane,
 	if (flags)
 		drm_plane_create_rotation_property(plane, DRM_MODE_ROTATE_0,
 						   DRM_MODE_ROTATE_0 | flags);
+
+	if (vop_win_has_csc(vop_win))
+		drm_plane_create_color_properties(plane,
+						  BIT(DRM_COLOR_YCBCR_BT601) |
+						  BIT(DRM_COLOR_YCBCR_BT709) |
+						  BIT(DRM_COLOR_YCBCR_BT2020),
+						  BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) |
+						  BIT(DRM_COLOR_YCBCR_FULL_RANGE),
+						  DRM_COLOR_YCBCR_BT601,
+						  DRM_COLOR_YCBCR_LIMITED_RANGE);
 }
 
 static int vop_create_crtc(struct vop *vop)
@@ -1890,7 +3332,7 @@ static int vop_create_crtc(struct vop *vop)
 
 		plane = &vop_win->base;
 		drm_plane_helper_add(plane, &plane_helper_funcs);
-		vop_plane_add_properties(plane, win_data);
+		vop_plane_add_properties(plane, vop_win);
 		if (plane->type == DRM_PLANE_TYPE_PRIMARY)
 			primary = plane;
 		else if (plane->type == DRM_PLANE_TYPE_CURSOR)
@@ -1933,7 +3375,7 @@ static int vop_create_crtc(struct vop *vop)
 			goto err_cleanup_crtc;
 		}
 		drm_plane_helper_add(&vop_win->base, &plane_helper_funcs);
-		vop_plane_add_properties(&vop_win->base, win_data);
+		vop_plane_add_properties(&vop_win->base, vop_win);
 	}
 
 	port = of_get_child_by_name(dev->of_node, "port");
@@ -1942,6 +3384,14 @@ static int vop_create_crtc(struct vop *vop)
 			      dev->of_node);
 		ret = -ENOENT;
 		goto err_cleanup_crtc;
+	}
+
+	if (vop_data->wb) {
+		ret = vop_wb_init(vop);
+		if (ret)
+			DRM_DEV_ERROR(vop->dev,
+				      "writeback connector failed (%d), continuing without\n",
+				      ret);
 	}
 
 	drm_flip_work_init(&vop->fb_unref_work, "fb_unref",
@@ -1989,6 +3439,28 @@ static void vop_destroy_crtc(struct vop *vop)
 	list_for_each_entry_safe(plane, tmp, &drm_dev->mode_config.plane_list,
 				 head)
 		drm_plane_cleanup(plane);
+
+	/* the writeback connector and its encoder live in "struct vop" too */
+	if (vop->wb_inited) {
+		void (*gone)(void *ctx);
+		void *gone_ctx;
+
+		/* a capture node outside DRM lets go first */
+		mutex_lock(&vop_wb_ext_lock);
+		gone = vop->wb_ext_gone;
+		gone_ctx = vop->wb_ext_gone_ctx;
+		vop->wb_ext_gone = NULL;
+		vop->wb_ext_changed = NULL;
+		if (vop_wb_ext_vop == vop)
+			vop_wb_ext_vop = NULL;
+		mutex_unlock(&vop_wb_ext_lock);
+		if (gone)
+			gone(gone_ctx);
+
+		drm_connector_cleanup(&vop->wb_conn.base);
+		drm_encoder_cleanup(&vop->wb_conn.encoder);
+		vop->wb_inited = false;
+	}
 
 	/*
 	 * Destroy CRTC after vop_plane_destroy() since vop_disable_plane()
@@ -2265,6 +3737,10 @@ static int vop_bind(struct device *dev, struct device *master, void *data)
 
 	rockchip_drm_dma_init_device(drm_dev, dev);
 
+	if (vop->data->ddr_switch_sync &&
+	    rockchip_ddrclk_set_sync(vop_ddr_switch_sync, vop))
+		DRM_DEV_INFO(dev, "DDR switches are not synced to this VOP\n");
+
 	return 0;
 
 err_disable_pm_runtime:
@@ -2280,8 +3756,21 @@ static void vop_unbind(struct device *dev, struct device *master, void *data)
 	if (vop->rgb)
 		rockchip_rgb_fini(vop->rgb);
 
+	if (vop->wb_inited)
+		cancel_work_sync(&vop->wb_recover_work);
+	/* waits out a switch in progress, which may be using the CRTC */
+	rockchip_ddrclk_clear_sync(vop);
 	pm_runtime_disable(dev);
 	vop_destroy_crtc(vop);
+
+	mutex_lock(&vop_ddr_lock);
+	if (vop->ddr_dev) {
+		list_del(&vop->ddr_node);
+		dev_pm_qos_remove_request(&vop->ddr_floor);
+		put_device(vop->ddr_dev);
+		vop->ddr_dev = NULL;
+	}
+	mutex_unlock(&vop_ddr_lock);
 
 	clk_unprepare(vop->aclk);
 	clk_unprepare(vop->hclk);

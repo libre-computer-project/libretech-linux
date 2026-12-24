@@ -88,12 +88,50 @@ out:
 	return status;
 }
 
+/*
+ * While netpoll transmits and polls the device inline, it must exclude the
+ * device's NAPI poll and the local TX path on this CPU.  Normally it does
+ * that by disabling hard IRQs, which lets it run from any context.
+ *
+ * On PREEMPT_RT the TX lock and the locks drivers take in their TX clean
+ * are spinlock_t, which sleep and must not be taken with hard IRQs off.
+ * There, consoles print from kthreads, so nothing sends from hard-IRQ
+ * context except the final panic flush.  Disable BHs instead, the same
+ * protection dev_queue_xmit() runs under on RT.  Unless
+ * PREEMPT_RT_NEEDS_BH_LOCK is set, that is not a per-CPU lock: a preempted
+ * softirq on this CPU can be mid-NAPI-poll or mid-transmit.  The exclusion
+ * comes from elsewhere: the transmit takes the TX queue lock by trylock
+ * (HARD_TX_TRYLOCK), a driver's TX clean must already be safe against a
+ * transmit on another CPU and so is against one on this CPU, a NAPI
+ * owner on this CPU (netpoll_owner_active()) sends the skb to tx_work, and
+ * on RT netpoll does not poll the device at all.  A caller that already has
+ * IRQs off (the panic flush) keeps the IRQs-off path.
+ */
+static bool netpoll_tx_begin(unsigned long *flags)
+{
+	if (IS_ENABLED(CONFIG_PREEMPT_RT) && !irqs_disabled()) {
+		local_bh_disable();
+		return true;
+	}
+	local_irq_save(*flags);
+	return false;
+}
+
+static void netpoll_tx_end(unsigned long flags, bool bh)
+{
+	if (bh)
+		local_bh_enable();
+	else
+		local_irq_restore(flags);
+}
+
 static void queue_process(struct work_struct *work)
 {
 	struct netpoll_info *npinfo =
 		container_of(work, struct netpoll_info, tx_work.work);
 	struct sk_buff *skb;
 	unsigned long flags;
+	bool bh;
 
 	while ((skb = skb_dequeue(&npinfo->txq))) {
 		struct net_device *dev = skb->dev;
@@ -105,7 +143,7 @@ static void queue_process(struct work_struct *work)
 			continue;
 		}
 
-		local_irq_save(flags);
+		bh = netpoll_tx_begin(&flags);
 		/* check if skb->queue_mapping is still valid */
 		q_index = skb_get_queue_mapping(skb);
 		if (unlikely(q_index >= dev->real_num_tx_queues)) {
@@ -118,13 +156,13 @@ static void queue_process(struct work_struct *work)
 		    !dev_xmit_complete(netpoll_start_xmit(skb, dev, txq))) {
 			skb_queue_head(&npinfo->txq, skb);
 			HARD_TX_UNLOCK(dev, txq);
-			local_irq_restore(flags);
+			netpoll_tx_end(flags, bh);
 
 			schedule_delayed_work(&npinfo->tx_work, HZ/10);
 			return;
 		}
 		HARD_TX_UNLOCK(dev, txq);
-		local_irq_restore(flags);
+		netpoll_tx_end(flags, bh);
 	}
 }
 
@@ -181,6 +219,17 @@ void netpoll_poll_dev(struct net_device *dev)
 	struct netpoll_info *ni = rcu_dereference_bh(dev->npinfo);
 	const struct net_device_ops *ops;
 
+	/*
+	 * On PREEMPT_RT, poll only with hard IRQs off (the panic flush).
+	 * From a preemptible task, poll_napi() would own napi->poll_owner
+	 * while the driver's TX clean can sleep on a lock, and the NAPI
+	 * softirq, which spins on poll_owner in netpoll_poll_lock() from a
+	 * FIFO IRQ thread, would spin against it.  NAPI cleans the ring on
+	 * its own; a send that finds the ring full is retried from tx_work.
+	 */
+	if (IS_ENABLED(CONFIG_PREEMPT_RT) && !irqs_disabled())
+		return;
+
 	/* Don't do any rx activity if the dev_lock mutex is held
 	 * the dev_open/close paths use this to block netpoll activity
 	 * while changing device state
@@ -229,30 +278,31 @@ void netpoll_poll_enable(struct net_device *dev)
 
 void netpoll_zap_completion_queue(void)
 {
+	struct softnet_data *sd;
+	struct sk_buff *clist;
 	unsigned long flags;
-	struct softnet_data *sd = &get_cpu_var(softnet_data);
 
-	if (sd->completion_queue) {
-		struct sk_buff *clist;
+	/*
+	 * Detach this CPU's completion queue with IRQs off, then free it
+	 * outside any preempt-disabled section: on PREEMPT_RT freeing an skb
+	 * can take sleeping locks (slab, the owning socket's wakeup).
+	 */
+	local_irq_save(flags);
+	sd = this_cpu_ptr(&softnet_data);
+	clist = sd->completion_queue;
+	sd->completion_queue = NULL;
+	local_irq_restore(flags);
 
-		local_irq_save(flags);
-		clist = sd->completion_queue;
-		sd->completion_queue = NULL;
-		local_irq_restore(flags);
-
-		while (clist != NULL) {
-			struct sk_buff *skb = clist;
-			clist = clist->next;
-			if (!skb_irq_freeable(skb)) {
-				refcount_set(&skb->users, 1);
-				dev_kfree_skb_any(skb); /* put this one back */
-			} else {
-				__kfree_skb(skb);
-			}
+	while (clist != NULL) {
+		struct sk_buff *skb = clist;
+		clist = clist->next;
+		if (!skb_irq_freeable(skb)) {
+			refcount_set(&skb->users, 1);
+			dev_kfree_skb_any(skb); /* put this one back */
+		} else {
+			__kfree_skb(skb);
 		}
 	}
-
-	put_cpu_var(softnet_data);
 }
 EXPORT_SYMBOL_NS_GPL(netpoll_zap_completion_queue, "NETDEV_INTERNAL");
 
@@ -267,17 +317,19 @@ static int netpoll_owner_active(struct net_device *dev)
 	return 0;
 }
 
-/* call with IRQ disabled */
+/* call inside netpoll_tx_begin(): IRQs disabled, or on RT BHs disabled */
 static netdev_tx_t __netpoll_send_skb(struct netpoll *np, struct sk_buff *skb)
 {
 	netdev_tx_t status = NETDEV_TX_BUSY;
 	netdev_tx_t ret = NET_XMIT_DROP;
+	bool irqs_off = irqs_disabled();
 	struct net_device *dev;
 	unsigned long tries;
 	/* It is up to the caller to keep npinfo alive. */
 	struct netpoll_info *npinfo;
 
-	lockdep_assert_irqs_disabled();
+	lockdep_assert(irqs_off ||
+		       (IS_ENABLED(CONFIG_PREEMPT_RT) && in_softirq()));
 
 	dev = np->dev;
 	/* npinfo->txq belongs to np->dev, so retries must stay bound to it. */
@@ -316,7 +368,7 @@ static netdev_tx_t __netpoll_send_skb(struct netpoll *np, struct sk_buff *skb)
 			udelay(USEC_PER_POLL);
 		}
 
-		WARN_ONCE(!irqs_disabled(),
+		WARN_ONCE(irqs_off && !irqs_disabled(),
 			"netpoll_send_skb_on_dev(): %s enabled interrupts in poll (%pS)\n",
 			dev->name, dev->netdev_ops->ndo_start_xmit);
 
@@ -342,14 +394,15 @@ netdev_tx_t netpoll_send_skb(struct netpoll *np, struct sk_buff *skb)
 {
 	unsigned long flags;
 	netdev_tx_t ret;
+	bool bh;
 
 	if (unlikely(!np)) {
 		dev_kfree_skb_irq(skb);
 		ret = NET_XMIT_DROP;
 	} else {
-		local_irq_save(flags);
+		bh = netpoll_tx_begin(&flags);
 		ret = __netpoll_send_skb(np, skb);
-		local_irq_restore(flags);
+		netpoll_tx_end(flags, bh);
 	}
 	return ret;
 }

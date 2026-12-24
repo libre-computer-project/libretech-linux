@@ -4,6 +4,8 @@
  * Author: James Liao <jamesjj.liao@mediatek.com>
  */
 
+#include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/io.h>
@@ -19,6 +21,7 @@
 #include "mt8183-mmsys.h"
 #include "mt8186-mmsys.h"
 #include "mt8188-mmsys.h"
+#include "mt8189-mmsys.h"
 #include "mt8192-mmsys.h"
 #include "mt8195-mmsys.h"
 #include "mt8365-mmsys.h"
@@ -90,6 +93,12 @@ static const struct mtk_mmsys_driver_data mt8188_vdosys0_driver_data = {
 	.sw0_rst_offset = MT8188_VDO0_SW0_RST_B,
 	.rst_tb = mmsys_mt8188_vdo0_rst_tb,
 	.num_resets = ARRAY_SIZE(mmsys_mt8188_vdo0_rst_tb),
+	.cross_sys_cfg_wd = mmsys_mt8188_vdo0_cross_sys_cfg_wd,
+	.num_cross_sys_cfg_wd = ARRAY_SIZE(mmsys_mt8188_vdo0_cross_sys_cfg_wd),
+	.cross_sys_clk = mmsys_mt8188_vdo0_cross_sys_clk,
+	.num_cross_sys_clk = ARRAY_SIZE(mmsys_mt8188_vdo0_cross_sys_clk),
+	.cross_sys_link_rst = mmsys_mt8188_vdo0_cross_sys_link_rst,
+	.num_cross_sys_link_rst = ARRAY_SIZE(mmsys_mt8188_vdo0_cross_sys_link_rst),
 };
 
 static const struct mtk_mmsys_driver_data mt8188_vdosys1_driver_data = {
@@ -100,6 +109,23 @@ static const struct mtk_mmsys_driver_data mt8188_vdosys1_driver_data = {
 	.rst_tb = mmsys_mt8188_vdo1_rst_tb,
 	.num_resets = ARRAY_SIZE(mmsys_mt8188_vdo1_rst_tb),
 	.vsync_len = 1,
+	.main_sys_cfg_wd = mmsys_mt8188_vdo1_main_sys_cfg_wd,
+	.num_main_sys_cfg_wd = ARRAY_SIZE(mmsys_mt8188_vdo1_main_sys_cfg_wd),
+	.main_sys_clk = mmsys_mt8188_vdo1_main_sys_clk,
+	.num_main_sys_clk = ARRAY_SIZE(mmsys_mt8188_vdo1_main_sys_clk),
+	.main_sys_link_rst = mmsys_mt8188_vdo1_main_sys_link_rst,
+	.num_main_sys_link_rst = ARRAY_SIZE(mmsys_mt8188_vdo1_main_sys_link_rst),
+};
+
+/*
+ * The MT8189 display clocks are a separate "mediatek,mt8189-dispsys" provider
+ * inside the mmsys register block, so mmsys spawns no clock driver.
+ */
+static const struct mtk_mmsys_driver_data mt8189_mmsys_driver_data = {
+	.routes = mmsys_mt8189_routing_table,
+	.num_routes = ARRAY_SIZE(mmsys_mt8189_routing_table),
+	.sw0_rst_offset = MT8189_MMSYS_SW0_RST_B,
+	.num_resets = 32,
 };
 
 static const struct mtk_mmsys_driver_data mt8188_vppsys0_driver_data = {
@@ -158,6 +184,9 @@ struct mtk_mmsys {
 	spinlock_t lock; /* protects mmsys_sw_rst_b reg */
 	struct reset_controller_dev rcdev;
 	struct cmdq_client_reg cmdq_base;
+	/* held async gates of a path between two mmsys, see below */
+	struct clk *xsys_clk[MTK_MMSYS_XSYS_CLK_MAX];
+	unsigned int num_xsys_clk;
 };
 
 static void mtk_mmsys_update_bits(struct mtk_mmsys *mmsys, u32 offset, u32 mask, u32 val,
@@ -231,6 +260,102 @@ void mtk_mmsys_hdr_config(struct device *dev, int be_width, int be_height,
 }
 EXPORT_SYMBOL_GPL(mtk_mmsys_hdr_config);
 
+/*
+ * The frame size of a path from @main_dev's mmsys into @cross_dev's: each
+ * side's relay must hold it, or the link stops or splits the frame.
+ */
+void mtk_mmsys_cross_sys_config(struct device *main_dev, struct device *cross_dev,
+				int width, int height, struct cmdq_pkt *cmdq_pkt)
+{
+	struct mtk_mmsys *main_sys = dev_get_drvdata(main_dev);
+	struct mtk_mmsys *cross_sys = dev_get_drvdata(cross_dev);
+	u32 size = height << 16 | width;
+	int i;
+
+	for (i = 0; i < main_sys->data->num_main_sys_cfg_wd; i++)
+		mtk_mmsys_update_bits(main_sys, main_sys->data->main_sys_cfg_wd[i],
+				      ~0, size, cmdq_pkt);
+	for (i = 0; i < cross_sys->data->num_cross_sys_cfg_wd; i++)
+		mtk_mmsys_update_bits(cross_sys, cross_sys->data->cross_sys_cfg_wd[i],
+				      ~0, size, cmdq_pkt);
+}
+EXPORT_SYMBOL_GPL(mtk_mmsys_cross_sys_config);
+
+static void mtk_mmsys_xsys_clk_put(struct mtk_mmsys *mmsys)
+{
+	while (mmsys->num_xsys_clk) {
+		struct clk *clk = mmsys->xsys_clk[--mmsys->num_xsys_clk];
+
+		clk_disable_unprepare(clk);
+		clk_put(clk);
+	}
+}
+
+static int mtk_mmsys_xsys_clk_get(struct device *dev, const u8 *ids,
+				  unsigned int num)
+{
+	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
+	struct of_phandle_args spec = {
+		.np = dev->of_node,
+		.args_count = 1,
+	};
+	struct clk *clk;
+	unsigned int i;
+	int ret;
+
+	if (mmsys->num_xsys_clk)
+		return -EBUSY;
+	if (num > MTK_MMSYS_XSYS_CLK_MAX)
+		return -EINVAL;
+	for (i = 0; i < num; i++) {
+		spec.args[0] = ids[i];
+		clk = of_clk_get_from_provider(&spec);
+		if (IS_ERR(clk)) {
+			ret = PTR_ERR(clk);
+			goto err;
+		}
+		ret = clk_prepare_enable(clk);
+		if (ret) {
+			clk_put(clk);
+			goto err;
+		}
+		mmsys->xsys_clk[mmsys->num_xsys_clk++] = clk;
+	}
+	return 0;
+err:
+	mtk_mmsys_xsys_clk_put(mmsys);
+	return ret;
+}
+
+/*
+ * Ungate the async relay of a path from @main_dev's mmsys into @cross_dev's,
+ * on both sides. A closed gate stops the path at the relay with no error.
+ */
+int mtk_mmsys_cross_sys_clk_enable(struct device *main_dev, struct device *cross_dev)
+{
+	struct mtk_mmsys *main_sys = dev_get_drvdata(main_dev);
+	struct mtk_mmsys *cross_sys = dev_get_drvdata(cross_dev);
+	int ret;
+
+	ret = mtk_mmsys_xsys_clk_get(main_dev, main_sys->data->main_sys_clk,
+				     main_sys->data->num_main_sys_clk);
+	if (ret)
+		return ret;
+	ret = mtk_mmsys_xsys_clk_get(cross_dev, cross_sys->data->cross_sys_clk,
+				     cross_sys->data->num_cross_sys_clk);
+	if (ret)
+		mtk_mmsys_xsys_clk_put(main_sys);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_mmsys_cross_sys_clk_enable);
+
+void mtk_mmsys_cross_sys_clk_disable(struct device *main_dev, struct device *cross_dev)
+{
+	mtk_mmsys_xsys_clk_put(dev_get_drvdata(cross_dev));
+	mtk_mmsys_xsys_clk_put(dev_get_drvdata(main_dev));
+}
+EXPORT_SYMBOL_GPL(mtk_mmsys_cross_sys_clk_disable);
+
 void mtk_mmsys_mixer_in_config(struct device *dev, int idx, bool alpha_sel, u16 alpha,
 			       u8 mode, u32 biwidth, struct cmdq_pkt *cmdq_pkt)
 {
@@ -285,11 +410,17 @@ void mtk_mmsys_vpp_rsz_merge_config(struct device *dev, u32 id, bool enable,
 {
 	u32 reg;
 
+	/*
+	 * @id is the MERGE the RSZ feeds, identified by its id within the MERGE
+	 * type (0 = the one on SVPP2, 1 = the one on SVPP3), which is the same on
+	 * every SoC that has these switches. It is NOT the RSZ's own alias: MT8195
+	 * numbers RSZ2/RSZ3 2/3 while MT8188 numbers the same two instances 1/2.
+	 */
 	switch (id) {
-	case 2:
+	case 0:
 		reg = MT8195_SVPP2_BUF_BF_RSZ_SWITCH;
 		break;
-	case 3:
+	case 1:
 		reg = MT8195_SVPP3_BUF_BF_RSZ_SWITCH;
 		break;
 	default:
@@ -323,6 +454,54 @@ void mtk_mmsys_vpp_rsz_dcm_config(struct device *dev, bool enable,
 			      ((enable) ? client : 0), cmdq_pkt);
 }
 EXPORT_SYMBOL_GPL(mtk_mmsys_vpp_rsz_dcm_config);
+
+static void mtk_mmsys_link_rst_set(struct mtk_mmsys *mmsys,
+				   const struct mtk_mmsys_link_rst *rst,
+				   unsigned int num, bool assert)
+{
+	unsigned int i;
+	u32 val;
+
+	for (i = 0; i < num; i++) {
+		val = readl(mmsys->regs + rst[i].reg);
+		if (assert == rst[i].active_high)
+			val |= BIT(rst[i].bit);
+		else
+			val &= ~BIT(rst[i].bit);
+		writel(val, mmsys->regs + rst[i].reg);
+	}
+}
+
+/*
+ * Reset the modules of the path from @main_dev into @cross_dev, which must be
+ * closed with its clocks on. Without it the link keeps what it held at the
+ * last close, and an open runs either at its skew or with none, depending on
+ * history; after it every open settles at the skew.
+ */
+void mtk_mmsys_cross_sys_link_reset(struct device *main_dev,
+				    struct device *cross_dev)
+{
+	struct mtk_mmsys *main_sys = dev_get_drvdata(main_dev);
+	struct mtk_mmsys *cross_sys = dev_get_drvdata(cross_dev);
+	unsigned long flags;
+
+	spin_lock_irqsave(&main_sys->lock, flags);
+	mtk_mmsys_link_rst_set(main_sys, main_sys->data->main_sys_link_rst,
+			       main_sys->data->num_main_sys_link_rst, true);
+	spin_unlock_irqrestore(&main_sys->lock, flags);
+	spin_lock_irqsave(&cross_sys->lock, flags);
+	mtk_mmsys_link_rst_set(cross_sys, cross_sys->data->cross_sys_link_rst,
+			       cross_sys->data->num_cross_sys_link_rst, true);
+	udelay(2);
+	mtk_mmsys_link_rst_set(cross_sys, cross_sys->data->cross_sys_link_rst,
+			       cross_sys->data->num_cross_sys_link_rst, false);
+	spin_unlock_irqrestore(&cross_sys->lock, flags);
+	spin_lock_irqsave(&main_sys->lock, flags);
+	mtk_mmsys_link_rst_set(main_sys, main_sys->data->main_sys_link_rst,
+			       main_sys->data->num_main_sys_link_rst, false);
+	spin_unlock_irqrestore(&main_sys->lock, flags);
+}
+EXPORT_SYMBOL_GPL(mtk_mmsys_cross_sys_link_reset);
 
 static int mtk_mmsys_reset_update(struct reset_controller_dev *rcdev, unsigned long id,
 				  bool assert)
@@ -428,11 +607,16 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, mmsys);
 
-	clks = platform_device_register_data(&pdev->dev, mmsys->data->clk_driver,
-					     PLATFORM_DEVID_AUTO, NULL, 0);
-	if (IS_ERR(clks))
-		return PTR_ERR(clks);
-	mmsys->clks_pdev = clks;
+	/* MT8189 registers its display clocks from their own DT node */
+	if (mmsys->data->clk_driver) {
+		clks = platform_device_register_data(&pdev->dev, mmsys->data->clk_driver,
+						     PLATFORM_DEVID_AUTO, NULL, 0);
+		if (IS_ERR(clks))
+			return PTR_ERR(clks);
+		mmsys->clks_pdev = clks;
+	} else {
+		clks = NULL;
+	}
 
 	if (mmsys->data->is_vppsys)
 		goto out_probe_done;
@@ -471,6 +655,7 @@ static const struct of_device_id of_match_mtk_mmsys[] = {
 	{ .compatible = "mediatek,mt8188-vdosys1", .data = &mt8188_vdosys1_driver_data },
 	{ .compatible = "mediatek,mt8188-vppsys0", .data = &mt8188_vppsys0_driver_data },
 	{ .compatible = "mediatek,mt8188-vppsys1", .data = &mt8188_vppsys1_driver_data },
+	{ .compatible = "mediatek,mt8189-mmsys", .data = &mt8189_mmsys_driver_data },
 	{ .compatible = "mediatek,mt8192-mmsys", .data = &mt8192_mmsys_driver_data },
 	/* "mediatek,mt8195-mmsys" compatible is deprecated */
 	{ .compatible = "mediatek,mt8195-mmsys", .data = &mt8195_vdosys0_driver_data },

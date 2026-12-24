@@ -27,13 +27,18 @@ make-opts = ARCH=$(ARCH) KERNELRELEASE=$(KERNELRELEASE) \
     $(addprefix KBUILD_BUILD_VERSION=,$(revision)) \
     $(addprefix CROSS_COMPILE=,$(CROSS_COMPILE))
 
-binary-targets := $(addprefix binary-, image image-dbg headers libc-dev)
+binary-targets := $(addprefix binary-, image image-dbg headers image-meta headers-meta image-trans headers-trans)
 
 all-packages = $(shell dh_listpackages)
-image-package = $(filter linux-image-% user-%, $(filter-out %-dbg, $(all-packages)))
+# the transitional old-name meta-packages (META_OLD_SUFFIX, mkdebian), one per old name
+image-trans-package = $(filter $(addprefix linux-image-,$(META_OLD_SUFFIX)), $(all-packages))
+headers-trans-package = $(filter $(addprefix linux-headers-,$(META_OLD_SUFFIX)), $(all-packages))
+image-package = $(filter linux-image-% user-%, $(filter-out %-dbg linux-image-$(META_SUFFIX) $(image-trans-package), $(all-packages)))
 image-dbg-package = $(filter %-dbg, $(all-packages))
 libc-dev-package = $(filter linux-libc-dev, $(all-packages))
-headers-package = $(filter linux-headers-%, $(all-packages))
+headers-package = $(filter linux-headers-%, $(filter-out linux-headers-$(META_SUFFIX) $(headers-trans-package), $(all-packages)))
+image-meta-package = linux-image-$(META_SUFFIX)
+headers-meta-package = linux-headers-$(META_SUFFIX)
 
 mk-files = $(patsubst binary-%,debian/%.files,$1)
 package = $($(@:binary-%=%-package))
@@ -61,10 +66,27 @@ define binary
 	$(Q)dh_builddeb $(DH_OPTIONS) -- $(addprefix -Z,$(KDEB_COMPRESS))
 endef
 
+# binary-meta,<package>: one meta-package. The empty last line ends the recipe line, so that
+# foreach can expand it once per transitional package.
+define binary-meta
+    $(Q)dh_testdir -p$(1)
+    $(Q)dh_testroot -p$(1)
+    $(Q)dh_prep -p$(1)
+    $(Q)mkdir -p debian/$(1)/usr
+    $(Q)dh_installdocs -p$(1)
+    $(Q)dh_installchangelogs -p$(1)
+    $(Q)dh_compress -p$(1)
+    $(Q)dh_fixperms -p$(1)
+    $(Q)dh_gencontrol -p$(1) -- -f$(call mk-files,$@)
+    $(Q)dh_md5sums -p$(1)
+    $(Q)dh_builddeb -p$(1) -- $(addprefix -Z,$(KDEB_COMPRESS))
+
+endef
+
 .PHONY: $(binary-targets)
 $(binary-targets): build-arch
 	$(Q)truncate -s0 $(call mk-files,$@)
-	$(if $(package),$(binary))
+	$(if $(filter binary-image-meta binary-headers-meta binary-image-trans binary-headers-trans,$@),$(foreach p,$(package),$(call binary-meta,$(p))),$(if $(package),$(binary)))
 
 .PHONY: binary binary-indep binary-arch
 binary: binary-arch binary-indep

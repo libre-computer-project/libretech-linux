@@ -75,7 +75,18 @@ properties:
       - const: hhi
 
   interrupts:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: VIU1 vsync
+      - description: VDIN0 vsync (go field)
+      - description: VDIN0 write done
+
+  interrupt-names:
+    minItems: 1
+    items:
+      - const: vsync
+      - const: vdin0-vsync
+      - const: vdin0-wr
 
   amlogic,canvas:
     description: should point to a canvas provider node

@@ -3,18 +3,37 @@
 %{!?make: %define make make}
 %define makeflags %{?_smp_mflags} ARCH=%{ARCH}
 
-Name: kernel
+# lc_pkgname (rpmbuild --define): a distribution kernel's own name, e.g. kernel-lc-lts. Our kernel then
+# installs beside the distribution's `kernel` instead of replacing it, dnf keeps several (installonlypkg),
+# and the glibc `kernel-headers` sub-package is not built (it would replace the distribution's).
+Name: %{?lc_pkgname}%{!?lc_pkgname:kernel}
 Summary: The Linux Kernel
+%if %{defined lc_pkgname}
+# A release candidate sorts below its release, as the deb's 7.4.0~rc3 does: rpm's `~` (7.4.0_rc3 sorted above
+# 7.4.0, so a host never moved to the release and a repo keeping the newest builds dropped it). Epoch 1 puts
+# every build of this scheme above the ones published before it, which had no `~`.
+Epoch: 1
+Version: %(echo %{KERNELRELEASE} | sed -e 's/-rc/~rc/' -e 's/-/_/g')
+%else
 Version: %(echo %{KERNELRELEASE} | sed -e 's/-/_/g')
+%endif
 Release: %{pkg_release}%{?dist}
 License: GPL
 Group: System Environment/Kernel
-Vendor: The Linux Community
+# lc_vendor (rpmbuild --define): the vendor of a distribution kernel's build, e.g. Libre Computer -- the vendor
+# zypper keeps an installed package with, so the header names who published it
+Vendor: %{?lc_vendor}%{!?lc_vendor:The Linux Community}
 URL: https://www.kernel.org
 Source0: linux.tar.gz
 Source1: config
 Source2: diff.patch
 Provides: kernel-%{KERNELRELEASE}
+%if %{defined lc_pkgname}
+Provides: installonlypkg(kernel)
+# zypper's form of the same (zypp.conf `multiversion = provides:multiversion(kernel)`): an upgrade installs the
+# new build beside the running one, and purge-kernels keeps the newest and the running
+Provides: multiversion(kernel)
+%endif
 BuildRequires: bc binutils bison dwarves
 BuildRequires: (elfutils-devel or libdw-devel)
 BuildRequires: (elfutils-libelf-devel or libelf-devel) flex
@@ -23,6 +42,7 @@ BuildRequires: gcc make openssl openssl-devel perl python3 rsync
 %description
 The Linux Kernel, the operating system core itself
 
+%if %{undefined lc_pkgname}
 %package headers
 Summary: Header files for the Linux kernel for use by glibc
 Group: Development/System
@@ -34,13 +54,14 @@ between the Linux kernel and userspace libraries and programs.  The
 header files define structures and constants that are needed for
 building most standard programs and are also needed for rebuilding the
 glibc package.
+%endif
 
 %if %{with_devel}
 %package devel
 Summary: Development package for building kernel modules to match the %{version} kernel
 Group: System Environment/Kernel
 AutoReqProv: no
-%description -n kernel-devel
+%description devel
 This package provides kernel headers and makefiles sufficient to build modules
 against the %{version} kernel package.
 %endif
@@ -113,7 +134,9 @@ mkdir -p %{buildroot}/lib/modules/%{KERNELRELEASE}
 cp $(%{make} %{makeflags} -s image_name) %{buildroot}/lib/modules/%{KERNELRELEASE}/vmlinuz
 # DEPMOD=true makes depmod no-op. We do not package depmod-generated files.
 %{make} %{makeflags} INSTALL_MOD_PATH=%{buildroot} %{?install_mod_strip:INSTALL_MOD_STRIP=1} DEPMOD=true modules_install
+%if %{undefined lc_pkgname}
 %{make} %{makeflags} INSTALL_HDR_PATH=%{buildroot}/usr headers_install
+%endif
 cp System.map %{buildroot}/lib/modules/%{KERNELRELEASE}
 cp .config %{buildroot}/lib/modules/%{KERNELRELEASE}/config
 if %{make} %{makeflags} run-command KBUILD_RUN_COMMAND='test -d ${srctree}/arch/${SRCARCH}/boot/dts' 2>/dev/null; then
@@ -135,6 +158,11 @@ ln -fns /usr/src/kernels/%{KERNELRELEASE} %{buildroot}/lib/modules/%{KERNELRELEA
 	for x in System.map config vmlinuz; do
 		echo "%ghost /boot/${x}-%{KERNELRELEASE}"
 	done
+%if %{defined lc_pkgname}
+	# openSUSE's: the image under the name its GRUB scripts read on arm64, and the initrd (%%post)
+	echo "%ghost /boot/Image-%{KERNELRELEASE}"
+	echo "%ghost /boot/initrd-%{KERNELRELEASE}"
+%endif
 
 	if [ -d "%{buildroot}/lib/modules/%{KERNELRELEASE}/dtb" ];then
 		find "%{buildroot}/lib/modules/%{KERNELRELEASE}/dtb" -printf "%%%ghost /boot/dtb-%{KERNELRELEASE}/%%P\n"
@@ -186,7 +214,9 @@ if [ -x /usr/bin/kernel-install ]; then
 	/usr/bin/kernel-install add %{KERNELRELEASE} /lib/modules/%{KERNELRELEASE}/vmlinuz
 fi
 for file in vmlinuz System.map config; do
-	if ! cmp --silent "/lib/modules/%{KERNELRELEASE}/${file}" "/boot/${file}-%{KERNELRELEASE}"; then
+	# cmp is diffutils, which a minimal system may not have: then copy
+	if ! command -v cmp >/dev/null || \
+	   ! cmp --silent "/lib/modules/%{KERNELRELEASE}/${file}" "/boot/${file}-%{KERNELRELEASE}"; then
 		cp "/lib/modules/%{KERNELRELEASE}/${file}" "/boot/${file}-%{KERNELRELEASE}"
 	fi
 done
@@ -198,19 +228,76 @@ fi
 if [ ! -e "/lib/modules/%{KERNELRELEASE}/modules.dep" ]; then
 	/usr/sbin/depmod %{KERNELRELEASE}
 fi
+%if %{defined lc_pkgname}
+# openSUSE with GRUB (update-bootloader, no BLS): kernel-install writes no initrd and no menu entry there.
+# Its GRUB scripts read /boot/Image-<release> on arm64 (vmlinuz- elsewhere) and /boot/initrd-<release>; the
+# initrd is made in %%posttrans, as openSUSE's own kernels make theirs, by suse-module-tools. Only where
+# /etc/sysconfig/bootloader names GRUB: on systemd-boot (sdbootutil) kernel-install above already puts the
+# kernel and its initrd on the ESP with a BLS entry, and suse-module-tools' initrd step there wants an Image
+# under /lib/modules that this package does not ship.
+if [ -x /usr/lib/bootloader/bootloader_entry ] && [ -x /usr/lib/module-init-tools/regenerate-initrd-posttrans ] && \
+   grep -Eqs '^LOADER_TYPE=["'\'']?grub2(-efi)?["'\'']?[[:space:]]*$' /etc/sysconfig/bootloader; then
+	if [ "$(uname -m)" = aarch64 ]; then
+		cp "/lib/modules/%{KERNELRELEASE}/vmlinuz" "/boot/Image-%{KERNELRELEASE}"
+	fi
+	mkdir -p /run/regenerate-initrd
+	touch "/run/regenerate-initrd/%{KERNELRELEASE}"
+fi
+
+%posttrans
+# openSUSE (%%post): the initrd, then the menu entry, and the new kernel as the default boot entry, as
+# kernel-install makes it on Fedora (grubby, UPDATEDEFAULT); only where GRUB keeps a saved entry. GRUB
+# hosts only, as in %%post.
+if [ -x /usr/lib/bootloader/bootloader_entry ] && [ -x /usr/lib/module-init-tools/regenerate-initrd-posttrans ] && \
+   grep -Eqs '^LOADER_TYPE=["'\'']?grub2(-efi)?["'\'']?[[:space:]]*$' /etc/sysconfig/bootloader && \
+   [ -d "/lib/modules/%{KERNELRELEASE}" ]; then
+	/usr/lib/module-init-tools/regenerate-initrd-posttrans
+	img=vmlinuz
+	[ "$(uname -m)" != aarch64 ] || img=Image
+	if [ -e "/boot/initrd-%{KERNELRELEASE}" ]; then
+		/usr/lib/bootloader/bootloader_entry add lc "%{KERNELRELEASE}" \
+			"$img-%{KERNELRELEASE}" "initrd-%{KERNELRELEASE}"
+		cfg=/boot/grub2/grub.cfg
+		if [ -x /usr/sbin/grub2-set-default ] && [ -f "$cfg" ] && \
+		   grep -qs '^GRUB_DEFAULT=["'\'']*saved' /etc/default/grub; then
+			sub=$(sed -n "s/^submenu .*menuentry_id_option '\(gnulinux-advanced-[^']*\)'.*/\1/p" "$cfg" | head -n 1)
+			ent=$(sed -n "s/.*menuentry_id_option '\(gnulinux-%{KERNELRELEASE}-advanced-[^']*\)'.*/\1/p" "$cfg" | head -n 1)
+			# the entry sits in the "Advanced options" submenu unless GRUB_DISABLE_SUBMENU
+			[ -z "$ent" ] || /usr/sbin/grub2-set-default "${sub:+$sub>}$ent"
+		fi
+	else
+		echo "%{name}: no /boot/initrd-%{KERNELRELEASE}; the boot menu is unchanged" >&2
+	fi
+fi
+%endif
 
 %preun
 if [ -x /usr/bin/kernel-install ]; then
 kernel-install remove %{KERNELRELEASE}
 fi
+%if %{defined lc_pkgname}
+
+%postun
+# openSUSE with GRUB: once this kernel's files are gone (not on an upgrade of the same release), its menu
+# entry goes (on systemd-boot, %%preun's kernel-install remove takes the ESP entry)
+if [ -x /usr/lib/bootloader/bootloader_entry ] && [ ! -e "/lib/modules/%{KERNELRELEASE}/vmlinuz" ] && \
+   grep -Eqs '^LOADER_TYPE=["'\'']?grub2(-efi)?["'\'']?[[:space:]]*$' /etc/sysconfig/bootloader; then
+	img=vmlinuz
+	[ "$(uname -m)" != aarch64 ] || img=Image
+	/usr/lib/bootloader/bootloader_entry remove lc "%{KERNELRELEASE}" \
+		"$img-%{KERNELRELEASE}" "initrd-%{KERNELRELEASE}"
+fi
+%endif
 
 %files -f %{buildroot}/kernel.list
 %defattr (-, root, root)
 %exclude /kernel.list
 
+%if %{undefined lc_pkgname}
 %files headers
 %defattr (-, root, root)
 /usr/include
+%endif
 
 %if %{with_devel}
 %files devel

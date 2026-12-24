@@ -15,6 +15,8 @@
 #include "../common/mtk_vcodec_util.h"
 #include "vdec_msg_queue.h"
 
+struct mdp_dev;
+
 #define MTK_VCODEC_DEC_NAME	"mtk-vcodec-dec"
 
 #define IS_VDEC_LAT_ARCH(hw_arch) ((hw_arch) >= MTK_VDEC_LAT_SINGLE_CORE)
@@ -25,8 +27,10 @@ enum mtk_vcodec_dec_chip_name {
 	MTK_VDEC_INVAL = 0,
 	MTK_VDEC_MT8173 = 8173,
 	MTK_VDEC_MT8183 = 8183,
+	MTK_VDEC_MT8365 = 8365,
 	MTK_VDEC_MT8186 = 8186,
 	MTK_VDEC_MT8188 = 8188,
+	MTK_VDEC_MT8189 = 8189,
 	MTK_VDEC_MT8192 = 8192,
 	MTK_VDEC_MT8195 = 8195,
 };
@@ -43,6 +47,8 @@ enum mtk_vdec_format_types {
 	MTK_VDEC_FORMAT_VP9_FRAME = 0x400,
 	MTK_VDEC_FORMAT_AV1_FRAME = 0x800,
 	MTK_VDEC_FORMAT_HEVC_FRAME = 0x1000,
+	MTK_VDEC_FORMAT_MPEG2_SLICE = 0x2000,
+	MTK_VDEC_IS_SUPPORT_H264_FIELD = 0x4000,
 	MTK_VCODEC_INNER_RACING = 0x20000,
 	MTK_VDEC_IS_SUPPORT_10BIT = 0x40000,
 	MTK_VDEC_IS_SUPPORT_EXT = 0x80000,
@@ -128,6 +134,13 @@ struct mtk_vcodec_dec_pdata {
 
 	bool is_subdev_supported;
 	bool uses_stateless_api;
+	/*
+	 * MT8365 (mt8167 family): no SCP and no codec firmware -- the decoder is
+	 * driven by direct register programming (vdec_h264_mt8365_if). When set,
+	 * the probe skips firmware select/load/capability and the dispatch selects
+	 * the direct-register backend.
+	 */
+	bool no_firmware;
 };
 
 /**
@@ -233,6 +246,25 @@ struct mtk_vcodec_dec_ctx {
 	void *vpu_inst;
 
 	bool is_10bit_bitstream;
+
+	/* linear capture through MDP3 (mtk_vcodec_dec_linear.c) */
+	struct mdp_dev *mdp;
+	bool cap_linear;
+	/* AV1 film grain tables for the MDP3 pass (struct mtk_vdec_fg) */
+	void *fg;
+	/* the film grain of the frame cap_to_disp is returning (AV1 core stage) */
+	const struct v4l2_ctrl_av1_film_grain *cap_fg;
+	/*
+	 * The decoded size of that frame (AV1 core stage), 0 when unknown: an AV1
+	 * frame smaller than the CAPTURE format is written at its own size, with
+	 * the block pitch of its sequence's maximum frame width (cap_max_w).
+	 */
+	u32 cap_w, cap_h, cap_max_w;
+	/* the AV1 sequence says film_grain_params_present */
+	bool av1_grain_present;
+	/* MDP3 passes in flight (mtk_vdec_linear_convert), and their waiters */
+	atomic_t linear_inflight;
+	wait_queue_head_t linear_wq;
 };
 
 /**
@@ -319,6 +351,18 @@ struct mtk_vcodec_dec_dev {
 	struct mtk_vcodec_dbgfs dbgfs;
 
 	enum mtk_vcodec_dec_chip_name chip_name;
+
+	/*
+	 * Set by remove() the instant the video node is unregistered, and never
+	 * cleared (the struct is freed, not reused). A file handle can outlive
+	 * the driver binding -- v4l2 refuses NEW opens and NEW ioctls once the
+	 * node is unregistered, but the release() of an fd that is already open
+	 * still runs, and an ioctl that was already inside still finishes. Those
+	 * two must not touch the hardware, because remove() has taken the power
+	 * domain, the clocks, the IRQ and the register windows away.
+	 */
+	bool unplugged;
+	struct twod_decoder_reg *twod_dec_reg;
 };
 
 static inline struct mtk_vcodec_dec_ctx *fh_to_dec_ctx(struct v4l2_fh *fh)

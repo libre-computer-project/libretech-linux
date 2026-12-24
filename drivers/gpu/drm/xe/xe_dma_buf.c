@@ -17,6 +17,10 @@
 #include "tests/xe_test.h"
 #include "xe_bo.h"
 #include "xe_device.h"
+#include "xe_force_wake.h"
+#include "xe_gt.h"
+#include "xe_guc_pc.h"
+#include "xe_guc_rc.h"
 #include "xe_pm.h"
 #include "xe_ttm_vram_mgr.h"
 #include "xe_vm.h"
@@ -35,6 +39,151 @@ static void xe_ddebug_flip_bool(const struct _ddebug *desc, bool *flag)
 #else
 #define xe_dma_buf_p2p_debug_flip(flag) do { } while (0)
 #endif
+
+/*
+ * A peer read does not submit work, so SLPC stays at RPn. An exported VRAM
+ * pin also leaves the GT in C6. An imported dma-buf never takes that pin:
+ * the copy runs on this GPU against the exporter's pages.
+ *
+ * Pin holders request RP0 and block GuC RC, as before. Import holders
+ * request the operational maximum (sysfs max, not RP0) and leave RC alone.
+ * The saved minimum is sampled once while any holder is live.
+ *
+ * Caller holds xe->p2p_freq.lock. GuC calls sleep; the lock is a mutex.
+ */
+static void xe_p2p_freq_program_locked(struct xe_device *xe)
+{
+	struct xe_gt *gt;
+	unsigned int id;
+	bool active_pin = xe->p2p_freq.holders > 0;
+	bool active_import = xe->p2p_freq.import_holders > 0;
+
+	lockdep_assert_held(&xe->p2p_freq.lock);
+
+	for_each_gt(gt, xe, id) {
+		struct xe_guc_pc *pc = &gt->uc.guc.pc;
+		unsigned int fw_ref;
+		u32 min = 0, target = 0;
+
+		if (id >= ARRAY_SIZE(xe->p2p_freq.saved_min))
+			continue;
+
+		if (!active_pin && !active_import) {
+			if (xe->p2p_freq.raised[id]) {
+				if (xe_guc_pc_set_min_freq(pc, xe->p2p_freq.saved_min[id]))
+					continue;
+				xe->p2p_freq.raised[id] = false;
+			}
+			if (xe->p2p_freq.rc_blocked[id]) {
+				xe_guc_rc_enable(&gt->uc.guc);
+				xe->p2p_freq.rc_blocked[id] = false;
+			}
+			xe->p2p_freq.saved[id] = false;
+			continue;
+		}
+
+		if (!xe->p2p_freq.saved[id]) {
+			if (xe_guc_pc_get_min_freq(pc, &min))
+				continue;
+			xe->p2p_freq.saved_min[id] = min;
+			xe->p2p_freq.saved[id] = true;
+		}
+
+		if (active_pin) {
+			u32 rpe = xe_guc_pc_get_rpe_freq(pc);
+			u32 rp0 = xe_guc_pc_get_rp0_freq(pc);
+
+			/* Battlemage reports RPe equal to RPn, so RPe does not leave the floor. */
+			target = rpe > xe->p2p_freq.saved_min[id] ? rpe : rp0;
+		} else if (xe_guc_pc_get_max_freq(pc, &target)) {
+			/* Import holders do not keep C6 blocked if the query fails. */
+			if (xe->p2p_freq.rc_blocked[id]) {
+				xe_guc_rc_enable(&gt->uc.guc);
+				xe->p2p_freq.rc_blocked[id] = false;
+			}
+			continue;
+		}
+
+		if (target > xe->p2p_freq.saved_min[id] &&
+		    !xe_guc_pc_set_min_freq(pc, target))
+			xe->p2p_freq.raised[id] = true;
+
+		if (active_pin) {
+			if (xe->p2p_freq.rc_blocked[id])
+				continue;
+			fw_ref = xe_force_wake_get(gt_to_fw(gt), XE_FW_GT);
+			if (!fw_ref)
+				continue;
+			xe_guc_rc_disable(&gt->uc.guc);
+			xe_force_wake_put(gt_to_fw(gt), fw_ref);
+			xe->p2p_freq.rc_blocked[id] = true;
+		} else if (xe->p2p_freq.rc_blocked[id]) {
+			xe_guc_rc_enable(&gt->uc.guc);
+			xe->p2p_freq.rc_blocked[id] = false;
+		}
+	}
+}
+
+static void xe_p2p_freq_get(struct xe_device *xe)
+{
+	mutex_lock(&xe->p2p_freq.lock);
+	xe->p2p_freq.holders++;
+	xe_p2p_freq_program_locked(xe);
+	mutex_unlock(&xe->p2p_freq.lock);
+}
+
+static void xe_p2p_freq_put(struct xe_device *xe)
+{
+	mutex_lock(&xe->p2p_freq.lock);
+	if (xe->p2p_freq.holders)
+		xe->p2p_freq.holders--;
+	xe_p2p_freq_program_locked(xe);
+	mutex_unlock(&xe->p2p_freq.lock);
+}
+
+void xe_p2p_import_freq_get(struct xe_bo *bo)
+{
+	struct xe_device *xe;
+
+	if (bo->p2p_import_freq)
+		return;
+	bo->p2p_import_freq = true;
+	xe = xe_bo_device(bo);
+	mutex_lock(&xe->p2p_freq.lock);
+	xe->p2p_freq.import_holders++;
+	xe_p2p_freq_program_locked(xe);
+	mutex_unlock(&xe->p2p_freq.lock);
+}
+
+void xe_p2p_import_freq_put(struct xe_bo *bo)
+{
+	struct xe_device *xe;
+
+	if (!bo->p2p_import_freq)
+		return;
+	bo->p2p_import_freq = false;
+	xe = xe_bo_device(bo);
+	mutex_lock(&xe->p2p_freq.lock);
+	if (xe->p2p_freq.import_holders)
+		xe->p2p_freq.import_holders--;
+	xe_p2p_freq_program_locked(xe);
+	mutex_unlock(&xe->p2p_freq.lock);
+}
+
+/*
+ * Caller holds the dma-buf reservation. xe maps an import without pinning
+ * it, and the exporter's peer clock hold runs from its pin op.
+ */
+void xe_p2p_import_unpin(struct xe_bo *bo)
+{
+	struct dma_buf_attachment *attach = bo->ttm.base.import_attach;
+
+	if (!bo->p2p_import_pinned)
+		return;
+	bo->p2p_import_pinned = false;
+	if (attach)
+		dma_buf_unpin(attach);
+}
 
 static int xe_dma_buf_attach(struct dma_buf *dmabuf,
 			     struct dma_buf_attachment *attach)
@@ -100,6 +249,14 @@ static int xe_dma_buf_pin(struct dma_buf_attachment *attach)
 	ret = xe_bo_pin_external(bo, !allow_vram, exec);
 	xe_assert(xe, !ret);
 
+	/*
+	 * A peer reads this BO in place: hold the GT for every pin that left
+	 * it in VRAM. A pinned BO cannot move, so unpin sees the same
+	 * placement and drops exactly the holds taken here.
+	 */
+	if (!ret && xe_bo_is_vram(bo))
+		xe_p2p_freq_get(xe);
+
 	return 0;
 }
 
@@ -108,6 +265,8 @@ static void xe_dma_buf_unpin(struct dma_buf_attachment *attach)
 	struct drm_gem_object *obj = attach->dmabuf->priv;
 	struct xe_bo *bo = gem_to_xe_bo(obj);
 
+	if (xe_bo_is_vram(bo))
+		xe_p2p_freq_put(xe_bo_device(bo));
 	xe_bo_unpin_external(bo);
 }
 

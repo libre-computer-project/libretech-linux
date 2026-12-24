@@ -74,6 +74,9 @@
 #define AUDIO_SM1_SW_RESET1	0x02C
 #define AUDIO_CLK81_CTRL	0x030
 #define AUDIO_CLK81_EN		0x034
+#define AUDIO_SM1_RESAMPLE_B_CTRL	0x0B8
+#define AUDIO_SM1_EQDRC_CLK_CTRL	0x0C0
+#define AUDIO_SM1_VAD_CLK_CTRL	0x0C4
 #define AUDIO_EARCRX_CMDC_CLK_CTRL	0x0D0
 #define AUDIO_EARCRX_DMAC_CLK_CTRL	0x0D4
 
@@ -353,6 +356,39 @@ static const struct clk_parent_data mclk_pad_ctrl_parent_data[] = {
 	{ .name = "aud_mst_f_mclk", .index = -1,  },
 };
 
+/*
+ * Resampler core clock sources: the master clocks, then the slave bit
+ * clocks, selected by a 4-bit field at bit 24. The core runs at its
+ * output rate times 256.
+ */
+static const struct clk_parent_data resample_parent_data[] = {
+	{ .name = "aud_mst_a_mclk", .index = -1, },
+	{ .name = "aud_mst_b_mclk", .index = -1, },
+	{ .name = "aud_mst_c_mclk", .index = -1, },
+	{ .name = "aud_mst_d_mclk", .index = -1, },
+	{ .name = "aud_mst_e_mclk", .index = -1, },
+	{ .name = "aud_mst_f_mclk", .index = -1, },
+	{ .fw_name = "slv_sclk0", },
+	{ .fw_name = "slv_sclk1", },
+	{ .fw_name = "slv_sclk2", },
+	{ .fw_name = "slv_sclk3", },
+	{ .fw_name = "slv_sclk4", },
+	{ .fw_name = "slv_sclk5", },
+	{ .fw_name = "slv_sclk6", },
+	{ .fw_name = "slv_sclk7", },
+	{ .fw_name = "slv_sclk8", },
+	{ .fw_name = "slv_sclk9", },
+};
+
+#define AUD_RESAMPLE_CLK_MUX(_name, _reg)				\
+	AUD_MUX(_name##_sel, _reg, 0xf, 24, CLK_MUX_ROUND_CLOSEST,	\
+		resample_parent_data, 0)
+#define AUD_RESAMPLE_CLK_DIV(_name, _reg)				\
+	AUD_DIV(_name##_div, _reg, 0, 8, CLK_DIVIDER_ROUND_CLOSEST,	\
+		aud_##_name##_sel, CLK_SET_RATE_PARENT)
+#define AUD_RESAMPLE_CLK_GATE(_name, _reg)				\
+	AUD_GATE(_name, _reg, 31, aud_##_name##_div, CLK_SET_RATE_PARENT)
+
 /* Pad bit clock sources */
 static const struct clk_parent_data sclk_pad_ctrl_parent_data[] = {
 	{ .name = "aud_mst_a_sclk", .index = -1, },
@@ -451,6 +487,14 @@ static struct clk_regmap pdm_sysclk =
 	AUD_MST_MCLK_GATE(pdm_sysclk, AUDIO_CLK_PDMIN_CTRL1);
 static struct clk_regmap spdifout_b_clk =
 	AUD_MST_MCLK_GATE(spdifout_b_clk, AUDIO_CLK_SPDIFOUT_B_CTRL);
+
+/* the resampler core clock, G12A and SM1 (resampler A on SM1) */
+static struct clk_regmap resample_clk_sel =
+	AUD_RESAMPLE_CLK_MUX(resample_clk, AUDIO_CLK_RESAMPLE_CTRL);
+static struct clk_regmap resample_clk_div =
+	AUD_RESAMPLE_CLK_DIV(resample_clk, AUDIO_CLK_RESAMPLE_CTRL);
+static struct clk_regmap resample_clk =
+	AUD_RESAMPLE_CLK_GATE(resample_clk, AUDIO_CLK_RESAMPLE_CTRL);
 
 static struct clk_regmap mst_a_sclk_pre_en =
 	AUD_MST_SCLK_PRE_EN(a, AUDIO_MST_A_SCLK_CTRL0);
@@ -827,6 +871,10 @@ static struct clk_regmap sm1_earcrx_cmdc_clk_sel =
 	AUD_MST_MCLK_MUX(earcrx_cmdc_clk, AUDIO_EARCRX_CMDC_CLK_CTRL);
 static struct clk_regmap sm1_earcrx_dmac_clk_sel =
 	AUD_MST_MCLK_MUX(earcrx_dmac_clk, AUDIO_EARCRX_DMAC_CLK_CTRL);
+static struct clk_regmap sm1_eqdrc_clk_sel =
+	AUD_MST_MCLK_MUX(eqdrc_clk, AUDIO_SM1_EQDRC_CLK_CTRL);
+static struct clk_regmap sm1_vad_clk_sel =
+	AUD_MST_MCLK_MUX(vad_clk, AUDIO_SM1_VAD_CLK_CTRL);
 
 static struct clk_regmap sm1_mst_a_mclk_div =
 	AUD_MST_MCLK_DIV(mst_a_mclk, AUDIO_SM1_MCLK_A_CTRL);
@@ -844,6 +892,10 @@ static struct clk_regmap sm1_earcrx_cmdc_clk_div =
 	AUD_MST_MCLK_DIV(earcrx_cmdc_clk, AUDIO_EARCRX_CMDC_CLK_CTRL);
 static struct clk_regmap sm1_earcrx_dmac_clk_div =
 	AUD_MST_MCLK_DIV(earcrx_dmac_clk, AUDIO_EARCRX_DMAC_CLK_CTRL);
+static struct clk_regmap sm1_eqdrc_clk_div =
+	AUD_MST_MCLK_DIV(eqdrc_clk, AUDIO_SM1_EQDRC_CLK_CTRL);
+static struct clk_regmap sm1_vad_clk_div =
+	AUD_MST_MCLK_DIV(vad_clk, AUDIO_SM1_VAD_CLK_CTRL);
 
 
 static struct clk_regmap sm1_mst_a_mclk =
@@ -862,6 +914,17 @@ static struct clk_regmap sm1_earcrx_cmdc_clk =
 	AUD_MST_MCLK_GATE(earcrx_cmdc_clk, AUDIO_EARCRX_CMDC_CLK_CTRL);
 static struct clk_regmap sm1_earcrx_dmac_clk =
 	AUD_MST_MCLK_GATE(earcrx_dmac_clk, AUDIO_EARCRX_DMAC_CLK_CTRL);
+static struct clk_regmap sm1_eqdrc_clk =
+	AUD_MST_MCLK_GATE(eqdrc_clk, AUDIO_SM1_EQDRC_CLK_CTRL);
+static struct clk_regmap sm1_vad_clk =
+	AUD_MST_MCLK_GATE(vad_clk, AUDIO_SM1_VAD_CLK_CTRL);
+
+static struct clk_regmap sm1_resample_b_clk_sel =
+	AUD_RESAMPLE_CLK_MUX(resample_b_clk, AUDIO_SM1_RESAMPLE_B_CTRL);
+static struct clk_regmap sm1_resample_b_clk_div =
+	AUD_RESAMPLE_CLK_DIV(resample_b_clk, AUDIO_SM1_RESAMPLE_B_CTRL);
+static struct clk_regmap sm1_resample_b_clk =
+	AUD_RESAMPLE_CLK_GATE(resample_b_clk, AUDIO_SM1_RESAMPLE_B_CTRL);
 
 static struct clk_regmap sm1_tdm_mclk_pad_0 = AUD_TDM_PAD_CTRL(
 	tdm_mclk_pad_0, AUDIO_SM1_MST_PAD_CTRL0, 0, mclk_pad_ctrl_parent_data);
@@ -1035,6 +1098,7 @@ static struct clk_hw *g12a_audio_hw_clks[] = {
 	[AUD_CLKID_RESAMPLE]		= &resample.hw,
 	[AUD_CLKID_POWER_DETECT]	= &power_detect.hw,
 	[AUD_CLKID_SPDIFOUT_B]		= &spdifout_b.hw,
+	[AUD_CLKID_EQDRC]		= &eqdrc.hw,
 	[AUD_CLKID_MST_A_MCLK_SEL]	= &mst_a_mclk_sel.hw,
 	[AUD_CLKID_MST_B_MCLK_SEL]	= &mst_b_mclk_sel.hw,
 	[AUD_CLKID_MST_C_MCLK_SEL]	= &mst_c_mclk_sel.hw,
@@ -1148,6 +1212,9 @@ static struct clk_hw *g12a_audio_hw_clks[] = {
 	[AUD_CLKID_TDM_SCLK_PAD1]	= &g12a_tdm_sclk_pad_1.hw,
 	[AUD_CLKID_TDM_SCLK_PAD2]	= &g12a_tdm_sclk_pad_2.hw,
 	[AUD_CLKID_TOP]			= &axg_aud_top,
+	[AUD_CLKID_RESAMPLE_CLK_SEL]	= &resample_clk_sel.hw,
+	[AUD_CLKID_RESAMPLE_CLK_DIV]	= &resample_clk_div.hw,
+	[AUD_CLKID_RESAMPLE_CLK]	= &resample_clk.hw,
 };
 
 /*
@@ -1309,6 +1376,18 @@ static struct clk_hw *sm1_audio_hw_clks[] = {
 	[AUD_CLKID_EARCRX_DMAC_SEL]	= &sm1_earcrx_dmac_clk_sel.hw,
 	[AUD_CLKID_EARCRX_DMAC_DIV]	= &sm1_earcrx_dmac_clk_div.hw,
 	[AUD_CLKID_EARCRX_DMAC]		= &sm1_earcrx_dmac_clk.hw,
+	[AUD_CLKID_EQDRC_CLK_SEL]	= &sm1_eqdrc_clk_sel.hw,
+	[AUD_CLKID_EQDRC_CLK_DIV]	= &sm1_eqdrc_clk_div.hw,
+	[AUD_CLKID_EQDRC_CLK]		= &sm1_eqdrc_clk.hw,
+	[AUD_CLKID_RESAMPLE_CLK_SEL]	= &resample_clk_sel.hw,
+	[AUD_CLKID_RESAMPLE_CLK_DIV]	= &resample_clk_div.hw,
+	[AUD_CLKID_RESAMPLE_CLK]	= &resample_clk.hw,
+	[AUD_CLKID_RESAMPLE_B_CLK_SEL]	= &sm1_resample_b_clk_sel.hw,
+	[AUD_CLKID_RESAMPLE_B_CLK_DIV]	= &sm1_resample_b_clk_div.hw,
+	[AUD_CLKID_RESAMPLE_B_CLK]	= &sm1_resample_b_clk.hw,
+	[AUD_CLKID_VAD_CLK_SEL]		= &sm1_vad_clk_sel.hw,
+	[AUD_CLKID_VAD_CLK_DIV]		= &sm1_vad_clk_div.hw,
+	[AUD_CLKID_VAD_CLK]		= &sm1_vad_clk.hw,
 };
 
 static struct regmap_config axg_audio_regmap_cfg = {

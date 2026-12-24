@@ -997,6 +997,47 @@ int iio_backend_data_transfer_addr(struct iio_backend *back, u32 address)
 }
 EXPORT_SYMBOL_NS_GPL(iio_backend_data_transfer_addr, "IIO_BACKEND");
 
+/**
+ * iio_backend_r1_mode_set - Select single channel-pair framing
+ * @back: Backend device
+ * @enable: True for one RX/TX channel pair (R1), false for two
+ *
+ * Cores that multiplex two channel pairs of a transceiver onto one data
+ * interface (the ADI AXI AD9361 core) must be told when the converter runs a
+ * single pair, so they deframe it correctly.
+ *
+ * RETURNS:
+ * 0 on success, negative error number on failure.
+ */
+int iio_backend_r1_mode_set(struct iio_backend *back, bool enable)
+{
+	return iio_backend_op_call(back, r1_mode_set, enable);
+}
+EXPORT_SYMBOL_NS_GPL(iio_backend_r1_mode_set, "IIO_BACKEND");
+
+/**
+ * iio_backend_interface_rate_set - Set the interface clock cycles per sample
+ * @back: Backend device
+ * @cycles: Interface clock cycles that carry one sample (at least 1)
+ *
+ * A source-synchronous interface may carry a sample over more than one cycle
+ * of its clock, depending on the converter's framing (lanes, LVDS vs CMOS,
+ * one or two channel pairs). A frontend that knows the framing tells the
+ * backend how many cycles make one sample, so the backend paces its data.
+ *
+ * RETURNS:
+ * 0 on success, negative error number on failure.
+ */
+int iio_backend_interface_rate_set(struct iio_backend *back,
+				   unsigned int cycles)
+{
+	if (!cycles)
+		return -EINVAL;
+
+	return iio_backend_op_call(back, interface_rate_set, cycles);
+}
+EXPORT_SYMBOL_NS_GPL(iio_backend_interface_rate_set, "IIO_BACKEND");
+
 static struct iio_backend *__devm_iio_backend_fwnode_get_by_index(struct device *dev,
 								  struct fwnode_handle *fwnode,
 								  unsigned int index)

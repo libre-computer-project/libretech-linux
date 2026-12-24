@@ -6,9 +6,11 @@
 #ifndef __RGA_HW_H__
 #define __RGA_HW_H__
 
+#include <linux/bits.h>
 #include <linux/types.h>
 
-#define RGA_CMDBUF_SIZE 0x80
+#define RGA_CMDBUF_SIZE 0x80	/* one command: the 32 registers from RGA_MODE_BASE_REG */
+#define RGA_CHAIN_DEPTH 8	/* commands per chain; the command buffer is a page */
 
 /* Hardware limits */
 #define MAX_WIDTH 8192
@@ -24,7 +26,42 @@
 #define RGA_SYS_CTRL 0x0000
 #define RGA_CMD_CTRL 0x0004
 #define RGA_CMD_BASE 0x0008
+#define RGA_STATUS1 0x000c
 #define RGA_INT 0x0010
+
+/*
+ * Command chaining, as the BSP's RGA2 driver drives it
+ * (kernel-bsp-5.10 drivers/video/rockchip/rga3/include/rga2_reg_info.h:
+ * RGA2_CMD_CTRL, RGA2_STATUS1); measured on RK3399 (RGA 0x03.02): every
+ * command of an INCR_NUM chain runs, SW_CMD_CUR_NUM counts the finished
+ * ones, and one ALL_CMD_DONE interrupt ends the chain.
+ */
+#define RGA_CMD_CTRL_INCR_NUM GENMASK(12, 3)	/* commands in the chain, minus one */
+#define RGA_CMD_CTRL_CMD_LINE_ST_P BIT(0)	/* start at RGA_CMD_BASE */
+#define RGA_STATUS1_SW_CMD_TOTAL_NUM GENMASK(31, 20)
+#define RGA_STATUS1_SW_CMD_CUR_NUM GENMASK(19, 8)	/* commands finished */
+#define RGA_STATUS1_SW_RGA_STA BIT(0)		/* running */
+#define RGA_CMD_CTRL_MAX_RD_OUTSTANDING GENMASK(19, 14)
+
+/*
+ * SYS_CTRL and INT bits, named as the BSP names them (rga3/include/rga2_reg_info.h
+ * m_RGA2_SYS_CTRL_*, m_RGA2_INT_*). RST_PROTECT_P makes the soft reset protected:
+ * it is what the BSP sets beside every soft reset it issues.
+ */
+#define RGA_SYS_CTRL_OP_ST_P BIT(0)		/* also reads 1 while a soft reset runs */
+#define RGA_SYS_CTRL_CMD_MODE BIT(1)
+#define RGA_SYS_CTRL_AUTO_CKG BIT(2)
+#define RGA_SYS_CTRL_ACLK_SRESET_P BIT(3)
+#define RGA_SYS_CTRL_CCLK_SRESET_P BIT(4)
+#define RGA_SYS_CTRL_AUTO_RST BIT(5)
+#define RGA_SYS_CTRL_RST_PROTECT_P BIT(6)
+#define RGA_INT_ERROR_FLAG BIT(0)
+#define RGA_INT_MMU_FLAG BIT(1)
+#define RGA_INT_ALL_CMD_DONE_FLAG BIT(2)
+#define RGA_INT_ERROR_EN BIT(8)
+#define RGA_INT_MMU_EN BIT(9)
+#define RGA_INT_ALL_CMD_DONE_EN BIT(10)
+#define RGA_SOFT_RESET_TIMEOUT_US 1000
 #define RGA_MMU_CTRL0 0x0014
 #define RGA_VERSION_INFO 0x0028
 
@@ -433,10 +470,15 @@ union rga_pat_con {
 	} data;
 };
 
+/* rga_fmt.dir: which queue a format may be used on; 0 means both */
+#define RGA_FMT_SRC	BIT(0)
+#define RGA_FMT_DST	BIT(1)
+
 struct rga_fmt {
 	u32 fourcc;
 	u8 color_swap;
 	u8 hw_format;
+	u8 dir;
 };
 
 #endif

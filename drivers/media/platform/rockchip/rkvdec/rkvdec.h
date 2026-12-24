@@ -53,6 +53,13 @@ struct rkvdec_vp9_decoded_buffer_info {
 	unsigned short width;
 	unsigned short height;
 	unsigned int bit_depth : 4;
+	/*
+	 * The layout the frame was written with: the CAPTURE format's luma
+	 * pitch in bytes and 64-aligned height when it was decoded. After a
+	 * resize these differ from what width and height give.
+	 */
+	unsigned int pitch;
+	unsigned int aligned_height;
 };
 
 struct rkvdec_decoded_buffer {
@@ -85,6 +92,12 @@ struct rkvdec_variant {
 	size_t num_rcb_sizes;
 	const struct rkvdec_variant_ops *ops;
 	bool has_single_reg_region;
+	/*
+	 * The HEVC backend (rkvdec-hevc.c) strips slice segment header
+	 * extensions, which the hardware cannot parse, before the decode
+	 * (rkvdec-hevc-ext.c); the source queue then keeps a kernel mapping.
+	 */
+	bool hevc_strip_header_ext;
 	unsigned int quirks;
 };
 
@@ -97,6 +110,8 @@ struct rkvdec_coded_fmt_ops {
 	void (*done)(struct rkvdec_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 		     struct vb2_v4l2_buffer *dst_buf,
 		     enum vb2_buffer_state result);
+	/* Whether a frame that ended without RDY_STA is complete (may sleep) */
+	bool (*complete_without_rdy)(struct rkvdec_ctx *ctx, u32 status);
 	int (*try_ctrl)(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl);
 	enum rkvdec_image_fmt (*get_image_fmt)(struct rkvdec_ctx *ctx,
 					       struct v4l2_ctrl *ctrl);
@@ -123,6 +138,12 @@ struct rkvdec_coded_fmt_desc {
 	unsigned int num_decoded_fmts;
 	const struct rkvdec_decoded_fmt_desc *decoded_fmts;
 	u32 subsystem_flags;
+	/* The CAPTURE format may grow while CAPTURE has buffers */
+	bool capture_grows;
+	/* The controls every request must carry; unused entries are 0 */
+	u32 request_ctrls[2];
+	/* The smallest picture in either dimension, 0 if any size decodes */
+	u32 min_picture;
 };
 
 struct rkvdec_dev {
@@ -142,6 +163,7 @@ struct rkvdec_dev {
 	struct iommu_domain *iommu_domain;
 	struct iommu_domain *empty_domain;
 	const struct rkvdec_variant *variant;
+	struct twod_decoder_reg *twod_dec_reg;
 };
 
 struct rkvdec_ctx {

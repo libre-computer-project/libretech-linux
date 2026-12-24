@@ -266,11 +266,13 @@ static void rproc_virtio_synchronize_cbs(struct virtio_device *vdev)
 }
 
 /* provide the vdev features as retrieved from the firmware */
-static u64 rproc_virtio_get_features(struct virtio_device *vdev)
+static int rproc_virtio_get_features(struct virtio_device *vdev, u64 *features)
 {
 	struct fw_rsc_vdev *rsc = vdev_to_rsc(vdev);
 
-	return rsc->dfeatures;
+	*features = rsc->dfeatures;
+
+	return 0;
 }
 
 static void rproc_transport_features(struct virtio_device *vdev)

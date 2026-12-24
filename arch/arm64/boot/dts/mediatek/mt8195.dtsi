@@ -904,6 +904,14 @@
 			assigned-clock-parents = <&topckgen CLK_TOP_ULPOSC1_D10>;
 		};
 
+		rng: rng@1020f000 {
+			compatible = "mediatek,mt8195-rng",
+				     "mediatek,mt7623-rng";
+			reg = <0 0x1020f000 0 0x100>;
+			clocks = <&infracfg_ao CLK_INFRA_AO_TRNG>;
+			clock-names = "rng";
+		};
+
 		apdma: dma-controller@10220880 {
 			compatible = "mediatek,mt8195-uart-dma", "mediatek,mt6835-uart-dma";
 			reg = <0 0x10220880 0 0x80>, <0 0x10220900 0 0x80>,
@@ -1710,6 +1718,9 @@
 			reg = <0 0x11c10000 0 0x1000>;
 			#address-cells = <1>;
 			#size-cells = <1>;
+			unique_id: unique-id@140 {
+				reg = <0x140 0x8>;
+			};
 			u3_tx_imp_p0: usb3-tx-imp@184,1 {
 				reg = <0x184 0x1>;
 				bits = <0 5>;
@@ -2133,6 +2144,7 @@
 			reg = <0 0x14002000 0 0x1000>;
 			mediatek,gce-client-reg = <&gce1 SUBSYS_1400XXXX 0x2000 0x1000>;
 			clocks = <&vppsys0 CLK_VPP0_MDP_FG>;
+			iommus = <&iommu_vpp M4U_PORT_L4_MDP_FG>;
 		};
 
 		display@14003000 {
@@ -2426,6 +2438,7 @@
 			reg = <0 0x14f0b000 0 0x1000>;
 			mediatek,gce-client-reg = <&gce1 SUBSYS_14f0XXXX 0xb000 0x1000>;
 			clocks = <&vppsys1 CLK_VPP1_SVPP1_MDP_FG>;
+			iommus = <&iommu_vdo M4U_PORT_L5_SVPP1_MDP_FG>;
 		};
 
 		display@14f0c000 {
@@ -2433,6 +2446,7 @@
 			reg = <0 0x14f0c000 0 0x1000>;
 			mediatek,gce-client-reg = <&gce1 SUBSYS_14f0XXXX 0xc000 0x1000>;
 			clocks = <&vppsys1 CLK_VPP1_SVPP2_MDP_FG>;
+			iommus = <&iommu_vdo M4U_PORT_L5_SVPP2_MDP_FG>;
 		};
 
 		display@14f0d000 {
@@ -2440,6 +2454,7 @@
 			reg = <0 0x14f0d000 0 0x1000>;
 			mediatek,gce-client-reg = <&gce1 SUBSYS_14f0XXXX 0xd000 0x1000>;
 			clocks = <&vppsys1 CLK_VPP1_SVPP3_MDP_FG>;
+			iommus = <&iommu_vpp M4U_PORT_L6_SVPP3_MDP_FG>;
 		};
 
 		display@14f0e000 {
@@ -3243,6 +3258,29 @@
 					};
 				};
 			};
+		};
+
+		wdma0: wdma@1c001000 {
+			compatible = "mediatek,mt8195-disp-wdma";
+			reg = <0 0x1c001000 0 0x1000>;
+			/*
+			 * No "interrupts": the WDMA0 frame-done GIC-SPI line is
+			 * not known
+			 * for mt8195. Writeback completion is signalled off
+			 * the WDMA0_FRAME_DONE GCE event (545) via CMDQ instead.
+			 */
+			power-domains = <&spm MT8195_POWER_DOMAIN_VDOSYS0>;
+			clocks = <&vdosys0 CLK_VDO0_DISP_WDMA0>;
+			/*
+			 * Single larb0 port on iommu_vdo -- same larb/IOMMU as
+			 * OVL0/RDMA0. mtk_iommu requires all of a device's M4U
+			 * ports to be in ONE larb (mtk_iommu.c: "Can only use one
+			 * larb"), and the mirror port M4U_PORT_L1_DISP_WDMA0 is on
+			 * larb1, which belongs to iommu_vpp, not iommu_vdo -- so
+			 * only the L0/larb0 port is valid here.
+			 */
+			iommus = <&iommu_vdo M4U_PORT_L0_DISP_WDMA0>;
+			mediatek,gce-client-reg = <&gce0 SUBSYS_1c00XXXX 0x1000 0x1000>;
 		};
 
 		rdma0: rdma@1c002000 {

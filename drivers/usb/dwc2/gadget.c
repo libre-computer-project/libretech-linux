@@ -884,12 +884,23 @@ static void dwc2_gadget_config_nonisoc_xfer_ddma(struct dwc2_hsotg_ep *hs_ep,
 		return;
 	}
 
-	/* DMA sg buffer */
+	/*
+	 * DMA sg buffer. The list can be longer than the transfer: a FunctionFS
+	 * DMA-BUF transfer hands over the whole buffer's table with the request's
+	 * length set to the bytes to send. Describe only @len bytes and end the
+	 * chain on the entry where they end; describing every entry in full sent
+	 * the rest of the buffer after an IN message, with no short packet to end it.
+	 */
 	for_each_sg(ureq->sg, sg, ureq->num_mapped_sgs, i) {
+		unsigned int n = min(len, sg_dma_len(sg));
+		bool last = n == len || i == ureq->num_mapped_sgs - 1;
+
 		dwc2_gadget_fill_nonisoc_xfer_ddma_one(hs_ep, &desc,
-			sg_dma_address(sg) + sg->offset, sg_dma_len(sg),
-			(i == (ureq->num_mapped_sgs - 1)));
+			sg_dma_address(sg) + sg->offset, n, last);
 		desc_count += hs_ep->desc_count;
+		len -= n;
+		if (last)
+			break;
 	}
 
 	hs_ep->desc_count = desc_count;
@@ -920,8 +931,14 @@ static int dwc2_gadget_fill_isoc_desc(struct dwc2_hsotg_ep *hs_ep,
 	index = hs_ep->next_desc;
 	desc = &hs_ep->desc_list[index];
 
-	/* Check if descriptor chain full */
-	if ((desc->status >> DEV_DMA_BUFF_STS_SHIFT) ==
+	/*
+	 * Check if descriptor chain full. The slot's own status cannot tell:
+	 * a descriptor the core is working on reads DMA busy, and one it has
+	 * finished reads DMA done until the completion handler takes it, and
+	 * both are still in use. Count instead.
+	 */
+	if (hs_ep->isoc_in_chain >= MAX_DMA_DESC_NUM_HS_ISOC ||
+	    (desc->status >> DEV_DMA_BUFF_STS_SHIFT) ==
 	    DEV_DMA_BUFF_STS_HREADY) {
 		dev_dbg(hsotg->dev, "%s: desc chain full\n", __func__);
 		return 1;
@@ -966,8 +983,38 @@ static int dwc2_gadget_fill_isoc_desc(struct dwc2_hsotg_ep *hs_ep,
 	hs_ep->next_desc++;
 	if (hs_ep->next_desc >= MAX_DMA_DESC_NUM_HS_ISOC)
 		hs_ep->next_desc = 0;
+	hs_ep->isoc_in_chain++;
 
 	return 0;
+}
+
+static int dwc2_gadget_fill_isoc_req(struct dwc2_hsotg_ep *hs_ep,
+				     struct dwc2_hsotg_req *hs_req)
+{
+	dma_addr_t dma_addr = hs_req->req.dma;
+
+	if (hs_req->req.num_sgs) {
+		WARN_ON(hs_req->req.num_sgs > 1);
+		dma_addr = sg_dma_address(hs_req->req.sg);
+	}
+	return dwc2_gadget_fill_isoc_desc(hs_ep, dma_addr, hs_req->req.length);
+}
+
+/* The request after this one is the next to wait, or none is. */
+static void dwc2_gadget_isoc_waiting_next(struct dwc2_hsotg_ep *hs_ep)
+{
+	struct dwc2_hsotg_req *hs_req = hs_ep->isoc_waiting;
+
+	hs_ep->isoc_waiting = list_is_last(&hs_req->queue, &hs_ep->queue) ?
+			      NULL : list_next_entry(hs_req, queue);
+}
+
+/* Requests that found the chain full go in, oldest first, as it empties. */
+static void dwc2_gadget_fill_isoc_waiting(struct dwc2_hsotg_ep *hs_ep)
+{
+	while (hs_ep->isoc_waiting &&
+	       !dwc2_gadget_fill_isoc_req(hs_ep, hs_ep->isoc_waiting))
+		dwc2_gadget_isoc_waiting_next(hs_ep);
 }
 
 /*
@@ -1004,17 +1051,14 @@ static void dwc2_gadget_start_isoc_ddma(struct dwc2_hsotg_ep *hs_ep)
 	}
 
 	hs_ep->next_desc = 0;
+	hs_ep->isoc_in_chain = 0;
+	hs_ep->isoc_waiting = NULL;
 	list_for_each_entry_safe(hs_req, treq, &hs_ep->queue, queue) {
-		dma_addr_t dma_addr = hs_req->req.dma;
-
-		if (hs_req->req.num_sgs) {
-			WARN_ON(hs_req->req.num_sgs > 1);
-			dma_addr = sg_dma_address(hs_req->req.sg);
-		}
-		ret = dwc2_gadget_fill_isoc_desc(hs_ep, dma_addr,
-						 hs_req->req.length);
-		if (ret)
+		ret = dwc2_gadget_fill_isoc_req(hs_ep, hs_req);
+		if (ret) {
+			hs_ep->isoc_waiting = hs_req;
 			break;
+		}
 	}
 
 	hs_ep->compl_desc = 0;
@@ -1337,6 +1381,50 @@ dwc2_hsotg_handle_unaligned_buf_complete(struct dwc2_hsotg *hsotg,
 }
 
 /**
+ * dwc2_gadget_flatten_isoc_sg - copy a scattered isochronous IN request to one
+ * buffer
+ * @hs_ep: The endpoint the request is for.
+ * @hs_req: The request.
+ *
+ * In descriptor DMA an isochronous descriptor is one service interval's
+ * transfer from one address, so a request of several scatter entries cannot
+ * be split across descriptors. Without this the first entry's address goes out
+ * with the whole request's length, sending whatever memory follows it. The UVC
+ * function sends its header and payload that way.
+ */
+static int dwc2_gadget_flatten_isoc_sg(struct dwc2_hsotg_ep *hs_ep,
+				       struct dwc2_hsotg_req *hs_req)
+{
+	struct usb_request *req = &hs_req->req;
+	void *flat;
+
+	if (!using_desc_dma(hs_ep->parent) || !hs_ep->isochronous ||
+	    !hs_ep->dir_in || req->num_sgs < 2)
+		return 0;
+
+	flat = kmalloc(req->length, GFP_ATOMIC);
+	if (!flat)
+		return -ENOMEM;
+
+	sg_copy_to_buffer(req->sg, req->num_sgs, flat, req->length);
+	hs_req->saved_num_sgs = req->num_sgs;
+	req->num_sgs = 0;
+	req->buf = flat;
+	return 0;
+}
+
+static void dwc2_gadget_flatten_isoc_sg_complete(struct dwc2_hsotg_req *hs_req)
+{
+	if (!hs_req->saved_num_sgs)
+		return;
+
+	kfree(hs_req->req.buf);
+	hs_req->req.buf = NULL;
+	hs_req->req.num_sgs = hs_req->saved_num_sgs;
+	hs_req->saved_num_sgs = 0;
+}
+
+/**
  * dwc2_gadget_target_frame_elapsed - Checks target frame
  * @hs_ep: The driver endpoint to check
  *
@@ -1456,15 +1544,23 @@ static int dwc2_hsotg_ep_queue(struct usb_ep *ep, struct usb_request *req,
 		}
 	}
 
-	ret = dwc2_hsotg_handle_unaligned_buf_start(hs, hs_ep, hs_req);
+	ret = dwc2_gadget_flatten_isoc_sg(hs_ep, hs_req);
 	if (ret)
 		return ret;
+
+	ret = dwc2_hsotg_handle_unaligned_buf_start(hs, hs_ep, hs_req);
+	if (ret) {
+		dwc2_gadget_flatten_isoc_sg_complete(hs_req);
+		return ret;
+	}
 
 	/* if we're using DMA, sync the buffers as necessary */
 	if (using_dma(hs)) {
 		ret = dwc2_hsotg_map_dma(hs, hs_ep, req);
-		if (ret)
+		if (ret) {
+			dwc2_gadget_flatten_isoc_sg_complete(hs_req);
 			return ret;
+		}
 	}
 	/* If using descriptor DMA configure EP0 descriptor chain pointers */
 	if (using_desc_dma(hs) && !hs_ep->index) {
@@ -1483,16 +1579,10 @@ static int dwc2_hsotg_ep_queue(struct usb_ep *ep, struct usb_request *req,
 	 * OutTknEpDis interrupts.
 	 */
 	if (using_desc_dma(hs) && hs_ep->isochronous) {
-		if (hs_ep->target_frame != TARGET_FRAME_INITIAL) {
-			dma_addr_t dma_addr = hs_req->req.dma;
-
-			if (hs_req->req.num_sgs) {
-				WARN_ON(hs_req->req.num_sgs > 1);
-				dma_addr = sg_dma_address(hs_req->req.sg);
-			}
-			dwc2_gadget_fill_isoc_desc(hs_ep, dma_addr,
-						   hs_req->req.length);
-		}
+		if (hs_ep->target_frame != TARGET_FRAME_INITIAL &&
+		    !hs_ep->isoc_waiting &&
+		    dwc2_gadget_fill_isoc_req(hs_ep, hs_req))
+			hs_ep->isoc_waiting = hs_req;
 		return 0;
 	}
 
@@ -2171,8 +2261,11 @@ static void dwc2_hsotg_complete_request(struct dwc2_hsotg *hsotg,
 		dwc2_hsotg_unmap_dma(hsotg, hs_ep, hs_req);
 
 	dwc2_hsotg_handle_unaligned_buf_complete(hsotg, hs_ep, hs_req);
+	dwc2_gadget_flatten_isoc_sg_complete(hs_req);
 
 	hs_ep->req = NULL;
+	if (hs_ep->isoc_waiting == hs_req)
+		dwc2_gadget_isoc_waiting_next(hs_ep);
 	list_del_init(&hs_req->queue);
 
 	/*
@@ -2255,8 +2348,11 @@ static void dwc2_gadget_complete_isoc_request_ddma(struct dwc2_hsotg_ep *hs_ep)
 		hs_ep->compl_desc++;
 		if (hs_ep->compl_desc > (MAX_DMA_DESC_NUM_HS_ISOC - 1))
 			hs_ep->compl_desc = 0;
+		if (hs_ep->isoc_in_chain)
+			hs_ep->isoc_in_chain--;
 		desc_sts = hs_ep->desc_list[hs_ep->compl_desc].status;
 	}
+	dwc2_gadget_fill_isoc_waiting(hs_ep);
 }
 
 /*
@@ -2279,6 +2375,7 @@ static void dwc2_gadget_handle_isoc_bna(struct dwc2_hsotg_ep *hs_ep)
 	hs_ep->target_frame = TARGET_FRAME_INITIAL;
 	hs_ep->next_desc = 0;
 	hs_ep->compl_desc = 0;
+	hs_ep->isoc_in_chain = 0;
 }
 
 /**
@@ -3670,8 +3767,119 @@ void dwc2_hsotg_core_init_disconnected(struct dwc2_hsotg *hsotg,
 		dwc2_readl(hsotg, DOEPCTL0));
 }
 
+/*
+ * A link the core has lost track of (params.link_lost_check, the RK3328).
+ *
+ * After about one bus reset in 25 at high speed (none at full speed) the
+ * RK3328's core sees nothing more of the bus: no SOF, no bus reset, no
+ * suspend, so it stays an addressed high-speed device and the host finds its
+ * port empty. Its registers and the PHY's read as on a live link; a soft
+ * disconnect and connect brings it back. U-Boot's dwc2 gadget had the same
+ * fault and carries the same check (u-boot drivers/usb/gadget/dwc2_udc_otg.c
+ * dwc2_udc_link_check()), whose times were measured on that board: 8 ms
+ * without a frame, a 5 ms disconnect, and after a reconnect 250 ms before the
+ * next, as sooner interrupts the host's own enumeration.
+ *
+ * A live link has SOFs, or it is suspended (DSTS.SUSPSTS, 3 ms after the last
+ * one), or the bus is in reset (link_up is false from a bus reset until
+ * ENUMDONE). So an enumerated, unsuspended, unmoving frame counter for 8 ms,
+ * with the session valid and the gadget's own pull-up on, is the lost link.
+ */
+#define DWC2_LINK_LOOK_NS	(1 * NSEC_PER_MSEC)
+#define DWC2_LINK_LOST_NS	(8 * NSEC_PER_MSEC)
+#define DWC2_LINK_PULSE_NS	(5 * NSEC_PER_MSEC)
+#define DWC2_LINK_RETRY_NS	(250 * NSEC_PER_MSEC)
+
+static enum hrtimer_restart dwc2_gadget_link_check(struct hrtimer *t)
+{
+	struct dwc2_hsotg *hsotg = container_of(t, struct dwc2_hsotg,
+						link_timer);
+	enum hrtimer_restart ret = HRTIMER_RESTART;
+	u64 next = DWC2_LINK_LOOK_NS;
+	ktime_t now = ktime_get();
+	unsigned long flags;
+	u32 dsts, sof;
+
+	spin_lock_irqsave(&hsotg->lock, flags);
+
+	/* an ENUMDONE started it again while this waited for the lock */
+	if (hrtimer_is_queued(t)) {
+		ret = HRTIMER_NORESTART;
+		goto out;
+	}
+
+	/* the pulse's end: connect again, unless the gadget switched it off */
+	if (hsotg->link_pulse) {
+		hsotg->link_pulse = false;
+		if (!hsotg->link_up) {
+			ret = HRTIMER_NORESTART;
+			goto out;
+		}
+		dwc2_clear_bit(hsotg, DCTL, DCTL_SFTDISCON);
+		hsotg->link_retry = true;
+		hsotg->link_at = now;
+		goto out;
+	}
+
+	if (!hsotg->link_up || !dwc2_is_device_mode(hsotg)) {
+		ret = HRTIMER_NORESTART;
+		goto out;
+	}
+
+	dsts = dwc2_readl(hsotg, DSTS);
+	sof = dsts & DSTS_SOFFN_MASK;
+	if (sof != hsotg->link_sof || dsts & DSTS_SUSPSTS) {
+		hsotg->link_sof = sof;
+		hsotg->link_at = now;
+		hsotg->link_retry = false;
+		goto out;
+	}
+
+	if (ktime_to_ns(ktime_sub(now, hsotg->link_at)) <
+	    (hsotg->link_retry ? DWC2_LINK_RETRY_NS : DWC2_LINK_LOST_NS))
+		goto out;
+
+	if (dwc2_readl(hsotg, DCTL) & DCTL_SFTDISCON ||
+	    !(dwc2_readl(hsotg, GOTGCTL) &
+	      (GOTGCTL_ASESVLD | GOTGCTL_BSESVLD))) {
+		hsotg->link_at = now;
+		goto out;
+	}
+
+	dev_info_ratelimited(hsotg->dev, "link lost, reconnecting\n");
+	dwc2_set_bit(hsotg, DCTL, DCTL_SFTDISCON);
+	hsotg->link_pulse = true;
+	next = DWC2_LINK_PULSE_NS;
+
+out:
+	if (ret == HRTIMER_RESTART)
+		hrtimer_forward_now(t, ns_to_ktime(next));
+	spin_unlock_irqrestore(&hsotg->lock, flags);
+
+	return ret;
+}
+
+/* at ENUMDONE, with hsotg->lock held */
+static void dwc2_gadget_link_start(struct dwc2_hsotg *hsotg)
+{
+	if (!hsotg->params.link_lost_check)
+		return;
+
+	hsotg->link_up = true;
+	hsotg->link_retry = false;
+	hsotg->link_sof = dwc2_readl(hsotg, DSTS) & DSTS_SOFFN_MASK;
+	hsotg->link_at = ktime_get();
+	if (!hsotg->link_pulse)
+		hrtimer_start(&hsotg->link_timer,
+			      ns_to_ktime(DWC2_LINK_LOOK_NS),
+			      HRTIMER_MODE_REL);
+}
+
 void dwc2_hsotg_core_disconnect(struct dwc2_hsotg *hsotg)
 {
+	/* the gadget's own disconnect: no reconnect may undo it */
+	hsotg->link_up = false;
+
 	/* set the soft-disconnect bit */
 	dwc2_set_bit(hsotg, DCTL, DCTL_SFTDISCON);
 }
@@ -3832,6 +4040,9 @@ irq_retry:
 
 		dwc2_writel(hsotg, GINTSTS_USBRST, GINTSTS);
 
+		/* a bus reset: the link check waits for its ENUMDONE */
+		hsotg->link_up = false;
+
 		/* Report disconnection if it is not already done. */
 		dwc2_hsotg_disconnect(hsotg);
 
@@ -3846,6 +4057,7 @@ irq_retry:
 		dwc2_writel(hsotg, GINTSTS_ENUMDONE, GINTSTS);
 
 		dwc2_hsotg_irq_enumdone(hsotg);
+		dwc2_gadget_link_start(hsotg);
 	}
 
 	if (gintsts & (GINTSTS_OEPINT | GINTSTS_IEPINT)) {
@@ -4202,6 +4414,7 @@ static int dwc2_hsotg_ep_enable(struct usb_ep *ep,
 		hs_ep->target_frame = TARGET_FRAME_INITIAL;
 		hs_ep->next_desc = 0;
 		hs_ep->compl_desc = 0;
+		hs_ep->isoc_in_chain = 0;
 		if (dir_in) {
 			hs_ep->periodic = 1;
 			mask = dwc2_readl(hsotg, DIEPMSK);
@@ -4309,13 +4522,12 @@ error1:
 	spin_unlock_irqrestore(&hsotg->lock, flags);
 
 error2:
-	if (ret && using_desc_dma(hsotg) && hs_ep->desc_list) {
-		dmam_free_coherent(hsotg->dev, desc_num *
-			sizeof(struct dwc2_dma_desc),
-			hs_ep->desc_list, hs_ep->desc_list_dma);
-		hs_ep->desc_list = NULL;
-	}
-
+	/*
+	 * A failed enable keeps the descriptor list: it is device-managed,
+	 * the next enable reuses it, and it may be one an earlier enable
+	 * left programmed in the endpoint. Freeing it here also ran from the
+	 * setup interrupt (set_alt), where dma_free_attrs() must not be called.
+	 */
 	return ret;
 }
 
@@ -4705,8 +4917,12 @@ static int dwc2_hsotg_udc_stop(struct usb_gadget *gadget)
 	hsotg->gadget.dev.of_node = NULL;
 	hsotg->gadget.speed = USB_SPEED_UNKNOWN;
 	hsotg->enabled = 0;
+	hsotg->link_up = false;
 
 	spin_unlock_irqrestore(&hsotg->lock, flags);
+
+	hrtimer_cancel(&hsotg->link_timer);
+	hsotg->link_pulse = false;
 
 	if (!IS_ERR_OR_NULL(hsotg->uphy))
 		otg_set_peripheral(hsotg->uphy->otg, NULL);
@@ -5093,6 +5309,9 @@ int dwc2_gadget_init(struct dwc2_hsotg *hsotg)
 		break;
 	}
 
+	hrtimer_setup(&hsotg->link_timer, dwc2_gadget_link_check,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+
 	hsotg->gadget.ops = &dwc2_hsotg_gadget_ops;
 	hsotg->gadget.name = dev_name(dev);
 	hsotg->gadget.otg_caps = &hsotg->params.otg_caps;
@@ -5111,6 +5330,11 @@ int dwc2_gadget_init(struct dwc2_hsotg *hsotg)
 		dev_err(hsotg->dev, "Hardware configuration failed: %d\n", ret);
 		return ret;
 	}
+
+	hsotg->fifo_default.rx = hsotg->params.g_rx_fifo_size;
+	hsotg->fifo_default.np_tx = hsotg->params.g_np_tx_fifo_size;
+	memcpy(hsotg->fifo_default.tx, hsotg->params.g_tx_fifo_size,
+	       sizeof(hsotg->fifo_default.tx));
 
 	hsotg->ctrl_buff = devm_kzalloc(hsotg->dev,
 			DWC2_CTRL_BUFF_SIZE, GFP_KERNEL);
@@ -5169,6 +5393,151 @@ int dwc2_gadget_init(struct dwc2_hsotg *hsotg)
 	return 0;
 }
 
+/*
+ * gadget_fifo_map: the device-mode FIFO map, "rx np_tx tx1 .. txN" in 32-bit
+ * words, one TX entry per TX FIFO (dwc2_hsotg_tx_fifo_count()). A write
+ * replaces the parameters dwc2_hsotg_init_fifo() programs at the next core
+ * init, so it is accepted only while no gadget driver is bound. "default"
+ * restores the map from probe. Every map is checked against the hardware
+ * before anything changes; an invalid one is refused, never applied.
+ */
+static int dwc2_fifo_map_check(struct dwc2_hsotg *hsotg, u32 rx, u32 np_tx,
+			       const u32 *tx, int count)
+{
+	struct dwc2_hw_params *hw = &hsotg->hw_params;
+	u32 min = hw->en_multiple_tx_fifo ? 16 : 4;
+	u32 total = rx + np_tx;
+	int i;
+
+	if (rx < 16 || rx > hw->rx_fifo_size ||
+	    np_tx < 16 || np_tx > hw->dev_nperio_tx_fifo_size)
+		return -EINVAL;
+
+	for (i = 1; i <= count; i++) {
+		if (tx[i] < min || tx[i] > hw->g_tx_fifo_size[i])
+			return -EINVAL;
+		total += tx[i];
+	}
+
+	if (total > hw->total_fifo_size)
+		return -EINVAL;
+
+	return 0;
+}
+
+static ssize_t gadget_fifo_map_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct dwc2_hsotg *hsotg = dev_get_drvdata(dev);
+	int count = dwc2_hsotg_tx_fifo_count(hsotg);
+	u32 tx[MAX_EPS_CHANNELS];
+	unsigned long flags;
+	u32 rx, np_tx;
+	int i, len;
+
+	spin_lock_irqsave(&hsotg->lock, flags);
+	rx = hsotg->params.g_rx_fifo_size;
+	np_tx = hsotg->params.g_np_tx_fifo_size;
+	memcpy(tx, hsotg->params.g_tx_fifo_size, sizeof(tx));
+	spin_unlock_irqrestore(&hsotg->lock, flags);
+
+	len = sysfs_emit(buf, "%u %u", rx, np_tx);
+	for (i = 1; i <= count && i < MAX_EPS_CHANNELS; i++)
+		len += sysfs_emit_at(buf, len, " %u", tx[i]);
+	len += sysfs_emit_at(buf, len, "\n");
+
+	return len;
+}
+
+static ssize_t gadget_fifo_map_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t len)
+{
+	struct dwc2_hsotg *hsotg = dev_get_drvdata(dev);
+	int count = dwc2_hsotg_tx_fifo_count(hsotg);
+	u32 vals[MAX_EPS_CHANNELS + 1];
+	u32 tx[MAX_EPS_CHANNELS] = { 0 };
+	unsigned long flags;
+	char *s, *p, *tok;
+	u32 rx, np_tx;
+	int n = 0, i, ret = 0;
+
+	if (!hsotg->hw_params.enable_dynamic_fifo)
+		return -EOPNOTSUPP;
+	if (count < 1 || count >= MAX_EPS_CHANNELS)
+		return -EINVAL;
+
+	if (sysfs_streq(buf, "default")) {
+		rx = hsotg->fifo_default.rx;
+		np_tx = hsotg->fifo_default.np_tx;
+		memcpy(tx, hsotg->fifo_default.tx, sizeof(tx));
+	} else {
+		s = kstrndup(buf, len, GFP_KERNEL);
+		if (!s)
+			return -ENOMEM;
+		p = s;
+		while ((tok = strsep(&p, " \t\n"))) {
+			if (!*tok)
+				continue;
+			if (n == ARRAY_SIZE(vals)) {
+				ret = -EINVAL;
+				break;
+			}
+			ret = kstrtou32(tok, 0, &vals[n++]);
+			if (ret)
+				break;
+		}
+		kfree(s);
+		if (ret)
+			return ret;
+		if (n != count + 2)
+			return -EINVAL;
+
+		rx = vals[0];
+		np_tx = vals[1];
+		for (i = 1; i <= count; i++)
+			tx[i] = vals[i + 1];
+	}
+
+	ret = dwc2_fifo_map_check(hsotg, rx, np_tx, tx, count);
+	if (ret)
+		return ret;
+
+	spin_lock_irqsave(&hsotg->lock, flags);
+	if (hsotg->driver) {
+		ret = -EBUSY;
+	} else {
+		hsotg->params.g_rx_fifo_size = rx;
+		hsotg->params.g_np_tx_fifo_size = np_tx;
+		memcpy(hsotg->params.g_tx_fifo_size, tx, sizeof(tx));
+	}
+	spin_unlock_irqrestore(&hsotg->lock, flags);
+
+	return ret ? ret : len;
+}
+static DEVICE_ATTR_RW(gadget_fifo_map);
+
+static struct attribute *dwc2_gadget_attrs[] = {
+	&dev_attr_gadget_fifo_map.attr,
+	NULL,
+};
+
+static const struct attribute_group dwc2_gadget_attr_group = {
+	.attrs = dwc2_gadget_attrs,
+};
+
+/**
+ * dwc2_gadget_sysfs_init - add the gadget's sysfs attributes
+ * @hsotg: Programming view of the DWC_otg controller
+ *
+ * Called once drvdata is set; the group is device-managed, so it goes away
+ * with the device on every probe-failure and remove path.
+ */
+int dwc2_gadget_sysfs_init(struct dwc2_hsotg *hsotg)
+{
+	return devm_device_add_group(hsotg->dev, &dwc2_gadget_attr_group);
+}
+
 /**
  * dwc2_hsotg_remove - remove function for hsotg driver
  * @hsotg: Programming view of the DWC_otg controller
@@ -5177,6 +5546,7 @@ int dwc2_gadget_init(struct dwc2_hsotg *hsotg)
 int dwc2_hsotg_remove(struct dwc2_hsotg *hsotg)
 {
 	usb_del_gadget_udc(&hsotg->gadget);
+	hrtimer_cancel(&hsotg->link_timer);
 	dwc2_hsotg_ep_free_request(&hsotg->eps_out[0]->ep, hsotg->ctrl_req);
 
 	return 0;

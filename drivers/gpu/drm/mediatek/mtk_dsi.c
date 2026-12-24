@@ -198,6 +198,8 @@ struct mtk_dsi_driver_data {
 	bool has_size_ctl;
 	bool cmdq_long_packet_ctl;
 	bool support_per_frame_lp;
+	/* Maximum per-lane bit rate in kbps, 0 means the historical 1.5 Gbps. */
+	u32 max_lane_rate;
 };
 
 struct mtk_dsi {
@@ -881,13 +883,20 @@ mtk_dsi_bridge_mode_valid(struct drm_bridge *bridge,
 			  const struct drm_display_mode *mode)
 {
 	struct mtk_dsi *dsi = bridge_to_dsi(bridge);
+	u32 max_rate;
 	int bpp;
 
 	bpp = mipi_dsi_pixel_format_to_bpp(dsi->format);
 	if (bpp < 0)
 		return MODE_ERROR;
 
-	if (mode->clock * bpp / dsi->lanes > 1500000)
+	/*
+	 * mode->clock is the pixel clock in kHz, so this is the per-lane bit
+	 * rate in kbps. The limit is per SoC (driver data), 1.5 Gbps where
+	 * none is given.
+	 */
+	max_rate = dsi->driver_data->max_lane_rate ?: 1500000;
+	if (mode->clock * bpp / dsi->lanes > max_rate)
 		return MODE_CLOCK_HIGH;
 
 	return MODE_OK;
@@ -1300,6 +1309,15 @@ static const struct mtk_dsi_driver_data mt8183_dsi_driver_data = {
 	.reg_shadow_dbg_off = 0x190,
 	.has_shadow_ctl = true,
 	.has_size_ctl = true,
+	/*
+	 * Above the 1.5 Gbps default: MT8183-die tablets run 4-lane
+	 * 1600x2176@60 RGB888 panels at 1.535 Gbps a lane (Fplus T1100) and
+	 * 1.6 Gbps (CHUWI HiPad Plus, its stock PLL_CLOCK 800). 1.6 Gbps is
+	 * the MT8183 MIPI TX PLL's own ceiling: mtk_mipi_tx_pll_round_rate()
+	 * clamps to it, so a faster mode would be accepted here and then run
+	 * at 1.6 Gbps with timing computed for the rate asked.
+	 */
+	.max_lane_rate = 1600000,
 };
 
 static const struct mtk_dsi_driver_data mt8186_dsi_driver_data = {

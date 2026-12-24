@@ -20,7 +20,9 @@ properties:
   compatible:
     enum:
       - mediatek,mt6779-devapc
+      - mediatek,mt8183-devapc
       - mediatek,mt8186-devapc
+      - mediatek,mt8189-devapc
 
   reg:
     description: The base address of devapc register bank
@@ -38,12 +40,35 @@ properties:
     description: Names of the clocks list in clocks property
     maxItems: 1
 
+  vio-idx-num:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Number of violation indices of this instance, for SoCs with several
+      devapc instances of different sizes.
+
 required:
   - compatible
   - reg
   - interrupts
-  - clocks
-  - clock-names
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt8189-devapc
+    then:
+      required:
+        - vio-idx-num
+      properties:
+        clocks: false
+        clock-names: false
+    else:
+      required:
+        - clocks
+        - clock-names
+      properties:
+        vio-idx-num: false
 
 additionalProperties: false
 

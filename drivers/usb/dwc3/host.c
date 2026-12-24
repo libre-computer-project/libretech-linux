@@ -14,9 +14,8 @@
 #include <linux/usb/hcd.h>
 #include <linux/bitfield.h>
 
-#include "../host/xhci-port.h"
-#include "../host/xhci-ext-caps.h"
-#include "../host/xhci-caps.h"
+/* xhci.h brings xhci-port.h, xhci-ext-caps.h (no include guard) and xhci-caps.h */
+#include "../host/xhci.h"
 #include "../host/xhci-plat.h"
 #include "core.h"
 
@@ -237,3 +236,22 @@ void dwc3_host_exit(struct dwc3 *dwc)
 	dwc->xhci = NULL;
 }
 EXPORT_SYMBOL_GPL(dwc3_host_exit);
+
+/*
+ * Tell xhci-plat, for the resume that follows, whether this core's resume reset
+ * the xHCI host block (snps,host-reset-on-resume-quirk): with power_lost it
+ * re-initialises directly instead of attempting a state restore that relies on
+ * the xHC to report it failed. Written on every host-role resume, so it is never
+ * stale. The xhci-plat child may be absent (probe failed, or unbound).
+ */
+void dwc3_host_resume_state_lost(struct dwc3 *dwc, bool lost)
+{
+	struct usb_hcd *hcd;
+
+	if (!dwc->xhci)
+		return;
+	hcd = platform_get_drvdata(dwc->xhci);
+	if (!hcd)
+		return;
+	hcd_to_xhci_priv(hcd)->power_lost = lost;
+}

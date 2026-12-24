@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Libre Computer MED-MT88-MX (MT8188-die SODIMM SOM) -- board half shared by
+ * the two SKUs, which are the same PCB with a different eFuse:
+ *   MED-MT88-MX-G5 = MT8370  (mt8370-med-mt88-mx-g5.dts, includes mt8370.dtsi)
+ *   MED-MT88-MX-G7 = MT8390  (mt8390-med-mt88-mx-g7.dts, includes mt8188.dtsi,
+ *                             as mt8390-genio-700-evk.dts does: MT8390 is the
+ *                             full MT8188 die, no SoC dtsi of its own)
+ * The board .dts includes the SoC dtsi, then this file, and sets only /model
+ * and /compatible. Nothing below is SoC-specific: the fused-out G5 cores and
+ * GPU core live in mt8370.dtsi.
+ *
+ * USB map matches U-Boot L66 (024b65093b0) and the MX pinout's USB port
+ * allocation:
+ *   Type-C P0  = ssusb0 USB2 DRD only (no SSUSB; DP_TX on Type-C SS pins)
+ *   SODIMM  P1 = ssusb1 USB3 DRD (u2port1 + u3port1)
+ *   SODIMM  P2 = ssusb2 USB2 (Group C)
+ *
+ * mt8390-genio-common.dtsi is the MT8188 EVK PMIC/mmc/i2c skeleton. The MX is
+ * not that EVK: no USB hub, no IT5205 SS/DP mux, Type-C is USB2+DP only.
+ * USB nodes below are first-class MX wiring, not an EVK overlay.
+ */
+
+/*
+ * of_dma_configure reads dma-ranges from the DMA parent, not the device, so
+ * adsp@10b80000 moves under adsp-dma-bus. ranges is identity, so the MMIO
+ * addresses are unchanged. dma-ranges is the 8 GiB placement: DSP view
+ * 0x60000000 is host 0x60000000 for 0x1100000 (the 15+1+1 MiB band). This
+ * block precedes the genio-common include so that file's &adsp overlay
+ * (memory-region, status) attaches to the moved node. The node body is
+ * mt8188.dtsi's adsp@10b80000. The band nodes are not touched.
+ *
+ * Fixup paths (label):
+ *   /soc/adsp-dma-bus                         (adsp_dma_bus)
+ *   /reserved-memory/memory@60000000          (adsp_mem)
+ *   /reserved-memory/memory@60f00000          (afe_dma_mem)
+ *   /reserved-memory/memory@61000000          (adsp_dma_mem)
+ */
+&{/soc} {
+	/delete-node/ adsp@10b80000;
+
+	adsp_dma_bus: adsp-dma-bus {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		dma-ranges = <0 0x60000000 0 0x60000000 0 0x1100000>;
+
+		adsp: adsp@10b80000 {
+			compatible = "mediatek,mt8188-dsp";
+			reg = <0 0x10b80000 0 0x2000>,
+			      <0 0x10d00000 0 0x80000>,
+			      <0 0x10b8b000 0 0x100>,
+			      <0 0x10b8f000 0 0x1000>;
+			reg-names = "cfg", "sram", "sec", "bus";
+			assigned-clocks = <&topckgen CLK_TOP_ADSP>;
+			clocks = <&topckgen CLK_TOP_ADSP>,
+				 <&topckgen CLK_TOP_AUDIO_LOCAL_BUS>;
+			clock-names = "audiodsp", "adsp_bus";
+			mboxes = <&adsp_mailbox0>, <&adsp_mailbox1>;
+			mbox-names = "rx", "tx";
+			power-domains = <&spm MT8188_POWER_DOMAIN_ADSP>;
+			status = "disabled";
+		};
+	};
+};
+
+#include "mt8390-genio-common.dtsi"
+#include "mt8188-apusys.dtsi"
+#include <dt-bindings/leds/common.h>
+
+/ {
+	aliases {
+		rtc0 = &mt6359rtc;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		/*
+		 * cpu: the "CPU Status" LED, blue D2100, through the S8050 low-side
+		 * switch Q2100 from GPIO04 (ball Y8), so high is lit (MED-MT88-MX
+		 * schematic V0.4, MED-G510-V0.4 - 20250520.pdf, page 21 "Work Status
+		 * LED"). Its neighbours on GPIO05-GPIO11 are marked Reserved there.
+		 */
+		led-blue {
+			label = "libre-computer:blue";
+			color = <LED_COLOR_ID_BLUE>;
+			function = LED_FUNCTION_ACTIVITY;
+			gpios = <&pio 4 GPIO_ACTIVE_HIGH>;
+			linux,default-trigger = "activity";
+		};
+	};
+
+	/*
+	 * Placeholder only: the MX (MT8370/MT8390) BL2 detects DRAM at runtime
+	 * (2/4/8 GiB assemblies, one image) and U-Boot rewrites this node from
+	 * the detected size. Same value for both SKUs.
+	 */
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0 0x40000000 0x1 0x00000000>;
+	};
+};
+
+/*
+ * Memory map. The secure runtime on this board is NOT at the addresses
+ * mt8390-genio-common.dtsi reserves for the MT8188 EVKs (BL31 TZRAM
+ * 0x54600000, OP-TEE 0x43200000). Our TF-A fork packs it at the DRAM base:
+ * plat/mediatek/mt8188/include/platform_def.h:331 TZRAM_BASE 0x40000000,
+ * :332 TZRAM_SIZE 2 MiB, :344/:363 BL31_BASE = TZRAM_BASE + 0x1000,
+ * :348 BL32_BASE 0x40200000, :349 BL32_LIMIT 10 MiB (master-gaema
+ * 75f1e6b60 "mt8188: pack TZRAM/BL32 at DRAM base"). Inherited unchanged,
+ * the DT handed Linux 4 GiB from 0x40000000 with nothing reserved below
+ * 0x43200000, i.e. BL31 and OP-TEE as ordinary System RAM, and no
+ * bootloader can fix it from the other side. U-Boot derives the bank from
+ * its own constant, not from the DT: u-boot common/board_f.c:351-352
+ * gd->ram_base = CFG_SYS_SDRAM_BASE (u-boot include/configs/mt8188.h:96 =
+ * 0x40000000), :247-248 bi_dram[0].start = gd->ram_base, and at bootm
+ * u-boot arch/arm/lib/bootm.c:409 -> arch/arm/lib/bootm-fdt.c:34,44-45,54
+ * fdt_fixup_memory_banks() writes that start/size back into /memory. The
+ * base Linux boots with is therefore 0x40000000 either way, so a
+ * reserved-memory node is the only thing that can fence the secure runtime.
+ * That is the configuration that made BL31 unbootable behind this BL2: the
+ * EL3 image was loaded to the vendor address while its text links at ours.
+ *
+ * So the two inherited secure carve-outs are deleted below and replaced at
+ * the addresses this board's BL31 actually occupies:
+ *   0x40000000  2 MiB  BL31  (TZRAM_BASE .. BL31_LIMIT)
+ *   0x40200000 12 MiB  BL32  OP-TEE: TEE_RAM 2 + TA_RAM 8 + SHMEM 2, the
+ *                         same layout genio-common documents at
+ *                         :83-96 for 0x43200000 -- 2 MiB wider than
+ *                         BL32_LIMIT on purpose, so the SHMEM that sits
+ *                         above the limit is never Linux RAM.
+ * SCP and VPU move into the same block, below. ADSP stays at 0x60000000
+ * with its two DMA pools: the DSP remap cannot address below that.
+ * The change is in this MX board dtsi, not in the shared EVK dtsi,
+ * because the Genio EVKs do boot the vendor map and must keep the
+ * inherited nodes.
+ *
+ * Deleting the inherited nodes is safe: nothing references them. `git grep
+ * '&optee_reserved\|&bl31_secmon_reserved' linux-6.18.y-lc -- arch/arm64/boot/dts`
+ * is empty; the only memory-region user in genio-common is scp_mem at
+ * :1333 (the scp_cluster), and /chosen there carries only stdout-path
+ * (:47-49). The bl31_secmon_reserved string the old DTB showed lives in
+ * /__symbols__ -- it is generated from the label, not written by hand.
+ *
+ * The two copies of this file (linux
+ * arch/arm64/boot/dts/mediatek/mt8188-med-mt88-mx.dtsi and u-boot
+ * dts/upstream/src/arm64/mediatek/mt8188-med-mt88-mx.dtsi) are kept
+ * byte-identical except for the pre-existing vcu power-domains hunk --
+ * /device-tree-sync: this tree builds U-Boot's own DTB from dts/upstream/,
+ * and U-Boot is the stage that fixes up /memory on its way to Linux.
+ */
+&{/reserved-memory} {
+	/delete-node/ memory@54600000;
+	/delete-node/ optee@43200000;
+
+	/* 2 MiB for ARM Trusted Firmware (BL31) at TZRAM_BASE */
+	bl31_secmon_tzram: memory@40000000 {
+		no-map;
+		reg = <0 0x40000000 0 0x00200000>;
+	};
+
+	/* 12 MiB for OP-TEE (BL32) at BL32_BASE, see the map comment above */
+	optee_tzram_reserved: optee@40200000 {
+		no-map;
+		reg = <0 0x40200000 0 0x00c00000>;
+	};
+};
+
+/*
+ * The APU (RV33) pool is the one inherited reservation this board must not
+ * keep at the EVK's address, because EL3 does not read the DT here: BL31's
+ * LOAD_IMAGE handler (SiP op 28) compares the address the kernel hands it
+ * against compile-time constants. master-gaema 9f2826101
+ * plat/mediatek/mt8188/drivers/apusys/apusys_rv/2.0/apusys_rv.h:163-164
+ * pins APUSYS_RESERVED_MEM_START 0x41800000 / APUSYS_RESERVED_MEM_SZ
+ * 0x1400000 -- its own comment reads "below setting aligned dts (G5 packed
+ * CMA after 10 MiB SCP)" -- and the common copy states the contract outright
+ * (apusys_rv/2.0/apusys_rv_load_img.h:29-30, "Need same with
+ * DTS:apusys-reserve-memory"). is_valid_pa_dram_range() (apusys_rv.c:
+ * 2068-2082) is an equality test, not a bounds check, so with the inherited
+ * 0x55000000 the size agreed and the base did not: the SMC answered -EINVAL,
+ * mtk-apu logged "apusys_rv_loadimage_smc_call: smc call 28 return
+ * error(-22)", the driver's probe failed with -22 and MDLA never
+ * appeared.
+ *
+ * 0x41800000 is the byte after the 10 MiB SCP window (0x40E00000), which is
+ * where BL31's op-28 gate reads this pool. U-Boot's lmb already holds
+ * [0x41800000-0x43ffffff] no-overwrite, so BL33 never allocates there and
+ * Linux stops doing so once this node exists. VPU CMA follows at
+ * 0x42C00000, the byte after this pool.
+ * The size stays 20 MB and the node keeps no no-map, exactly as inherited --
+ * the APU maps it itself through apusys_rv's dma-ranges, and BL31 requires
+ * 0 < apusys_img_size < res_mem_size with img/sec_info/sec_mem/coredump packed
+ * inside it (apusys_rv.c:3075-3105).
+ */
+&{/reserved-memory} {
+	/delete-node/ memory@55000000;
+
+	/* 20 MB for the APU RV33 firmware, where BL31's op-28 gate reads it */
+	apu_mem: memory@41800000 {
+		compatible = "shared-dma-pool";
+		reg = <0 0x41800000 0 0x01400000>;	/* 20 MB */
+	};
+};
+
+/*
+ * SCP and VPU join the packed block (M1). genio-common keeps a 41 MiB
+ * no-map pool at 0x50000000 and a 20 MiB CMA at 0x57000000; both holes
+ * split the free run, and neither address is a hardware requirement.
+ * The labels stay scp_mem and vpu_mem. scp_cluster
+ * (mt8390-genio-common.dtsi) and the VPU node (mt8188-apusys.dtsi)
+ * reference them by label, and a delete plus recreate with the same
+ * label keeps those memory-region phandles.
+ */
+&{/reserved-memory} {
+	/delete-node/ memory@50000000;
+	/delete-node/ memory@57000000;
+
+	/* 10 MiB SCP core 0, no-map, the byte after OP-TEE */
+	scp_mem: memory@40e00000 {
+		compatible = "shared-dma-pool";
+		reg = <0 0x40e00000 0 0x00a00000>;	/* 10 MB */
+		no-map;
+	};
+
+	/* 20 MiB VPU CMA, the byte after the APU pool */
+	vpu_mem: memory@42c00000 {
+		compatible = "shared-dma-pool";
+		reg = <0 0x42c00000 0 0x01400000>;	/* 20 MB */
+	};
+};
+
+&{/chosen} {
+	/* where the EL3 runtime lives, named where a reader looks for it */
+	bl31_secmon_reserved = "/reserved-memory/memory@40000000";
+};
+
+&auxadc {
+	/*
+	 * The board wires AUXIN0 to a thermistor and AUXIN1 to a board-ID divider
+	 * (MED-MT88-MX schematic V0.1, the AUXIN block of the SoC sheet).
+	 */
+	status = "okay";
+};
+
+&img_vcore {
+	/*
+	 * The image vcore (IMG_VCORE, parent of IMG_MAIN / DIP / IPE) runs from the
+	 * MT6365 VPROC1 buck, an external buck the domain must hold on
+	 * (mt8188-pm-domains.h gives IMG_VCORE MTK_SCPD_DOMAIN_SUPPLY |
+	 * MTK_SCPD_EXT_BUCK_ISO; Geralt names the same buck for cam_vcore). With no
+	 * consumer the regulator core switches VPROC1 off in its late cleanup, ~37 s
+	 * after boot: the next AIE (IPE) job hangs, SMI larb12 cannot enter sleep, and
+	 * the AIE's runtime PM stays latched in error until reboot. Measured on
+	 * MED-MT88-MX-G5: holding any of the other five cleaned-up rails on still fails;
+	 * holding VPROC1 on, or this supply, runs
+	 * clean.
+	 */
+	domain-supply = <&mt6359_vproc1_buck_reg>;
+};
+
+&mmc0 {
+	/*
+	 * Run the eMMC at HS400 Enhanced Strobe. The fitted chip (Sandisk DG4064)
+	 * supports it (EXT_CSD STROBE_SUPPORT[184]=0x01, verified). ES is
+	 * self-aligning: the device drives the data strobe with the data, so the
+	 * host skips the plain-HS400 DS-delay eye search
+	 * (msdc_execute_hs400_tuning). That search is marginal on this board with
+	 * the genio-common hs400-ds-delay-only config -- it intermittently fails
+	 * cold with "Failed to get DLY1 delay" -> "error -5 whilst initialising
+	 * MMC card". ES avoids it entirely (matches our u-boot, which runs ES, and
+	 * the mt8188-geralt Chromebook). Genio-510-specific override -- not in the
+	 * shared mt8390-genio-common.dtsi (genio-700/1200 use that too, untested).
+	 */
+	mmc-hs400-enhanced-strobe;
+};
+
+/*
+ * Genio-510 uses HDMI, not DisplayPort. The shared mt8390-genio-common.dtsi
+ * defines merge5_out -> dpi1_in (HDMI) but then redefines it -> dp_intf1_in
+ * (DisplayPort) later in the same file, which wins by include order and leaves
+ * the HDMI pipeline (vdosys1 -> ethdr0 -> merge5 -> dpi1 -> hdmi) with no
+ * scanout. Re-point merge5_out at dpi1 here (board dts, included last).
+ */
+&merge5_out {
+	remote-endpoint = <&dpi1_in>;
+};
+
+/*
+ * Genio-510 has no DisplayPort output -- only HDMI. mt8390-genio-common.dtsi
+ * enables dp_intf1 + dp_tx and wires them into the vdosys1 of-graph (for the
+ * MT8390 EVK's USB-C DP-altmode). dp_intf1's mediatek-dpi probe defers forever
+ * ("Failed to get bridge" -- dp_tx provides no bridge on this board), and because
+ * mtk_drm_of_ddp_path_build walks the of-graph, the never-binding dp_intf1 is a
+ * required component of the vdosys1 DRM master, which therefore never completes
+ * component_master_bind -> no HDMI CRTC -> no mediatek KMS card (modetest sees
+ * only panfrost: "not a KMS device"). Re-pointing merge5_out -> dpi1 (above) is
+ * necessary but not sufficient; we must also remove dp_intf1/dp_tx from the graph.
+ * Disable both so the vdosys1 master binds with the HDMI path only.
+ */
+&dp_intf1 {
+	status = "disabled";
+};
+
+&dp_tx {
+	status = "disabled";
+};
+
+/*
+ * Genio-510 is HDMI-only with no physical MIPI-DSI panel. mt8390-genio-common.dtsi
+ * enables &disp_dsi0 + a startek,kd070fhfid078 panel for the MT8390 EVK. On the 510
+ * the vdosys0 DRM master (the PRIMARY that calls drm_dev_register for the single
+ * shared mtk drm_device) never completes -- its dsi/panel component never registers
+ * (device_component: mediatek-drm.5.auto "not bound", one component "not
+ * registered") -- so NO mediatek KMS card appears even though the vdosys1/HDMI
+ * master is bound. Disable disp_dsi0 so vdosys0 drops out and HDMI owns the device.
+ */
+&disp_dsi0 {
+	status = "disabled";
+};
+
+/*
+ * Video decode (the mainline stateless mtk-vcodec, LAT + core) and H.264
+ * encode (mtk-vcodec-enc) both go through the SCP, running our open geralt
+ * image (scp-libre-computer.img from firmware-libre-computer, which carries
+ * the encode handler from 20261222.073337.ge8dd93a0).
+ */
+&video_decoder {
+	status = "okay";
+};
+
+&video_encoder {
+	status = "okay";
+};
+
+/*
+ * USB — MED-MT88-MX (not the Genio-510/700 EVK).
+ *
+ * Type-C P0: USB2 DRD on ssusb0 (u2port0). No U3 PHY on this port
+ * (u3p-dis-msk). Gadget KEEP is HS 480 on Plugable 3-2.1.3.3.
+ *
+ * SODIMM P1: USB3 DRD on ssusb1 (u2port1+u3port1). dr_mode=otg so
+ * mtu3 registers the child xhci1 platform device. No EVK USB hub.
+ * usb-role-switch is the EVK Type-C mux; drop it so P1 is not bound
+ * to the on-board Type-C. of-graph labels stay so genio-common
+ * rt1715 remote-endpoints still resolve (dtc); they do not switch P1.
+ *
+ * SODIMM P2: USB2 host on ssusb2 (u2port2). Not the EVK M.2/RPi OTG
+ * header — no ID GPIO connector.
+ */
+&ssusb0 {
+	dr_mode = "otg";
+	maximum-speed = "high-speed";
+	mediatek,u3p-dis-msk = <1>;
+};
+
+&ssusb1 {
+	dr_mode = "otg";
+	maximum-speed = "super-speed";
+	/delete-property/ usb-role-switch;
+};
+
+&xhci1 {
+	status = "okay";
+	/delete-node/ hub@1;
+	/delete-node/ hub@2;
+};
+
+&ssusb2 {
+	dr_mode = "host";
+	maximum-speed = "high-speed";
+	/delete-property/ usb-role-switch;
+	/delete-node/ connector;
+};
+
+/*
+ * Common dtsi wires xhci2 vbus-supply to EVK Wi-Fi 3V3 (sdio_fixed_3v3).
+ * MX SODIMM P2 is not that rail; the LDO is already on → EALREADY.
+ */
+&xhci2 {
+	/delete-property/ vbus-supply;
+};
+
+/*
+ * The module's SPI NOR (U700) is wired to GPIO125-130, the SPINOR function
+ * (mode 2) of the balls whose mode 1 is DMIC1/DMIC2 (MED-MT88-MX schematic
+ * V0.4: DMIC1_CLK/DAT and DMIC2_CLK/DAT shared with the NOR signals). The
+ * Genio EVK audio group muxes GPIO125/126/128/129 as DMIC, so when the NOR
+ * driver holds those pins the sound card's pinctrl fails ("pin GPIO125
+ * already requested") and no card registers. This board has no DMIC on
+ * these balls: the EVK group without them.
+ */
+&audio_default_pins {
+	pins-cmd-dat {
+		pinmux = <PINMUX_GPIO101__FUNC_O_AUD_CLK_MOSI>,
+			 <PINMUX_GPIO102__FUNC_O_AUD_SYNC_MOSI>,
+			 <PINMUX_GPIO103__FUNC_O_AUD_DAT_MOSI0>,
+			 <PINMUX_GPIO104__FUNC_O_AUD_DAT_MOSI1>,
+			 <PINMUX_GPIO105__FUNC_I0_AUD_DAT_MISO0>,
+			 <PINMUX_GPIO106__FUNC_I0_AUD_DAT_MISO1>,
+			 <PINMUX_GPIO107__FUNC_B0_I2SIN_MCK>,
+			 <PINMUX_GPIO108__FUNC_B0_I2SIN_BCK>,
+			 <PINMUX_GPIO109__FUNC_B0_I2SIN_WS>,
+			 <PINMUX_GPIO110__FUNC_I0_I2SIN_D0>,
+			 <PINMUX_GPIO114__FUNC_O_I2SO2_MCK>,
+			 <PINMUX_GPIO115__FUNC_B0_I2SO2_BCK>,
+			 <PINMUX_GPIO116__FUNC_B0_I2SO2_WS>,
+			 <PINMUX_GPIO117__FUNC_O_I2SO2_D0>,
+			 <PINMUX_GPIO118__FUNC_O_I2SO2_D1>,
+			 <PINMUX_GPIO121__FUNC_B0_PCM_CLK>,
+			 <PINMUX_GPIO122__FUNC_B0_PCM_SYNC>,
+			 <PINMUX_GPIO124__FUNC_I0_PCM_DI>;
+	};
+};
+
+/*
+ * &sound { model } is the ALSA card name and carries the SKU (g5 / g7), so
+ * each board .dts sets it -- not mt8390-evk from mt8390-genio-common.dtsi.
+ * Keep mediatek,mt8188-mt6359-evb (mt8188-mt6359 machine driver).
+ * SOF tplg stays sof-mt8188.tplg (mt8188 SOF desc, not this model).
+ */
+
+/* SCP core0 (RV32 EC lineage): enable for the open firmware stack.
+ * firmware-name selects our open image (firmware-libre-computer), linked
+ * for the packed 0x40E00000 window above. The distribution's
+ * mediatek/mt8188/scp.img is the vendor blob linked at 0x50000000, which
+ * this board no longer reserves; without our package the SCP stays down.
+ */
+&scp_cluster {
+	status = "okay";
+};
+
+&scp_c0 {
+	status = "okay";
+	firmware-name = "mediatek/mt8188/scp-libre-computer.img";
+
+	/*
+	 * Same node kukui, corsola, asurada and cherry use. mtk_rpmsg
+	 * matches the firmware name-service announce to mediatek,rpmsg-name
+	 * and attaches this OF node, so the upstream google,cros-ec-rpmsg
+	 * driver binds. Geralt stays on google,cros-ec-spi and does not
+	 * include this dtsi.
+	 */
+	cros-ec-rpmsg {
+		compatible = "google,cros-ec-rpmsg";
+		mediatek,rpmsg-name = "cros-ec-rpmsg";
+	};
+};

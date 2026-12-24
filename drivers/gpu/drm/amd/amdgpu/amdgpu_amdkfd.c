@@ -325,12 +325,12 @@ int amdgpu_amdkfd_pre_reset(struct amdgpu_device *adev,
 	return r;
 }
 
-int amdgpu_amdkfd_post_reset(struct amdgpu_device *adev)
+int amdgpu_amdkfd_post_reset(struct amdgpu_device *adev, bool hw_reset_done)
 {
 	int r = 0;
 
 	if (adev->kfd.dev)
-		r = kgd2kfd_post_reset(adev->kfd.dev);
+		r = kgd2kfd_post_reset(adev->kfd.dev, hw_reset_done);
 
 	return r;
 }
@@ -601,9 +601,27 @@ int amdgpu_amdkfd_get_dmabuf_info(struct amdgpu_device *adev, int dma_buf_fd,
 	if (IS_ERR(dma_buf))
 		return PTR_ERR(dma_buf);
 
-	if (dma_buf->ops != &amdgpu_dmabuf_ops)
-		/* Can't handle non-graphics buffers */
+	if (dma_buf->ops != &amdgpu_dmabuf_ops) {
+		/*
+		 * Cross-vendor dma-buf (e.g. Intel xe VRAM on a PCI P2PDMA-capable
+		 * host bridge). Accept it for peer-to-peer import: report the
+		 * buffer size and flag it as foreign VRAM. The importing AMD GPU
+		 * maps the exporter's PCIe BAR DMA addresses via GART while the
+		 * exporter keeps the BO pinned in VRAM (xe_bo_pin_external).
+		 * Distance and topology checks stay enforced by
+		 * pci_p2pdma_distance() in dma_buf_attach().
+		 */
+		r = 0;
+		if (dmabuf_adev)
+			*dmabuf_adev = adev;
+		if (bo_size)
+			*bo_size = dma_buf->size;
+		if (flags)
+			*flags = KFD_IOC_ALLOC_MEM_FLAGS_VRAM;
+		if (xcp_id)
+			*xcp_id = -1;
 		goto out_put;
+	}
 
 	obj = dma_buf->priv;
 	if (obj->dev->driver != adev_to_drm(adev)->driver)

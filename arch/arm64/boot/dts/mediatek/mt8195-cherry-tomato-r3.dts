@@ -4,6 +4,7 @@
  */
 /dts-v1/;
 #include "mt8195-cherry.dtsi"
+#include "mt8195-apusys.dtsi"
 
 / {
 	model = "Acer Tomato (rev3 - 4) board";
@@ -39,6 +40,13 @@
 		input-enable;
 		bias-pull-down;
 	};
+};
+
+/* the open SCP firmware-libre-computer installs (H.264 / HEVC / VP8 / VP9 /
+ * AV1 decode, H.264 encode); the stock mediatek/mt8195/scp.img stays on disk
+ * beside it */
+&scp {
+	firmware-name = "mediatek/mt8195/scp-libre-computer.img";
 };
 
 &sound {

@@ -4,6 +4,7 @@
  *
  * Copyright (C) 2025 Ideas on Board Oy
  */
+#include <linux/bitfield.h>
 #include <linux/media/arm/mali-c55-config.h>
 #include <linux/pm_runtime.h>
 
@@ -49,6 +50,18 @@
  * @ccm:		For header->type == MALI_C55_PARAM_BLOCK_CCM
  * @gamma:		For header->type == MALI_C55_PARAM_BLOCK_GAMMA_FR and
  *			header->type = MALI_C55_PARAM_BLOCK_GAMMA_DS
+ * @raw_fe:		For header->type == MALI_C55_PARAM_BLOCK_RAW_FRONTEND
+ * @sinter:		For header->type == MALI_C55_PARAM_BLOCK_SINTER
+ * @demosaic_np:	For header->type == MALI_C55_PARAM_BLOCK_DEMOSAIC_NP
+ * @iridix:		For header->type == MALI_C55_PARAM_BLOCK_IRIDIX
+ * @cnr:		For header->type == MALI_C55_PARAM_BLOCK_CNR
+ * @nonequ_gamma:	For header->type == MALI_C55_PARAM_BLOCK_NONEQU_GAMMA
+ * @pf:		For header->type == MALI_C55_PARAM_BLOCK_PF_CORRECTION
+ * @ca:		For header->type == MALI_C55_PARAM_BLOCK_CA_CORRECTION
+ * @lut3d:		For header->type == MALI_C55_PARAM_BLOCK_LUT3D
+ * @sharpen:		For header->type == MALI_C55_PARAM_BLOCK_FR_SHARPEN
+ * @temper:		For header->type == MALI_C55_PARAM_BLOCK_TEMPER
+ * @radial:		For header->type == MALI_C55_PARAM_BLOCK_RADIAL_SHADING
  * @data:		Allows easy initialisation of a union variable with a
  *			pointer into a __u8 array.
  */
@@ -64,6 +77,18 @@ union mali_c55_params_block {
 	const struct mali_c55_params_mesh_shading_selection *shading_selection;
 	const struct mali_c55_params_ccm *ccm;
 	const struct mali_c55_params_gamma *gamma;
+	const struct mali_c55_params_raw_frontend *raw_fe;
+	const struct mali_c55_params_sinter *sinter;
+	const struct mali_c55_params_demosaic_np *demosaic_np;
+	const struct mali_c55_params_iridix *iridix;
+	const struct mali_c55_params_cnr *cnr;
+	const struct mali_c55_params_nonequ_gamma *nonequ_gamma;
+	const struct mali_c55_params_pf_correction *pf;
+	const struct mali_c55_params_ca_correction *ca;
+	const struct mali_c55_params_lut3d *lut3d;
+	const struct mali_c55_params_sharpen *sharpen;
+	const struct mali_c55_params_temper *temper;
+	const struct mali_c55_params_radial_shading *radial;
 	const __u8 *data;
 };
 
@@ -73,31 +98,51 @@ typedef void (*mali_c55_params_handler)(struct mali_c55 *mali_c55,
 #define to_mali_c55_params_buf(vbuf) \
 	container_of(vbuf, struct mali_c55_params_buf, vb)
 
+/*
+ * Zero the per-channel sensor offsets and the digital gain block's global
+ * offset. The sensor offset bypass (BYPASS_3) does not cover the global
+ * offset, so it must be cleared for a bypassed block to mean no offset.
+ */
+static void mali_c55_params_sensor_offs_zero(struct mali_c55 *mali_c55)
+{
+	u32 base = mali_c55->hw->sensor_offs_base ?:
+		   MALI_C55_REG_SENSOR_OFF_PRE_SHA_00;
+	unsigned int i;
+
+	for (i = 0; i < 4; i++)
+		mali_c55_ctx_write(mali_c55, base + i * 4, 0);
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_DIGITAL_GAIN_OFFSET,
+				 MALI_C55_DIGITAL_GAIN_OFFSET_MASK, 0);
+}
+
 static void mali_c55_params_sensor_offs(struct mali_c55 *mali_c55,
 					union mali_c55_params_block block)
 {
 	const struct mali_c55_params_sensor_off_preshading *p;
 	__u32 global_offset;
+	u32 base;
 
 	p = block.sensor_offs;
 
-	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+	/* Disabled, or all offsets zero: bypass the block with no offset */
+	if ((block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) ||
+	    !(p->chan00 || p->chan01 || p->chan10 || p->chan11)) {
 		mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_3,
 			MALI_C55_REG_BYPASS_3_SENSOR_OFFSET_PRE_SH,
 			MALI_C55_REG_BYPASS_3_SENSOR_OFFSET_PRE_SH);
+		mali_c55_params_sensor_offs_zero(mali_c55);
 		return;
 	}
 
-	if (!(p->chan00 || p->chan01 || p->chan10 || p->chan11))
-		return;
-
-	mali_c55_ctx_write(mali_c55, MALI_C55_REG_SENSOR_OFF_PRE_SHA_00,
+	/* 00, 01, 10, 11 at consecutive registers from the ISP's own base */
+	base = mali_c55->hw->sensor_offs_base ?: MALI_C55_REG_SENSOR_OFF_PRE_SHA_00;
+	mali_c55_ctx_write(mali_c55, base,
 			   p->chan00 & MALI_C55_SENSOR_OFF_PRE_SHA_MASK);
-	mali_c55_ctx_write(mali_c55, MALI_C55_REG_SENSOR_OFF_PRE_SHA_01,
+	mali_c55_ctx_write(mali_c55, base + 4,
 			   p->chan01 & MALI_C55_SENSOR_OFF_PRE_SHA_MASK);
-	mali_c55_ctx_write(mali_c55, MALI_C55_REG_SENSOR_OFF_PRE_SHA_10,
+	mali_c55_ctx_write(mali_c55, base + 8,
 			   p->chan10 & MALI_C55_SENSOR_OFF_PRE_SHA_MASK);
-	mali_c55_ctx_write(mali_c55, MALI_C55_REG_SENSOR_OFF_PRE_SHA_11,
+	mali_c55_ctx_write(mali_c55, base + 12,
 			   p->chan11 & MALI_C55_SENSOR_OFF_PRE_SHA_MASK);
 
 	/*
@@ -530,6 +575,600 @@ static void mali_c55_params_gamma_ds(struct mali_c55 *mali_c55,
 				     MALI_C55_REG_DS_GAMMA_RGB_MEM);
 }
 
+static void mali_c55_params_raw_frontend(struct mali_c55 *mali_c55,
+					 union mali_c55_params_block block)
+{
+	const struct mali_c55_params_raw_frontend *p = block.raw_fe;
+	u32 enable = 0;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_1,
+					 MALI_C55_REG_BYPASS_1_RAW_FE,
+					 MALI_C55_REG_BYPASS_1_RAW_FE);
+		return;
+	}
+
+	if (p->ge_enable)
+		enable |= MALI_C55_RAW_FE_GE_ENABLE;
+	if (p->dp_enable)
+		enable |= MALI_C55_RAW_FE_DP_ENABLE;
+	if (p->show_dynamic_dp)
+		enable |= MALI_C55_RAW_FE_SHOW_DYNAMIC_DP;
+	if (p->dark_disable)
+		enable |= MALI_C55_RAW_FE_DARK_DISABLE;
+	if (p->bright_disable)
+		enable |= MALI_C55_RAW_FE_BRIGHT_DISABLE;
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_RAW_FE_ENABLE,
+				 MALI_C55_RAW_FE_ENABLE_MASK, enable);
+
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_RAW_FE_DP,
+		FIELD_PREP(MALI_C55_RAW_FE_DP_SLOPE_MASK, p->dp_slope) |
+		FIELD_PREP(MALI_C55_RAW_FE_DP_THRESHOLD_MASK, p->dp_threshold));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_RAW_FE_HP,
+		FIELD_PREP(MALI_C55_RAW_FE_HPDEV_THRESHOLD_MASK, p->hpdev_threshold) |
+		FIELD_PREP(MALI_C55_RAW_FE_HP_BLEND_MASK, p->hp_blend));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_RAW_FE_GE,
+		FIELD_PREP(MALI_C55_RAW_FE_GE_STRENGTH_MASK, p->ge_strength) |
+		FIELD_PREP(MALI_C55_RAW_FE_GE_THRESHOLD_MASK, p->ge_threshold));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_RAW_FE_GE_SLOPE,
+		FIELD_PREP(MALI_C55_RAW_FE_GE_SLOPE_MASK, p->ge_slope) |
+		FIELD_PREP(MALI_C55_RAW_FE_GE_SENS_MASK, p->ge_sens));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_RAW_FE_LINE,
+		FIELD_PREP(MALI_C55_RAW_FE_LINE_THRESH_MASK, p->line_thresh) |
+		FIELD_PREP(MALI_C55_RAW_FE_SIGMA_IN_MASK, p->sigma_in));
+
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_1,
+				 MALI_C55_REG_BYPASS_1_RAW_FE, 0x00);
+}
+
+/* A 128-entry noise profile LUT, packed four bytes to a word, low byte first */
+static void mali_c55_params_np_lut(struct mali_c55 *mali_c55, u32 reg,
+				   const __u8 *lut)
+{
+	unsigned int i;
+
+	for (i = 0; i < MALI_C55_NUM_NP_LUT_ELEMENTS; i += 4)
+		mali_c55_ctx_write(mali_c55, reg + i,
+				   lut[i] | lut[i + 1] << 8 |
+				   lut[i + 2] << 16 | lut[i + 3] << 24);
+}
+
+/* Four bytes of a block, for filters 0, 1, 2 and 4, low byte first */
+static u32 mali_c55_params_bytes(const __u8 b[4])
+{
+	return b[0] | b[1] << 8 | b[2] << 16 | b[3] << 24;
+}
+
+static void mali_c55_params_sinter(struct mali_c55 *mali_c55,
+				   union mali_c55_params_block block)
+{
+	const struct mali_c55_params_sinter *p = block.sinter;
+	u32 np = 0;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_SINTER_CONFIG,
+					 MALI_C55_SINTER_ENABLE_MASK, 0);
+		return;
+	}
+
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_SINTER_CONFIG2,
+		MALI_C55_SINTER_INT_CONFIG_MASK | MALI_C55_SINTER_NLM_EN_MASK |
+		MALI_C55_SINTER_NONLINEAR_WKGEN_MASK,
+		FIELD_PREP(MALI_C55_SINTER_INT_CONFIG_MASK, p->int_config) |
+		(p->nlm_en ? MALI_C55_SINTER_NLM_EN_MASK : 0) |
+		(p->nonlinear_wkgen ? MALI_C55_SINTER_NONLINEAR_WKGEN_MASK : 0));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_SINTER_SAD_FILT_THRESH,
+			   p->sad_filt_thresh);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_SINTER_THRESH_H,
+			   mali_c55_params_bytes(p->thresh_h));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_SINTER_THRESH_V,
+			   mali_c55_params_bytes(p->thresh_v));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_SINTER_STRENGTH,
+			   mali_c55_params_bytes(p->strength));
+
+	if (p->np_use_lut)
+		np |= MALI_C55_SINTER_NP_USE_LUT;
+	if (p->np_use_exp_mask)
+		np |= MALI_C55_SINTER_NP_USE_EXP_MASK;
+	if (p->np_black_reflect)
+		np |= MALI_C55_SINTER_NP_BLACK_REFLECT;
+	np |= FIELD_PREP(MALI_C55_SINTER_NP_GLOBAL_OFFSET_MASK,
+			 p->np_global_offset);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_SINTER_NP_CONFIG, np);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_SINTER_NP_BLACK_LEVEL,
+			   p->np_black_level);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_SINTER_NP_THRESH1,
+			   p->np_thresh[0]);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_SINTER_NP_THRESH2,
+			   p->np_thresh[1]);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_SINTER_NP_THRESH3,
+			   p->np_thresh[2]);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_SINTER_NP_NOISE_LEVEL,
+			   mali_c55_params_bytes(p->np_noise_level));
+	mali_c55_params_np_lut(mali_c55, MALI_C55_REG_SINTER_NP_LUT, p->np_lut);
+
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_SINTER_CONFIG,
+		MALI_C55_SINTER_CONFIG_MASK,
+		FIELD_PREP(MALI_C55_SINTER_VIEW_FILTER_MASK, p->view_filter) |
+		FIELD_PREP(MALI_C55_SINTER_SCALE_MODE_MASK, p->scale_mode) |
+		MALI_C55_SINTER_ENABLE_MASK |
+		(p->filter_select ? MALI_C55_SINTER_FILTER_SELECT_MASK : 0) |
+		(p->int_select ? MALI_C55_SINTER_INT_SELECT_MASK : 0));
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_2,
+				 MALI_C55_REG_BYPASS_2_SINTER, 0x00);
+}
+
+static void mali_c55_params_demosaic_np(struct mali_c55 *mali_c55,
+					union mali_c55_params_block block)
+{
+	const struct mali_c55_params_demosaic_np *p = block.demosaic_np;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE)
+		return;
+
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_DEMOSAIC_SHARP_ALT,
+		MALI_C55_DEMOSAIC_NP_OFFSET_MASK,
+		FIELD_PREP(MALI_C55_DEMOSAIC_NP_OFFSET_MASK, p->np_offset));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_DEMOSAIC_NP_OFF,
+		FIELD_PREP(MALI_C55_DEMOSAIC_NP_OFF_MASK, p->np_off) |
+		(p->np_off_reflect ? MALI_C55_DEMOSAIC_NP_OFF_REFLECT : 0));
+	mali_c55_params_np_lut(mali_c55, MALI_C55_REG_DEMOSAIC_NP_LUT,
+			       p->np_lut);
+}
+
+static void mali_c55_params_iridix(struct mali_c55 *mali_c55,
+				   union mali_c55_params_block block)
+{
+	const struct mali_c55_params_iridix *p = block.iridix;
+	const u32 bypass = MALI_C55_REG_BYPASS_3_IRIDIX |
+			   MALI_C55_REG_BYPASS_3_IRIDIX_GAIN;
+	unsigned int i;
+	u32 cfg = MALI_C55_IRIDIX_ENABLE;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_3,
+					 bypass, bypass);
+		return;
+	}
+
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_GAIN,
+			   FIELD_PREP(MALI_C55_IRIDIX_GAIN_MASK, p->iridix_gain));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_GAIN_OFFSET,
+		p->iridix_gain_offset & MALI_C55_IRIDIX_LEVEL_MASK);
+
+	if (p->max_alg_type)
+		cfg |= MALI_C55_IRIDIX_MAX_ALG_TYPE;
+	if (p->black_level_amp0)
+		cfg |= MALI_C55_IRIDIX_BLACK_LEVEL_AMP0;
+	if (p->postgamma_pos)
+		cfg |= MALI_C55_IRIDIX_POSTGAMMA_POS;
+	if (p->collect_ovl)
+		cfg |= MALI_C55_IRIDIX_COLLECT_OVL;
+	if (p->collect_rnd)
+		cfg |= MALI_C55_IRIDIX_COLLECT_RND;
+	if (p->stat_norm)
+		cfg |= MALI_C55_IRIDIX_STAT_NORM;
+	cfg |= FIELD_PREP(MALI_C55_IRIDIX_STAT_MULT_MASK, p->stat_mult);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_CONFIG, cfg);
+
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_VARIANCE,
+		FIELD_PREP(MALI_C55_IRIDIX_VARIANCE_SPACE_MASK, p->variance_space) |
+		FIELD_PREP(MALI_C55_IRIDIX_VARIANCE_INTENSITY_MASK,
+			   p->variance_intensity) |
+		FIELD_PREP(MALI_C55_IRIDIX_SLOPE_MAX_MASK, p->slope_max) |
+		FIELD_PREP(MALI_C55_IRIDIX_SLOPE_MIN_MASK, p->slope_min));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_BLACK_LEVEL,
+			   p->black_level & MALI_C55_IRIDIX_LEVEL_MASK);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_WHITE_LEVEL,
+			   p->white_level & MALI_C55_IRIDIX_LEVEL_MASK);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_COLLECTION_CORRECTION,
+			   p->collection_correction &
+			   MALI_C55_IRIDIX_COLLECTION_CORRECTION_MASK);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_PERCEPT,
+		FIELD_PREP(MALI_C55_IRIDIX_FWD_PERCEPT_MASK,
+			   p->fwd_percept_control) |
+		FIELD_PREP(MALI_C55_IRIDIX_REV_PERCEPT_MASK,
+			   p->rev_percept_control) |
+		FIELD_PREP(MALI_C55_IRIDIX_STRENGTH_INROI_MASK,
+			   p->strength_inroi));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_STRENGTH_OUTROI,
+		FIELD_PREP(MALI_C55_IRIDIX_STRENGTH_MASK, p->strength_outroi));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_ROI_HOR,
+		FIELD_PREP(MALI_C55_IRIDIX_ROI_START_MASK, p->roi_hor_start) |
+		FIELD_PREP(MALI_C55_IRIDIX_ROI_END_MASK, p->roi_hor_end));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_ROI_VER,
+		FIELD_PREP(MALI_C55_IRIDIX_ROI_START_MASK, p->roi_ver_start) |
+		FIELD_PREP(MALI_C55_IRIDIX_ROI_END_MASK, p->roi_ver_end));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_FILTER,
+		(p->filter_mux ? MALI_C55_IRIDIX_FILTER_MUX : 0) |
+		FIELD_PREP(MALI_C55_IRIDIX_SVARIANCE_MASK, p->svariance) |
+		FIELD_PREP(MALI_C55_IRIDIX_BRIGHT_PR_MASK, p->bright_pr) |
+		FIELD_PREP(MALI_C55_IRIDIX_CONTRAST_MASK, p->contrast));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_DARK_ENH, p->dark_enh);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_FWD_ALPHA,
+			   p->fwd_alpha & MALI_C55_IRIDIX_ALPHA_MASK);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_REV_ALPHA,
+			   p->rev_alpha & MALI_C55_IRIDIX_ALPHA_MASK);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_CONTEXT_NO,
+			   p->context_no & MALI_C55_IRIDIX_CONTEXT_NO_MASK);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_WB_OFFSET,
+			   p->wb_offset & MALI_C55_IRIDIX_LEVEL_MASK);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_GAIN_R_GR,
+		FIELD_PREP(MALI_C55_IRIDIX_GAIN_LO_MASK, p->gain_r) |
+		FIELD_PREP(MALI_C55_IRIDIX_GAIN_HI_MASK, p->gain_gr));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_GAIN_GB_B,
+		FIELD_PREP(MALI_C55_IRIDIX_GAIN_LO_MASK, p->gain_gb) |
+		FIELD_PREP(MALI_C55_IRIDIX_GAIN_HI_MASK, p->gain_b));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_IRIDIX_GTM_SELECT,
+			   p->gtm_select ? 1 : 0);
+
+	for (i = 0; i < MALI_C55_NUM_IRIDIX_ASYMMETRY_ELEMENTS; i++)
+		mali_c55_ctx_write(mali_c55,
+				   MALI_C55_REG_IRIDIX_ASYMMETRY_LUT + 4 * i,
+				   p->asymmetry[i]);
+
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_3, bypass, 0x00);
+}
+
+static void mali_c55_params_cnr_segment(struct mali_c55 *mali_c55, u32 reg,
+					const struct mali_c55_cnr_segment *s)
+{
+	mali_c55_ctx_write(mali_c55, reg, s->threshold & MALI_C55_CNR_12BIT_MASK);
+	mali_c55_ctx_write(mali_c55, reg + 4, s->offset & MALI_C55_CNR_12BIT_MASK);
+	mali_c55_ctx_write(mali_c55, reg + 8, s->slope);
+}
+
+static void mali_c55_params_cnr(struct mali_c55 *mali_c55,
+				union mali_c55_params_block block)
+{
+	const struct mali_c55_params_cnr *p = block.cnr;
+	unsigned int i;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_4,
+					 MALI_C55_REG_BYPASS_4_CNR,
+					 MALI_C55_REG_BYPASS_4_CNR);
+		return;
+	}
+
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_CNR_SQUARE_ROOT_ENABLE,
+			   p->square_root_enable ? 1 : 0);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_CNR_MODE, p->mode);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_CNR_DELTA_FACTOR,
+			   p->delta_factor & MALI_C55_CNR_12BIT_MASK);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_CNR_EFFECTIVE_KERNEL,
+		FIELD_PREP(MALI_C55_CNR_EFFECTIVE_KERNEL_MASK,
+			   p->effective_kernel));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_CNR_U_CENTER,
+			   p->u_center & MALI_C55_CNR_12BIT_MASK);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_CNR_V_CENTER,
+			   p->v_center & MALI_C55_CNR_12BIT_MASK);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_CNR_GLOBAL_OFFSET,
+			   p->global_offset & MALI_C55_CNR_12BIT_MASK);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_CNR_GLOBAL_SLOPE,
+			   p->global_slope);
+
+	for (i = 0; i < MALI_C55_CNR_NUM_FIRST_SEGMENTS; i++)
+		mali_c55_params_cnr_segment(mali_c55, MALI_C55_REG_CNR_SEGMENTS +
+					    i * MALI_C55_CNR_SEGMENT_STRIDE,
+					    &p->segments[i]);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_CNR_UV_VAR_SCALE,
+		FIELD_PREP(MALI_C55_CNR_UV_VAR1_SCALE_MASK, p->uv_var1_scale) |
+		FIELD_PREP(MALI_C55_CNR_UV_VAR2_SCALE_MASK, p->uv_var2_scale));
+	for (i = MALI_C55_CNR_UV_DELTA1; i < MALI_C55_CNR_NUM_SEGMENTS; i++)
+		mali_c55_params_cnr_segment(mali_c55,
+			MALI_C55_REG_CNR_DELTA_SEGMENTS +
+			(i - MALI_C55_CNR_UV_DELTA1) * MALI_C55_CNR_SEGMENT_STRIDE,
+			&p->segments[i]);
+
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_CNR_ENABLE, 1);
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_4,
+				 MALI_C55_REG_BYPASS_4_CNR, 0x00);
+}
+
+static void mali_c55_params_nonequ_gamma(struct mali_c55 *mali_c55,
+					 union mali_c55_params_block block)
+{
+	const struct mali_c55_params_nonequ_gamma *p = block.nonequ_gamma;
+	unsigned int i;
+
+	if (!mali_c55->hw->nonequ_gamma_g12b)
+		return;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_NONEQU_GAMMA_ENABLE, 0);
+		mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_4,
+					 MALI_C55_G12B_BYPASS_4_NONEQU_GAMMA,
+					 MALI_C55_G12B_BYPASS_4_NONEQU_GAMMA);
+		return;
+	}
+
+	for (i = 0; i < MALI_C55_NONEQU_GAMMA_NODES; i++)
+		mali_c55_ctx_write(mali_c55,
+				   MALI_C55_G12B_REG_NONEQU_GAMMA_LUT + i * 4,
+				   p->lut[i] & MALI_C55_G12B_NONEQU_GAMMA_LUT_MASK);
+
+	mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_NONEQU_GAMMA_ENABLE, 1);
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_4,
+				 MALI_C55_G12B_BYPASS_4_NONEQU_GAMMA, 0x00);
+}
+
+static void mali_c55_params_pf_correction(struct mali_c55 *mali_c55,
+					  union mali_c55_params_block block)
+{
+	const struct mali_c55_params_pf_correction *p = block.pf;
+	unsigned int i;
+
+	if (!mali_c55->hw->pf_correction_g12b)
+		return;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_4,
+					 MALI_C55_REG_BYPASS_4_PF_CORRECTION,
+					 MALI_C55_REG_BYPASS_4_PF_CORRECTION);
+		return;
+	}
+
+	mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_PF_USE_COLOR_CORRECTED_RGB,
+			   !!p->use_color_corrected_rgb);
+	mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_PF_HUE_STRENGTH,
+			   p->hue_strength & MALI_C55_G12B_PF_12BIT_MASK);
+	mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_PF_SAT_LUMA_STRENGTH,
+		FIELD_PREP(MALI_C55_G12B_PF_SAT_STRENGTH_MASK, p->sat_strength) |
+		FIELD_PREP(MALI_C55_G12B_PF_LUMA_STRENGTH_MASK, p->luma_strength));
+	mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_PF_PURPLE_STRENGTH,
+		FIELD_PREP(MALI_C55_G12B_PF_PURPLE_STRENGTH_MASK, p->purple_strength) |
+		FIELD_PREP(MALI_C55_G12B_PF_SATURATION_STRENGTH_MASK,
+			   p->saturation_strength));
+	mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_PF_OFF_CENTER_MULT,
+			   p->off_center_mult);
+	mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_PF_CENTER,
+		FIELD_PREP(MALI_C55_G12B_PF_CENTER_X_MASK, p->center_x) |
+		FIELD_PREP(MALI_C55_G12B_PF_CENTER_Y_MASK, p->center_y));
+
+	for (i = 0; i < ARRAY_SIZE(p->ccm); i++)
+		mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_PF_CCM_COEFF + i * 4,
+				   p->ccm[i] & MALI_C55_G12B_PF_CCM_COEFF_MASK);
+
+	for (i = 0; i < MALI_C55_PF_NUM_SEGMENTS; i++) {
+		const struct mali_c55_pf_segment *sg = &p->segments[i];
+		u32 reg = MALI_C55_G12B_REG_PF_SEGMENTS +
+			  i * MALI_C55_G12B_PF_SEGMENT_STRIDE;
+
+		mali_c55_ctx_write(mali_c55, reg,
+			FIELD_PREP(MALI_C55_G12B_PF_SLOPE_MASK, sg->slope) |
+			FIELD_PREP(MALI_C55_G12B_PF_OFFSET_MASK, sg->offset));
+		mali_c55_ctx_write(mali_c55, reg + 4,
+			FIELD_PREP(MALI_C55_G12B_PF_THRESH_MASK, sg->threshold));
+	}
+
+	for (i = 0; i < MALI_C55_PF_RADIAL_LUT_NODES; i += 4) {
+		u32 word = 0;
+		unsigned int j;
+
+		for (j = 0; j < 4 && i + j < MALI_C55_PF_RADIAL_LUT_NODES; j++)
+			word |= (u32)p->radial_lut[i + j] << (j * 8);
+		mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_PF_RADIAL_LUT + i,
+				   word);
+	}
+
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_4,
+				 MALI_C55_REG_BYPASS_4_PF_CORRECTION, 0x00);
+}
+
+static void mali_c55_params_ca_correction(struct mali_c55 *mali_c55,
+					  union mali_c55_params_block block)
+{
+	const struct mali_c55_params_ca_correction *p = block.ca;
+	unsigned int i;
+
+	if (!mali_c55->hw->ca_correction_g12b)
+		return;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_2,
+					 MALI_C55_G12B_BYPASS_2_CA_CORRECTION,
+					 MALI_C55_G12B_BYPASS_2_CA_CORRECTION);
+		return;
+	}
+
+	for (i = 0; i < MALI_C55_CA_FILTER_NODES; i++)
+		mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_CA_FILTER_MEM + i * 4,
+				   p->filter[i]);
+	for (i = 0; i < MALI_C55_CA_MESH_WORDS; i++)
+		mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_CA_MESH_MEM + i * 4,
+				   p->mesh[i]);
+
+	mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_CA_MESH_SIZE,
+		FIELD_PREP(MALI_C55_G12B_CA_MESH_WIDTH_MASK, p->mesh_width) |
+		FIELD_PREP(MALI_C55_G12B_CA_MESH_HEIGHT_MASK, p->mesh_height));
+	mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_CA_OFFSETS,
+		FIELD_PREP(MALI_C55_G12B_CA_LINE_OFFSET_MASK, p->line_offset) |
+		FIELD_PREP(MALI_C55_G12B_CA_PLANE_OFFSET_MASK, p->plane_offset));
+	mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_CA_MESH_RELOAD, 0);
+	mali_c55_ctx_write(mali_c55, MALI_C55_G12B_REG_CA_CONFIG,
+		MALI_C55_G12B_CA_ENABLE |
+		FIELD_PREP(MALI_C55_G12B_CA_MESH_SCALE_MASK, p->mesh_scale));
+
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_2,
+				 MALI_C55_G12B_BYPASS_2_CA_CORRECTION, 0x00);
+}
+
+static void mali_c55_params_lut3d(struct mali_c55 *mali_c55,
+				  union mali_c55_params_block block)
+{
+	const struct mali_c55_params_lut3d *p = block.lut3d;
+	unsigned int i;
+
+	if (!mali_c55->hw->lut3d_g12b)
+		return;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_4,
+					 MALI_C55_G12B_BYPASS_4_3D_LUT,
+					 MALI_C55_G12B_BYPASS_4_3D_LUT);
+		return;
+	}
+
+	/* The table is a memory, not configuration space: write it now */
+	for (i = 0; i < MALI_C55_LUT3D_NODES; i++)
+		mali_c55_write(mali_c55, MALI_C55_G12B_REG_LUT3D_MEM + i * 4,
+			       p->lut[i]);
+
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_4,
+				 MALI_C55_G12B_BYPASS_4_3D_LUT, 0x00);
+}
+
+static void mali_c55_params_fr_sharpen(struct mali_c55 *mali_c55,
+				       union mali_c55_params_block block)
+{
+	const struct mali_c55_params_sharpen *p = block.sharpen;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		mali_c55_ctx_write(mali_c55, MALI_C55_REG_FR_SHARPEN_ENABLE, 0);
+		return;
+	}
+
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_FR_SHARPEN_STRENGTH,
+		FIELD_PREP(MALI_C55_FR_SHARPEN_STRENGTH_MASK, p->strength));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_FR_SHARPEN_CONTROL,
+		FIELD_PREP(MALI_C55_FR_SHARPEN_CONTROL_R_MASK, p->control_r) |
+		FIELD_PREP(MALI_C55_FR_SHARPEN_CONTROL_B_MASK, p->control_b) |
+		FIELD_PREP(MALI_C55_FR_SHARPEN_ALPHA_UNDERSHOOT_MASK,
+			   p->alpha_undershoot));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_FR_SHARPEN_LUMA_LOW,
+		FIELD_PREP(MALI_C55_FR_SHARPEN_LUMA_THRESH_LOW_MASK,
+			   p->luma_thresh_low) |
+		FIELD_PREP(MALI_C55_FR_SHARPEN_LUMA_OFFSET_LOW_MASK,
+			   p->luma_offset_low));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_FR_SHARPEN_LUMA_SLOPE_LOW,
+		FIELD_PREP(MALI_C55_FR_SHARPEN_LUMA_SLOPE_LOW_MASK,
+			   p->luma_slope_low) |
+		FIELD_PREP(MALI_C55_FR_SHARPEN_LUMA_THRESH_HIGH_MASK,
+			   p->luma_thresh_high));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_FR_SHARPEN_LUMA_HIGH,
+		FIELD_PREP(MALI_C55_FR_SHARPEN_LUMA_OFFSET_HIGH_MASK,
+			   p->luma_offset_high) |
+		FIELD_PREP(MALI_C55_FR_SHARPEN_LUMA_SLOPE_HIGH_MASK,
+			   p->luma_slope_high));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_FR_SHARPEN_CLIP,
+		FIELD_PREP(MALI_C55_FR_SHARPEN_CLIP_STR_MAX_MASK, p->clip_str_max) |
+		FIELD_PREP(MALI_C55_FR_SHARPEN_CLIP_STR_MIN_MASK, p->clip_str_min));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_FR_SHARPEN_ENABLE, 1);
+}
+
+static void mali_c55_params_temper(struct mali_c55 *mali_c55,
+				   union mali_c55_params_block block)
+{
+	const struct mali_c55_params_temper *p = block.temper;
+	/* Pairs with the release in __mali_c55_temper_alloc() */
+	void *buf = smp_load_acquire(&mali_c55->temper_buf);
+	u32 cfg2 = 0, np = 0;
+
+	if ((block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) || !buf) {
+		mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_DMA_IO, 0);
+		mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_TEMPER_CONFIG,
+					 MALI_C55_TEMPER_ENABLE, 0);
+		mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_2,
+					 MALI_C55_REG_BYPASS_2_TEMPER,
+					 MALI_C55_REG_BYPASS_2_TEMPER);
+		return;
+	}
+
+	if (p->frame_delay)
+		cfg2 |= MALI_C55_TEMPER_FRAME_DELAY;
+	if (p->log_enable)
+		cfg2 |= MALI_C55_TEMPER_LOG_ENABLE;
+	if (p->mixer_select)
+		cfg2 |= MALI_C55_TEMPER_MIXER_SELECT;
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_CONFIG2, cfg2);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_RECURSION,
+		FIELD_PREP(MALI_C55_TEMPER_RECURSION_LIMIT_MASK,
+			   p->recursion_limit) |
+		FIELD_PREP(MALI_C55_TEMPER_DELTA_MASK, p->delta));
+
+	/* The noise profile registers are laid out as sinter's */
+	if (p->np_use_lut)
+		np |= MALI_C55_SINTER_NP_USE_LUT;
+	if (p->np_use_exp_mask)
+		np |= MALI_C55_SINTER_NP_USE_EXP_MASK;
+	if (p->np_black_reflect)
+		np |= MALI_C55_SINTER_NP_BLACK_REFLECT;
+	np |= FIELD_PREP(MALI_C55_SINTER_NP_GLOBAL_OFFSET_MASK,
+			 p->np_global_offset);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_NP_CONFIG, np);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_NP_BLACK_LEVEL,
+			   p->np_black_level);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_NP_THRESH1,
+			   p->np_thresh[0]);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_NP_THRESH1 + 4,
+			   p->np_thresh[1]);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_NP_THRESH1 + 8,
+			   p->np_thresh[2]);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_NP_NOISE_LEVEL,
+			   mali_c55_params_bytes(p->np_noise_level));
+	mali_c55_params_np_lut(mali_c55, MALI_C55_REG_TEMPER_NP_LUT, p->np_lut);
+
+	/* The frame buffer, the LSB bank's reader and writer (temper2) */
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_DMA_LSB_WRITER,
+			   lower_32_bits(mali_c55->temper_dma));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_DMA_LSB_READER,
+			   lower_32_bits(mali_c55->temper_dma));
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_DMA_LINE_OFFSET,
+			   mali_c55->temper_line);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_DMA_FORMAT,
+			   MALI_C55_G12B_TEMPER_DMA_FORMAT_12BIT);
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_TEMPER_CONFIG,
+				 MALI_C55_TEMPER_TEMPER2_MODE,
+				 MALI_C55_TEMPER_TEMPER2_MODE);
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_DMA_IO,
+			   MALI_C55_G12B_TEMPER_DMA_WRITE_LSB |
+			   MALI_C55_G12B_TEMPER_DMA_READ_LSB |
+			   MALI_C55_G12B_TEMPER_DMA_DW);
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_TEMPER_CONFIG,
+				 MALI_C55_TEMPER_ENABLE, MALI_C55_TEMPER_ENABLE);
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_2,
+				 MALI_C55_REG_BYPASS_2_TEMPER, 0x00);
+}
+
+static void mali_c55_params_radial_shading(struct mali_c55 *mali_c55,
+					   union mali_c55_params_block block)
+{
+	const struct mali_c55_params_radial_shading *p = block.radial;
+	unsigned int c, i;
+
+	/* The G12B's block: on the C55 these addresses hold the sensor offsets */
+	if (!mali_c55->hw->radial_shading_g12b)
+		return;
+
+	if (block.header->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE) {
+		mali_c55_ctx_write(mali_c55, MALI_C55_REG_RADIAL_SHADING_ENABLE, 0);
+		return;
+	}
+
+	for (c = 0; c < 4; c++) {
+		mali_c55_ctx_write(mali_c55,
+			MALI_C55_REG_RADIAL_SHADING_CENTER + 4 * c,
+			FIELD_PREP(MALI_C55_RADIAL_SHADING_X_MASK, p->center[c][0]) |
+			FIELD_PREP(MALI_C55_RADIAL_SHADING_Y_MASK, p->center[c][1]));
+		mali_c55_ctx_write(mali_c55,
+			MALI_C55_REG_RADIAL_SHADING_MULT + 4 * c,
+			FIELD_PREP(MALI_C55_RADIAL_SHADING_X_MASK, p->mult[c][0]) |
+			FIELD_PREP(MALI_C55_RADIAL_SHADING_Y_MASK, p->mult[c][1]));
+	}
+
+	for (c = 0; c < 3; c++)
+		for (i = 0; i < MALI_C55_NUM_RADIAL_SHADING_ELEMENTS; i++)
+			mali_c55_ctx_write(mali_c55,
+				MALI_C55_REG_RADIAL_SHADING_MEM +
+				4 * (c * MALI_C55_RADIAL_SHADING_BANK_WORDS + i),
+				p->lut[c][i]);
+
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_RADIAL_SHADING_ENABLE, 1);
+	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_3,
+				 MALI_C55_G12B_BYPASS_3_RADIAL_SHADING, 0x00);
+}
+
 static const mali_c55_params_handler mali_c55_params_handlers[] = {
 	[MALI_C55_PARAM_BLOCK_SENSOR_OFFS] = &mali_c55_params_sensor_offs,
 	[MALI_C55_PARAM_BLOCK_AEXP_HIST] = &mali_c55_params_aexp_hist,
@@ -545,6 +1184,18 @@ static const mali_c55_params_handler mali_c55_params_handlers[] = {
 	[MALI_C55_PARAM_BLOCK_CCM] = &mali_c55_params_ccm,
 	[MALI_C55_PARAM_BLOCK_GAMMA_FR] = &mali_c55_params_gamma_fr,
 	[MALI_C55_PARAM_BLOCK_GAMMA_DS] = &mali_c55_params_gamma_ds,
+	[MALI_C55_PARAM_BLOCK_RAW_FRONTEND] = &mali_c55_params_raw_frontend,
+	[MALI_C55_PARAM_BLOCK_SINTER] = &mali_c55_params_sinter,
+	[MALI_C55_PARAM_BLOCK_DEMOSAIC_NP] = &mali_c55_params_demosaic_np,
+	[MALI_C55_PARAM_BLOCK_IRIDIX] = &mali_c55_params_iridix,
+	[MALI_C55_PARAM_BLOCK_CNR] = &mali_c55_params_cnr,
+	[MALI_C55_PARAM_BLOCK_NONEQU_GAMMA] = &mali_c55_params_nonequ_gamma,
+	[MALI_C55_PARAM_BLOCK_PF_CORRECTION] = &mali_c55_params_pf_correction,
+	[MALI_C55_PARAM_BLOCK_CA_CORRECTION] = &mali_c55_params_ca_correction,
+	[MALI_C55_PARAM_BLOCK_LUT3D] = &mali_c55_params_lut3d,
+	[MALI_C55_PARAM_BLOCK_FR_SHARPEN] = &mali_c55_params_fr_sharpen,
+	[MALI_C55_PARAM_BLOCK_TEMPER] = &mali_c55_params_temper,
+	[MALI_C55_PARAM_BLOCK_RADIAL_SHADING] = &mali_c55_params_radial_shading,
 };
 
 static const struct v4l2_isp_params_block_type_info
@@ -590,6 +1241,42 @@ mali_c55_params_block_types_info[] = {
 	},
 	[MALI_C55_PARAM_BLOCK_GAMMA_DS] = {
 		.size = sizeof(struct mali_c55_params_gamma),
+	},
+	[MALI_C55_PARAM_BLOCK_RAW_FRONTEND] = {
+		.size = sizeof(struct mali_c55_params_raw_frontend),
+	},
+	[MALI_C55_PARAM_BLOCK_SINTER] = {
+		.size = sizeof(struct mali_c55_params_sinter),
+	},
+	[MALI_C55_PARAM_BLOCK_DEMOSAIC_NP] = {
+		.size = sizeof(struct mali_c55_params_demosaic_np),
+	},
+	[MALI_C55_PARAM_BLOCK_IRIDIX] = {
+		.size = sizeof(struct mali_c55_params_iridix),
+	},
+	[MALI_C55_PARAM_BLOCK_CNR] = {
+		.size = sizeof(struct mali_c55_params_cnr),
+	},
+	[MALI_C55_PARAM_BLOCK_NONEQU_GAMMA] = {
+		.size = sizeof(struct mali_c55_params_nonequ_gamma),
+	},
+	[MALI_C55_PARAM_BLOCK_PF_CORRECTION] = {
+		.size = sizeof(struct mali_c55_params_pf_correction),
+	},
+	[MALI_C55_PARAM_BLOCK_CA_CORRECTION] = {
+		.size = sizeof(struct mali_c55_params_ca_correction),
+	},
+	[MALI_C55_PARAM_BLOCK_LUT3D] = {
+		.size = sizeof(struct mali_c55_params_lut3d),
+	},
+	[MALI_C55_PARAM_BLOCK_FR_SHARPEN] = {
+		.size = sizeof(struct mali_c55_params_sharpen),
+	},
+	[MALI_C55_PARAM_BLOCK_TEMPER] = {
+		.size = sizeof(struct mali_c55_params_temper),
+	},
+	[MALI_C55_PARAM_BLOCK_RADIAL_SHADING] = {
+		.size = sizeof(struct mali_c55_params_radial_shading),
 	},
 };
 
@@ -701,6 +1388,30 @@ static void mali_c55_params_buf_cleanup(struct vb2_buffer *vb)
 	buf->config = NULL;
 }
 
+/*
+ * A validated buffer that enables temper needs temper's frame buffer; get it
+ * here, in process context, since the blocks are applied from the interrupt
+ * handler. Without one the handler keeps temper bypassed.
+ */
+static void mali_c55_params_temper_request(struct mali_c55 *mali_c55,
+					   const struct v4l2_isp_params_buffer *config)
+{
+	size_t block_offset = 0;
+
+	while (block_offset < config->data_size) {
+		const struct v4l2_isp_params_block_header *block =
+			(const void *)&config->data[block_offset];
+
+		if (block->type == MALI_C55_PARAM_BLOCK_TEMPER &&
+		    !(block->flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE)) {
+			mali_c55_temper_request(mali_c55);
+			return;
+		}
+
+		block_offset += block->size;
+	}
+}
+
 static int mali_c55_params_buf_prepare(struct vb2_buffer *vb)
 {
 	struct mali_c55_params *params = vb2_get_drv_priv(vb->vb2_queue);
@@ -726,9 +1437,15 @@ static int mali_c55_params_buf_prepare(struct vb2_buffer *vb)
 
 	memcpy(buf->config, config, v4l2_isp_buffer_size(MALI_C55_PARAMS_MAX_SIZE));
 
-	return v4l2_isp_params_validate_buffer(mali_c55->dev, vb, buf->config,
-					       mali_c55_params_block_types_info,
-					       ARRAY_SIZE(mali_c55_params_block_types_info));
+	ret = v4l2_isp_params_validate_buffer(mali_c55->dev, vb, buf->config,
+					      mali_c55_params_block_types_info,
+					      ARRAY_SIZE(mali_c55_params_block_types_info));
+	if (ret)
+		return ret;
+
+	mali_c55_params_temper_request(mali_c55, buf->config);
+
+	return 0;
 }
 
 static void mali_c55_params_buf_queue(struct vb2_buffer *vb)
@@ -876,8 +1593,14 @@ void mali_c55_params_init_isp_config(struct mali_c55 *mali_c55,
 					      MALI_C55_ISP_PAD_SINK_VIDEO);
 	cfg = mali_c55_isp_get_mbus_config_by_code(format->code);
 
+	/*
+	 * The G12B input port keeps HC_LIMIT in the low half of the HC_START
+	 * register (BSP ISP_INPUT_PORT_HC_LIMIT, default 0xffff); writing the
+	 * start alone would zero it.
+	 */
 	mali_c55_write(mali_c55, MALI_C55_REG_HC_START,
-		       MALI_C55_HC_START(crop->left));
+		       MALI_C55_HC_START(crop->left) |
+		       (mali_c55->hw->input_port_g12b ? MALI_C55_G12B_HC_LIMIT_MAX : 0));
 	mali_c55_write(mali_c55, MALI_C55_REG_HC_SIZE,
 		       MALI_C55_HC_SIZE(crop->width));
 	mali_c55_write(mali_c55, MALI_C55_REG_VC_START_SIZE,
@@ -890,8 +1613,15 @@ void mali_c55_params_init_isp_config(struct mali_c55 *mali_c55,
 				 format->height << 16);
 	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BAYER_ORDER,
 				 MALI_C55_BAYER_ORDER_MASK, cfg->order);
+	if (mali_c55->hw->bayer_post_mirror)
+		mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BAYER_ORDER,
+					 MALI_C55_BAYER_ORDER_POST_MIRROR_MASK,
+					 MALI_C55_BAYER_ORDER_POST_MIRROR(cfg->order));
 	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_INPUT_WIDTH,
 				 MALI_C55_INPUT_WIDTH_MASK,
+				 cfg->bits == 8 ? MALI_C55_INPUT_WIDTH_8BIT :
+				 cfg->bits == 10 ? MALI_C55_INPUT_WIDTH_10BIT :
+				 cfg->bits == 12 ? MALI_C55_INPUT_WIDTH_12BIT :
 				 MALI_C55_INPUT_WIDTH_20BIT);
 
 	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_ISP_RAW_BYPASS,
@@ -912,10 +1642,16 @@ void mali_c55_params_init_isp_config(struct mali_c55 *mali_c55,
 				 MALI_C55_REG_BYPASS_3_SQUARE_BE,
 				 MALI_C55_REG_BYPASS_3_SQUARE_BE);
 
-	/* Bypass the sensor offset correction (BLS) module */
+	/*
+	 * Bypass the sensor offset correction (BLS) module, and zero its
+	 * offsets. The bypass does not cover the digital gain block's global
+	 * offset, which the sensor offset block also sets, so without this a
+	 * stream with no BLC parameters keeps the previous stream's offset.
+	 */
 	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_BYPASS_3,
 		MALI_C55_REG_BYPASS_3_SENSOR_OFFSET_PRE_SH,
 		MALI_C55_REG_BYPASS_3_SENSOR_OFFSET_PRE_SH);
+	mali_c55_params_sensor_offs_zero(mali_c55);
 
 	/* Configure 1x digital gain. */
 	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_DIGITAL_GAIN,
@@ -951,7 +1687,8 @@ void mali_c55_params_init_isp_config(struct mali_c55 *mali_c55,
 
 	/* Bypass the temper module */
 	mali_c55_ctx_write(mali_c55, MALI_C55_REG_BYPASS_2,
-			   MALI_C55_REG_BYPASS_2_TEMPER);
+			   MALI_C55_REG_BYPASS_2_TEMPER |
+			   mali_c55->hw->bypass_2_extra);
 
 	/* Disable the temper module's DMA read/write */
 	mali_c55_ctx_write(mali_c55, MALI_C55_REG_TEMPER_DMA_IO, 0x0);
@@ -961,14 +1698,21 @@ void mali_c55_params_init_isp_config(struct mali_c55 *mali_c55,
 				 MALI_C55_REG_BYPASS_3_IRIDIX,
 				 MALI_C55_REG_BYPASS_3_IRIDIX);
 
-	/* Bypass the colour noise reduction and the PF modules  */
+	/*
+	 * Bypass the colour noise reduction and the PF modules, and the blocks
+	 * of this ISP the driver does not program
+	 */
 	mali_c55_ctx_write(mali_c55, MALI_C55_REG_BYPASS_4,
 			   MALI_C55_REG_BYPASS_4_CNR |
-			   MALI_C55_REG_BYPASS_4_PF_CORRECTION);
+			   MALI_C55_REG_BYPASS_4_PF_CORRECTION |
+			   mali_c55->hw->bypass_4_extra);
 
 	/* Disable the sinter module */
 	mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_SINTER_CONFIG,
 				 MALI_C55_SINTER_ENABLE_MASK, 0);
+
+	/* Disable the FR sharpener; the params block enables it */
+	mali_c55_ctx_write(mali_c55, MALI_C55_REG_FR_SHARPEN_ENABLE, 0);
 
 	/* Disable the RGB Gamma module for each output */
 	mali_c55_ctx_write(mali_c55, MALI_C55_REG_FR_GAMMA_RGB_ENABLE, 0);

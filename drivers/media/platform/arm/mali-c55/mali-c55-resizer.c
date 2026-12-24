@@ -461,16 +461,25 @@ static void mali_c55_rsz_program(struct mali_c55_resizer *rsz,
 				 struct v4l2_subdev_state *state)
 {
 	struct mali_c55 *mali_c55 = rsz->mali_c55;
+	u32 mask = MALI_C55_BYPASS_CROP | MALI_C55_BYPASS_SCALER;
 	u32 bypass = 0;
 
 	/* Verify if cropping and scaling should be enabled. */
 	bypass |= mali_c55_rsz_program_crop(rsz, state);
 	bypass |= mali_c55_rsz_program_resizer(rsz, state);
 
+	/*
+	 * The G12B's FR pipe has no scaler and bit 1 of its bypass word is
+	 * gamma: leave gamma to its enable register, never bypassed here.
+	 */
+	if (rsz->id == MALI_C55_RSZ_FR && mali_c55->hw->fr_bypass_g12b) {
+		mask = MALI_C55_BYPASS_CROP | MALI_C55_G12B_FR_BYPASS_GAMMA_RGB;
+		bypass &= MALI_C55_BYPASS_CROP;
+	}
+
 	mali_c55_ctx_update_bits(mali_c55, rsz->id == MALI_C55_RSZ_FR ?
 				 MALI_C55_REG_FR_BYPASS : MALI_C55_REG_DS_BYPASS,
-				 MALI_C55_BYPASS_CROP | MALI_C55_BYPASS_SCALER,
-				 bypass);
+				 mask, bypass);
 }
 
 /*
@@ -930,23 +939,28 @@ static int mali_c55_rsz_set_compose(struct v4l2_subdev *sd,
 	    v4l2_subdev_is_streaming(sd))
 		return -EBUSY;
 
-	/*
-	 * In the FR pipe, the scaler is an optional component that may not be
-	 * fitted.
-	 */
-	if (rsz->id == MALI_C55_RSZ_FR &&
-	    !(mali_c55->capabilities & MALI_C55_GPS_FRSCALER_FITTED))
-		return -EINVAL;
-
 	compose = v4l2_subdev_state_get_compose(state, MALI_C55_RSZ_SINK_PAD);
 	crop = v4l2_subdev_state_get_crop(state, MALI_C55_RSZ_SINK_PAD);
 
 	compose->left = 0;
 	compose->top = 0;
-	compose->width = clamp_t(unsigned int, sel->r.width, crop->width / 8,
-				 crop->width);
-	compose->height = clamp_t(unsigned int, sel->r.height, crop->height / 8,
-				  crop->height);
+
+	/*
+	 * In the FR pipe, the scaler is an optional component that may not be
+	 * fitted. Without it the pipe cannot scale: the compose rectangle is
+	 * the crop rectangle, and a request is adjusted to it, as the selection
+	 * API has drivers do, rather than refused.
+	 */
+	if (rsz->id == MALI_C55_RSZ_FR &&
+	    !(mali_c55->capabilities & MALI_C55_GPS_FRSCALER_FITTED)) {
+		compose->width = crop->width;
+		compose->height = crop->height;
+	} else {
+		compose->width = clamp_t(unsigned int, sel->r.width,
+					 crop->width / 8, crop->width);
+		compose->height = clamp_t(unsigned int, sel->r.height,
+					  crop->height / 8, crop->height);
+	}
 
 	sel->r = *compose;
 
@@ -1003,6 +1017,8 @@ static int mali_c55_rsz_enable_streams(struct v4l2_subdev *sd,
 		/* Bypass FR pipe processing if the bypass route is active. */
 		mali_c55_ctx_update_bits(mali_c55, MALI_C55_REG_ISP_RAW_BYPASS,
 					 MALI_C55_ISP_RAW_BYPASS_FR_BYPASS_MASK,
+					 mali_c55->hw->fr_bypass_g12b ?
+					 MALI_C55_G12B_ISP_RAW_BYPASS_RAW_FR_BYPASS :
 					 MALI_C55_ISP_RAW_BYPASS_RAW_FR_BYPASS);
 		return 0;
 	}

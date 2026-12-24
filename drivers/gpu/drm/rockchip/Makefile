@@ -19,5 +19,7 @@ rockchipdrm-$(CONFIG_ROCKCHIP_INNO_HDMI) += inno_hdmi-rockchip.o
 rockchipdrm-$(CONFIG_ROCKCHIP_LVDS) += rockchip_lvds.o
 rockchipdrm-$(CONFIG_ROCKCHIP_RGB) += rockchip_rgb.o
 rockchipdrm-$(CONFIG_ROCKCHIP_RK3066_HDMI) += rk3066_hdmi.o
+rockchipdrm-$(CONFIG_ROCKCHIP_TVE) += rockchip_tve.o
 
 obj-$(CONFIG_DRM_ROCKCHIP) += rockchipdrm.o
+obj-$(CONFIG_ROCKCHIP_VOP_WB_V4L2) += rockchip_vop_wb_v4l2.o
