@@ -289,6 +289,10 @@ static int ccu_mux_notifier_cb(struct notifier_block *nb,
 	struct ccu_mux_nb *mux = to_ccu_mux_nb(nb);
 	int ret = 0;
 
+	/* the PLL's set_rate parks and returns the mux itself */
+	if (mux->pll && READ_ONCE(mux->pll->cpu_mux_inline))
+		return NOTIFY_DONE;
+
 	if (event == PRE_RATE_CHANGE) {
 		mux->original_index = ccu_mux_helper_get_parent(mux->common,
 								mux->cm);

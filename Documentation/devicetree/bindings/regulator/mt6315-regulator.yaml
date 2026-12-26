@@ -25,6 +25,19 @@ properties:
   reg:
     maxItems: 1
 
+  mediatek,vbuck1-combined-with:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Numbers of the other BUCKs that the efuse setting combines with BUCK1
+      into the multi-phase vbuck1 output. Their mode is controlled together
+      with vbuck1. When absent, the combination is derived from the SPMI
+      slave ID.
+    minItems: 1
+    maxItems: 3
+    uniqueItems: true
+    items:
+      enum: [2, 3, 4]
+
   regulators:
     type: object
     description: List of regulators and its properties
@@ -63,6 +76,24 @@ examples:
           regulator-max-microvolt = <1193750>;
           regulator-enable-ramp-delay = <256>;
           regulator-allowed-modes = <0 1 2>;
+        };
+      };
+    };
+  - |
+    pmic@8 {
+      compatible = "mediatek,mt6319-regulator", "mediatek,mt6315-regulator";
+      reg = <0x8 0>;
+      mediatek,vbuck1-combined-with = <2 4>;
+
+      regulators {
+        vbuck1 {
+          regulator-allowed-modes = <0 1 2>;
+          regulator-always-on;
+        };
+
+        vbuck3 {
+          regulator-allowed-modes = <0 1 2>;
+          regulator-always-on;
         };
       };
     };

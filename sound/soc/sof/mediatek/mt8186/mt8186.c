@@ -16,6 +16,7 @@
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/module.h>
+#include <linux/pm_runtime.h>
 
 #include <sound/sof.h>
 #include <sound/sof/xtensa.h>
@@ -49,11 +50,19 @@ static int platform_parse_resource(struct platform_device *pdev, void *data)
 	struct mtk_adsp_chip_info *adsp = data;
 	int ret;
 
-	ret = of_reserved_mem_device_init(dev);
+	ret = devm_of_reserved_mem_device_init(dev);
 	if (ret) {
 		dev_err(dev, "of_reserved_mem_device_init failed\n");
 		return ret;
 	}
+
+	ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
+	if (ret) {
+		dev_err(dev, "of_address_to_resource dma pool failed\n");
+		return ret;
+	}
+	adsp->pa_dma = (phys_addr_t)res.start;
+	adsp->dmasize = resource_size(&res);
 
 	ret = of_reserved_mem_region_to_resource(dev->of_node, 1, &res);
 	if (ret) {
@@ -327,6 +336,40 @@ static int mt8186_dsp_resume(struct snd_sof_dev *sdev)
 	return ret;
 }
 
+/*
+ * System resume of a DSP that runtime PM had powered off: the SOF core skips
+ * the system suspend (the DSP is already in D3) but still boots the firmware
+ * and sets up every pipeline on resume, so the DSP is in use again while
+ * runtime PM still records it as suspended. Left that way, the next user's
+ * runtime resume boots the firmware a second time, finds the widgets already
+ * set up and sends only the pipeline messages, which the fresh firmware
+ * refuses. Mark the device active so runtime PM tears the pipelines down
+ * before it powers the DSP off again, as the i.MX SOF platforms do.
+ */
+static int mt8186_dsp_system_resume(struct snd_sof_dev *sdev)
+{
+	int ret;
+
+	ret = mt8186_dsp_resume(sdev);
+	if (ret)
+		return ret;
+
+	if (pm_runtime_suspended(sdev->dev)) {
+		pm_runtime_disable(sdev->dev);
+		pm_runtime_set_active(sdev->dev);
+		pm_runtime_mark_last_busy(sdev->dev);
+		pm_runtime_enable(sdev->dev);
+		pm_runtime_idle(sdev->dev);
+	}
+
+	return 0;
+}
+
+static int mt8186_dsp_runtime_suspend(struct snd_sof_dev *sdev)
+{
+	return mt8186_dsp_suspend(sdev, SOF_DSP_PM_D3);
+}
+
 static void mt8186_adsp_dump(struct snd_sof_dev *sdev, u32 flags)
 {
 	u32 dbg_pc, dbg_data, dbg_inst, dbg_ls0stat, dbg_status, faultinfo;
@@ -378,6 +421,48 @@ static struct snd_soc_dai_driver mt8186_dai[] = {
 },
 };
 
+/*
+ * The DSP reaches host memory only inside its two reserved regions, the
+ * window BL31's EMI MPU opens. The host DMA pool is reusable CMA, and a
+ * failed CMA allocation falls back to ordinary pages without an error; a
+ * buffer there stalls the DSP silently, so refuse it here, loudly.
+ */
+static bool mt8186_dsp_reaches(struct mtk_adsp_chip_info *adsp,
+			       dma_addr_t addr, size_t len)
+{
+	return (addr >= adsp->pa_dma &&
+		addr + len <= adsp->pa_dma + adsp->dmasize) ||
+	       (addr >= adsp->pa_dram &&
+		addr + len <= adsp->pa_dram + adsp->dramsize);
+}
+
+static int mt8186_pcm_hw_params(struct snd_sof_dev *sdev,
+				struct snd_pcm_substream *substream,
+				struct snd_pcm_hw_params *params,
+				struct snd_sof_platform_stream_params *platform_params)
+{
+	struct adsp_priv *priv = sdev->pdata->hw_pdata;
+	struct snd_dma_buffer *dmab = snd_pcm_get_dma_buf(substream);
+	size_t bytes = substream->runtime->dma_bytes;
+	size_t off, chunk;
+
+	for (off = 0; dmab && off < bytes; off += chunk) {
+		dma_addr_t addr = snd_sgbuf_get_addr(dmab, off);
+
+		chunk = min_t(size_t, PAGE_SIZE - offset_in_page(addr),
+			      bytes - off);
+		if (!mt8186_dsp_reaches(priv->adsp, addr, chunk)) {
+			dev_err(sdev->dev,
+				"PCM buffer page %pad is outside the DSP's window\n",
+				&addr);
+			return -ENOMEM;
+		}
+	}
+
+	return mtk_adsp_stream_pcm_hw_params(sdev, substream, params,
+					     platform_params);
+}
+
 /* mt8186 ops */
 static const struct snd_sof_dsp_ops sof_mt8186_ops = {
 	/* probe and remove */
@@ -414,7 +499,7 @@ static const struct snd_sof_dsp_ops sof_mt8186_ops = {
 
 	/* stream callbacks */
 	.pcm_open	= sof_stream_pcm_open,
-	.pcm_hw_params	= mtk_adsp_stream_pcm_hw_params,
+	.pcm_hw_params	= mt8186_pcm_hw_params,
 	.pcm_pointer	= mtk_adsp_stream_pcm_pointer,
 	.pcm_close	= sof_stream_pcm_close,
 
@@ -434,7 +519,9 @@ static const struct snd_sof_dsp_ops sof_mt8186_ops = {
 
 	/* PM */
 	.suspend	= mt8186_dsp_suspend,
-	.resume		= mt8186_dsp_resume,
+	.resume		= mt8186_dsp_system_resume,
+	.runtime_suspend = mt8186_dsp_runtime_suspend,
+	.runtime_resume	= mt8186_dsp_resume,
 
 	/* ALSA HW info flags */
 	.hw_info =	SNDRV_PCM_INFO_MMAP |
@@ -515,6 +602,11 @@ static int sof_mt8188_ops_init(struct snd_sof_dev *sdev)
 	sof_mt8188_ops.drv = mt8188_dai;
 	sof_mt8188_ops.num_drv = ARRAY_SIZE(mt8188_dai);
 
+	/* runtime PM is verified on MT8186 only */
+	sof_mt8188_ops.runtime_suspend = NULL;
+	sof_mt8188_ops.runtime_resume = NULL;
+	sof_mt8188_ops.resume = mt8186_dsp_resume;
+
 	return 0;
 }
 
@@ -544,6 +636,13 @@ static const struct sof_dev_desc sof_of_mt8188_desc = {
 	.ops_init = sof_mt8188_ops_init,
 };
 
+/*
+ * mt8365 (Genio 350) is a Cadence Tensilica HiFi 4 -- the mt8195 generation,
+ * NOT mt8186/mt8188 (HiFi 5). Its SOF support lives in a dedicated driver
+ * (sound/soc/sof/mediatek/mt8365/) because it needs a cfg+sram-only resource
+ * parse and the in-DSPCFG SW-interrupt IPC, neither of which this HiFi-5
+ * driver provides.
+ */
 static const struct of_device_id sof_of_mt8186_ids[] = {
 	{ .compatible = "mediatek,mt8186-dsp", .data = &sof_of_mt8186_desc},
 	{ .compatible = "mediatek,mt8188-dsp", .data = &sof_of_mt8188_desc},

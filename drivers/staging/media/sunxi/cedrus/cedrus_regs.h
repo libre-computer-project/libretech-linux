@@ -139,6 +139,7 @@
 
 #define VE_DEC_MPEG_CTRL_MC_CACHE_EN		BIT(31)
 #define VE_DEC_MPEG_CTRL_SW_VLD			BIT(27)
+#define VE_DEC_MPEG_CTRL_JPEG_FORCE_420		BIT(18)
 #define VE_DEC_MPEG_CTRL_SW_IQ_IS		BIT(17)
 #define VE_DEC_MPEG_CTRL_QP_AC_DC_OUT_EN	BIT(14)
 #define VE_DEC_MPEG_CTRL_ROTATE_SCALE_OUT_EN	BIT(8)
@@ -160,6 +161,7 @@
 #define VE_DEC_MPEG_TRIGGER_CHROMA_FMT_422	(0x02 << 27)
 #define VE_DEC_MPEG_TRIGGER_CHROMA_FMT_444	(0x03 << 27)
 #define VE_DEC_MPEG_TRIGGER_CHROMA_FMT_422T	(0x04 << 27)
+#define VE_DEC_MPEG_TRIGGER_CHROMA_FMT_400	(0x05 << 27)
 
 #define VE_DEC_MPEG_TRIGGER_MPEG1		(0x01 << 24)
 #define VE_DEC_MPEG_TRIGGER_MPEG2		(0x02 << 24)
@@ -252,8 +254,21 @@
 
 #define VE_DEC_MPEG_ERROR			(VE_ENGINE_DEC_MPEG + 0xc4)
 #define VE_DEC_MPEG_CRTMBADDR			(VE_ENGINE_DEC_MPEG + 0xc8)
+#define VE_DEC_MPEG_JPEG_SIZE			(VE_ENGINE_DEC_MPEG + 0xb8)
+
+#define VE_DEC_MPEG_JPEG_SIZE_WIDTH(w)		SHIFT_AND_MASK_BITS((w) - 1, 10, 0)
+#define VE_DEC_MPEG_JPEG_SIZE_HEIGHT(h)		SHIFT_AND_MASK_BITS((h) - 1, 26, 16)
+
+#define VE_DEC_MPEG_JPEG_MCU			(VE_ENGINE_DEC_MPEG + 0xbc)
+#define VE_DEC_MPEG_JPEG_RES_INT		(VE_ENGINE_DEC_MPEG + 0xc0)
+
 #define VE_DEC_MPEG_ROT_LUMA			(VE_ENGINE_DEC_MPEG + 0xcc)
 #define VE_DEC_MPEG_ROT_CHROMA			(VE_ENGINE_DEC_MPEG + 0xd0)
+#define VE_DEC_MPEG_SD_ROT_DBLK_CTL		(VE_ENGINE_DEC_MPEG + 0xd4)
+#define VE_DEC_MPEG_JPEG_MCU_START		(VE_ENGINE_DEC_MPEG + 0xd8)
+#define VE_DEC_MPEG_JPEG_MCU_END		(VE_ENGINE_DEC_MPEG + 0xdc)
+#define VE_DEC_MPEG_SRAM_RW_OFFSET		(VE_ENGINE_DEC_MPEG + 0xe0)
+#define VE_DEC_MPEG_SRAM_RW_DATA		(VE_ENGINE_DEC_MPEG + 0xe4)
 
 #define VE_DEC_H265_DEC_NAL_HDR			(VE_ENGINE_DEC_H265 + 0x00)
 
@@ -687,31 +702,215 @@
 #define VE_VP8_LF_DELTA1(v)			SHIFT_AND_MASK_BITS(v, 14, 8)
 #define VE_VP8_LF_DELTA0(v)			SHIFT_AND_MASK_BITS(v, 6, 0)
 
+/*
+ * ISP (Input Stage Processor) registers -- base 0xA00
+ *
+ * The ISP handles input preprocessing for the H.264 encoder:
+ * color space conversion, scaling, and thumbnail generation.
+ *
+ * Register map derived from libv/cedarx_h264_encoder (Jens Kuske,
+ * Luc Verhaegen) and Allwinner BSP CedarX library reverse engineering.
+ */
 #define VE_ISP_INPUT_SIZE		0xa00
 #define VE_ISP_INPUT_STRIDE		0xa04
 #define VE_ISP_CTRL			0xa08
+#define VE_ISP_TRIG			0xa0c
+#define VE_ISP_INT_STATUS		0xa10
+#define VE_ISP_MB_STRIDE		0xa14
+
+#define VE_ISP_SCALER_CTRL		0xa2c
+#define VE_ISP_SCALER_YPHASE		0xa30
+#define VE_ISP_SCALER_CPHASE		0xa34
+#define VE_ISP_SCALER_RATIO		0xa38
+
+#define VE_ISP_THUMB_LUMA		0xa70
+#define VE_ISP_THUMB_CHROMA		0xa74
 #define VE_ISP_INPUT_LUMA		0xa78
 #define VE_ISP_INPUT_CHROMA		0xa7c
+#define VE_ISP_INPUT_CHROMA1		0xa80
 
+#define VE_ISP_COEFF_SRAM_INDEX		0xae0
+#define VE_ISP_COEFF_SRAM_DATA		0xae4
+
+/* ISP_INPUT_SIZE: [31:16] width_mb, [15:0] height_mb */
+/* ISP_INPUT_STRIDE: [31:16] stride_mb, [9:0] thumb_stride_mb */
+/* ISP_CTRL bit 19: thumbnail enable */
+/* ISP_CTRL bits [26:25]: thumbnail downscale (0=1x, 2=2x, 3=4x) */
+/*
+ * ISP_CTRL bits [31:29]: input picture format. 0 NV12 and 1 NV16 are from
+ * the libv/jemk encoder reverse engineering; 4 and 5 were found on the H5 by
+ * encoding a known RGB frame with each code: 4 reads 32-bit pixels as bytes
+ * B,G,R,X (V4L2 XBGR32, DRM XRGB8888) and 5 as R,G,B,X; both are converted to
+ * BT.601 limited-range Y'CbCr. 2, 3, 6 and 7 do not read that frame as RGB
+ * (purpose unknown).
+ */
+#define VE_ISP_CTRL_INPUT_FMT(f)	((f) << 29)
+#define VE_ISP_INPUT_FMT_NV12		0
+#define VE_ISP_INPUT_FMT_NV16		1
+#define VE_ISP_INPUT_FMT_BGRX8888	4
+#define VE_ISP_INPUT_FMT_RGBX8888	5
+
+/*
+ * AVC Encoder registers -- base 0xB00
+ *
+ * Hardware H.264 Baseline/Main encoder with:
+ * - I and P frame support (no B frames in hardware)
+ * - CAVLC and CABAC entropy coding
+ * - Motion estimation engine
+ * - VLE (Variable Length Encoder) for bitstream output
+ * - Rate control (MAD-based)
+ * - ROI (Region of Interest) QP offset
+ * - Cyclic intra refresh
+ * - Deblocking filter
+ * - Reference/reconstructed frame ping-pong
+ *
+ * Register map derived from libv/cedarx_h264_encoder (Jens Kuske,
+ * Luc Verhaegen) and Allwinner BSP CedarX library reverse engineering.
+ */
+#define VE_AVC_ENC_PICINFO		0xb00
 #define VE_AVC_PARAM			0xb04
 #define VE_AVC_QP			0xb08
+#define VE_AVC_PARA2			0xb0c
 #define VE_AVC_MOTION_EST		0xb10
 #define VE_AVC_CTRL			0xb14
 #define VE_AVC_TRIGGER			0xb18
 #define VE_AVC_STATUS			0xb1c
 #define VE_AVC_BASIC_BITS		0xb20
+#define VE_AVC_OVERTIME_MB		0xb24
+#define VE_AVC_CIR			0xb28
+#define VE_AVC_RC_INIT			0xb2c
+#define VE_AVC_RC_MAD_TH0		0xb30
+#define VE_AVC_RC_MAD_TH1		0xb34
+#define VE_AVC_RC_MAD_TH2		0xb38
+#define VE_AVC_RC_MAD_TH3		0xb3c
+#define VE_AVC_RC_MAD_SUM		0xb40
+#define VE_AVC_TEMPORAL_FILTER		0xb44
+#define VE_AVC_DYN_ME_PAR0		0xb48
+#define VE_AVC_DYN_ME_PAR1		0xb4c
+#define VE_AVC_MAD			0xb50
+#define VE_AVC_TXT_BITS			0xb54
+#define VE_AVC_HDR_BITS			0xb58
+#define VE_AVC_ME_INFO			0xb5c
 #define VE_AVC_UNK_BUF			0xb60
 #define VE_AVC_VLE_ADDR			0xb80
 #define VE_AVC_VLE_END			0xb84
 #define VE_AVC_VLE_OFFSET		0xb88
 #define VE_AVC_VLE_MAX			0xb8c
 #define VE_AVC_VLE_LENGTH		0xb90
+/* written by the engine, 2 bytes per macroblock row; purpose unknown */
+#define VE_AVC_ROW_BUF			0xb9c
 #define VE_AVC_REF_LUMA			0xba0
 #define VE_AVC_REF_CHROMA		0xba4
+#define VE_AVC_REF1_LUMA		0xba8
+#define VE_AVC_REF1_CHROMA		0xbac
 #define VE_AVC_REC_LUMA			0xbb0
 #define VE_AVC_REC_CHROMA		0xbb4
 #define VE_AVC_REF_SLUMA		0xbb8
 #define VE_AVC_REC_SLUMA		0xbbc
 #define VE_AVC_MB_INFO			0xbc0
+#define VE_AVC_DBLK_ADDR		0xbc4
+#define VE_AVC_TFCNT_ADDR		0xbc8
+#define VE_AVC_ROI_QP_OFFSET		0xbcc
+#define VE_AVC_ROI_AREA0		0xbd0
+#define VE_AVC_ROI_AREA1		0xbd4
+#define VE_AVC_ROI_AREA2		0xbd8
+#define VE_AVC_ROI_AREA3		0xbdc
+#define VE_AVC_ENC_SRAM_INDEX		0xbe0
+#define VE_AVC_ENC_SRAM_DATA		0xbe4
+
+/*
+ * VE_AVC_PARAM (0xb04) bit fields:
+ *   [31]    disable emulation_prevention_three_byte for VLE put_bits
+ *   [8]     entropy_coding_mode: 0 = CAVLC, 1 = CABAC
+ *   [6:4]   frame_type: 0 = I, 1 = P, 2 = B (B not supported on H3/H5)
+ */
+#define VE_AVC_PARAM_DISABLE_EMULATION_PREV	BIT(31)
+#define VE_AVC_PARAM_CABAC			BIT(8)
+#define VE_AVC_PARAM_FRAME_TYPE_SHIFT		4
+#define VE_AVC_PARAM_FRAME_TYPE_MASK		GENMASK(6, 4)
+#define VE_AVC_PARAM_FRAME_TYPE_I		(0x0 << 4)
+#define VE_AVC_PARAM_FRAME_TYPE_P		(0x1 << 4)
+
+/*
+ * VE_AVC_QP (0xb08) bit fields:
+ *   [23:16] first_chroma_qp_offset (signed, typically 4)
+ *   [15:8]  fixed_qp (for I frames)
+ *   [7:0]   fixed_qp (for P frames / default)
+ */
+
+/*
+ * VE_AVC_MOTION_EST (0xb10):
+ *   Controls motion estimation search range and level.
+ *   0x00000104 = ME disabled, search level 2
+ */
+
+/*
+ * VE_AVC_CTRL (0xb14) -- interrupt enable register
+ *   [3:0]  interrupt enable mask (bits 0-2: encode done, error, overflow)
+ */
+#define VE_AVC_CTRL_IRQ_ENCODE_DONE		BIT(0)
+#define VE_AVC_CTRL_IRQ_ERROR			BIT(1)
+#define VE_AVC_CTRL_IRQ_OVERFLOW		BIT(2)
+#define VE_AVC_CTRL_IRQ_ALL			GENMASK(3, 0)
+
+/*
+ * VE_AVC_TRIGGER (0xb18):
+ *   0x01 | (size << 8) = VLE put_bits (write size bits from BASIC_BITS)
+ *   0x08              = start encoding
+ */
+#define VE_AVC_TRIGGER_ENCODE			0x08
+#define VE_AVC_TRIGGER_PUT_BITS(sz)		(0x01 | (((sz) & 0x1f) << 8))
+
+/*
+ * VE_AVC_STATUS (0xb1c) -- interrupt status register
+ *   [0]  encode done
+ *   [1]  encode error
+ *   [2]  VLE overflow
+ *   [9]  VLE put_bits ready (polled, not interrupt)
+ */
+#define VE_AVC_STATUS_ENCODE_DONE		BIT(0)
+#define VE_AVC_STATUS_ENCODE_ERROR		BIT(1)
+#define VE_AVC_STATUS_VLE_OVERFLOW		BIT(2)
+#define VE_AVC_STATUS_PUT_BITS_READY		BIT(9)
+#define VE_AVC_STATUS_IRQ_MASK			GENMASK(2, 0)
+
+/*
+ * VE_MODE encoder mode value: engine 0xb (AVC encoder) plus bit 7, which on
+ * the H5 (VE version 0x1718) opens the encoder's register blocks. With engine
+ * 0xb alone, as on the A10/A20 parts the register map comes from, every write
+ * to the ISP (0xa00) and AVC (0xb00) registers is dropped and they read 0;
+ * bit 6 alone opens only the ISP block. Measured by write/read-back on the
+ * H5 bench unit, 2026-11-19.
+ */
+#define VE_MODE_ENC_ACCESS			BIT(7)
+
+/*
+ * Encoder selection as Bootlin's V3/V3s/S3 Cedrus encoder makes it
+ * (github.com/bootlin/linux, branch cedrus/h264-encoding, cedrus_enc.c and
+ * cedrus_regs.h): VE_MODE_ENC_ENABLE (bit 7) and VE_MODE_ENC_ISP_ENABLE
+ * (bit 6) with the decoder field set to VE_MODE_DECODER_DISABLED (7), after
+ * an encoder reset pulse on VE_RESET bit 24. The A10/A20 engine number 0xb
+ * in the decoder field selects some other engine on the H5: with it the
+ * encoder wrote at bus address 0 and to none of its programmed buffers.
+ */
+#define VE_MODE_ENC_ISP_ENABLE			BIT(6)
+#define VE_MODE_ENC_H264			(VE_MODE_REC_WR_MODE_2MB | \
+						 VE_MODE_DDR_MODE_BW_128 | \
+						 VE_MODE_ENC_ACCESS | \
+						 VE_MODE_ENC_ISP_ENABLE | \
+						 VE_MODE_DISABLED)
+
+#define VE_RESET				0x04
+#define VE_RESET_ENCODER_RESET			BIT(24)
+#define VE_RESET_DECODER_RESET			BIT(16)
+#define VE_RESET_ALL_RESET			BIT(0)
+
+/* 0xa2c on this generation is the scaler SIZE: height MBs << 16 | width MBs */
+#define VE_ISP_SCALER_SIZE			VE_ISP_SCALER_CTRL
+
+/* 0xb08 (VE_AVC_QP) is PARA1 on this generation */
+#define VE_AVC_PARA1_QP_CHROMA_OFFSET0(v)	(((v) & 0x7) << 16)
+#define VE_AVC_PARA1_STRIDE_MBS_DIV_48(v)	(((v) & 0xf) << 10)
+#define VE_AVC_PARA1_FIXED_QP(v)		((v) & 0x3f)
 
 #endif

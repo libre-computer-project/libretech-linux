@@ -16,21 +16,174 @@
 #include "tests/xe_test.h"
 #include "xe_bo.h"
 #include "xe_device.h"
+#include "xe_force_wake.h"
+#include "xe_gt.h"
+#include "xe_guc_pc.h"
+#include "xe_guc_rc.h"
 #include "xe_pm.h"
 #include "xe_ttm_vram_mgr.h"
 #include "xe_vm.h"
 
 MODULE_IMPORT_NS("DMA_BUF");
 
+/*
+ * A peer read does not submit work, so SLPC stays at RPn. An exported VRAM
+ * pin also leaves the GT in C6. An imported dma-buf never takes that pin:
+ * the copy runs on this GPU against the exporter's pages.
+ *
+ * Pin holders request RP0 and block GuC RC, as before. Import holders
+ * request the operational maximum (sysfs max, not RP0) and leave RC alone.
+ * The saved minimum is sampled once while any holder is live.
+ *
+ * Caller holds xe->p2p_freq.lock. GuC calls sleep; the lock is a mutex.
+ */
+static void xe_p2p_freq_program_locked(struct xe_device *xe)
+{
+	struct xe_gt *gt;
+	unsigned int id;
+	bool active_pin = xe->p2p_freq.holders > 0;
+	bool active_import = xe->p2p_freq.import_holders > 0;
+
+	lockdep_assert_held(&xe->p2p_freq.lock);
+
+	for_each_gt(gt, xe, id) {
+		struct xe_guc_pc *pc = &gt->uc.guc.pc;
+		unsigned int fw_ref;
+		u32 min = 0, target = 0;
+
+		if (id >= ARRAY_SIZE(xe->p2p_freq.saved_min))
+			continue;
+
+		if (!active_pin && !active_import) {
+			if (xe->p2p_freq.raised[id]) {
+				if (xe_guc_pc_set_min_freq(pc, xe->p2p_freq.saved_min[id]))
+					continue;
+				xe->p2p_freq.raised[id] = false;
+			}
+			if (xe->p2p_freq.rc_blocked[id]) {
+				xe_guc_rc_enable(&gt->uc.guc);
+				xe->p2p_freq.rc_blocked[id] = false;
+			}
+			xe->p2p_freq.saved[id] = false;
+			continue;
+		}
+
+		if (!xe->p2p_freq.saved[id]) {
+			if (xe_guc_pc_get_min_freq(pc, &min))
+				continue;
+			xe->p2p_freq.saved_min[id] = min;
+			xe->p2p_freq.saved[id] = true;
+		}
+
+		if (active_pin) {
+			u32 rpe = xe_guc_pc_get_rpe_freq(pc);
+			u32 rp0 = xe_guc_pc_get_rp0_freq(pc);
+
+			/* Battlemage reports RPe equal to RPn, so RPe does not leave the floor. */
+			target = rpe > xe->p2p_freq.saved_min[id] ? rpe : rp0;
+		} else if (xe_guc_pc_get_max_freq(pc, &target)) {
+			/* Import holders do not keep C6 blocked if the query fails. */
+			if (xe->p2p_freq.rc_blocked[id]) {
+				xe_guc_rc_enable(&gt->uc.guc);
+				xe->p2p_freq.rc_blocked[id] = false;
+			}
+			continue;
+		}
+
+		if (target > xe->p2p_freq.saved_min[id] &&
+		    !xe_guc_pc_set_min_freq(pc, target))
+			xe->p2p_freq.raised[id] = true;
+
+		if (active_pin) {
+			if (xe->p2p_freq.rc_blocked[id])
+				continue;
+			fw_ref = xe_force_wake_get(gt_to_fw(gt), XE_FW_GT);
+			if (!fw_ref)
+				continue;
+			xe_guc_rc_disable(&gt->uc.guc);
+			xe_force_wake_put(gt_to_fw(gt), fw_ref);
+			xe->p2p_freq.rc_blocked[id] = true;
+		} else if (xe->p2p_freq.rc_blocked[id]) {
+			xe_guc_rc_enable(&gt->uc.guc);
+			xe->p2p_freq.rc_blocked[id] = false;
+		}
+	}
+}
+
+static void xe_p2p_freq_get(struct xe_device *xe)
+{
+	mutex_lock(&xe->p2p_freq.lock);
+	xe->p2p_freq.holders++;
+	xe_p2p_freq_program_locked(xe);
+	mutex_unlock(&xe->p2p_freq.lock);
+}
+
+static void xe_p2p_freq_put(struct xe_device *xe)
+{
+	mutex_lock(&xe->p2p_freq.lock);
+	if (xe->p2p_freq.holders)
+		xe->p2p_freq.holders--;
+	xe_p2p_freq_program_locked(xe);
+	mutex_unlock(&xe->p2p_freq.lock);
+}
+
+void xe_p2p_import_freq_get(struct xe_bo *bo)
+{
+	struct xe_device *xe;
+
+	if (bo->p2p_import_freq)
+		return;
+	bo->p2p_import_freq = true;
+	xe = xe_bo_device(bo);
+	mutex_lock(&xe->p2p_freq.lock);
+	xe->p2p_freq.import_holders++;
+	xe_p2p_freq_program_locked(xe);
+	mutex_unlock(&xe->p2p_freq.lock);
+}
+
+void xe_p2p_import_freq_put(struct xe_bo *bo)
+{
+	struct xe_device *xe;
+
+	if (!bo->p2p_import_freq)
+		return;
+	bo->p2p_import_freq = false;
+	xe = xe_bo_device(bo);
+	mutex_lock(&xe->p2p_freq.lock);
+	if (xe->p2p_freq.import_holders)
+		xe->p2p_freq.import_holders--;
+	xe_p2p_freq_program_locked(xe);
+	mutex_unlock(&xe->p2p_freq.lock);
+}
+
+/*
+ * Caller holds the dma-buf reservation. xe maps an import without pinning
+ * it, and the exporter's peer clock hold runs from its pin op.
+ */
+void xe_p2p_import_unpin(struct xe_bo *bo)
+{
+	struct dma_buf_attachment *attach = bo->ttm.base.import_attach;
+
+	if (!bo->p2p_import_pinned)
+		return;
+	bo->p2p_import_pinned = false;
+	if (attach)
+		dma_buf_unpin(attach);
+}
+
 static int xe_dma_buf_attach(struct dma_buf *dmabuf,
 			     struct dma_buf_attachment *attach)
 {
 	struct drm_gem_object *obj = attach->dmabuf->priv;
 
-	if (attach->peer2peer &&
-	    pci_p2pdma_distance(to_pci_dev(obj->dev->dev), attach->dev, false) < 0)
-		attach->peer2peer = false;
-
+	/*
+	 * Allow peer2peer for same-generation Intel GPU pairs without the
+	 * pci_p2pdma_distance() veto. On single-IOD Threadripper systems with
+	 * iommu=pt the function conservatively returns < 0 due to ACS upstream-
+	 * forwarding bits, but intra-chip root-complex routing still works.
+	 * xe_dma_buf_map / xe_dma_buf_pin will fall back gracefully if the
+	 * actual DMA mapping fails.
+	 */
 	if (!attach->peer2peer && !xe_bo_can_migrate(gem_to_xe_bo(obj), XE_PL_TT))
 		return -EOPNOTSUPP;
 
@@ -53,6 +206,23 @@ static int xe_dma_buf_pin(struct dma_buf_attachment *attach)
 	struct xe_device *xe = xe_bo_device(bo);
 	struct drm_exec *exec = XE_VALIDATION_UNSUPPORTED;
 	int ret;
+
+	/*
+	 * For peer-to-peer GPU dma-buf attachments the BO lives in the
+	 * exporter's VRAM and must not be migrated to the importer's TT.
+	 * Validate it in place and pin it so TTM cannot evict it to system
+	 * memory while the importer GPU issues PCIe peer reads against it.
+	 */
+	if (attach->peer2peer) {
+		ret = xe_bo_validate(bo, NULL, false, exec);
+		if (ret)
+			return ret;
+		ret = xe_bo_pin_external(bo, true, exec);
+		if (ret)
+			return ret;
+		xe_p2p_freq_get(xe);
+		return 0;
+	}
 
 	/*
 	 * For now only support pinning in TT memory, for two reasons:
@@ -84,6 +254,8 @@ static void xe_dma_buf_unpin(struct dma_buf_attachment *attach)
 	struct drm_gem_object *obj = attach->dmabuf->priv;
 	struct xe_bo *bo = gem_to_xe_bo(obj);
 
+	if (attach->peer2peer)
+		xe_p2p_freq_put(xe_bo_device(bo));
 	xe_bo_unpin_external(bo);
 }
 
@@ -113,7 +285,7 @@ static struct sg_table *xe_dma_buf_map(struct dma_buf_attachment *attach,
 	case XE_PL_TT:
 		sgt = drm_prime_pages_to_sg(obj->dev,
 					    bo->ttm.ttm->pages,
-					    bo->ttm.ttm->num_pages);
+					    obj->size >> PAGE_SHIFT);
 		if (IS_ERR(sgt))
 			return sgt;
 
@@ -203,20 +375,32 @@ static const struct dma_buf_ops xe_dmabuf_ops = {
 struct dma_buf *xe_gem_prime_export(struct drm_gem_object *obj, int flags)
 {
 	struct xe_bo *bo = gem_to_xe_bo(obj);
+	struct xe_validation_ctx ctx;
+	struct drm_exec exec;
 	struct dma_buf *buf;
-	struct ttm_operation_ctx ctx = {
-		.interruptible = true,
-		.no_wait_gpu = true,
-		/* We opt to avoid OOM on system pages allocations */
-		.gfp_retry_mayfail = true,
-		.allow_res_evict = false,
-	};
-	int ret;
+	int ret = 0;
 
 	if (bo->vm)
 		return ERR_PTR(-EPERM);
 
-	ret = ttm_bo_setup_export(&bo->ttm, &ctx);
+	xe_validation_guard(&ctx, &xe_bo_device(bo)->val, &exec,
+			    (struct xe_val_flags) {.interruptible = true}, ret) {
+		ret = drm_exec_lock_obj(&exec, &bo->ttm.base);
+		drm_exec_retry_on_contention(&exec);
+		if (ret)
+			break;
+
+		/*
+		 * Make sure the BO is backed in its preferred placement so that
+		 * the exporter, rather than the importer, is charged for the
+		 * memory allocation.
+		 */
+		ret = xe_bo_validate(bo, NULL, false, &exec);
+		drm_exec_retry_on_contention(&exec);
+		xe_validation_retry_on_oom(&ctx, &ret);
+		if (ret)
+			break;
+	}
 	if (ret)
 		return ERR_PTR(ret);
 
@@ -228,8 +412,7 @@ struct dma_buf *xe_gem_prime_export(struct drm_gem_object *obj, int flags)
 }
 
 static struct drm_gem_object *
-xe_dma_buf_init_obj(struct drm_device *dev, struct xe_bo *storage,
-		    struct dma_buf *dma_buf)
+xe_dma_buf_create_obj(struct drm_device *dev, struct dma_buf *dma_buf)
 {
 	struct dma_resv *resv = dma_buf->resv;
 	struct xe_device *xe = to_xe_device(dev);
@@ -250,9 +433,9 @@ xe_dma_buf_init_obj(struct drm_device *dev, struct xe_bo *storage,
 		if (ret)
 			break;
 
-		bo = xe_bo_init_locked(xe, storage, NULL, resv, NULL, dma_buf->size,
+		bo = xe_bo_init_locked(xe, NULL, NULL, resv, NULL, dma_buf->size,
 				       0, /* Will require 1way or 2way for vm_bind */
-				       ttm_bo_type_sg, XE_BO_FLAG_SYSTEM, &exec);
+				       ttm_bo_type_sg, XE_BO_FLAG_SYSTEM, dma_buf, &exec);
 		drm_exec_retry_on_contention(&exec);
 		if (IS_ERR(bo)) {
 			ret = PTR_ERR(bo);
@@ -301,7 +484,6 @@ struct drm_gem_object *xe_gem_prime_import(struct drm_device *dev,
 	const struct dma_buf_attach_ops *attach_ops;
 	struct dma_buf_attachment *attach;
 	struct drm_gem_object *obj;
-	struct xe_bo *bo;
 
 	if (dma_buf->ops == &xe_dmabuf_ops) {
 		obj = dma_buf->priv;
@@ -317,13 +499,15 @@ struct drm_gem_object *xe_gem_prime_import(struct drm_device *dev,
 	}
 
 	/*
-	 * Don't publish the bo until we have a valid attachment, and a
-	 * valid attachment needs the bo address. So pre-create a bo before
-	 * creating the attachment and publish.
+	 * This needs to happen before the attach, since it will create a new
+	 * attachment for this, and add it to the list of attachments, at which
+	 * point it is globally visible, and at any point the export side can
+	 * call into on invalidate_mappings callback, which require a working
+	 * object.
 	 */
-	bo = xe_bo_alloc();
-	if (IS_ERR(bo))
-		return ERR_CAST(bo);
+	obj = xe_dma_buf_create_obj(dev, dma_buf);
+	if (IS_ERR(obj))
+		return obj;
 
 	attach_ops = &xe_dma_buf_attach_ops;
 #if IS_ENABLED(CONFIG_DRM_XE_KUNIT_TEST)
@@ -331,25 +515,14 @@ struct drm_gem_object *xe_gem_prime_import(struct drm_device *dev,
 		attach_ops = test->attach_ops;
 #endif
 
-	attach = dma_buf_dynamic_attach(dma_buf, dev->dev, attach_ops, &bo->ttm.base);
+	attach = dma_buf_dynamic_attach(dma_buf, dev->dev, attach_ops, obj);
 	if (IS_ERR(attach)) {
-		obj = ERR_CAST(attach);
-		goto out_err;
+		xe_bo_put(gem_to_xe_bo(obj));
+		return ERR_CAST(attach);
 	}
-
-	/* Errors here will take care of freeing the bo. */
-	obj = xe_dma_buf_init_obj(dev, bo, dma_buf);
-	if (IS_ERR(obj))
-		return obj;
-
 
 	get_dma_buf(dma_buf);
 	obj->import_attach = attach;
-	return obj;
-
-out_err:
-	xe_bo_free(bo);
-
 	return obj;
 }
 

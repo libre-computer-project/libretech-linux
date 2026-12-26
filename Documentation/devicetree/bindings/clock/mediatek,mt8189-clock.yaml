@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: (GPL-2.0 OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/clock/mediatek,mt8189-clock.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek Functional Clock Controller for MT8189
+
+maintainers:
+  - Qiqi Wang <qiqi.wang@mediatek.com>
+
+description: |
+  The clock architecture in MediaTek SoCs is structured like below:
+  PLLs -->
+          dividers -->
+                      muxes
+                           -->
+                              clock gate
+
+  The device nodes provide clock gate control in different IP blocks.
+  The peripheral (pericfg-ao) and UFS configuration blocks additionally
+  provide reset lines.
+
+  The clock values can be found in <dt-bindings/clock/mediatek,mt8189-clk.h>,
+  the reset values in <dt-bindings/reset/mediatek,mt8189-resets.h>.
+
+properties:
+  compatible:
+    items:
+      - enum:
+          - mediatek,mt8189-camsys-main
+          - mediatek,mt8189-camsys-rawa
+          - mediatek,mt8189-camsys-rawb
+          - mediatek,mt8189-dbg-ao
+          - mediatek,mt8189-dem
+          - mediatek,mt8189-dispsys
+          - mediatek,mt8189-dvfsrc-top
+          - mediatek,mt8189-gce-d
+          - mediatek,mt8189-gce-m
+          - mediatek,mt8189-iic-wrap-e
+          - mediatek,mt8189-iic-wrap-en
+          - mediatek,mt8189-iic-wrap-s
+          - mediatek,mt8189-iic-wrap-ws
+          - mediatek,mt8189-imgsys1
+          - mediatek,mt8189-imgsys2
+          - mediatek,mt8189-infra-ao
+          - mediatek,mt8189-ipesys
+          - mediatek,mt8189-mdpsys
+          - mediatek,mt8189-mfgcfg
+          - mediatek,mt8189-mm-infra
+          - mediatek,mt8189-peri-ao
+          - mediatek,mt8189-scp-clk
+          - mediatek,mt8189-scp-i2c-clk
+          - mediatek,mt8189-ufscfg-ao
+          - mediatek,mt8189-ufscfg-pdn
+          - mediatek,mt8189-vdec-core
+          - mediatek,mt8189-venc
+          - mediatek,mt8189-vlp-ao-ckgen
+          - mediatek,mt8189-vlpcfg-reg-bus
+      - const: syscon
+
+  reg:
+    maxItems: 1
+
+  '#clock-cells':
+    const: 1
+
+  power-domains:
+    maxItems: 1
+    description:
+      The power domain the clock controller's registers sit in, for the
+      multimedia controllers (camsys, imgsys, ipesys) whose
+      registers cannot be read while that domain is off.
+
+  '#reset-cells':
+    const: 1
+    description:
+      Reset lines of the xHCI0 MAC (peri-ao), of the UFS M-PHY (ufscfg-ao)
+      and of the UFS host controller, UniPro and crypto engine (ufscfg-pdn).
+
+required:
+  - compatible
+  - reg
+  - '#clock-cells'
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - mediatek,mt8189-peri-ao
+              - mediatek,mt8189-ufscfg-ao
+              - mediatek,mt8189-ufscfg-pdn
+    then:
+      required:
+        - '#reset-cells'
+    else:
+      properties:
+        '#reset-cells': false
+
+additionalProperties: false
+
+examples:
+  - |
+    pericfg_ao_clk: syscon@11036000 {
+        compatible = "mediatek,mt8189-peri-ao", "syscon";
+        reg = <0x11036000 0x1000>;
+        #clock-cells = <1>;
+        #reset-cells = <1>;
+    };
+  - |
+    ufscfg_pdn_clk: syscon@112bb000 {
+        compatible = "mediatek,mt8189-ufscfg-pdn", "syscon";
+        reg = <0x112bb000 0x1000>;
+        #clock-cells = <1>;
+        #reset-cells = <1>;
+    };

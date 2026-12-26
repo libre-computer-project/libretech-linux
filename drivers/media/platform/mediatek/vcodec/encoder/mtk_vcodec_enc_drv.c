@@ -6,6 +6,7 @@
 */
 
 #include <linux/slab.h>
+#include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/module.h>
@@ -18,6 +19,7 @@
 
 #include "mtk_vcodec_enc.h"
 #include "mtk_vcodec_enc_pm.h"
+#include "venc_drv_if.h"
 #include "../common/mtk_vcodec_intr.h"
 
 static const struct mtk_video_fmt mtk_video_formats_output[] = {
@@ -43,9 +45,60 @@ static const struct mtk_video_fmt mtk_video_formats_output[] = {
 	},
 };
 
+/*
+ * MT8195 with the open SCP: the four 8-bit formats, then P010 (one buffer,
+ * chroma after luma), offered only to an HEVC context on a firmware that
+ * acks VENC_HEVC_CAP_MAIN10 (mtk_venc_out_offered).
+ */
+static const struct mtk_video_fmt mtk_video_formats_output_p010[] = {
+	{
+		.fourcc = V4L2_PIX_FMT_NV12M,
+		.type = MTK_FMT_FRAME,
+		.num_planes = 2,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_NV21M,
+		.type = MTK_FMT_FRAME,
+		.num_planes = 2,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_YUV420M,
+		.type = MTK_FMT_FRAME,
+		.num_planes = 3,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_YVU420M,
+		.type = MTK_FMT_FRAME,
+		.num_planes = 3,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_P010,
+		.type = MTK_FMT_FRAME,
+		.num_planes = 1,
+	},
+};
+
 static const struct mtk_video_fmt mtk_video_formats_capture_h264[] =  {
 	{
 		.fourcc = V4L2_PIX_FMT_H264,
+		.type = MTK_FMT_ENC,
+		.num_planes = 1,
+	},
+};
+
+/*
+ * MT8195 with the open SCP: H.264 first, so it stays the default, then HEVC
+ * (venc_hevc_if.c), offered only when the firmware answers an HEVC INIT
+ * (mtk_venc_probe_hevc).
+ */
+static const struct mtk_video_fmt mtk_video_formats_capture_h264_hevc[] =  {
+	{
+		.fourcc = V4L2_PIX_FMT_H264,
+		.type = MTK_FMT_ENC,
+		.num_planes = 1,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_HEVC,
 		.type = MTK_FMT_ENC,
 		.num_planes = 1,
 	},
@@ -93,6 +146,21 @@ static irqreturn_t mtk_vcodec_enc_irq_handler(int irq, void *priv)
 	spin_unlock_irqrestore(&dev->irqlock, flags);
 
 	core_id = dev->venc_pdata->core_id;
+	if (!ctx) {
+		/*
+		 * No encode owns this interrupt -- the same latent NULL
+		 * dereference the decoder core handler took (a write through
+		 * ctx at offsetof(irq_status), fatal because it is in
+		 * interrupt context). Acknowledge it if we can and drop it.
+		 */
+		if (core_id >= 0 && core_id < NUM_MAX_VCODEC_REG_BASE) {
+			addr = dev->reg_base[core_id] + MTK_VENC_IRQ_ACK_OFFSET;
+			clean_irq_status(readl(dev->reg_base[core_id] +
+					       MTK_VENC_IRQ_STATUS_OFFSET), addr);
+		}
+		return IRQ_HANDLED;
+	}
+
 	if (core_id < 0 || core_id >= NUM_MAX_VCODEC_REG_BASE) {
 		mtk_v4l2_venc_err(ctx, "Invalid core id: %d, ctx id: %d", core_id, ctx->id);
 		return IRQ_HANDLED;
@@ -111,12 +179,70 @@ static irqreturn_t mtk_vcodec_enc_irq_handler(int irq, void *priv)
 	return IRQ_HANDLED;
 }
 
+/*
+ * Ask the firmware once whether it encodes HEVC: an HEVC INIT and DEINIT on a
+ * context of our own, through the instance path (locking, power). A firmware
+ * without HEVC encode acks the INIT with venc_abi_version 1, which
+ * venc_vpu_if.c refuses for an HEVC instance; HEVC is then not offered (and
+ * that firmware's instance slot stays allocated, once per boot). Called with
+ * dev->dev_mutex held, after the firmware is loaded.
+ */
+static void mtk_venc_probe_hevc(struct mtk_vcodec_enc_dev *dev)
+{
+	const struct mtk_vcodec_enc_pdata *pdata = dev->venc_pdata;
+	struct mtk_vcodec_enc_ctx *probe;
+	unsigned long flags;
+	unsigned int k;
+	int ret;
+
+	for (k = 0; k < pdata->num_capture_formats; k++)
+		if (pdata->capture_formats[k].fourcc == V4L2_PIX_FMT_HEVC)
+			break;
+	if (k == pdata->num_capture_formats) {
+		dev->hevc_fw = -1;
+		return;
+	}
+
+	probe = kzalloc(sizeof(*probe), GFP_KERNEL);
+	if (!probe)
+		return;		/* asked again on the next open */
+	probe->id = dev->id_counter++;
+	probe->dev = dev;
+	probe->type = MTK_INST_ENCODER;
+	INIT_LIST_HEAD(&probe->list);
+	init_waitqueue_head(&probe->queue[0]);
+	mutex_init(&probe->q_mutex);
+	probe->q_data[MTK_Q_DATA_DST].fmt = &pdata->capture_formats[k];
+
+	/* the IPI handler finds an instance through the context list */
+	spin_lock_irqsave(&dev->dev_ctx_lock, flags);
+	list_add(&probe->list, &dev->ctx_list);
+	spin_unlock_irqrestore(&dev->dev_ctx_lock, flags);
+
+	ret = venc_if_init(probe, V4L2_PIX_FMT_HEVC);
+	if (!ret) {
+		dev->hevc_main10 = !!(venc_hevc_caps(probe) & VENC_HEVC_CAP_MAIN10);
+		venc_if_deinit(probe);
+	}
+
+	spin_lock_irqsave(&dev->dev_ctx_lock, flags);
+	list_del_init(&probe->list);
+	spin_unlock_irqrestore(&dev->dev_ctx_lock, flags);
+	mutex_destroy(&probe->q_mutex);
+	kfree(probe);
+
+	dev->hevc_fw = ret ? -1 : 1;
+	dev_info(&dev->plat_dev->dev, "HEVC encode %s by the firmware%s\n",
+		 ret ? "not offered" : "offered", dev->hevc_main10 ? ", Main 10 from P010" : "");
+}
+
 static int fops_vcodec_open(struct file *file)
 {
 	struct mtk_vcodec_enc_dev *dev = video_drvdata(file);
 	struct mtk_vcodec_enc_ctx *ctx = NULL;
 	int ret = 0;
 	struct vb2_queue *src_vq;
+	unsigned long flags;
 
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 	if (!ctx)
@@ -172,13 +298,15 @@ static int fops_vcodec_open(struct file *file)
 			mtk_vcodec_fw_get_venc_capa(dev->fw_handler);
 		mtk_v4l2_venc_dbg(0, ctx, "encoder capability %x", dev->enc_capability);
 	}
+	if (!dev->hevc_fw)
+		mtk_venc_probe_hevc(dev);
 
 	mtk_v4l2_venc_dbg(2, ctx, "Create instance [%d]@%p m2m_ctx=%p ",
 			  ctx->id, ctx, ctx->m2m_ctx);
 
-	mutex_lock(&dev->dev_ctx_lock);
+	spin_lock_irqsave(&dev->dev_ctx_lock, flags);
 	list_add(&ctx->list, &dev->ctx_list);
-	mutex_unlock(&dev->dev_ctx_lock);
+	spin_unlock_irqrestore(&dev->dev_ctx_lock, flags);
 
 	mutex_unlock(&dev->dev_mutex);
 	mtk_v4l2_venc_dbg(0, ctx, "%s encoder [%d]", dev_name(&dev->plat_dev->dev),
@@ -203,6 +331,7 @@ static int fops_vcodec_release(struct file *file)
 {
 	struct mtk_vcodec_enc_dev *dev = video_drvdata(file);
 	struct mtk_vcodec_enc_ctx *ctx = file_to_enc_ctx(file);
+	unsigned long flags;
 
 	mtk_v4l2_venc_dbg(1, ctx, "[%d] encoder", ctx->id);
 	mutex_lock(&dev->dev_mutex);
@@ -213,9 +342,18 @@ static int fops_vcodec_release(struct file *file)
 	v4l2_fh_exit(&ctx->fh);
 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
 
-	mutex_lock(&dev->dev_ctx_lock);
+	/*
+	 * Cancel any pending encode work before freeing the context.
+	 * Although v4l2_m2m_ctx_release() waits for m2m job completion,
+	 * the workqueue handler (mtk_venc_worker) may still be accessing
+	 * the context after v4l2_m2m_job_finish() returns. Without this,
+	 * a use-after-free occurs when the worker accesses ctx after kfree.
+	 */
+	cancel_work_sync(&ctx->encode_work);
+
+	spin_lock_irqsave(&dev->dev_ctx_lock, flags);
 	list_del_init(&ctx->list);
-	mutex_unlock(&dev->dev_ctx_lock);
+	spin_unlock_irqrestore(&dev->dev_ctx_lock, flags);
 	kfree(ctx);
 	mutex_unlock(&dev->dev_mutex);
 	return 0;
@@ -262,6 +400,27 @@ static int mtk_vcodec_probe(struct platform_device *pdev)
 		return PTR_ERR(dev->fw_handler);
 
 	dev->venc_pdata = of_device_get_match_data(&pdev->dev);
+
+	/*
+	 * On the MT8188 VENC the SMI larb (larb19, id 21) is masked to MM-IOMMU
+	 * region 1 (4G-8G) only (mt8188_larb_region_msk[1][21]=~0, IOVA_34_EN).
+	 * The default 32-bit DMA mask allocates the encoder work / frame /
+	 * bitstream buffers in region 0 (<4G), which the region-1 larb cannot
+	 * translate -- the venc engine DMA faults and the SCP stalls
+	 * (watchdog) while programming the encode. A 34-bit mask (matching the
+	 * uses_34bit pdata flag and the IOVA_34_EN iommu) places the buffers in
+	 * region 1 so the larb can translate them. Same root cause + fix as the
+	 * mt8188 mtk-jpeg encode (mtk_jpeg_core.c). Gate on uses_34bit so
+	 * MT8195 (uses_34bit=false, single 4G region) keeps the 32-bit mask.
+	 */
+	if (dev->venc_pdata->uses_34bit) {
+		ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(34));
+		if (ret) {
+			dev_err(&pdev->dev, "[MTK VCODEC] Failed to set 34-bit DMA mask");
+			goto err_enc_pm;
+		}
+	}
+
 	ret = mtk_vcodec_init_enc_clk(dev);
 	if (ret < 0) {
 		dev_err(&pdev->dev, "[MTK VCODEC] Failed to get mtk vcodec clock source!");
@@ -297,7 +456,7 @@ static int mtk_vcodec_probe(struct platform_device *pdev)
 
 	mutex_init(&dev->enc_mutex);
 	mutex_init(&dev->dev_mutex);
-	mutex_init(&dev->dev_ctx_lock);
+	spin_lock_init(&dev->dev_ctx_lock);
 	spin_lock_init(&dev->irqlock);
 
 	snprintf(dev->v4l2_dev.name, sizeof(dev->v4l2_dev.name), "%s",
@@ -355,6 +514,7 @@ static int mtk_vcodec_probe(struct platform_device *pdev)
 	}
 
 	mtk_vcodec_dbgfs_init(dev, true);
+
 	dev_dbg(&pdev->dev,  "[MTK VCODEC] encoder %d registered as /dev/video%d",
 		dev->venc_pdata->core_id, vfd_enc->num);
 
@@ -376,6 +536,7 @@ err_enc_pm:
 }
 
 static const struct mtk_vcodec_enc_pdata mt8173_avc_pdata = {
+	.venc_model_num = 8173,
 	.capture_formats = mtk_video_formats_capture_h264,
 	.num_capture_formats = ARRAY_SIZE(mtk_video_formats_capture_h264),
 	.output_formats = mtk_video_formats_output,
@@ -386,6 +547,7 @@ static const struct mtk_vcodec_enc_pdata mt8173_avc_pdata = {
 };
 
 static const struct mtk_vcodec_enc_pdata mt8173_vp8_pdata = {
+	.venc_model_num = 8173,
 	.capture_formats = mtk_video_formats_capture_vp8,
 	.num_capture_formats = ARRAY_SIZE(mtk_video_formats_capture_vp8),
 	.output_formats = mtk_video_formats_output,
@@ -396,6 +558,7 @@ static const struct mtk_vcodec_enc_pdata mt8173_vp8_pdata = {
 };
 
 static const struct mtk_vcodec_enc_pdata mt8183_pdata = {
+	.venc_model_num = 8183,
 	.uses_ext = true,
 	.capture_formats = mtk_video_formats_capture_h264,
 	.num_capture_formats = ARRAY_SIZE(mtk_video_formats_capture_h264),
@@ -407,6 +570,7 @@ static const struct mtk_vcodec_enc_pdata mt8183_pdata = {
 };
 
 static const struct mtk_vcodec_enc_pdata mt8188_pdata = {
+	.venc_model_num = 8188,
 	.uses_ext = true,
 	.capture_formats = mtk_video_formats_capture_h264,
 	.num_capture_formats = ARRAY_SIZE(mtk_video_formats_capture_h264),
@@ -419,6 +583,7 @@ static const struct mtk_vcodec_enc_pdata mt8188_pdata = {
 };
 
 static const struct mtk_vcodec_enc_pdata mt8192_pdata = {
+	.venc_model_num = 8192,
 	.uses_ext = true,
 	.capture_formats = mtk_video_formats_capture_h264,
 	.num_capture_formats = ARRAY_SIZE(mtk_video_formats_capture_h264),
@@ -430,7 +595,19 @@ static const struct mtk_vcodec_enc_pdata mt8192_pdata = {
 };
 
 static const struct mtk_vcodec_enc_pdata mt8195_pdata = {
+	.venc_model_num = 8195,
 	.uses_ext = true,
+	.capture_formats = mtk_video_formats_capture_h264_hevc,
+	.num_capture_formats = ARRAY_SIZE(mtk_video_formats_capture_h264_hevc),
+	.output_formats = mtk_video_formats_output_p010,
+	.num_output_formats = ARRAY_SIZE(mtk_video_formats_output_p010),
+	.min_bitrate = 64,
+	.max_bitrate = 100000000,
+	.core_id = VENC_SYS,
+};
+
+static const struct mtk_vcodec_enc_pdata mt8189_pdata = {
+	.venc_model_num = 8189,
 	.capture_formats = mtk_video_formats_capture_h264,
 	.num_capture_formats = ARRAY_SIZE(mtk_video_formats_capture_h264),
 	.output_formats = mtk_video_formats_output,
@@ -438,6 +615,9 @@ static const struct mtk_vcodec_enc_pdata mt8195_pdata = {
 	.min_bitrate = 64,
 	.max_bitrate = 100000000,
 	.core_id = VENC_SYS,
+	/* larb7 sits in MM-IOMMU region 1 (4G-8G), as on MT8188 */
+	.uses_34bit = true,
+	.uses_comm = true,
 };
 
 static const struct of_device_id mtk_vcodec_enc_match[] = {
@@ -449,6 +629,7 @@ static const struct of_device_id mtk_vcodec_enc_match[] = {
 	{.compatible = "mediatek,mt8188-vcodec-enc", .data = &mt8188_pdata},
 	{.compatible = "mediatek,mt8192-vcodec-enc", .data = &mt8192_pdata},
 	{.compatible = "mediatek,mt8195-vcodec-enc", .data = &mt8195_pdata},
+	{.compatible = "mediatek,mt8189-vcodec-enc", .data = &mt8189_pdata},
 	{},
 };
 MODULE_DEVICE_TABLE(of, mtk_vcodec_enc_match);

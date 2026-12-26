@@ -275,8 +275,12 @@ static SUNXI_CCU_GATE(bus_de_clk,	"bus-de",	"ahb1",
 		      0x064, BIT(12), 0);
 static SUNXI_CCU_GATE(bus_gpu_clk,	"bus-gpu",	"ahb1",
 		      0x064, BIT(20), 0);
+/*
+ * The msgbox carries TF-A's SCPI calls to crust, the AR100 firmware; a board
+ * that runs crust reserves the msgbox node, so no OS driver holds this gate.
+ */
 static SUNXI_CCU_GATE(bus_msgbox_clk,	"bus-msgbox",	"ahb1",
-		      0x064, BIT(21), 0);
+		      0x064, BIT(21), CLK_IS_CRITICAL);
 static SUNXI_CCU_GATE(bus_spinlock_clk,	"bus-spinlock",	"ahb1",
 		      0x064, BIT(22), 0);
 
@@ -1035,6 +1039,7 @@ static struct ccu_mux_nb sun8i_h3_cpu_nb = {
 	.cm		= &cpux_clk.mux,
 	.delay_us	= 1, /* > 8 clock cycles at 24 MHz */
 	.bypass_index	= 1, /* index of 24 MHz oscillator */
+	.pll		= &pll_cpux_clk.common,
 };
 
 static int sun8i_h3_ccu_probe(struct platform_device *pdev)
@@ -1060,6 +1065,9 @@ static int sun8i_h3_ccu_probe(struct platform_device *pdev)
 	ret = devm_sunxi_ccu_probe(&pdev->dev, reg, desc);
 	if (ret)
 		return ret;
+
+	/* Let set_rate park the CPU itself, with interrupts off */
+	pll_cpux_clk.common.cpu_mux = &sun8i_h3_cpu_nb;
 
 	/* Gate then ungate PLL CPU after any rate changes */
 	ccu_pll_notifier_register(&sun8i_h3_pll_cpu_nb);

@@ -29,6 +29,16 @@ struct ccu_nkmp {
 	unsigned int		fixed_post_div;
 	unsigned int		max_rate;
 
+	/*
+	 * The factors determine_rate found last, for set_rate to reuse: a CPU
+	 * PLL's set_rate runs with the CPU parked on the 24 MHz oscillator, where
+	 * the factor search alone takes milliseconds. Both run under the clock
+	 * framework's prepare lock.
+	 */
+	unsigned long		cache_parent;
+	unsigned long		cache_rate;
+	unsigned long		cache_n, cache_k, cache_m, cache_p;
+
 	struct ccu_common	common;
 };
 

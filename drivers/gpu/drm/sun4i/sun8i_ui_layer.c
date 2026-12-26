@@ -37,9 +37,13 @@ static void sun8i_ui_layer_update_alpha(struct sun8i_mixer *mixer, int channel,
 
 	val = SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA(plane->state->alpha >> 8);
 
-	val |= (plane->state->alpha == DRM_BLEND_ALPHA_OPAQUE) ?
-		SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MODE_PIXEL :
-		SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MODE_COMBINED;
+	/* "None": the plane's alpha alone, the pixels' alpha ignored */
+	if (plane->state->pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE)
+		val |= SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MODE_LAYER;
+	else if (plane->state->alpha == DRM_BLEND_ALPHA_OPAQUE)
+		val |= SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MODE_PIXEL;
+	else
+		val |= SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MODE_COMBINED;
 
 	regmap_update_bits(mixer->engine.regs,
 			   SUN8I_MIXER_CHAN_UI_LAYER_ATTR(ch_base, overlay),
@@ -306,6 +310,8 @@ struct sun8i_layer *sun8i_ui_layer_init_one(struct drm_device *drm,
 
 	if (index == 0)
 		type = DRM_PLANE_TYPE_PRIMARY;
+	else if (index == mixer->cfg->ui_num - 1 && mixer->cfg->ui_num > 2)
+		type = DRM_PLANE_TYPE_CURSOR;
 
 	/* possible crtcs are set later */
 	ret = drm_universal_plane_init(drm, &layer->plane, 0,
@@ -330,6 +336,15 @@ struct sun8i_layer *sun8i_ui_layer_init_one(struct drm_device *drm,
 					     0, plane_cnt - 1);
 	if (ret) {
 		dev_err(drm->dev, "Couldn't add zpos property\n");
+		return ERR_PTR(ret);
+	}
+
+	ret = drm_plane_create_blend_mode_property(&layer->plane,
+						   BIT(DRM_MODE_BLEND_PREMULTI) |
+						   BIT(DRM_MODE_BLEND_COVERAGE) |
+						   BIT(DRM_MODE_BLEND_PIXEL_NONE));
+	if (ret) {
+		dev_err(drm->dev, "Couldn't add blend mode property\n");
 		return ERR_PTR(ret);
 	}
 

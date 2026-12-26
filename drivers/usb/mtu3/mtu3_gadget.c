@@ -275,8 +275,7 @@ static int mtu3_gadget_queue(struct usb_ep *ep,
 		__func__, mep->is_in ? "TX" : "RX", mreq->epnum, ep->name,
 		mreq, ep->maxpacket, mreq->request.length);
 
-	if (req->length > GPD_BUF_SIZE ||
-	    (mtu->gen2cp && req->length > GPD_BUF_SIZE_EL)) {
+	if (req->length > (mtu->gen2cp ? GPD_BUF_SIZE_EL : GPD_BUF_SIZE)) {
 		dev_warn(mtu->dev,
 			"req length > supported MAX:%d requested:%d\n",
 			mtu->gen2cp ? GPD_BUF_SIZE_EL : GPD_BUF_SIZE,
@@ -305,6 +304,7 @@ static int mtu3_gadget_queue(struct usb_ep *ep,
 
 	if (mtu3_prepare_transfer(mep)) {
 		ret = -EAGAIN;
+		usb_gadget_unmap_request(&mtu->g, req, mep->is_in);
 		goto error;
 	}
 

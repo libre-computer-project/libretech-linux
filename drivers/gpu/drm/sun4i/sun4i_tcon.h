@@ -10,6 +10,7 @@
 #ifndef __SUN4I_TCON_H__
 #define __SUN4I_TCON_H__
 
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc.h>
 
 #include <linux/kernel.h>
@@ -19,6 +20,7 @@
 
 #define SUN4I_TCON_GCTL_REG			0x0
 #define SUN4I_TCON_GCTL_TCON_ENABLE			BIT(31)
+#define SUN4I_TCON_GCTL_GAMMA_EN			BIT(30)
 #define SUN4I_TCON_GCTL_IOMAP_MASK			BIT(0)
 #define SUN4I_TCON_GCTL_IOMAP_TCON1			(1 << 0)
 #define SUN4I_TCON_GCTL_IOMAP_TCON0			(0 << 0)
@@ -165,6 +167,14 @@
 #define SUN4I_TCON_ECC_FIFO_REG			0xf8
 #define SUN4I_TCON_ECC_FIFO_EN				BIT(3)
 
+/*
+ * Debug register: sticky FIFO underflow flags, set when the channel's FIFO
+ * ran dry during scanout and cleared by writing 0 (the line counters in the
+ * rest of the register are read-only). Allwinner BSP tcon_debug_reg_t.
+ */
+#define SUN4I_TCON_DEBUG_REG			0xfc
+#define SUN4I_TCON_DEBUG_FIFO_UNDERFLOW(channel)	BIT(31 - (channel))
+
 #define SUN4I_TCON_CEU_CTL_REG			0x100
 #define SUN4I_TCON_CEU_MUL_RR_REG		0x110
 #define SUN4I_TCON_CEU_MUL_RG_REG		0x114
@@ -230,6 +240,7 @@
 #define SUN4I_TCON1_FILL_END2_REG		0x320
 #define SUN4I_TCON1_FILL_DATA2_REG		0x324
 #define SUN4I_TCON1_GAMMA_TABLE_REG		0x400
+#define SUN4I_TCON_GAMMA_TABLE_SIZE		256
 
 #define SUN4I_TCON_MAX_CHANNELS		2
 
@@ -243,7 +254,10 @@ struct sun4i_tcon_quirks {
 	bool    needs_edp_reset; /* a80 edp reset needed for tcon0 access */
 	bool	supports_lvds;   /* Does the TCON support an LVDS output? */
 	bool	polarity_in_ch0; /* some tcon1 channels have polarity bits in tcon0 pol register */
+	bool	has_gamma;	 /* TCON has 256-entry gamma LUT at 0x400 */
+	bool	has_fifo_underflow; /* debug register carries FIFO underflow flags */
 	u8	dclk_min_div;	/* minimum divider for TCON0 DCLK */
+	u8	tvdac_clk_mult;	/* channel 1 clock per pixel for a TV encoder (0: 1) */
 
 	/* callback to handle tcon muxing options */
 	int	(*set_mux)(struct sun4i_tcon *, const struct drm_encoder *);
@@ -284,6 +298,9 @@ struct sun4i_tcon {
 
 	int				id;
 
+	/* FIFO underruns seen, per channel (has_fifo_underflow) */
+	atomic_t			underruns[SUN4I_TCON_MAX_CHANNELS];
+
 	/* TCON list management */
 	struct list_head		list;
 };
@@ -297,6 +314,8 @@ void sun4i_tcon_mode_set(struct sun4i_tcon *tcon,
 			 const struct drm_display_mode *mode);
 void sun4i_tcon_set_status(struct sun4i_tcon *crtc,
 			   const struct drm_encoder *encoder, bool enable);
+void sun4i_tcon_set_gamma(struct sun4i_tcon *tcon,
+			  struct drm_color_lut *lut);
 
 extern const struct of_device_id sun4i_tcon_of_table[];
 

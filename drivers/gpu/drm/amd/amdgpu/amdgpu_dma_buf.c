@@ -38,10 +38,12 @@
 #include "amdgpu_xgmi.h"
 #include "amdgpu_vm.h"
 #include <drm/amdgpu_drm.h>
+#include <drm/ttm/ttm_placement.h>
 #include <drm/ttm/ttm_tt.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-fence-array.h>
 #include <linux/pci-p2pdma.h>
+#include <linux/pm_runtime.h>
 
 static const struct dma_buf_attach_ops amdgpu_dma_buf_attach_ops;
 
@@ -77,10 +79,10 @@ static struct amdgpu_device *dma_buf_attach_adev(struct dma_buf_attachment *atta
 static int amdgpu_dma_buf_attach(struct dma_buf *dmabuf,
 				 struct dma_buf_attachment *attach)
 {
-	struct amdgpu_device *attach_adev = dma_buf_attach_adev(attach);
 	struct drm_gem_object *obj = dmabuf->priv;
 	struct amdgpu_bo *bo = gem_to_amdgpu_bo(obj);
 	struct amdgpu_device *adev = amdgpu_ttm_adev(bo->tbo.bdev);
+	int r;
 
 	/*
 	 * Disable peer-to-peer access for DCC-enabled VRAM surfaces on GFX12+.
@@ -94,13 +96,71 @@ static int amdgpu_dma_buf_attach(struct dma_buf *dmabuf,
 	    bo->flags & AMDGPU_GEM_CREATE_GFX12_DCC)
 		attach->peer2peer = false;
 
-	if (!amdgpu_dmabuf_is_xgmi_accessible(attach_adev, bo) &&
-	    pci_p2pdma_distance(adev->pdev, attach->dev, false) < 0)
-		attach->peer2peer = false;
+	/*
+	 * Allow peer2peer for non-DCC VRAM buffers without pci_p2pdma_distance()
+	 * veto. On single-IOD AMD Threadripper systems (TRX50) with IOMMU off,
+	 * pci_p2pdma_distance() conservatively returns < 0 due to ACS
+	 * UpstreamFwd being set in registers (SBIOS default), but intra-chip
+	 * root-complex routing works. amdgpu_dma_buf_pin() and amdgpu_dma_buf_map()
+	 * handle graceful fallback if the actual DMA mapping fails.
+	 */
+
+	/*
+	 * Only allow P2P while the exporter is active, and keep it active
+	 * until detach.  With runtime PM disabled take a plain reference so
+	 * the put in detach stays balanced.
+	 */
+	if (attach->peer2peer) {
+		struct device *dev = adev_to_drm(adev)->dev;
+		int ret = pm_runtime_get_if_active(dev);
+
+		/*
+		 * An idle exporter is the case a peer read cares about: the
+		 * memory clock is on its bottom rung. Wake it instead of
+		 * dropping peer2peer and pinning the buffer in GTT.
+		 */
+		if (ret < 0)
+			pm_runtime_get_noresume(dev);
+		else if (!ret) {
+			ret = pm_runtime_resume_and_get(dev);
+			if (ret < 0)
+				attach->peer2peer = false;
+		}
+	}
+
+	r = dma_resv_lock(bo->tbo.base.resv, NULL);
+	if (r)
+		goto err_pm_put;
 
 	amdgpu_vm_bo_update_shared(bo);
 
+	dma_resv_unlock(bo->tbo.base.resv);
+
 	return 0;
+
+err_pm_put:
+	if (attach->peer2peer)
+		pm_runtime_put_autosuspend(adev_to_drm(adev)->dev);
+	return r;
+}
+
+/**
+ * amdgpu_dma_buf_detach - &dma_buf_ops.detach implementation
+ *
+ * @dmabuf: DMA-buf where we remove the attachment from
+ * @attach: the attachment to remove
+ *
+ * Drop the runtime PM reference taken in amdgpu_dma_buf_attach().
+ */
+static void amdgpu_dma_buf_detach(struct dma_buf *dmabuf,
+				  struct dma_buf_attachment *attach)
+{
+	struct drm_gem_object *obj = dmabuf->priv;
+	struct amdgpu_bo *bo = gem_to_amdgpu_bo(obj);
+	struct amdgpu_device *adev = amdgpu_ttm_adev(bo->tbo.bdev);
+
+	if (attach->peer2peer)
+		pm_runtime_put_autosuspend(adev_to_drm(adev)->dev);
 }
 
 /**
@@ -114,7 +174,9 @@ static int amdgpu_dma_buf_pin(struct dma_buf_attachment *attach)
 {
 	struct dma_buf *dmabuf = attach->dmabuf;
 	struct amdgpu_bo *bo = gem_to_amdgpu_bo(dmabuf->priv);
+	struct dma_buf_attachment *pin_attach = attach;
 	u32 domains = bo->allowed_domains;
+	int ret;
 
 	dma_resv_assert_held(dmabuf->resv);
 
@@ -140,7 +202,15 @@ static int amdgpu_dma_buf_pin(struct dma_buf_attachment *attach)
 	if (WARN_ON(!domains))
 		return -EINVAL;
 
-	return amdgpu_bo_pin(bo, domains);
+	ret = amdgpu_bo_pin(bo, domains);
+	if (ret)
+		return ret;
+
+	if (pin_attach->peer2peer && bo->tbo.resource &&
+	    bo->tbo.resource->mem_type == TTM_PL_VRAM)
+		amdgpu_dpm_p2p_vram_get(amdgpu_ttm_adev(bo->tbo.bdev));
+
+	return 0;
 }
 
 /**
@@ -154,8 +224,12 @@ static void amdgpu_dma_buf_unpin(struct dma_buf_attachment *attach)
 {
 	struct drm_gem_object *obj = attach->dmabuf->priv;
 	struct amdgpu_bo *bo = gem_to_amdgpu_bo(obj);
+	bool vram_peer = attach->peer2peer && bo->tbo.resource &&
+			 bo->tbo.resource->mem_type == TTM_PL_VRAM;
 
 	amdgpu_bo_unpin(bo);
+	if (vram_peer)
+		amdgpu_dpm_p2p_vram_put(amdgpu_ttm_adev(bo->tbo.bdev));
 }
 
 /**
@@ -329,6 +403,7 @@ static void amdgpu_dma_buf_vunmap(struct dma_buf *dma_buf, struct iosys_map *map
 
 const struct dma_buf_ops amdgpu_dmabuf_ops = {
 	.attach = amdgpu_dma_buf_attach,
+	.detach = amdgpu_dma_buf_detach,
 	.pin = amdgpu_dma_buf_pin,
 	.unpin = amdgpu_dma_buf_unpin,
 	.map_dma_buf = amdgpu_dma_buf_map,
@@ -485,12 +560,24 @@ amdgpu_dma_buf_move_notify(struct dma_buf_attachment *attach)
 				continue;
 		}
 
+		if (!amdgpu_vm_ready(vm)) {
+			dma_resv_unlock(resv);
+			continue;
+		}
+
 		/* Reserve fences for two SDMA page table updates */
 		r = dma_resv_reserve_fences(resv, 2);
 		if (!r)
 			r = amdgpu_vm_clear_freed(adev, vm, NULL);
+
+		/* Don't pass 'ticket' to amdgpu_vm_handle_moved: we want the clear=true
+		 * path to be used otherwise we might update the PT of another process
+		 * while it's using the BO.
+		 * With clear=true, amdgpu_vm_bo_update will sync to command submission
+		 * from the same VM.
+		 */
 		if (!r)
-			r = amdgpu_vm_handle_moved(adev, vm, ticket);
+			r = amdgpu_vm_handle_moved(adev, vm, NULL);
 
 		if (r && r != -EBUSY)
 			DRM_ERROR("Failed to invalidate VM page tables (%d))\n",

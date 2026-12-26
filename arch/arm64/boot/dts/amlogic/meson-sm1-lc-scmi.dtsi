@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2026 Libre Computer
+ *
+ * SM1 open-chain leaves: the open SC's SCMI package (meson-g12-lc-scmi.dtsi)
+ * and the devices it drives.  Never included by a -vendor leaf.
+ *
+ * The SC owns the CPU clock and VDDCPU_B, so the CPUs name its clock 0 and
+ * perf domain 0 (one cluster), and scmi-cpufreq scales them.  A board file may
+ * also give them a clkc clock, an OPP table or a cpu-supply for the vendor SC
+ * (the S905D3 CM does); those (and clock-latency) go here, so no direct driver touches what the SC
+ * drives.  VDDCPU_B's PWM (AO channel D) and its regulator stay described and
+ * are "reserved": operational, controlled by the firmware
+ *
+ *
+ */
+
+#include "meson-g12-lc-scmi.dtsi"
+
+&cpu0 {
+	clocks = <&scmi_clk 0>;
+	power-domains = <&scmi_perf 0>;
+	power-domain-names = "perf";
+	/delete-property/ operating-points-v2;
+	/delete-property/ cpu-supply;
+	/delete-property/ clock-latency;
+};
+
+&cpu1 {
+	clocks = <&scmi_clk 0>;
+	power-domains = <&scmi_perf 0>;
+	power-domain-names = "perf";
+	/delete-property/ operating-points-v2;
+	/delete-property/ cpu-supply;
+	/delete-property/ clock-latency;
+};
+
+&cpu2 {
+	clocks = <&scmi_clk 0>;
+	power-domains = <&scmi_perf 0>;
+	power-domain-names = "perf";
+	/delete-property/ operating-points-v2;
+	/delete-property/ cpu-supply;
+	/delete-property/ clock-latency;
+};
+
+&cpu3 {
+	clocks = <&scmi_clk 0>;
+	power-domains = <&scmi_perf 0>;
+	power-domain-names = "perf";
+	/delete-property/ operating-points-v2;
+	/delete-property/ cpu-supply;
+	/delete-property/ clock-latency;
+};
+
+&vddcpu_b {
+	status = "reserved";
+};
+
+/* channel D is the system controller's; an overlay may enable channel C */
+&pwm_AO_cd {
+	status = "reserved";
+	amlogic,reserved-channels = <1>;
+};

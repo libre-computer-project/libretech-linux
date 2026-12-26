@@ -141,10 +141,50 @@ struct aperture_range {
 static LIST_HEAD(apertures);
 static DEFINE_MUTEX(apertures_lock);
 
+/*
+ * Ranges a native driver has taken over with aperture_remove_conflicting_*().
+ * A firmware framebuffer that probes after the takeover -- typically a
+ * devicetree simple-framebuffer whose probe was deferred past the native
+ * driver's, which sysfb_disable() does not cover -- must not acquire one of
+ * them: it would register a second display device on hardware the native
+ * driver now programs. Protected by apertures_lock.
+ */
+struct aperture_claim {
+	resource_size_t base;
+	resource_size_t size;
+	struct list_head lh;
+};
+
+static LIST_HEAD(aperture_claims);
+
 static bool overlap(resource_size_t base1, resource_size_t end1,
 		    resource_size_t base2, resource_size_t end2)
 {
 	return (base1 < end2) && (end1 > base2);
+}
+
+static bool aperture_claimed(resource_size_t base, resource_size_t end)
+{
+	struct aperture_claim *c;
+
+	list_for_each_entry(c, &aperture_claims, lh)
+		if (overlap(base, end, c->base, c->base + c->size))
+			return true;
+	return false;
+}
+
+static void aperture_record_claim(resource_size_t base, resource_size_t size)
+{
+	struct aperture_claim *c;
+
+	if (aperture_claimed(base, base + size))
+		return;
+	c = kzalloc(sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return;	/* best effort: the takeover itself still proceeds */
+	c->base = base;
+	c->size = size;
+	list_add(&c->lh, &aperture_claims);
 }
 
 static void devm_aperture_acquire_release(void *data)
@@ -169,6 +209,13 @@ static int devm_aperture_acquire(struct device *dev,
 	struct aperture_range *ap;
 
 	mutex_lock(&apertures_lock);
+
+	if (aperture_claimed(base, end)) {
+		mutex_unlock(&apertures_lock);
+		dev_info(dev, "aperture %pa+%pa already taken over by a native driver\n",
+			 &base, &size);
+		return -ENODEV;
+	}
 
 	list_for_each(pos, &apertures) {
 		ap = container_of(pos, struct aperture_range, lh);
@@ -234,7 +281,9 @@ static void aperture_detach_platform_device(struct device *dev)
  * remove_conflicting_devices() et al. before calling this function.
  *
  * Returns:
- * 0 on success, or a negative errno value otherwise.
+ * 0 on success; -ENODEV if a native driver has already taken the range over
+ * with aperture_remove_conflicting_*(), so the firmware device has nothing to
+ * drive; or another negative errno value.
  */
 int devm_aperture_acquire_for_platform_device(struct platform_device *pdev,
 					      resource_size_t base,
@@ -250,6 +299,8 @@ static void aperture_detach_devices(resource_size_t base, resource_size_t size)
 	struct list_head *pos, *n;
 
 	mutex_lock(&apertures_lock);
+
+	aperture_record_claim(base, size);
 
 	list_for_each_safe(pos, n, &apertures) {
 		struct aperture_range *ap = container_of(pos, struct aperture_range, lh);

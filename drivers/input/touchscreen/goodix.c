@@ -1057,7 +1057,8 @@ static void goodix_read_config(struct goodix_ts_data *ts)
 	}
 
 	ts->int_trigger_type = ts->config[TRIGGER_LOC] & 0x03;
-	ts->max_touch_num = ts->config[MAX_CONTACTS_LOC] & 0x0f;
+	ts->max_touch_num = min(ts->config[MAX_CONTACTS_LOC] & 0x0f,
+				GOODIX_MAX_CONTACTS);
 
 	x_max = get_unaligned_le16(&ts->config[RESOLUTION_LOC]);
 	y_max = get_unaligned_le16(&ts->config[RESOLUTION_LOC + 2]);
@@ -1360,6 +1361,23 @@ reset:
 		error = goodix_reset(ts);
 		if (error)
 			return error;
+	} else if (ts->gpiod_rst && !ts->gpiod_int) {
+		/*
+		 * A reset line but no INT line to select the address with:
+		 * the Raspberry Pi Touch Display 2 drives the GT911's reset
+		 * from its panel MCU, which holds it in reset from its own
+		 * probe, and routes no INT.  Pulse the reset and release it;
+		 * the controller keeps its strapped address.
+		 */
+		error = gpiod_direction_output(ts->gpiod_rst, 0);
+		if (!error) {
+			msleep(20);			/* T2: > 10ms */
+			error = gpiod_direction_output(ts->gpiod_rst, 1);
+		}
+		if (error)
+			return dev_err_probe(&client->dev, error,
+					     "Failed to release the reset line\n");
+		msleep(50);				/* T5: firmware up */
 	}
 
 	error = goodix_i2c_test(client);

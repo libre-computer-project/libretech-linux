@@ -55,6 +55,17 @@
 #define MT8192_CORE0_WDT_IRQ		0x10030
 #define MT8192_CORE0_WDT_CFG		0x10034
 
+/*
+ * MT8189 keeps the MT8192 SCP layout except for the SCP-to-host and
+ * SCP-to-SPM IPC clear registers, and needs the bus-master domain of the
+ * SCP set before it runs. Offsets and value from the ChromeOS MT8189
+ * SCP driver (chromeos-6.6 43baed6535e55).
+ */
+#define MT8189_SCP2APMCU_IPC_CLR	0x30010
+#define MT8189_SCP2SPM_IPC_CLR		0x30018
+#define MT8189_SCP_SECURE_DOMAIN	0xA080
+#define MT8189_SCP_DOMAIN_VAL		0x3303003
+
 #define MT8195_SYS_STATUS		0x4004
 #define MT8195_CORE0_WDT		BIT(16)
 #define MT8195_CORE1_WDT		BIT(17)
@@ -115,6 +126,21 @@ struct mtk_scp_of_data {
 
 	size_t ipi_buf_offset;
 	const struct mtk_scp_sizes_data *scp_sizes;
+
+	/*
+	 * ELF e_machine for the coredump this core's firmware should be
+	 * labelled with. It is NOT uniform across the SoCs this driver
+	 * supports: the MT8183/MT8186 SCP is an ARM Cortex-M, while the
+	 * MT8192-class core is RV32. Read off the shipped blobs --
+	 *   linux-firmware mediatek/mt8183/scp.img  -> "ARM, EABI5"
+	 *   linux-firmware mediatek/mt8186/scp.img  -> "ARM, EABI5"
+	 *   linux-firmware mediatek/mt8188/scp_c0.img -> "UCB RISC-V, RVC"
+	 *   linux-firmware mediatek/mt8192/scp.img  -> "UCB RISC-V, RVC"
+	 *   linux-firmware mediatek/mt8195/scp.img  -> "UCB RISC-V, RVC"
+	 * -- so it belongs in the per-SoC data, not at the scp_coredump() call
+	 * site.
+	 */
+	u16 elf_machine;
 };
 
 struct mtk_scp_of_cluster {

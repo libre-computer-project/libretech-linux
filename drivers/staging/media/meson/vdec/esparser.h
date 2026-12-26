@@ -24,6 +24,34 @@ int esparser_power_up(struct amvdec_session *sess);
 int esparser_queue_eos(struct amvdec_core *core, const u8 *data, u32 len);
 
 /**
+ * struct esparser_vififo_copy - the VIFIFO input since the firmware started
+ *
+ * @vaddr: coherent copy, followed by the parser's search pattern
+ * @paddr: its DMA address
+ * @len: bytes of input
+ */
+struct esparser_vififo_copy {
+	void *vaddr;
+	dma_addr_t paddr;
+	u32 len;
+};
+
+int esparser_vififo_save(struct amvdec_session *sess, u32 max,
+			 struct esparser_vififo_copy *copy);
+int esparser_vififo_restore(struct amvdec_session *sess,
+			    struct esparser_vififo_copy *copy, bool write);
+
+/**
+ * esparser_queue() - queue a single source buffer to the ESPARSER
+ *
+ * @sess: decoder session
+ * @vbuf: source buffer to queue
+ *
+ * Returns 0 on success, -EAGAIN if VIFIFO is full, or error code.
+ */
+int esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf);
+
+/**
  * esparser_queue_all_src() - work handler that writes as many src buffers
  * as possible to the ESPARSER
  *

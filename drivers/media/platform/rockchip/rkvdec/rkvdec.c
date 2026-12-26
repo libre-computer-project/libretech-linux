@@ -9,6 +9,7 @@
  * Copyright (C) 2011 Samsung Electronics Co., Ltd.
  */
 
+#include <drm/twod.h>
 #include <linux/clk.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
@@ -139,7 +140,7 @@ static int rkvdec_s_ctrl(struct v4l2_ctrl *ctrl)
 	if (!desc->ops->get_image_fmt)
 		return 0;
 
-	image_fmt = desc->ops->get_image_fmt(ctx, ctrl);
+	image_fmt = desc->ops->get_image_fmt(ctx, ctrl->id, ctrl->p_new);
 	if (rkvdec_image_fmt_changed(ctx, image_fmt)) {
 		vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
 				     V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
@@ -156,6 +157,67 @@ static int rkvdec_s_ctrl(struct v4l2_ctrl *ctrl)
 static const struct v4l2_ctrl_ops rkvdec_ctrl_ops = {
 	.try_ctrl = rkvdec_try_ctrl,
 	.s_ctrl = rkvdec_s_ctrl,
+};
+
+static const struct rkvdec_ctrl_desc rkvdec_hevc_ctrl_descs[] = {
+	{
+		.cfg.id = V4L2_CID_STATELESS_HEVC_SLICE_PARAMS,
+		.cfg.flags = V4L2_CTRL_FLAG_DYNAMIC_ARRAY,
+		.cfg.type = V4L2_CTRL_TYPE_HEVC_SLICE_PARAMS,
+		.cfg.dims = { 600 },
+	},
+	{
+		.cfg.id = V4L2_CID_STATELESS_HEVC_SPS,
+		.cfg.ops = &rkvdec_ctrl_ops,
+	},
+	{
+		.cfg.id = V4L2_CID_STATELESS_HEVC_PPS,
+	},
+	{
+		.cfg.id = V4L2_CID_STATELESS_HEVC_SCALING_MATRIX,
+	},
+	{
+		.cfg.id = V4L2_CID_STATELESS_HEVC_DECODE_PARAMS,
+	},
+	{
+		.cfg.id = V4L2_CID_STATELESS_HEVC_DECODE_MODE,
+		.cfg.min = V4L2_STATELESS_HEVC_DECODE_MODE_FRAME_BASED,
+		.cfg.max = V4L2_STATELESS_HEVC_DECODE_MODE_FRAME_BASED,
+		.cfg.def = V4L2_STATELESS_HEVC_DECODE_MODE_FRAME_BASED,
+	},
+	{
+		.cfg.id = V4L2_CID_STATELESS_HEVC_START_CODE,
+		.cfg.min = V4L2_STATELESS_HEVC_START_CODE_ANNEX_B,
+		.cfg.def = V4L2_STATELESS_HEVC_START_CODE_ANNEX_B,
+		.cfg.max = V4L2_STATELESS_HEVC_START_CODE_ANNEX_B,
+	},
+	{
+		.cfg.id = V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
+		.cfg.min = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN,
+		.cfg.max = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10,
+		.cfg.def = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN,
+	},
+	{
+		.cfg.id = V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
+		.cfg.min = V4L2_MPEG_VIDEO_HEVC_LEVEL_1,
+		.cfg.max = V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1,
+	},
+};
+
+static const struct rkvdec_ctrls rkvdec_hevc_ctrls = {
+	.ctrls = rkvdec_hevc_ctrl_descs,
+	.num_ctrls = ARRAY_SIZE(rkvdec_hevc_ctrl_descs),
+};
+
+static const struct rkvdec_decoded_fmt_desc rkvdec_hevc_decoded_fmts[] = {
+	{
+		.fourcc = V4L2_PIX_FMT_NV12,
+		.image_fmt = RKVDEC_IMG_FMT_420_8BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_NV15,
+		.image_fmt = RKVDEC_IMG_FMT_420_10BIT,
+	},
 };
 
 static const struct rkvdec_ctrl_desc rkvdec_h264_ctrl_descs[] = {
@@ -227,6 +289,7 @@ static const struct rkvdec_decoded_fmt_desc rkvdec_h264_decoded_fmts[] = {
 static const struct rkvdec_ctrl_desc rkvdec_vp9_ctrl_descs[] = {
 	{
 		.cfg.id = V4L2_CID_STATELESS_VP9_FRAME,
+		.cfg.ops = &rkvdec_ctrl_ops,
 	},
 	{
 		.cfg.id = V4L2_CID_STATELESS_VP9_COMPRESSED_HDR,
@@ -253,6 +316,25 @@ static const struct rkvdec_decoded_fmt_desc rkvdec_vp9_decoded_fmts[] = {
 
 static const struct rkvdec_coded_fmt_desc rkvdec_coded_fmts[] = {
 	{
+		.fourcc = V4L2_PIX_FMT_HEVC_SLICE,
+		.frmsize = {
+			.min_width = 64,
+			.max_width = 4096,
+			.step_width = 64,
+			.min_height = 64,
+			.max_height = 2304,
+			.step_height = 16,
+		},
+		.ctrls = &rkvdec_hevc_ctrls,
+		.ops = &rkvdec_hevc_fmt_ops,
+		.num_decoded_fmts = ARRAY_SIZE(rkvdec_hevc_decoded_fmts),
+		.decoded_fmts = rkvdec_hevc_decoded_fmts,
+		.request_ctrls = {
+			V4L2_CID_STATELESS_HEVC_DECODE_PARAMS,
+			V4L2_CID_STATELESS_HEVC_SLICE_PARAMS,
+		},
+	},
+	{
 		.fourcc = V4L2_PIX_FMT_H264_SLICE,
 		.frmsize = {
 			.min_width = 64,
@@ -267,6 +349,7 @@ static const struct rkvdec_coded_fmt_desc rkvdec_coded_fmts[] = {
 		.num_decoded_fmts = ARRAY_SIZE(rkvdec_h264_decoded_fmts),
 		.decoded_fmts = rkvdec_h264_decoded_fmts,
 		.subsystem_flags = VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF,
+		.request_ctrls = { V4L2_CID_STATELESS_H264_DECODE_PARAMS },
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_VP9_FRAME,
@@ -282,6 +365,9 @@ static const struct rkvdec_coded_fmt_desc rkvdec_coded_fmts[] = {
 		.ops = &rkvdec_vp9_fmt_ops,
 		.num_decoded_fmts = ARRAY_SIZE(rkvdec_vp9_decoded_fmts),
 		.decoded_fmts = rkvdec_vp9_decoded_fmts,
+		.capture_grows = true,
+		.request_ctrls = { V4L2_CID_STATELESS_VP9_FRAME },
+		.min_picture = 64,
 	}
 };
 
@@ -326,10 +412,10 @@ static int rkvdec_enum_framesizes(struct file *file, void *priv,
 		return -EINVAL;
 
 	fsize->type = V4L2_FRMSIZE_TYPE_CONTINUOUS;
-	fsize->stepwise.min_width = 1;
+	fsize->stepwise.min_width = max(fmt->min_picture, 1);
 	fsize->stepwise.max_width = fmt->frmsize.max_width;
 	fsize->stepwise.step_width = 1;
-	fsize->stepwise.min_height = 1;
+	fsize->stepwise.min_height = max(fmt->min_picture, 1);
 	fsize->stepwise.max_height = fmt->frmsize.max_height;
 	fsize->stepwise.step_height = 1;
 
@@ -419,21 +505,82 @@ static int rkvdec_s_capture_fmt(struct file *file, void *priv,
 				struct v4l2_format *f)
 {
 	struct rkvdec_ctx *ctx = file_to_rkvdec_ctx(file);
+	const struct v4l2_pix_format_mplane *cur = &ctx->decoded_fmt.fmt.pix_mp;
 	struct vb2_queue *vq;
 	int ret;
 
-	/* Change not allowed if queue is busy */
+	/*
+	 * Change not allowed if queue is busy, but for growing a format whose
+	 * buffers each keep the layout they were decoded with: a VP9 frame may
+	 * grow at an inter frame (spatial layers), and then the buffers must
+	 * stay, for it predicts from them. Those queued already would be too
+	 * small, so none may be.
+	 */
 	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
 			     V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
-	if (vb2_is_busy(vq))
+	if (vb2_is_busy(vq) &&
+	    (!ctx->coded_fmt_desc->capture_grows || vq->queued_count))
 		return -EBUSY;
 
 	ret = rkvdec_try_capture_fmt(file, priv, f);
 	if (ret)
 		return ret;
 
+	if (vb2_is_busy(vq) && (f->fmt.pix_mp.pixelformat != cur->pixelformat ||
+				f->fmt.pix_mp.width < cur->width ||
+				f->fmt.pix_mp.height < cur->height))
+		return -EBUSY;
+
 	ctx->decoded_fmt = *f;
 	return 0;
+}
+
+/*
+ * The image format to begin with after the coded format was set. A client may
+ * send the SPS that the control holds already. This does not change the control,
+ * so rkvdec_s_ctrl() is not called: take the format from the held SPS here. It
+ * may be left from another stream; the next one then changes the control.
+ */
+static enum rkvdec_image_fmt rkvdec_initial_image_fmt(struct rkvdec_ctx *ctx)
+{
+	const struct rkvdec_coded_fmt_desc *desc = ctx->coded_fmt_desc;
+	enum rkvdec_image_fmt image_fmt = RKVDEC_IMG_FMT_ANY;
+	struct v4l2_ctrl *ctrl;
+	bool is_set;
+	u32 id;
+
+	switch (desc->fourcc) {
+	case V4L2_PIX_FMT_H264_SLICE:
+		id = V4L2_CID_STATELESS_H264_SPS;
+		break;
+	case V4L2_PIX_FMT_HEVC_SLICE:
+		id = V4L2_CID_STATELESS_HEVC_SPS;
+		break;
+	default:
+		return RKVDEC_IMG_FMT_ANY;
+	}
+
+	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl, id);
+	if (!ctrl || !desc->ops->get_image_fmt)
+		return RKVDEC_IMG_FMT_ANY;
+
+	/* p_new may hold a value that was only tried, or refused */
+	v4l2_ctrl_lock(ctrl);
+	if (id == V4L2_CID_STATELESS_H264_SPS)
+		/* The control framework sets chroma_format_idc below High */
+		is_set = ctrl->p_cur.p_h264_sps->profile_idc ||
+			 ctrl->p_cur.p_h264_sps->chroma_format_idc;
+	else
+		is_set = ctrl->p_cur.p_hevc_sps->pic_width_in_luma_samples;
+	if (is_set)
+		image_fmt = desc->ops->get_image_fmt(ctx, id, ctrl->p_cur);
+	v4l2_ctrl_unlock(ctrl);
+
+	/* An SPS set under another codec was not checked against this one */
+	if (!rkvdec_enum_decoded_fmt(ctx, 0, image_fmt))
+		return RKVDEC_IMG_FMT_ANY;
+
+	return image_fmt;
 }
 
 static int rkvdec_s_output_fmt(struct file *file, void *priv,
@@ -485,7 +632,7 @@ static int rkvdec_s_output_fmt(struct file *file, void *priv,
 	 *
 	 * Note that this will propagates any size changes to the decoded format.
 	 */
-	ctx->image_fmt = RKVDEC_IMG_FMT_ANY;
+	ctx->image_fmt = rkvdec_initial_image_fmt(ctx);
 	rkvdec_reset_decoded_fmt(ctx);
 
 	/* Propagate colorspace information to capture. */
@@ -543,6 +690,24 @@ static int rkvdec_enum_capture_fmt(struct file *file, void *priv,
 	return 0;
 }
 
+static int rkvdec_remove_bufs(struct file *file, void *priv,
+			      struct v4l2_remove_buffers *d)
+{
+	struct rkvdec_ctx *ctx = file_to_rkvdec_ctx(file);
+	struct vb2_queue *src_vq;
+
+	/*
+	 * A dequeued CAPTURE buffer may be a reference of the frame the
+	 * hardware is decoding, which holds an OUTPUT buffer until it is done.
+	 */
+	src_vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
+				 V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	if (src_vq->queued_count)
+		return -EBUSY;
+
+	return v4l2_m2m_ioctl_remove_bufs(file, priv, d);
+}
+
 static const struct v4l2_ioctl_ops rkvdec_ioctl_ops = {
 	.vidioc_querycap = rkvdec_querycap,
 	.vidioc_enum_framesizes = rkvdec_enum_framesizes,
@@ -562,6 +727,7 @@ static const struct v4l2_ioctl_ops rkvdec_ioctl_ops = {
 	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
 	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
 	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
+	.vidioc_remove_bufs = rkvdec_remove_bufs,
 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 
 	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
@@ -582,10 +748,18 @@ static int rkvdec_queue_setup(struct vb2_queue *vq, unsigned int *num_buffers,
 	struct v4l2_format *f;
 	unsigned int i;
 
-	if (V4L2_TYPE_IS_OUTPUT(vq->type))
+	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
 		f = &ctx->coded_fmt;
-	else
+	} else {
 		f = &ctx->decoded_fmt;
+
+		/* See rkvdec_hevc_mark_end() for why a narrow picture is mapped. */
+		if (ctx->coded_fmt_desc->ops->complete_without_rdy &&
+		    f->fmt.pix_mp.width <= 128)
+			vq->dma_attrs &= ~DMA_ATTR_NO_KERNEL_MAPPING;
+		else
+			vq->dma_attrs |= DMA_ATTR_NO_KERNEL_MAPPING;
+	}
 
 	if (*num_planes) {
 		if (*num_planes != f->fmt.pix_mp.num_planes)
@@ -602,6 +776,62 @@ static int rkvdec_queue_setup(struct vb2_queue *vq, unsigned int *num_buffers,
 	}
 
 	return 0;
+}
+
+/*
+ * The hardware fetches past the end of the stream. On the RK3399, what an older
+ * and longer H.264 stream left there makes an HEVC job after it time out, with
+ * its picture not written. Rockchip's MPP zeroes the bytes up to the length it
+ * gives the hardware: up to a multiple of 16, and 64 more for HEVC, 128 for VP9.
+ * Zero the most of these for every codec, as far as the buffer goes. Not in an
+ * imported buffer: what lies behind the stream there belongs to the client.
+ */
+#define RKVDEC_STREAM_ALIGN	16
+#define RKVDEC_STREAM_TAIL	128
+
+static void rkvdec_pad_stream(struct vb2_buffer *vb)
+{
+	struct rkvdec_coded_buffer *buf = vb2_to_rkvdec_coded_buf(vb);
+	size_t size = vb2_plane_size(vb, 0);
+	size_t len = vb2_get_plane_payload(vb, 0);
+	void *vaddr;
+	size_t end;
+
+	buf->padded = false;
+	buf->tail = 0;
+
+	if (vb->memory != VB2_MEMORY_MMAP || len > size)
+		return;
+
+	end = min(round_up(len, RKVDEC_STREAM_ALIGN) + RKVDEC_STREAM_TAIL, size);
+
+	if (end > len) {
+		vaddr = vb2_plane_vaddr(vb, 0);
+		if (!vaddr)
+			return;
+
+		memset(vaddr + len, 0, end - len);
+	}
+
+	buf->tail = end - len;
+	buf->padded = true;
+}
+
+/*
+ * The stream length for the hardware: up to a multiple of 16 and @extra bytes
+ * more, but only over bytes that rkvdec_pad_stream() zeroed. A stream that fills
+ * its buffer gets less, down to its own length. @unpadded is the length for a
+ * buffer that the driver did not write to.
+ */
+u32 rkvdec_stream_len(struct vb2_buffer *vb, u32 extra, u32 unpadded)
+{
+	const struct rkvdec_coded_buffer *buf = vb2_to_rkvdec_coded_buf(vb);
+	u32 len = vb2_get_plane_payload(vb, 0);
+
+	if (!buf->padded)
+		return unpadded;
+
+	return min(round_up(len, RKVDEC_STREAM_ALIGN) + extra, len + buf->tail);
 }
 
 static int rkvdec_buf_prepare(struct vb2_buffer *vb)
@@ -630,6 +860,8 @@ static int rkvdec_buf_prepare(struct vb2_buffer *vb)
 	 */
 	if (V4L2_TYPE_IS_CAPTURE(vq->type))
 		vb2_set_plane_payload(vb, 0, f->fmt.pix_mp.plane_fmt[0].sizeimage);
+	else
+		rkvdec_pad_stream(vb);
 
 	return 0;
 }
@@ -727,8 +959,34 @@ static const struct vb2_ops rkvdec_queue_ops = {
 	.stop_streaming = rkvdec_stop_streaming,
 };
 
+/* Whether the request carries the controls that describe its picture */
+static bool rkvdec_request_has_ctrls(struct media_request *req,
+				     struct rkvdec_ctx *ctx)
+{
+	const struct rkvdec_coded_fmt_desc *desc = ctx->coded_fmt_desc;
+	struct v4l2_ctrl_handler *hdl;
+	bool found = true;
+	unsigned int i;
+
+	hdl = v4l2_ctrl_request_hdl_find(req, &ctx->ctrl_hdl);
+	if (!hdl)
+		return !desc->request_ctrls[0];
+
+	for (i = 0; i < ARRAY_SIZE(desc->request_ctrls); i++) {
+		u32 id = desc->request_ctrls[i];
+
+		if (id && !v4l2_ctrl_request_hdl_ctrl_find(hdl, id))
+			found = false;
+	}
+	v4l2_ctrl_request_hdl_put(hdl);
+
+	return found;
+}
+
 static int rkvdec_request_validate(struct media_request *req)
 {
+	struct media_request_object *obj;
+	struct rkvdec_ctx *ctx = NULL;
 	unsigned int count;
 
 	count = vb2_request_buffer_cnt(req);
@@ -736,6 +994,26 @@ static int rkvdec_request_validate(struct media_request *req)
 		return -ENOENT;
 	else if (count > 1)
 		return -EINVAL;
+
+	list_for_each_entry(obj, &req->objects, list) {
+		struct vb2_buffer *vb;
+
+		if (vb2_request_object_is_buffer(obj)) {
+			vb = container_of(obj, struct vb2_buffer, req_obj);
+			ctx = vb2_get_drv_priv(vb->vb2_queue);
+			break;
+		}
+	}
+	if (!ctx)
+		return -ENOENT;
+
+	/*
+	 * Without them the picture would decode with the previous one's
+	 * parameters, or with the controls' defaults (a VP9 frame of 1x1 with
+	 * no references), and the hardware can then read unmapped memory.
+	 */
+	if (!rkvdec_request_has_ctrls(req, ctx))
+		return -ENOENT;
 
 	return vb2_request_validate(req);
 }
@@ -794,6 +1072,18 @@ void rkvdec_run_postamble(struct rkvdec_ctx *ctx, struct rkvdec_run *run)
 		v4l2_ctrl_request_complete(src_req, &ctx->ctrl_hdl);
 }
 
+void rkvdec_quirks_disable_qos(struct rkvdec_ctx *ctx)
+{
+	struct rkvdec_dev *rkvdec = ctx->dev;
+	u32 reg;
+
+	/* Set undocumented swreg_block_gating_e field */
+	reg = readl(rkvdec->regs + RKVDEC_REG_QOS_CTRL);
+	reg &= GENMASK(31, 16);
+	reg |= 0xEFFF;
+	writel(reg, rkvdec->regs + RKVDEC_REG_QOS_CTRL);
+}
+
 static void rkvdec_device_run(void *priv)
 {
 	struct rkvdec_ctx *ctx = priv;
@@ -803,6 +1093,8 @@ static void rkvdec_device_run(void *priv)
 
 	if (WARN_ON(!desc))
 		return;
+
+	twod_decoder_report_job(rkvdec->twod_dec_reg);
 
 	ret = pm_runtime_resume_and_get(rkvdec->dev);
 	if (ret < 0) {
@@ -835,12 +1127,12 @@ static int rkvdec_queue_init(void *priv,
 
 	/*
 	 * Driver does mostly sequential access, so sacrifice TLB efficiency
-	 * for faster allocation. Also, no CPU access on the source queue,
-	 * so no kernel mapping needed.
+	 * for faster allocation. The source queue keeps a kernel mapping: the
+	 * HEVC backend reads slice headers to strip their extensions
+	 * (rkvdec-hevc-ext.c), and the bytes behind the stream are zeroed.
 	 */
-	src_vq->dma_attrs = DMA_ATTR_ALLOC_SINGLE_PAGES |
-			    DMA_ATTR_NO_KERNEL_MAPPING;
-	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	src_vq->dma_attrs = DMA_ATTR_ALLOC_SINGLE_PAGES;
+	src_vq->buf_struct_size = sizeof(struct rkvdec_coded_buffer);
 	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	src_vq->lock = &rkvdec->vdev_lock;
 	src_vq->dev = rkvdec->v4l2_dev.dev;
@@ -863,6 +1155,14 @@ static int rkvdec_queue_init(void *priv,
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst_vq->lock = &rkvdec->vdev_lock;
 	dst_vq->dev = rkvdec->v4l2_dev.dev;
+	/*
+	 * Room for two frame pools: on a mid-stream re-init (a new SPS, a
+	 * resolution change) a VA-API client allocates the new pool's
+	 * surfaces while frames of the old one still wait to be output, so
+	 * both are allocated at once. Two 20-buffer pools pass the default
+	 * VB2_MAX_FRAME (32) and the second CREATE_BUFS fails with ENOBUFS.
+	 */
+	dst_vq->max_num_buffers = 64;
 
 	return vb2_queue_init(dst_vq);
 }
@@ -1087,8 +1387,15 @@ static irqreturn_t rkvdec_irq_handler(int irq, void *priv)
 			rkvdec_iommu_restore(rkvdec);
 	}
 
-	if (cancel_delayed_work(&rkvdec->watchdog_work))
+	if (cancel_delayed_work(&rkvdec->watchdog_work)) {
+		const struct rkvdec_coded_fmt_ops *ops = ctx->coded_fmt_desc->ops;
+
+		if (state == VB2_BUF_STATE_ERROR && ops->complete_without_rdy &&
+		    ops->complete_without_rdy(ctx, status))
+			state = VB2_BUF_STATE_DONE;
+
 		rkvdec_job_finish(ctx, state);
+	}
 
 	return IRQ_HANDLED;
 }
@@ -1110,6 +1417,10 @@ static void rkvdec_watchdog_func(struct work_struct *work)
 }
 
 static const struct of_device_id of_rkvdec_match[] = {
+	{
+		.compatible = "rockchip,rk3328-vdec",
+		.data = (void *)RKVDEC_QUIRK_DISABLE_QOS,
+	},
 	{ .compatible = "rockchip,rk3399-vdec" },
 	{ /* sentinel */ }
 };
@@ -1131,6 +1442,7 @@ static int rkvdec_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, rkvdec);
 	rkvdec->dev = &pdev->dev;
+	rkvdec->quirks = (unsigned long)of_device_get_match_data(&pdev->dev);
 	mutex_init(&rkvdec->vdev_lock);
 	INIT_DELAYED_WORK(&rkvdec->watchdog_work, rkvdec_watchdog_func);
 
@@ -1160,8 +1472,8 @@ static int rkvdec_probe(struct platform_device *pdev)
 	vb2_dma_contig_set_max_seg_size(&pdev->dev, DMA_BIT_MASK(32));
 
 	irq = platform_get_irq(pdev, 0);
-	if (irq <= 0)
-		return -ENXIO;
+	if (irq < 0)
+		return irq;
 
 	ret = devm_request_threaded_irq(&pdev->dev, irq, NULL,
 					rkvdec_irq_handler, IRQF_ONESHOT,
@@ -1188,6 +1500,8 @@ static int rkvdec_probe(struct platform_device *pdev)
 		}
 	}
 
+	rkvdec->twod_dec_reg = twod_decoder_register_global("rkvdec", 100, 130000);
+
 	return 0;
 
 err_disable_runtime_pm:
@@ -1201,6 +1515,8 @@ static void rkvdec_remove(struct platform_device *pdev)
 	struct rkvdec_dev *rkvdec = platform_get_drvdata(pdev);
 
 	cancel_delayed_work_sync(&rkvdec->watchdog_work);
+	twod_decoder_unregister(rkvdec->twod_dec_reg);
+	rkvdec->twod_dec_reg = NULL;
 
 	rkvdec_v4l2_cleanup(rkvdec);
 	pm_runtime_disable(&pdev->dev);
@@ -1229,9 +1545,42 @@ static int rkvdec_runtime_suspend(struct device *dev)
 }
 #endif
 
+#ifdef CONFIG_PM_SLEEP
+/*
+ * User space is frozen by now, but the requests it queued still run one after
+ * the other. Let the running one end, by its interrupt or by the watchdog, and
+ * start no other before the resume.
+ */
+static int rkvdec_suspend(struct device *dev)
+{
+	struct rkvdec_dev *rkvdec = dev_get_drvdata(dev);
+	int ret;
+
+	v4l2_m2m_suspend(rkvdec->m2m_dev);
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		v4l2_m2m_resume(rkvdec->m2m_dev);
+
+	return ret;
+}
+
+static int rkvdec_resume(struct device *dev)
+{
+	struct rkvdec_dev *rkvdec = dev_get_drvdata(dev);
+	int ret;
+
+	ret = pm_runtime_force_resume(dev);
+
+	/* Also after an error: each job tries to resume again, or ends with an error */
+	v4l2_m2m_resume(rkvdec->m2m_dev);
+
+	return ret;
+}
+#endif
+
 static const struct dev_pm_ops rkvdec_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
-				pm_runtime_force_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(rkvdec_suspend, rkvdec_resume)
 	SET_RUNTIME_PM_OPS(rkvdec_runtime_suspend, rkvdec_runtime_resume, NULL)
 };
 
@@ -1249,3 +1598,4 @@ module_platform_driver(rkvdec_driver);
 MODULE_AUTHOR("Boris Brezillon <boris.brezillon@collabora.com>");
 MODULE_DESCRIPTION("Rockchip Video Decoder driver");
 MODULE_LICENSE("GPL v2");
+MODULE_IMPORT_NS("DMA_BUF");

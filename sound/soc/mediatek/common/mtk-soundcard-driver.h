@@ -40,6 +40,12 @@ struct mtk_soundcard_pdata {
 	const struct mtk_sof_priv *sof_priv;
 
 	int (*soc_probe)(struct mtk_soc_card_data *card_data, bool legacy);
+	/*
+	 * Optional: whether the DSP named by mediatek,adsp can serve this card on
+	 * this system (firmware may keep the DSP out of the AFE): 1 yes, 0 no, or
+	 * -EPROBE_DEFER while the fact is not readable yet. Absent means yes.
+	 */
+	int (*dsp_usable)(struct device *dev);
 };
 
 /* Common playback/capture card startup ops */

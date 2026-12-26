@@ -12,6 +12,7 @@
 #include "panfrost_device.h"
 #include "panfrost_devfreq.h"
 #include "panfrost_features.h"
+#include "panfrost_gem.h"
 #include "panfrost_issues.h"
 #include "panfrost_gpu.h"
 #include "panfrost_job.h"
@@ -266,6 +267,8 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 	if (err)
 		goto out_job;
 
+	panfrost_gem_init(pfdev);
+
 	return 0;
 out_job:
 	panfrost_job_fini(pfdev);
@@ -401,11 +404,15 @@ bool panfrost_exception_needs_reset(const struct panfrost_device *pfdev,
 
 void panfrost_device_reset(struct panfrost_device *pfdev)
 {
+	guard(rwsem_write)(&pfdev->reset.lock);
+
 	panfrost_gpu_soft_reset(pfdev);
 
 	panfrost_gpu_power_on(pfdev);
 	panfrost_mmu_reset(pfdev);
 	panfrost_job_enable_interrupts(pfdev);
+
+	panfrost_perfcnt_reset(pfdev);
 }
 
 static int panfrost_device_runtime_resume(struct device *dev)
@@ -429,8 +436,23 @@ static int panfrost_device_runtime_resume(struct device *dev)
 		}
 	}
 
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_CLK_UNPREPARE)) {
+		ret = clk_prepare_enable(pfdev->clock);
+		if (ret)
+			return ret;
+
+		if (pfdev->bus_clock) {
+			ret = clk_prepare_enable(pfdev->bus_clock);
+			if (ret) {
+				clk_disable_unprepare(pfdev->clock);
+				return ret;
+			}
+		}
+	}
+
 	panfrost_device_reset(pfdev);
 	panfrost_devfreq_resume(pfdev);
+	panfrost_job_hold_irq_cpu(pfdev);
 
 	return 0;
 
@@ -454,6 +476,7 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 	panfrost_job_suspend_irq(pfdev);
 	panfrost_mmu_suspend_irq(pfdev);
 	panfrost_gpu_suspend_irq(pfdev);
+	panfrost_job_release_irq_cpu(pfdev);
 	panfrost_gpu_power_off(pfdev);
 
 	if (pfdev->comp->pm_features & BIT(GPU_PM_RT)) {
@@ -462,6 +485,13 @@ static int panfrost_device_runtime_suspend(struct device *dev)
 
 		clk_disable(pfdev->clock);
 		reset_control_assert(pfdev->rstc);
+	}
+
+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_CLK_UNPREPARE)) {
+		if (pfdev->bus_clock)
+			clk_disable_unprepare(pfdev->bus_clock);
+
+		clk_disable_unprepare(pfdev->clock);
 	}
 
 	return 0;
@@ -483,13 +513,18 @@ static int panfrost_device_resume(struct device *dev)
 		dev_pm_opp_put(opp);
 	}
 
+	/*
+	 * Prepare as well as enable: suspend unprepares these clocks, because
+	 * on some SoCs (MediaTek) a PLL behind the GPU clock powers down only on
+	 * unprepare, and a PLL left running blocks the deepest SoC sleep state.
+	 */
 	if (pfdev->comp->pm_features & BIT(GPU_PM_CLK_DIS)) {
-		ret = clk_enable(pfdev->clock);
+		ret = clk_prepare_enable(pfdev->clock);
 		if (ret)
 			goto err_clk;
 
 		if (pfdev->bus_clock) {
-			ret = clk_enable(pfdev->bus_clock);
+			ret = clk_prepare_enable(pfdev->bus_clock);
 			if (ret)
 				goto err_bus_clk;
 		}
@@ -499,14 +534,16 @@ static int panfrost_device_resume(struct device *dev)
 	if (ret)
 		goto err_resume;
 
+	panfrost_job_resume_queues(pfdev);
+
 	return 0;
 
 err_resume:
 	if (pfdev->comp->pm_features & BIT(GPU_PM_CLK_DIS) && pfdev->bus_clock)
-		clk_disable(pfdev->bus_clock);
+		clk_disable_unprepare(pfdev->bus_clock);
 err_bus_clk:
 	if (pfdev->comp->pm_features & BIT(GPU_PM_CLK_DIS))
-		clk_disable(pfdev->clock);
+		clk_disable_unprepare(pfdev->clock);
 err_clk:
 	if (pfdev->comp->pm_features & BIT(GPU_PM_VREG_OFF))
 		dev_pm_opp_set_opp(dev, NULL);
@@ -518,15 +555,28 @@ static int panfrost_device_suspend(struct device *dev)
 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
 	int ret;
 
-	ret = pm_runtime_force_suspend(dev);
+	/*
+	 * The runtime suspend below refuses while a slot has work, which
+	 * aborts the whole system suspend. A client's queue can hold many
+	 * jobs past the ones on the slots, so do not drain it: stop the
+	 * scheduler from pushing more, let the slots finish, and resume
+	 * pushing when the system resumes.
+	 */
+	ret = panfrost_job_suspend_queues(pfdev);
 	if (ret)
 		return ret;
 
+	ret = pm_runtime_force_suspend(dev);
+	if (ret) {
+		panfrost_job_resume_queues(pfdev);
+		return ret;
+	}
+
 	if (pfdev->comp->pm_features & BIT(GPU_PM_CLK_DIS)) {
 		if (pfdev->bus_clock)
-			clk_disable(pfdev->bus_clock);
+			clk_disable_unprepare(pfdev->bus_clock);
 
-		clk_disable(pfdev->clock);
+		clk_disable_unprepare(pfdev->clock);
 	}
 
 	if (pfdev->comp->pm_features & BIT(GPU_PM_VREG_OFF))

@@ -1171,10 +1171,44 @@ void musb_ep_restart(struct musb *musb, struct musb_request *req)
 		txstate(musb, req);
 	} else {
 		csr = musb_readw(epio, MUSB_RXCSR);
-		csr |= MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_P_WZC_BITS;
-		musb_writew(epio, MUSB_RXCSR, csr);
-		musb_writew(epio, MUSB_RXCSR, csr);
+		/*
+		 * A packet the host sent before this request was queued is already in the FIFO (RXPKTRDY), and its
+		 * interrupt found no request. Unloading it here would complete the request from inside
+		 * usb_ep_queue(), which must not happen (3fc137386c46); flushing it, as that commit does, loses it.
+		 * A function that re-queues after SET_INTERFACE loses the host's first packet every time: the host
+		 * sends it straight after the status stage, before the function's read is back. So the unload is
+		 * left to rx_kick_work, which runs the interrupt path outside the queue call.
+		 *
+		 * An empty FIFO is left alone. FLUSHFIFO is only defined while RXPKTRDY is set, and the host keeps
+		 * sending: a packet ACKed between the read above and a flush would be thrown away after the host
+		 * saw it accepted, and the function would wait forever for data that never comes (a mass-storage
+		 * WRITE then gets no CSW and times out). The request is already on the list under musb->lock, so a
+		 * packet arriving after the read raises the Rx interrupt and musb_g_rx() finds it.
+		 */
+		if (csr & MUSB_RXCSR_RXPKTRDY) {
+			musb->rx_kick |= BIT(req->epnum);
+			schedule_work(&musb->rx_kick_work);
+		}
 	}
+}
+
+/* Unload the Rx packets musb_ep_restart() found waiting, through the interrupt path, outside usb_ep_queue(). */
+static void musb_g_rx_kick_work(struct work_struct *work)
+{
+	struct musb *musb = container_of(work, struct musb, rx_kick_work);
+	unsigned long flags;
+	unsigned long kick;
+	unsigned int epnum;
+
+	pm_runtime_get_sync(musb->controller);
+	spin_lock_irqsave(&musb->lock, flags);
+	kick = musb->rx_kick;
+	musb->rx_kick = 0;
+	for_each_set_bit(epnum, &kick, MUSB_C_NUM_EPS)
+		musb_g_rx(musb, epnum);
+	spin_unlock_irqrestore(&musb->lock, flags);
+	pm_runtime_mark_last_busy(musb->controller);
+	pm_runtime_put_autosuspend(musb->controller);
 }
 
 static int musb_ep_restart_resume_work(struct musb *musb, void *data)
@@ -1666,11 +1700,29 @@ static int musb_gadget_pullup(struct usb_gadget *gadget, int is_on)
 	return 0;
 }
 
+/*
+ * Endpoint autoconfig runs during the gadget driver's bind, before
+ * udc_start. Note each endpoint type it asks for, so udc_start knows whether
+ * every endpoint is bulk (gadget_fifo_map "auto"); the generic match picks
+ * the endpoint.
+ */
+static struct usb_ep *musb_gadget_match_ep(struct usb_gadget *g,
+		struct usb_endpoint_descriptor *desc,
+		struct usb_ss_ep_comp_descriptor *ep_comp)
+{
+	struct musb	*musb = gadget_to_musb(g);
+
+	if (!usb_endpoint_xfer_bulk(desc))
+		musb->g_nonbulk = 1;
+	return NULL;
+}
+
 static int musb_gadget_start(struct usb_gadget *g,
 		struct usb_gadget_driver *driver);
 static int musb_gadget_stop(struct usb_gadget *g);
 
 static const struct usb_gadget_ops musb_gadget_operations = {
+	.match_ep		= musb_gadget_match_ep,
 	.get_frame		= musb_gadget_get_frame,
 	.wakeup			= musb_gadget_wakeup,
 	.set_selfpowered	= musb_gadget_set_self_powered,
@@ -1765,6 +1817,28 @@ static inline void musb_g_init_endpoints(struct musb *musb)
 	}
 }
 
+/*
+ * The FIFO map changed (gadget_fifo_map, with no gadget driver bound): each
+ * endpoint's largest packet follows its FIFO again. The map keeps the same
+ * endpoints, so only the limits change.
+ */
+void musb_g_ep_limits(struct musb *musb)
+{
+	struct musb_hw_ep *hw_ep;
+	u8 epnum;
+
+	for (epnum = 1, hw_ep = musb->endpoints + 1; epnum < musb->nr_endpoints; epnum++, hw_ep++) {
+		if (hw_ep->is_shared_fifo) {
+			usb_ep_set_maxpacket_limit(&hw_ep->ep_in.end_point, hw_ep->max_packet_sz_rx);
+			continue;
+		}
+		if (hw_ep->max_packet_sz_tx)
+			usb_ep_set_maxpacket_limit(&hw_ep->ep_in.end_point, hw_ep->max_packet_sz_tx);
+		if (hw_ep->max_packet_sz_rx)
+			usb_ep_set_maxpacket_limit(&hw_ep->ep_out.end_point, hw_ep->max_packet_sz_rx);
+	}
+}
+
 /* called once during driver setup to initialize and link into
  * the driver model; memory is zeroed.
  */
@@ -1789,6 +1863,7 @@ int musb_gadget_setup(struct musb *musb)
 	/* don't support otg protocols */
 	musb->g.is_otg = 0;
 	INIT_DELAYED_WORK(&musb->gadget_work, musb_gadget_work);
+	INIT_WORK(&musb->rx_kick_work, musb_g_rx_kick_work);
 	musb_g_init_endpoints(musb);
 
 	musb->is_active = 0;
@@ -1811,6 +1886,7 @@ void musb_gadget_cleanup(struct musb *musb)
 		return;
 
 	cancel_delayed_work_sync(&musb->gadget_work);
+	cancel_work_sync(&musb->rx_kick_work);
 	usb_del_gadget_udc(&musb->g);
 }
 
@@ -1843,6 +1919,15 @@ static int musb_gadget_start(struct usb_gadget *g,
 	musb->gadget_driver = driver;
 
 	spin_lock_irqsave(&musb->lock, flags);
+	/*
+	 * gadget_fifo_map "auto": a driver whose endpoints are all bulk runs
+	 * on the "bulk" map. Its endpoints were claimed against the default
+	 * map's limits, which are no smaller for a bulk endpoint.
+	 */
+	if (musb->config->fifo_cfg_bulk && musb->config->fifo_cfg_bulk_auto &&
+	    !musb->fifo_pinned && musb->dyn_fifo && !musb->g_nonbulk &&
+	    !is_host_active(musb) && musb_fifo_map_set(musb, true))
+		dev_info(musb->controller, "bulk FIFO map does not fit, keeping the default\n");
 	musb->is_active = 1;
 
 	if (musb->xceiv)
@@ -1905,6 +1990,10 @@ static int musb_gadget_stop(struct usb_gadget *g)
 
 	musb->is_active = 0;
 	musb->gadget_driver = NULL;
+	/* the next driver's autoconfig sees the default map's limits again */
+	if (!musb->fifo_pinned)
+		musb_fifo_map_set(musb, false);
+	musb->g_nonbulk = 0;
 	musb_platform_try_idle(musb, 0);
 	spin_unlock_irqrestore(&musb->lock, flags);
 

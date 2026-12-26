@@ -187,6 +187,16 @@ static int sun8i_ce_cipher_prepare(struct skcipher_request *areq,
 		break;
 	}
 
+	/*
+	 * CTR: a 128-bit counter, and the flow's block where the engine writes
+	 * the next counter. The IV is advanced in software in unprepare().
+	 */
+	if (algt->ce_blockmode == CE_ID_OP_CTR) {
+		sym |= CE_CTR_SIZE_128;
+		cet->t_ctr = desc_addr_val_le32(ce, ce->chanlist[rctx->flow].t_phy +
+						     CE_FLOW_CTR_OFFSET);
+	}
+
 	cet->t_sym_ctl = cpu_to_le32(sym);
 	cet->t_asym_ctl = 0;
 
@@ -200,7 +210,13 @@ static int sun8i_ce_cipher_prepare(struct skcipher_request *areq,
 
 	ivsize = crypto_skcipher_ivsize(tfm);
 	if (areq->iv && ivsize > 0) {
-		if (rctx->op_dir & CE_DECRYPTION) {
+		/*
+		 * For CBC decrypt, save the last ciphertext block as the
+		 * next IV.  CTR mode does not need this -- the counter is
+		 * incremented arithmetically after the operation.
+		 */
+		if ((rctx->op_dir & CE_DECRYPTION) &&
+		    algt->ce_blockmode != CE_ID_OP_CTR) {
 			offset = areq->cryptlen - ivsize;
 			scatterwalk_map_and_copy(rctx->backup_iv, areq->src,
 						 offset, ivsize, 0);
@@ -290,13 +306,20 @@ theend_iv:
 			dma_unmap_single(ce->dev, rctx->addr_iv, ivsize,
 					 DMA_TO_DEVICE);
 
-		offset = areq->cryptlen - ivsize;
-		if (rctx->op_dir & CE_DECRYPTION) {
-			memcpy(areq->iv, rctx->backup_iv, ivsize);
-			memzero_explicit(rctx->backup_iv, ivsize);
-		} else {
-			scatterwalk_map_and_copy(areq->iv, areq->dst, offset,
-						 ivsize, 0);
+		/*
+		 * On error, restore the IV for CBC mode.  CTR mode does
+		 * not need IV restoration since the counter is not
+		 * modified on failure.
+		 */
+		if (algt->ce_blockmode != CE_ID_OP_CTR) {
+			offset = areq->cryptlen - ivsize;
+			if (rctx->op_dir & CE_DECRYPTION) {
+				memcpy(areq->iv, rctx->backup_iv, ivsize);
+				memzero_explicit(rctx->backup_iv, ivsize);
+			} else {
+				scatterwalk_map_and_copy(areq->iv, areq->dst,
+							 offset, ivsize, 0);
+			}
 		}
 		memzero_explicit(rctx->bounce_iv, ivsize);
 	}
@@ -307,6 +330,26 @@ theend:
 	return err;
 }
 
+/*
+ * sun8i_ce_ctr_iv_inc() - Increment CTR counter in IV by number of blocks
+ * @iv:		The IV/counter buffer (AES_BLOCK_SIZE bytes, big-endian counter)
+ * @nblocks:	Number of blocks to increment by
+ *
+ * The whole IV block is one big-endian counter, as in the generic ctr
+ * template. After the hardware processes N blocks, it is advanced by N.
+ */
+static void sun8i_ce_ctr_iv_inc(u8 *iv, u32 nblocks)
+{
+	unsigned int carry = nblocks;
+	int i;
+
+	for (i = AES_BLOCK_SIZE - 1; i >= 0 && carry; i--) {
+		carry += iv[i];
+		iv[i] = carry & 0xff;
+		carry >>= 8;
+	}
+}
+
 static void sun8i_ce_cipher_unprepare(struct skcipher_request *areq,
 				      struct ce_task *cet)
 {
@@ -314,10 +357,13 @@ static void sun8i_ce_cipher_unprepare(struct skcipher_request *areq,
 	struct sun8i_cipher_tfm_ctx *op = crypto_skcipher_ctx(tfm);
 	struct sun8i_ce_dev *ce = op->ce;
 	struct sun8i_cipher_req_ctx *rctx = skcipher_request_ctx(areq);
+	struct skcipher_alg *alg = crypto_skcipher_alg(tfm);
+	struct sun8i_ce_alg_template *algt;
 	unsigned int ivsize, offset;
 	int nr_sgs = rctx->nr_sgs;
 	int nr_sgd = rctx->nr_sgd;
 
+	algt = container_of(alg, struct sun8i_ce_alg_template, alg.skcipher.base);
 	ivsize = crypto_skcipher_ivsize(tfm);
 
 	if (areq->src == areq->dst) {
@@ -332,13 +378,24 @@ static void sun8i_ce_cipher_unprepare(struct skcipher_request *areq,
 		if (cet->t_iv)
 			dma_unmap_single(ce->dev, rctx->addr_iv, ivsize,
 					 DMA_TO_DEVICE);
-		offset = areq->cryptlen - ivsize;
-		if (rctx->op_dir & CE_DECRYPTION) {
-			memcpy(areq->iv, rctx->backup_iv, ivsize);
-			memzero_explicit(rctx->backup_iv, ivsize);
+
+		if (algt->ce_blockmode == CE_ID_OP_CTR) {
+			/*
+			 * CTR mode: increment the counter by the number of
+			 * blocks processed.  Both encrypt and decrypt use the
+			 * same counter update.
+			 */
+			sun8i_ce_ctr_iv_inc(areq->iv,
+					    areq->cryptlen / AES_BLOCK_SIZE);
 		} else {
-			scatterwalk_map_and_copy(areq->iv, areq->dst, offset,
-						 ivsize, 0);
+			offset = areq->cryptlen - ivsize;
+			if (rctx->op_dir & CE_DECRYPTION) {
+				memcpy(areq->iv, rctx->backup_iv, ivsize);
+				memzero_explicit(rctx->backup_iv, ivsize);
+			} else {
+				scatterwalk_map_and_copy(areq->iv, areq->dst,
+							 offset, ivsize, 0);
+			}
 		}
 		memzero_explicit(rctx->bounce_iv, ivsize);
 	}
@@ -496,6 +553,28 @@ int sun8i_ce_des3_setkey(struct crypto_skcipher *tfm, const u8 *key,
 	int err;
 
 	err = verify_skcipher_des3_key(tfm, key);
+	if (err)
+		return err;
+
+	kfree_sensitive(op->key);
+	op->keylen = keylen;
+	op->key = kmemdup(key, keylen, GFP_KERNEL | GFP_DMA);
+	if (!op->key)
+		return -ENOMEM;
+
+	crypto_skcipher_clear_flags(op->fallback_tfm, CRYPTO_TFM_REQ_MASK);
+	crypto_skcipher_set_flags(op->fallback_tfm, tfm->base.crt_flags & CRYPTO_TFM_REQ_MASK);
+
+	return crypto_skcipher_setkey(op->fallback_tfm, key, keylen);
+}
+
+int sun8i_ce_des_setkey(struct crypto_skcipher *tfm, const u8 *key,
+			unsigned int keylen)
+{
+	struct sun8i_cipher_tfm_ctx *op = crypto_skcipher_ctx(tfm);
+	int err;
+
+	err = verify_skcipher_des_key(tfm, key);
 	if (err)
 		return err;
 

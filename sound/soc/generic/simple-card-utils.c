@@ -653,6 +653,33 @@ end:
 	return simple_ret(priv, ret);
 }
 
+/*
+ * An HDMI codec knows from its HDMI driver whether a sink is there. Give it an
+ * "HDMI Jack", as other machine drivers do, so user space can tell. The card
+ * plays without it, so a failure here is not the card's.
+ */
+static void simple_init_hdmi_jack(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_card *card = rtd->card;
+	struct snd_soc_jack *jack;
+	struct snd_soc_dai *dai;
+	int i;
+
+	for_each_rtd_codec_dais(rtd, i, dai) {
+		if (snd_soc_component_get_jack_type(dai->component) != SND_JACK_AVOUT)
+			continue;
+
+		jack = devm_kzalloc(card->dev, sizeof(*jack), GFP_KERNEL);
+		if (!jack)
+			return;
+
+		if (snd_soc_card_jack_new(card, "HDMI Jack", SND_JACK_AVOUT, jack))
+			return;
+
+		snd_soc_component_set_jack(dai->component, jack, NULL);
+	}
+}
+
 int simple_util_dai_init(struct snd_soc_pcm_runtime *rtd)
 {
 	struct simple_util_priv *priv = snd_soc_card_get_drvdata(rtd->card);
@@ -670,6 +697,8 @@ int simple_util_dai_init(struct snd_soc_pcm_runtime *rtd)
 		if (ret < 0)
 			goto end;
 	}
+
+	simple_init_hdmi_jack(rtd);
 
 	ret = simple_init_for_codec2codec(priv, rtd, props);
 end:
@@ -1038,11 +1067,15 @@ int graph_util_is_ports0(struct device_node *np)
 	else
 		port = np;
 
-	struct device_node *ports  __free(device_node) = of_get_parent(port);
-	struct device_node *top    __free(device_node) = of_get_parent(ports);
-	struct device_node *ports0 __free(device_node) = of_get_child_by_name(top, "ports");
+	struct device_node *ports __free(device_node) = of_get_parent(port);
+	const char *at = strchr(kbasename(ports->full_name), '@');
 
-	return ports0 == ports;
+	/*
+	 * Since child iteration order may differ
+	 * between a base DT and DT overlays,
+	 * string match "ports" or "ports@0" in the node name instead.
+	 */
+	return !at || !strcmp(at, "@0");
 }
 EXPORT_SYMBOL_GPL(graph_util_is_ports0);
 
@@ -1179,9 +1212,9 @@ void graph_util_parse_link_direction(struct device_node *np,
 	bool is_playback_only = of_property_read_bool(np, "playback-only");
 	bool is_capture_only  = of_property_read_bool(np, "capture-only");
 
-	if (playback_only)
+	if (np && playback_only)
 		*playback_only = is_playback_only;
-	if (capture_only)
+	if (np && capture_only)
 		*capture_only = is_capture_only;
 }
 EXPORT_SYMBOL_GPL(graph_util_parse_link_direction);

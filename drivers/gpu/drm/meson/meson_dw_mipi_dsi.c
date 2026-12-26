@@ -33,6 +33,11 @@
 #define DRIVER_NAME "meson-dw-mipi-dsi"
 #define DRIVER_DESC "Amlogic Meson MIPI-DSI DRM driver"
 
+/* The DesignWare host's ULPS control, vendor MIPI_DSI_DWC_PHY_ULPS_CTRL_OS */
+#define DSI_PHY_ULPS_CTRL	0xa8
+#define DSI_PHY_TXEXITULPSLAN	BIT(3)	/* data lanes leave ULPS */
+#define DSI_PHY_TXEXITULPSCLK	BIT(1)	/* clock lane leaves ULPS */
+
 struct meson_dw_mipi_dsi {
 	struct meson_drm *priv;
 	struct device *dev;
@@ -45,6 +50,7 @@ struct meson_dw_mipi_dsi {
 	const struct drm_display_mode *mode;
 	struct clk *bit_clk;
 	struct clk *px_clk;
+	bool clks_on;
 	struct reset_control *top_rst;
 };
 
@@ -72,11 +78,28 @@ static void meson_dw_mipi_dsi_hw_init(struct meson_dw_mipi_dsi *mipi_dsi)
 	writel_relaxed(0, mipi_dsi->base + MIPI_DSI_TOP_MEM_PD);
 }
 
-static int dw_mipi_dsi_phy_init(void *priv_data)
+static void meson_dw_mipi_dsi_clks_off(struct meson_dw_mipi_dsi *mipi_dsi)
 {
-	struct meson_dw_mipi_dsi *mipi_dsi = priv_data;
-	unsigned int dpi_data_format, venc_data_width;
+	if (!mipi_dsi->clks_on)
+		return;
+
+	clk_disable_unprepare(mipi_dsi->px_clk);
+	/* Remove the exclusivity on the bit clock rate */
+	clk_rate_exclusive_put(mipi_dsi->bit_clk);
+	clk_disable_unprepare(mipi_dsi->bit_clk);
+	mipi_dsi->clks_on = false;
+}
+
+/*
+ * The bit and pixel clocks both come from GP0, which has no rate until a
+ * mode gives it one: enabling it earlier fails to lock.  They are turned
+ * on here, once their rates are known, and off again in power_off.
+ */
+static int meson_dw_mipi_dsi_clks_on(struct meson_dw_mipi_dsi *mipi_dsi)
+{
 	int ret;
+
+	meson_dw_mipi_dsi_clks_off(mipi_dsi);
 
 	/* Set the bit clock rate to hs_clk_rate */
 	ret = clk_set_rate(mipi_dsi->bit_clk,
@@ -87,28 +110,53 @@ static int dw_mipi_dsi_phy_init(void *priv_data)
 		return ret;
 	}
 
+	ret = clk_prepare_enable(mipi_dsi->bit_clk);
+	if (ret) {
+		dev_err(mipi_dsi->dev, "Failed to enable DSI Bit clock (ret %d)\n", ret);
+		return ret;
+	}
+
 	/* Make sure the rate of the bit clock is not modified by someone else */
 	ret = clk_rate_exclusive_get(mipi_dsi->bit_clk);
 	if (ret) {
 		dev_err(mipi_dsi->dev,
 			"Failed to set the exclusivity on the bit clock rate (ret %d)\n", ret);
-		return ret;
+		goto err_bit;
 	}
 
-	clk_disable_unprepare(mipi_dsi->px_clk);
 	ret = clk_set_rate(mipi_dsi->px_clk, mipi_dsi->mode->clock * 1000);
-
 	if (ret) {
 		dev_err(mipi_dsi->dev, "Failed to set DSI Pixel clock rate %u (%d)\n",
 			mipi_dsi->mode->clock * 1000, ret);
-		return ret;
+		goto err_excl;
 	}
 
 	ret = clk_prepare_enable(mipi_dsi->px_clk);
 	if (ret) {
 		dev_err(mipi_dsi->dev, "Failed to enable DSI Pixel clock (ret %d)\n", ret);
-		return ret;
+		goto err_excl;
 	}
+
+	mipi_dsi->clks_on = true;
+	return 0;
+
+err_excl:
+	clk_rate_exclusive_put(mipi_dsi->bit_clk);
+err_bit:
+	clk_disable_unprepare(mipi_dsi->bit_clk);
+	return ret;
+}
+
+static int dw_mipi_dsi_phy_init(void *priv_data)
+{
+	struct meson_dw_mipi_dsi *mipi_dsi = priv_data;
+	unsigned int dpi_data_format, venc_data_width;
+	u32 sync_invert = 0;
+	int ret;
+
+	ret = meson_dw_mipi_dsi_clks_on(mipi_dsi);
+	if (ret)
+		return ret;
 
 	switch (mipi_dsi->dsi_device->format) {
 	case MIPI_DSI_FMT_RGB888:
@@ -124,12 +172,28 @@ static int dw_mipi_dsi_phy_init(void *priv_data)
 		return -EINVAL;
 	}
 
-	/* Configure color format for DPI register */
+	/*
+	 * The ENCL hands the DSI TOP active-low HSYNC/VSYNC. The DW host reads
+	 * them with the polarity dw-mipi-dsi sets in DPI_CFG_POL from the mode
+	 * flags, active high unless NHSYNC/NVSYNC. Invert at the TOP whenever
+	 * the host expects active high, as the vendor driver does (it sets
+	 * TOP_CNTL bits 4 and 5 and leaves DPI_CFG_POL at 0). Without this the
+	 * host anchors each line and frame on the trailing sync edge: the
+	 * ILI9881C on the Pi Touch Display 2 then smears each column down the
+	 * panel and loses the picture in any dot-inversion mode.
+	 */
+	if (!(mipi_dsi->mode->flags & DRM_MODE_FLAG_NHSYNC))
+		sync_invert |= MIPI_DSI_TOP_HSYNC_INVERT;
+	if (!(mipi_dsi->mode->flags & DRM_MODE_FLAG_NVSYNC))
+		sync_invert |= MIPI_DSI_TOP_VSYNC_INVERT;
+
+	/* Configure color format and sync polarity for the DPI input */
 	writel_relaxed(FIELD_PREP(MIPI_DSI_TOP_DPI_COLOR_MODE, dpi_data_format) |
 		       FIELD_PREP(MIPI_DSI_TOP_IN_COLOR_MODE, venc_data_width) |
 		       FIELD_PREP(MIPI_DSI_TOP_COMP2_SEL, 2) |
 		       FIELD_PREP(MIPI_DSI_TOP_COMP1_SEL, 1) |
-		       FIELD_PREP(MIPI_DSI_TOP_COMP0_SEL, 0),
+		       FIELD_PREP(MIPI_DSI_TOP_COMP0_SEL, 0) |
+		       sync_invert,
 			mipi_dsi->base + MIPI_DSI_TOP_CNTL);
 
 	return phy_configure(mipi_dsi->phy, &mipi_dsi->phy_opts);
@@ -141,6 +205,15 @@ static void dw_mipi_dsi_phy_power_on(void *priv_data)
 
 	if (phy_power_on(mipi_dsi->phy))
 		dev_warn(mipi_dsi->dev, "Failed to power on PHY\n");
+
+	/*
+	 * Take the clock and data lanes out of ULPS, as the vendor does when it
+	 * starts the host (dsi_host_on_pre()).  Without it about one start in
+	 * 280 had the host's video FIFO overrun and sent no video until the
+	 * next start; with it about one in 1440.
+	 */
+	writel_relaxed(DSI_PHY_TXEXITULPSLAN | DSI_PHY_TXEXITULPSCLK,
+		       mipi_dsi->base + DSI_PHY_ULPS_CTRL);
 }
 
 static void dw_mipi_dsi_phy_power_off(void *priv_data)
@@ -150,8 +223,7 @@ static void dw_mipi_dsi_phy_power_off(void *priv_data)
 	if (phy_power_off(mipi_dsi->phy))
 		dev_warn(mipi_dsi->dev, "Failed to power off PHY\n");
 
-	/* Remove the exclusivity on the bit clock rate */
-	clk_rate_exclusive_put(mipi_dsi->bit_clk);
+	meson_dw_mipi_dsi_clks_off(mipi_dsi);
 }
 
 static int
@@ -283,21 +355,16 @@ static int meson_dw_mipi_dsi_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(mipi_dsi->phy),
 				     "failed to get mipi dphy\n");
 
-	mipi_dsi->bit_clk = devm_clk_get_enabled(dev, "bit");
-	if (IS_ERR(mipi_dsi->bit_clk)) {
-		int ret = PTR_ERR(mipi_dsi->bit_clk);
+	/* Enabled in phy_init, once the mode sets their rates */
+	mipi_dsi->bit_clk = devm_clk_get(dev, "bit");
+	if (IS_ERR(mipi_dsi->bit_clk))
+		return dev_err_probe(dev, PTR_ERR(mipi_dsi->bit_clk),
+				     "Unable to get bit_clk\n");
 
-		/* TOFIX GP0 on some platforms fails to lock in early boot, defer probe */
-		if (ret == -EIO)
-			ret = -EPROBE_DEFER;
-
-		return dev_err_probe(dev, ret, "Unable to get enabled bit_clk\n");
-	}
-
-	mipi_dsi->px_clk = devm_clk_get_enabled(dev, "px");
+	mipi_dsi->px_clk = devm_clk_get(dev, "px");
 	if (IS_ERR(mipi_dsi->px_clk))
 		return dev_err_probe(dev, PTR_ERR(mipi_dsi->px_clk),
-				     "Unable to get enabled px_clk\n");
+				     "Unable to get px_clk\n");
 
 	/*
 	 * We use a TOP reset signal because the APB reset signal
@@ -335,6 +402,7 @@ static void meson_dw_mipi_dsi_remove(struct platform_device *pdev)
 	struct meson_dw_mipi_dsi *mipi_dsi = platform_get_drvdata(pdev);
 
 	dw_mipi_dsi_remove(mipi_dsi->dmd);
+	meson_dw_mipi_dsi_clks_off(mipi_dsi);
 }
 
 static const struct of_device_id meson_dw_mipi_dsi_of_table[] = {

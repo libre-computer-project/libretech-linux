@@ -252,6 +252,10 @@ static int rkisp1_config_isp(struct rkisp1_isp *isp,
 		irq_mask |= RKISP1_CIF_ISP_DATA_LOSS;
 	}
 
+	/* V4L2_MBUS_UNKNOWN stands for the memory input. */
+	if (mbus_type == V4L2_MBUS_UNKNOWN)
+		acq_prop |= RKISP1_CIF_ISP_ACQ_PROP_DMA_RGB;
+
 	/* Set up input acquisition properties */
 	if (mbus_type == V4L2_MBUS_BT656 || mbus_type == V4L2_MBUS_PARALLEL) {
 		if (mbus_flags & V4L2_MBUS_PCLK_SAMPLE_RISING)
@@ -302,8 +306,10 @@ static int rkisp1_config_isp(struct rkisp1_isp *isp,
 	rkisp1_write(rkisp1, RKISP1_CIF_ISP_OUT_H_SIZE, sink_crop->width);
 	rkisp1_write(rkisp1, RKISP1_CIF_ISP_OUT_V_SIZE, sink_crop->height);
 
-	irq_mask |= RKISP1_CIF_ISP_FRAME | RKISP1_CIF_ISP_V_START |
-		    RKISP1_CIF_ISP_PIC_SIZE_ERROR;
+	irq_mask |= RKISP1_CIF_ISP_FRAME | RKISP1_CIF_ISP_PIC_SIZE_ERROR;
+	/* The memory input starts the frames itself. */
+	if (mbus_type != V4L2_MBUS_UNKNOWN)
+		irq_mask |= RKISP1_CIF_ISP_V_START;
 	rkisp1_write(rkisp1, RKISP1_CIF_ISP_IMSC, irq_mask);
 
 	if (src_fmt->pixel_enc == V4L2_PIXEL_ENC_BAYER) {
@@ -330,7 +336,12 @@ static void rkisp1_config_path(struct rkisp1_isp *isp,
 	struct rkisp1_device *rkisp1 = isp->rkisp1;
 	u32 dpcl = rkisp1_read(rkisp1, RKISP1_CIF_VI_DPCL);
 
-	if (mbus_type == V4L2_MBUS_BT656 || mbus_type == V4L2_MBUS_PARALLEL)
+	dpcl &= ~(RKISP1_CIF_VI_DPCL_IF_SEL_MASK |
+		  RKISP1_CIF_VI_DPCL_DMA_SW_MASK);
+
+	if (mbus_type == V4L2_MBUS_UNKNOWN)
+		dpcl |= RKISP1_CIF_VI_DPCL_DMA_SW_ISP;
+	else if (mbus_type == V4L2_MBUS_BT656 || mbus_type == V4L2_MBUS_PARALLEL)
 		dpcl |= RKISP1_CIF_VI_DPCL_IF_SEL_PARALLEL;
 	else if (mbus_type == V4L2_MBUS_CSI2_DPHY)
 		dpcl |= RKISP1_CIF_VI_DPCL_IF_SEL_MIPI;
@@ -358,7 +369,12 @@ static int rkisp1_config_cif(struct rkisp1_isp *isp,
 static void rkisp1_isp_stop(struct rkisp1_isp *isp)
 {
 	struct rkisp1_device *rkisp1 = isp->rkisp1;
+	u32 reset = RKISP1_CIF_VI_IRCL_MIPI_SW_RST |
+		    RKISP1_CIF_VI_IRCL_ISP_SW_RST;
 	u32 val;
+
+	if (rkisp1_dmarx_isp_stop(rkisp1))
+		reset |= RKISP1_CIF_VI_IRCL_MI_SW_RST;
 
 	/*
 	 * ISP(mi) stop in mi frame end -> Stop ISP(mipi) ->
@@ -397,9 +413,7 @@ static void rkisp1_isp_stop(struct rkisp1_isp *isp)
 
 	readx_poll_timeout(readl, rkisp1->base_addr + RKISP1_CIF_ISP_RIS,
 			   val, val & RKISP1_CIF_ISP_OFF, 20, 100);
-	rkisp1_write(rkisp1, RKISP1_CIF_VI_IRCL,
-		     RKISP1_CIF_VI_IRCL_MIPI_SW_RST |
-		     RKISP1_CIF_VI_IRCL_ISP_SW_RST);
+	rkisp1_write(rkisp1, RKISP1_CIF_VI_IRCL, reset);
 	rkisp1_write(rkisp1, RKISP1_CIF_VI_IRCL, 0x0);
 
 	if (rkisp1->info->isp_ver == RKISP1_V_IMX8MP)
@@ -924,11 +938,14 @@ static int rkisp1_isp_s_stream(struct v4l2_subdev *sd, int enable)
 	struct media_pad *source_pad;
 	struct media_pad *sink_pad;
 	enum v4l2_mbus_type mbus_type;
+	bool dmarx;
 	u32 mbus_flags;
 	int ret;
 
 	if (!enable) {
-		v4l2_subdev_call(rkisp1->source, video, s_stream, false);
+		if (rkisp1->source)
+			v4l2_subdev_call(rkisp1->source, video, s_stream,
+					 false);
 		rkisp1_isp_stop(isp);
 		return 0;
 	}
@@ -941,13 +958,18 @@ static int rkisp1_isp_s_stream(struct v4l2_subdev *sd, int enable)
 		return -EPIPE;
 	}
 
-	rkisp1->source = media_entity_to_v4l2_subdev(source_pad->entity);
-	if (!rkisp1->source) {
+	dmarx = rkisp1_dmarx_is_source(rkisp1);
+	rkisp1->source = dmarx ? NULL :
+			 media_entity_to_v4l2_subdev(source_pad->entity);
+	if (!dmarx && !rkisp1->source) {
 		/* This should really not happen, so is not worth a message. */
 		return -EPIPE;
 	}
 
-	if (rkisp1->source == &rkisp1->csi.sd) {
+	if (dmarx) {
+		mbus_type = V4L2_MBUS_UNKNOWN;
+		mbus_flags = 0;
+	} else if (rkisp1->source == &rkisp1->csi.sd) {
 		mbus_type = V4L2_MBUS_CSI2_DPHY;
 		mbus_flags = 0;
 	} else {
@@ -964,7 +986,9 @@ static int rkisp1_isp_s_stream(struct v4l2_subdev *sd, int enable)
 		mbus_flags = asd->mbus_flags;
 	}
 
-	isp->frame_sequence = -1;
+	if (!rkisp1->resuming)
+		isp->frame_sequence = -1;
+	isp->frame_active = false;
 
 	sd_state = v4l2_subdev_lock_and_get_active_state(sd);
 
@@ -975,6 +999,11 @@ static int rkisp1_isp_s_stream(struct v4l2_subdev *sd, int enable)
 	ret = rkisp1_isp_start(isp, sd_state, source_pad);
 	if (ret)
 		goto out_unlock;
+
+	if (dmarx) {
+		rkisp1_dmarx_isp_start(rkisp1);
+		goto out_unlock;
+	}
 
 	ret = v4l2_subdev_call(rkisp1->source, video, s_stream, true);
 	if (ret) {
@@ -1086,11 +1115,14 @@ void rkisp1_isp_unregister(struct rkisp1_device *rkisp1)
  * Interrupt handlers
  */
 
-static void rkisp1_isp_queue_event_sof(struct rkisp1_isp *isp)
+void rkisp1_isp_sof(struct rkisp1_isp *isp)
 {
 	struct v4l2_event event = {
 		.type = V4L2_EVENT_FRAME_SYNC,
 	};
+
+	isp->frame_sequence++;
+	isp->frame_active = true;
 
 	event.u.frame_sync.frame_sequence = isp->frame_sequence;
 	v4l2_event_queue(isp->sd.devnode, &event);
@@ -1111,15 +1143,20 @@ irqreturn_t rkisp1_isp_isr(int irq, void *ctx)
 
 	rkisp1_write(rkisp1, RKISP1_CIF_ISP_ICR, status);
 
-	/* Vertical sync signal, starting generating new frame */
-	if (status & RKISP1_CIF_ISP_V_START) {
-		rkisp1->isp.frame_sequence++;
-		rkisp1_isp_queue_event_sof(&rkisp1->isp);
+	/*
+	 * Vertical sync signal, starting new frame. Defer handling of vsync
+	 * after RKISP1_CIF_ISP_FRAME if the previous frame was not completed
+	 * yet.
+	 */
+	if (status & RKISP1_CIF_ISP_V_START && !rkisp1->isp.frame_active) {
+		status &= ~RKISP1_CIF_ISP_V_START;
+		rkisp1_isp_sof(&rkisp1->isp);
 		if (status & RKISP1_CIF_ISP_FRAME) {
 			WARN_ONCE(1, "irq delay is too long, buffers might not be in sync\n");
 			rkisp1->debug.irq_delay++;
 		}
 	}
+
 	if (status & RKISP1_CIF_ISP_PIC_SIZE_ERROR) {
 		/* Clear pic_size_error */
 		isp_err = rkisp1_read(rkisp1, RKISP1_CIF_ISP_ERR);
@@ -1138,6 +1175,7 @@ irqreturn_t rkisp1_isp_isr(int irq, void *ctx)
 	if (status & RKISP1_CIF_ISP_FRAME) {
 		u32 isp_ris;
 
+		rkisp1->isp.frame_active = false;
 		rkisp1->debug.complete_frames++;
 
 		/* New frame from the sensor received */
@@ -1150,7 +1188,17 @@ irqreturn_t rkisp1_isp_isr(int irq, void *ctx)
 		 * Do the updates in the order of the processing flow.
 		 */
 		rkisp1_params_isr(rkisp1);
+
+		/* This may start the next frame, so it comes last. */
+		rkisp1_dmarx_frame_done(rkisp1, RKISP1_DMARX_PENDING_ISP);
 	}
+
+	/*
+	 * Deferred handling of vsync if RKISP1_CIF_ISP_V_START and
+	 * RKISP1_CIF_ISP_FRAME occurred in the same irq.
+	 */
+	if (status & RKISP1_CIF_ISP_V_START)
+		rkisp1_isp_sof(&rkisp1->isp);
 
 	return IRQ_HANDLED;
 }

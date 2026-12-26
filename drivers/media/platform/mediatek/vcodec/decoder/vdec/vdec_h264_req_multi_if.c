@@ -159,20 +159,25 @@ struct vdec_h264_slice_fb {
  * struct vdec_h264_slice_info_ext - extend decode information
  *        (shared data between host and firmware)
  *
+ * @reserved follows @crc, so the struct is 64 bytes. This is the layout the
+ * extended-VSI SCP firmwares are built with: the MT8189 image's DWARF puts
+ * @vdec_fb_va at 16, @crc at 24 and @reserved at 56, and the MT8188 geralt
+ * image reads the decode parameters behind it at VSI offset 704.
+ *
  * @wdma_end_addr_offset: offset from buffer start
  * @nal_info:             nal info of current picture
  * @timeout:              toggles whether a decode operation is timeout
- * @reserved:             reserved
  * @vdec_fb_va:           vdec frame buffer struct virtual address
  * @crc:                  displays the hardware status
+ * @reserved:             reserved
  */
 struct vdec_h264_slice_info_ext {
 	u64 wdma_end_addr_offset;
 	u16 nal_info;
 	u16 timeout;
-	u32 reserved;
 	u64 vdec_fb_va;
 	u32 crc[8];
+	u32 reserved;
 };
 
 /**
@@ -207,6 +212,16 @@ struct vdec_h264_slice_vsi_ext {
 	struct vdec_h264_slice_info_ext dec;
 	struct vdec_h264_slice_lat_dec_param h264_slice_params;
 };
+
+/*
+ * The firmware's struct vdec_h264_vsi is 2176 bytes: the MT8189 image's DWARF,
+ * and the MT8188 geralt image's H.264 handler, which flushes 0x880 bytes of
+ * the VSI and reads the decode parameters at 704 on both the LAT and core
+ * messages.
+ */
+static_assert(offsetof(struct vdec_h264_slice_vsi_ext, dec) == 640);
+static_assert(offsetof(struct vdec_h264_slice_vsi_ext, h264_slice_params) == 704);
+static_assert(sizeof(struct vdec_h264_slice_vsi_ext) == 2176);
 
 /**
  * struct vdec_h264_slice_inst - h264 decoder instance
@@ -292,7 +307,8 @@ static int vdec_h264_slice_fill_decode_parameters(struct vdec_h264_slice_inst *i
 	if (IS_ERR(pps))
 		return PTR_ERR(pps);
 
-	if (dec_params->flags & V4L2_H264_DECODE_PARAM_FLAG_FIELD_PIC) {
+	if ((dec_params->flags & V4L2_H264_DECODE_PARAM_FLAG_FIELD_PIC) &&
+	    !(inst->ctx->dev->dec_capability & MTK_VDEC_IS_SUPPORT_H264_FIELD)) {
 		mtk_vdec_err(inst->ctx, "No support for H.264 field decoding.");
 		inst->is_field_bitstream = true;
 		return -EINVAL;
@@ -322,6 +338,9 @@ static int get_vdec_sig_decode_parameters(struct vdec_h264_slice_inst *inst)
 	u8 *p0_reflist = slice_param->decode_params.ref_pic_list_p0;
 	u8 *b0_reflist = slice_param->decode_params.ref_pic_list_b0;
 	u8 *b1_reflist = slice_param->decode_params.ref_pic_list_b1;
+	/* Only a firmware that says it reads the field ABI gets it. */
+	bool field_abi = inst->ctx->dev->dec_capability &
+			 MTK_VDEC_IS_SUPPORT_H264_FIELD;
 
 	dec_params =
 		mtk_vdec_h264_get_ctrl_ptr(inst->ctx, V4L2_CID_STATELESS_H264_DECODE_PARAMS);
@@ -347,7 +366,8 @@ static int get_vdec_sig_decode_parameters(struct vdec_h264_slice_inst *inst)
 	mtk_vdec_h264_copy_pps_params(&slice_param->pps, pps);
 	mtk_vdec_h264_copy_scaling_matrix(&slice_param->scaling_matrix, scaling_matrix);
 
-	mtk_vdec_h264_copy_decode_params(&slice_param->decode_params, dec_params, inst->dpb);
+	mtk_vdec_h264_copy_decode_params(&slice_param->decode_params, dec_params, inst->dpb,
+					 field_abi);
 	mtk_vdec_h264_fill_dpb_info(inst->ctx, &slice_param->decode_params,
 				    slice_param->h264_dpb_info);
 
@@ -356,10 +376,31 @@ static int get_vdec_sig_decode_parameters(struct vdec_h264_slice_inst *inst)
 	v4l2_h264_build_p_ref_list(&reflist_builder, v4l2_p0_reflist);
 	v4l2_h264_build_b_ref_lists(&reflist_builder, v4l2_b0_reflist, v4l2_b1_reflist);
 
+	/*
+	 * As vdec_h264_req_if.c: the field ABI reads a short-term entry's
+	 * pic_num as FrameNumWrap, and on a field picture the uAPI pic_num is
+	 * a field PicNum, so take FrameNumWrap from the builder's frame_num.
+	 */
+	if (field_abi &&
+	    (dec_params->flags & V4L2_H264_DECODE_PARAM_FLAG_FIELD_PIC)) {
+		int i;
+
+		for (i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; i++) {
+			if (!(inst->dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE) ||
+			    reflist_builder.refs[i].longterm)
+				continue;
+			slice_param->decode_params.dpb[i].pic_num =
+				reflist_builder.refs[i].frame_num;
+		}
+	}
+
 	/* Adapt the built lists to the firmware's expectations */
-	mtk_vdec_h264_get_ref_list(p0_reflist, v4l2_p0_reflist, reflist_builder.num_valid);
-	mtk_vdec_h264_get_ref_list(b0_reflist, v4l2_b0_reflist, reflist_builder.num_valid);
-	mtk_vdec_h264_get_ref_list(b1_reflist, v4l2_b1_reflist, reflist_builder.num_valid);
+	mtk_vdec_h264_get_ref_list(p0_reflist, v4l2_p0_reflist,
+				   reflist_builder.num_valid, field_abi);
+	mtk_vdec_h264_get_ref_list(b0_reflist, v4l2_b0_reflist,
+				   reflist_builder.num_valid, field_abi);
+	mtk_vdec_h264_get_ref_list(b1_reflist, v4l2_b1_reflist,
+				   reflist_builder.num_valid, field_abi);
 
 	return 0;
 }
@@ -377,13 +418,18 @@ static void vdec_h264_slice_fill_decode_reflist(struct vdec_h264_slice_inst *ins
 	u8 *p0_reflist = slice_param->decode_params.ref_pic_list_p0;
 	u8 *b0_reflist = slice_param->decode_params.ref_pic_list_b0;
 	u8 *b1_reflist = slice_param->decode_params.ref_pic_list_b1;
+	/* Only a firmware that says it reads the field ABI gets it. */
+	bool field_abi = inst->ctx->dev->dec_capability &
+			 MTK_VDEC_IS_SUPPORT_H264_FIELD;
 
 	mtk_vdec_h264_update_dpb(dec_params, inst->dpb);
 
 	mtk_vdec_h264_copy_decode_params(&slice_param->decode_params, dec_params,
-					 inst->dpb);
+					 inst->dpb, field_abi);
 	mtk_vdec_h264_fill_dpb_info(inst->ctx, &slice_param->decode_params,
 				    slice_param->h264_dpb_info);
+	mtk_vdec_h264_fill_missing_refs(inst->ctx, &slice_param->decode_params,
+					slice_param->h264_dpb_info);
 
 	mtk_v4l2_vdec_dbg(3, inst->ctx, "cur poc = %d\n", dec_params->bottom_field_order_cnt);
 	/* Build the reference lists */
@@ -392,10 +438,27 @@ static void vdec_h264_slice_fill_decode_reflist(struct vdec_h264_slice_inst *ins
 	v4l2_h264_build_p_ref_list(&reflist_builder, v4l2_p0_reflist);
 	v4l2_h264_build_b_ref_lists(&reflist_builder, v4l2_b0_reflist, v4l2_b1_reflist);
 
+	/* FrameNumWrap for a field picture's short-term refs, as above */
+	if (field_abi &&
+	    (dec_params->flags & V4L2_H264_DECODE_PARAM_FLAG_FIELD_PIC)) {
+		int i;
+
+		for (i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; i++) {
+			if (!(inst->dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE) ||
+			    reflist_builder.refs[i].longterm)
+				continue;
+			slice_param->decode_params.dpb[i].pic_num =
+				reflist_builder.refs[i].frame_num;
+		}
+	}
+
 	/* Adapt the built lists to the firmware's expectations */
-	mtk_vdec_h264_get_ref_list(p0_reflist, v4l2_p0_reflist, reflist_builder.num_valid);
-	mtk_vdec_h264_get_ref_list(b0_reflist, v4l2_b0_reflist, reflist_builder.num_valid);
-	mtk_vdec_h264_get_ref_list(b1_reflist, v4l2_b1_reflist, reflist_builder.num_valid);
+	mtk_vdec_h264_get_ref_list(p0_reflist, v4l2_p0_reflist,
+				   reflist_builder.num_valid, field_abi);
+	mtk_vdec_h264_get_ref_list(b0_reflist, v4l2_b0_reflist,
+				   reflist_builder.num_valid, field_abi);
+	mtk_vdec_h264_get_ref_list(b1_reflist, v4l2_b1_reflist,
+				   reflist_builder.num_valid, field_abi);
 }
 
 static int vdec_h264_slice_alloc_mv_buf(struct vdec_h264_slice_inst *inst,
@@ -440,7 +503,13 @@ static void vdec_h264_slice_get_pic_info(struct vdec_h264_slice_inst *inst)
 
 	data[0] = ctx->picinfo.pic_w;
 	data[1] = ctx->picinfo.pic_h;
-	data[2] = ctx->capture_fourcc;
+	/*
+	 * Linear capture: the hardware writes the buffer's MM21 shadow, Y then
+	 * CbCr at the luma size, so size the frame for MM21. Asked about NV12,
+	 * the geralt SCP gives fb_sz[0] as luma and chroma together, which
+	 * puts CbCr past the end of the shadow.
+	 */
+	data[2] = ctx->cap_linear ? V4L2_PIX_FMT_MM21 : ctx->capture_fourcc;
 	vpu_dec_get_param(&inst->vpu, data, 3, GET_PARAM_PIC_INFO);
 
 	ctx->picinfo.buf_w = ALIGN(ctx->picinfo.pic_w, VCODEC_DEC_ALIGNED_64);
@@ -482,6 +551,34 @@ static void vdec_h264_slice_get_crop_info(struct vdec_h264_slice_inst *inst,
 
 	mtk_vdec_debug(inst->ctx, "l=%d, t=%d, w=%d, h=%d",
 		       cr->left, cr->top, cr->width, cr->height);
+}
+
+/*
+ * V4L2_STATELESS_H264_START_CODE_ANNEX_B lets a slice start with the 3-byte
+ * (00 00 01) or the 4-byte (00 00 00 01) start code. The LAT firmware (MT8195
+ * cherry, MT8188 geralt) decodes the picture with the 3-byte one and fails some
+ * pictures behind the 4-byte one: JVT CAQP1_Sony_B picture 6 comes back blank
+ * or as a copy of its reference. Hand it the bitstream from the 3-byte start
+ * code. bs is refilled from the vb2 buffer for every decode.
+ *
+ * The bitstream address then sits one byte past the 64-byte alignment
+ * vdec_if_decode() checked. That was validated on MT8195 and MT8188 only, so
+ * every other LAT SoC (MT8192) keeps the buffer as the client sent it.
+ */
+static void vdec_h264_slice_skip_zero_byte(struct vdec_h264_slice_inst *inst,
+					   struct mtk_vcodec_mem *bs)
+{
+	enum mtk_vcodec_dec_chip_name chip = inst->ctx->dev->chip_name;
+	const unsigned char *buf = bs->va;
+
+	if (chip != MTK_VDEC_MT8195 && chip != MTK_VDEC_MT8188)
+		return;
+
+	if (bs->size > 4 && !buf[0] && !buf[1] && !buf[2] && buf[3] == 1) {
+		bs->va = (unsigned char *)bs->va + 1;
+		bs->dma_addr++;
+		bs->size--;
+	}
 }
 
 static void vdec_h264_slice_setup_lat_buffer_ext(struct vdec_h264_slice_inst *inst,
@@ -575,6 +672,42 @@ static int vdec_h264_slice_setup_core_buffer_ext(struct vdec_h264_slice_inst *in
 	return 0;
 }
 
+/*
+ * chroma_format_idc 0: the hardware writes no chroma (mtk_vdec_mono_chroma_fill).
+ * The core decoders place a single-plane capture's chroma at fb_sz[0], fb_sz[1]
+ * long.
+ */
+static void vdec_h264_slice_mono_fill(struct mtk_vcodec_dec_ctx *ctx,
+				      struct vdec_h264_slice_share_info *share_info,
+				      int timeout)
+{
+	const struct mtk_h264_sps_param *sps = &share_info->h264_slice_params.sps;
+
+	if (timeout || sps->chroma_format_idc != 0)
+		return;
+	mtk_vdec_mono_chroma_fill(ctx, sps->bit_depth_luma_minus8 + 8,
+				  ctx->picinfo.fb_sz[0], ctx->picinfo.fb_sz[1]);
+}
+
+/*
+ * A first field whose OUTPUT buffer asked to hold CAPTURE (a field pair on a
+ * firmware with MTK_VDEC_IS_SUPPORT_H264_FIELD) keeps that buffer queued: the
+ * second field decodes into the same frame store and returns it. Only this
+ * field's request completes. A failed first field returns the buffer, in
+ * error.
+ */
+static void vdec_h264_slice_core_done(struct vdec_lat_buf *lat_buf, int err)
+{
+	struct mtk_vcodec_dec_ctx *ctx = lat_buf->ctx;
+
+	if (lat_buf->hold_capture && !err) {
+		if (lat_buf->src_buf_req)
+			v4l2_ctrl_request_complete(lat_buf->src_buf_req, &ctx->ctrl_hdl);
+		return;
+	}
+	ctx->dev->vdec_pdata->cap_to_disp(ctx, !!err, lat_buf->src_buf_req);
+}
+
 static int vdec_h264_slice_core_decode_ext(struct vdec_lat_buf *lat_buf)
 {
 	int err, timeout;
@@ -606,6 +739,7 @@ static int vdec_h264_slice_core_decode_ext(struct vdec_lat_buf *lat_buf)
 	inst->vsi_core_ext->dec.timeout = !!timeout;
 
 	vpu_dec_core_end(vpu);
+	vdec_h264_slice_mono_fill(ctx, share_info, timeout);
 
 	/* crc is hardware checksum, can be used to check whether the decoder result is right.*/
 	mtk_vdec_debug(ctx, "pic[%d] crc: 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x",
@@ -617,7 +751,7 @@ static int vdec_h264_slice_core_decode_ext(struct vdec_lat_buf *lat_buf)
 
 vdec_dec_end:
 	vdec_msg_queue_update_ube_rptr(&lat_buf->ctx->msg_queue, share_info->trans_end);
-	ctx->dev->vdec_pdata->cap_to_disp(ctx, !!err, lat_buf->src_buf_req);
+	vdec_h264_slice_core_done(lat_buf, err);
 	mtk_vdec_debug(ctx, "core decode done err=%d", err);
 	ctx->decoded_frame_cnt++;
 	return 0;
@@ -693,6 +827,7 @@ static int vdec_h264_slice_core_decode(struct vdec_lat_buf *lat_buf)
 	inst->vsi_core->dec.timeout = !!timeout;
 
 	vpu_dec_core_end(vpu);
+	vdec_h264_slice_mono_fill(ctx, share_info, timeout);
 
 	/* crc is hardware checksum, can be used to check whether the decoder result is right.*/
 	mtk_vdec_debug(ctx, "pic[%d] crc: 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x",
@@ -704,7 +839,7 @@ static int vdec_h264_slice_core_decode(struct vdec_lat_buf *lat_buf)
 
 vdec_dec_end:
 	vdec_msg_queue_update_ube_rptr(&lat_buf->ctx->msg_queue, share_info->trans_end);
-	ctx->dev->vdec_pdata->cap_to_disp(ctx, !!err, lat_buf->src_buf_req);
+	vdec_h264_slice_core_done(lat_buf, err);
 	mtk_vdec_debug(ctx, "core decode done err=%d", err);
 	ctx->decoded_frame_cnt++;
 
@@ -766,9 +901,12 @@ static int vdec_h264_slice_lat_decode_ext(void *h_vdec, struct mtk_vcodec_mem *b
 	}
 	share_info = lat_buf->private_data;
 	src_buf_info = container_of(bs, struct mtk_video_dec_buf, bs_buffer);
+	vdec_h264_slice_skip_zero_byte(inst, bs);
 
 	lat_buf->src_buf_req = src_buf_info->m2m_buf.vb.vb2_buf.req_obj.req;
 	v4l2_m2m_buf_copy_metadata(&src_buf_info->m2m_buf.vb, &lat_buf->ts_info, true);
+	lat_buf->hold_capture = !!(src_buf_info->m2m_buf.vb.flags &
+				    V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF);
 
 	err = vdec_h264_slice_fill_decode_parameters(inst, share_info,
 						     &inst->vsi_ext->h264_slice_params);
@@ -890,6 +1028,7 @@ static int vdec_h264_slice_lat_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	}
 	share_info = lat_buf->private_data;
 	src_buf_info = container_of(bs, struct mtk_video_dec_buf, bs_buffer);
+	vdec_h264_slice_skip_zero_byte(inst, bs);
 
 	buf = (unsigned char *)bs->va;
 	nal_start_idx = mtk_vdec_h264_find_start_code(buf, bs->size);
@@ -901,6 +1040,8 @@ static int vdec_h264_slice_lat_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	inst->vsi->dec.nal_info = buf[nal_start_idx];
 	lat_buf->src_buf_req = src_buf_info->m2m_buf.vb.vb2_buf.req_obj.req;
 	v4l2_m2m_buf_copy_metadata(&src_buf_info->m2m_buf.vb, &lat_buf->ts_info, true);
+	lat_buf->hold_capture = !!(src_buf_info->m2m_buf.vb.flags &
+				    V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF);
 
 	err = vdec_h264_slice_fill_decode_parameters(inst, share_info,
 						     &inst->vsi->h264_slice_params);
@@ -1224,7 +1365,18 @@ static int vdec_h264_slice_init(struct mtk_vcodec_dec_ctx *ctx)
 		goto error_free_inst;
 	}
 
-	if (IS_VDEC_SUPPORT_EXT(ctx->dev->dec_capability)) {
+	/*
+	 * Force the extended-VSI path on mt8188 (geralt SCP firmware). The geralt
+	 * firmware uses the extended VSI layout (struct vdec_h264_slice_vsi_ext:
+	 * bs/fb/ube/trans/row_info/slice_bc with size fields) -- it reads row_info
+	 * and the ube/trans ring by that layout -- yet its dec_capability (0x41f20)
+	 * omits the MTK_VDEC_IS_SUPPORT_EXT (0x80000) bit, so the stock capability
+	 * check wrongly selects the non-ext path and the LAT engine overruns the
+	 * transcode ring (vpp larb23 iommu fault flood). Scope the force to mt8188
+	 * so mt8195 keeps its capability-driven selection unchanged.
+	 */
+	if (ctx->dev->chip_name == MTK_VDEC_MT8188 ||
+	    IS_VDEC_SUPPORT_EXT(ctx->dev->dec_capability)) {
 		vsi_size = sizeof(struct vdec_h264_slice_vsi_ext);
 
 		vsi_size = round_up(vsi_size, VCODEC_DEC_ALIGNED_64);

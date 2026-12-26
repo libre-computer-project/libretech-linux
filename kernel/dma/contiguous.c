@@ -90,6 +90,33 @@ static int __init early_cma(char *p)
 }
 early_param("cma", early_cma);
 
+/*
+ * cma_skip_dt_default_reserved_mem - This is called from the
+ * reserved_mem framework to detect if the default cma region is being
+ * set by the "cma=" kernel parameter.
+ */
+bool __init cma_skip_dt_default_reserved_mem(void)
+{
+	return size_cmdline != -1;
+}
+
+static bool dt_default_reserved __initdata;
+
+/*
+ * cma_dt_default_reserved_mem - This is called from the reserved_mem
+ * framework when it has reserved a static ("reg") reusable shared-dma-pool
+ * marked linux,cma-default. That pool becomes the default area only when
+ * its node is initialised (rmem_cma_setup()), which on some architectures
+ * (arm) runs after dma_contiguous_reserve(), so record it here to keep
+ * dma_contiguous_reserve() from reserving a second default area. A region
+ * rmem_cma_setup() would refuse for its alignment is not recorded.
+ */
+void __init cma_dt_default_reserved_mem(phys_addr_t base, phys_addr_t size)
+{
+	if (IS_ALIGNED(base | size, CMA_MIN_ALIGNMENT_BYTES))
+		dt_default_reserved = true;
+}
+
 #ifdef CONFIG_DMA_NUMA_CMA
 
 static struct cma *dma_contiguous_numa_area[MAX_NUMNODES];
@@ -238,6 +265,13 @@ void __init dma_contiguous_reserve(phys_addr_t limit)
 #elif defined(CONFIG_CMA_SIZE_SEL_MAX)
 		selected_size = max(size_bytes, cma_early_percent_memory());
 #endif
+	}
+
+	if (selected_size && !dma_contiguous_default_area &&
+	    dt_default_reserved && size_cmdline == -1) {
+		pr_info("%s: the device tree's linux,cma-default pool is the global area\n",
+			__func__);
+		return;
 	}
 
 	if (selected_size && !dma_contiguous_default_area) {
@@ -462,12 +496,6 @@ static int __init rmem_cma_setup(struct reserved_mem *rmem)
 	bool default_cma = of_get_flat_dt_prop(node, "linux,cma-default", NULL);
 	struct cma *cma;
 	int err;
-
-	if (size_cmdline != -1 && default_cma) {
-		pr_info("Reserved memory: bypass %s node, using cmdline CMA params instead\n",
-			rmem->name);
-		return -EBUSY;
-	}
 
 	if (!of_get_flat_dt_prop(node, "reusable", NULL) ||
 	    of_get_flat_dt_prop(node, "no-map", NULL))

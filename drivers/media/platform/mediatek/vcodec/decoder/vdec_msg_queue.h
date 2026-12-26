@@ -64,6 +64,7 @@ struct vdec_msg_queue_ctx {
  * @core_list: add lat buffer to core head list
  *
  * @is_last_frame: meaning this buffer is the last frame
+ * @hold_capture: the OUTPUT buffer asked to keep CAPTURE for the next field
  */
 struct vdec_lat_buf {
 	struct mtk_vcodec_mem wdma_err_addr;
@@ -80,6 +81,7 @@ struct vdec_lat_buf {
 	struct list_head core_list;
 
 	bool is_last_frame;
+	bool hold_capture;
 };
 
 /**

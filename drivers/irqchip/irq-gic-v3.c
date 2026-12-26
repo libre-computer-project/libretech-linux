@@ -38,6 +38,18 @@
 
 #include "irq-gic-common.h"
 
+/*
+ * The lowest SGI a firmware node (ACPI GSI) may translate. On arm64 the SGIs
+ * from MAX_IPI up are not used by Linux and may be donated by firmware, e.g.
+ * FF-A's schedule receiver interrupt. Elsewhere every SGI stays refused.
+ */
+#ifdef CONFIG_ARM64
+#define GIC_FWNODE_FIRST_SGI	MAX_IPI
+static_assert(MAX_IPI <= 16);
+#else
+#define GIC_FWNODE_FIRST_SGI	16
+#endif
+
 static u8 dist_prio_irq __ro_after_init = GICV3_PRIO_IRQ;
 static u8 dist_prio_nmi __ro_after_init = GICV3_PRIO_NMI;
 
@@ -457,7 +469,7 @@ static int gic_peek_irq(struct irq_data *d, u32 offset)
 	u32 index, mask;
 
 	offset = convert_offset_index(d, offset, &index);
-	mask = 1 << (index % 32);
+	mask = BIT(index % 32);
 
 	if (gic_irq_in_rdist(d))
 		base = gic_data_rdist_sgi_base();
@@ -473,7 +485,7 @@ static void gic_poke_irq(struct irq_data *d, u32 offset)
 	u32 index, mask;
 
 	offset = convert_offset_index(d, offset, &index);
-	mask = 1 << (index % 32);
+	mask = BIT(index % 32);
 
 	if (gic_irq_in_rdist(d))
 		base = gic_data_rdist_sgi_base();
@@ -1692,7 +1704,7 @@ static int gic_irq_domain_translate(struct irq_domain *d,
 		if(fwspec->param_count != 2)
 			return -EINVAL;
 
-		if (fwspec->param[0] < 16) {
+		if (fwspec->param[0] < GIC_FWNODE_FIRST_SGI) {
 			pr_err(FW_BUG "Illegal GSI%d translation request\n",
 			       fwspec->param[0]);
 			return -EINVAL;
@@ -2449,6 +2461,17 @@ gic_acpi_parse_madt_gicc(union acpi_subtable_headers *header,
 		int cpu = get_cpu_for_acpi_id(gicc->uid);
 
 		pr_warn("CPU %u's redistributor is inaccessible: this CPU can't be brought online\n", cpu);
+		if (cpu >= 0)
+			cpumask_set_cpu(cpu, &broken_rdists);
+		return 0;
+	}
+
+	/* Not counted by gic_acpi_match_gicc(), so there is no slot for it */
+	if (!gicc->gicr_base_address) {
+		int cpu = get_cpu_for_acpi_id(gicc->uid);
+
+		pr_warn(FW_BUG "GICC entry with ACPI UID %u has no GICR base address, CPU kept offline\n",
+			gicc->uid);
 		if (cpu >= 0)
 			cpumask_set_cpu(cpu, &broken_rdists);
 		return 0;

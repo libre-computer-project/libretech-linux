@@ -15,4 +15,10 @@ extern void cpu_resume_arm(void);
 extern int cpu_suspend(unsigned long, int (*)(unsigned long));
 extern void __cpu_suspend_save(u32 *ptr, u32 ptrsz, u32 sp, u32 *save_ptr);
 
+#if defined(CONFIG_HIBERNATION) && defined(CONFIG_STRICT_KERNEL_RWX)
+extern void hibernate_kernmem_rw(void);
+#else
+static inline void hibernate_kernmem_rw(void) { }
+#endif
+
 #endif

@@ -18,6 +18,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_fdt.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/screen_info.h>
 
@@ -160,6 +161,7 @@ static __init void reserve_regions(void)
 {
 	efi_memory_desc_t *md;
 	u64 paddr, npages, size;
+	u64 bad_base = 0, bad_size = 0;
 
 	if (efi_enabled(EFI_DBG))
 		pr_info("Processing EFI memory map:\n");
@@ -196,6 +198,23 @@ static __init void reserve_regions(void)
 		paddr = md->phys_addr;
 		npages = md->num_pages;
 
+		/* one warning per contiguous run of UNUSABLE descriptors */
+		if (md->type == EFI_UNUSABLE_MEMORY) {
+			u64 b = paddr, s = npages << EFI_PAGE_SHIFT;
+
+			if (bad_size && b == bad_base + bad_size) {
+				bad_size += s;
+			} else if (bad_size && b + s == bad_base) {
+				bad_base = b;
+				bad_size += s;
+			} else {
+				of_reserved_mem_warn_bad_dram(bad_base, bad_size,
+							      true);
+				bad_base = b;
+				bad_size = s;
+			}
+		}
+
 		if (efi_enabled(EFI_DBG)) {
 			char buf[64];
 
@@ -228,15 +247,17 @@ static __init void reserve_regions(void)
 				memblock_reserve(paddr, size);
 		}
 	}
+	of_reserved_mem_warn_bad_dram(bad_base, bad_size, true);
 }
 
 void __init efi_init(void)
 {
 	struct efi_memory_map_data data;
 	u64 efi_system_table;
+	u32 secure_boot;
 
 	/* Grab UEFI information placed in FDT by stub */
-	efi_system_table = efi_get_fdt_params(&data);
+	efi_system_table = efi_get_fdt_params(&data, &secure_boot);
 	if (!efi_system_table)
 		return;
 
@@ -257,6 +278,8 @@ void __init efi_init(void)
 		efi_memmap_unmap();
 		return;
 	}
+
+	efi_set_secure_boot(secure_boot);
 
 	reserve_regions();
 	/*

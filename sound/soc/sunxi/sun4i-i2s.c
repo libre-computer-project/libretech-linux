@@ -27,6 +27,7 @@
 #define SUN4I_I2S_CTRL_MODE_MASK		BIT(5)
 #define SUN4I_I2S_CTRL_MODE_SLAVE			(1 << 5)
 #define SUN4I_I2S_CTRL_MODE_MASTER			(0 << 5)
+#define SUN4I_I2S_CTRL_LOOP			BIT(3)
 #define SUN4I_I2S_CTRL_TX_EN			BIT(2)
 #define SUN4I_I2S_CTRL_RX_EN			BIT(1)
 #define SUN4I_I2S_CTRL_GL_EN			BIT(0)
@@ -156,6 +157,8 @@ struct sun4i_i2s;
 /**
  * struct sun4i_i2s_quirks - Differences between SoC variants.
  * @has_reset: SoC needs reset deasserted.
+ * @rx_flush_keeps_word: the RX FIFO flush leaves the last word read out
+ *	pending in the read port.
  * @pcm_formats: available PCM formats.
  * @reg_offset_txdata: offset of the tx fifo.
  * @sun4i_i2s_regmap: regmap config to use.
@@ -176,6 +179,8 @@ struct sun4i_i2s;
  */
 struct sun4i_i2s_quirks {
 	bool				has_reset;
+	bool				rx_flush_keeps_word;
+	bool				has_loopback;	/* CTRL LOOP: SDO0 to SDI */
 	u64				pcm_formats;
 	unsigned int			reg_offset_txdata;	/* TX FIFO */
 	const struct regmap_config	*sun4i_i2s_regmap;
@@ -477,11 +482,37 @@ static int sun4i_i2s_set_chan_cfg(const struct sun4i_i2s *i2s,
 	return 0;
 }
 
+/*
+ * In the I2S and justified formats the sun8i and later controllers set the
+ * LRCK period to one slot, so each frame holds two slots, while the BCLK
+ * divider counts every channel. Only SDO0 is enabled, so a stream of more
+ * than two channels in these formats would run its frames at rate * ch / 2.
+ */
+static int sun8i_i2s_check_two_slot_format(const struct sun4i_i2s *i2s,
+					   unsigned int channels)
+{
+	switch (i2s->format & SND_SOC_DAIFMT_FORMAT_MASK) {
+	case SND_SOC_DAIFMT_LEFT_J:
+	case SND_SOC_DAIFMT_RIGHT_J:
+	case SND_SOC_DAIFMT_I2S:
+		if (channels > 2)
+			return -EINVAL;
+		break;
+	}
+
+	return 0;
+}
+
 static int sun8i_i2s_set_chan_cfg(const struct sun4i_i2s *i2s,
 				  unsigned int channels, unsigned int slots,
 				  unsigned int slot_width)
 {
 	unsigned int lrck_period;
+	int ret;
+
+	ret = sun8i_i2s_check_two_slot_format(i2s, channels);
+	if (ret)
+		return ret;
 
 	/* Map the channels for playback and capture */
 	regmap_write(i2s->regmap, SUN8I_I2S_TX_CHAN_MAP_REG, 0x76543210);
@@ -534,6 +565,11 @@ static int sun50i_h6_i2s_set_chan_cfg(const struct sun4i_i2s *i2s,
 				      unsigned int slot_width)
 {
 	unsigned int lrck_period;
+	int ret;
+
+	ret = sun8i_i2s_check_two_slot_format(i2s, channels);
+	if (ret)
+		return ret;
 
 	/* Map the channels for playback and capture */
 	regmap_write(i2s->regmap, SUN50I_H6_I2S_TX_CHAN_MAP0_REG(0), 0xFEDCBA98);
@@ -969,6 +1005,17 @@ static void sun4i_i2s_start_capture(struct sun4i_i2s *i2s)
 	/* Clear RX counter */
 	regmap_write(i2s->regmap, SUN4I_I2S_RX_CNT_REG, 0);
 
+	/*
+	 * The flush leaves a word of the previous capture pending in the read
+	 * port, and the DMA would read it first, so the capture would start
+	 * one slot late. Read it out; with nothing pending the read is a no-op.
+	 */
+	if (i2s->variant->rx_flush_keeps_word) {
+		unsigned int val;
+
+		regmap_read(i2s->regmap, SUN4I_I2S_FIFO_RX_REG, &val);
+	}
+
 	/* Enable RX Block */
 	regmap_update_bits(i2s->regmap, SUN4I_I2S_CTRL_REG,
 			   SUN4I_I2S_CTRL_RX_EN,
@@ -1086,6 +1133,15 @@ static int sun4i_i2s_set_tdm_slot(struct snd_soc_dai *dai,
 	return 0;
 }
 
+/*
+ * The controller can feed its first data output back into its data input
+ * (CTRL LOOP). It is off by default; a self-test or a board with no
+ * capture device wired turns it on to capture what it plays.
+ */
+static const struct snd_kcontrol_new sun4i_i2s_loopback_controls[] = {
+	SOC_SINGLE("Loopback Switch", SUN4I_I2S_CTRL_REG, 3, 1, 0),
+};
+
 static int sun4i_i2s_dai_probe(struct snd_soc_dai *dai)
 {
 	struct sun4i_i2s *i2s = snd_soc_dai_get_drvdata(dai);
@@ -1094,6 +1150,11 @@ static int sun4i_i2s_dai_probe(struct snd_soc_dai *dai)
 				  &i2s->playback_dma_data,
 				  &i2s->capture_dma_data);
 
+	if (i2s->variant->has_loopback)
+		return snd_soc_add_component_controls(dai->component,
+						      sun4i_i2s_loopback_controls,
+						      ARRAY_SIZE(sun4i_i2s_loopback_controls));
+
 	return 0;
 }
 
@@ -1101,9 +1162,25 @@ static int sun4i_i2s_dai_startup(struct snd_pcm_substream *sub, struct snd_soc_d
 {
 	struct sun4i_i2s *i2s = snd_soc_dai_get_drvdata(dai);
 	struct snd_pcm_runtime *runtime = sub->runtime;
+	int ret;
 
-	return snd_pcm_hw_constraint_mask64(runtime, SNDRV_PCM_HW_PARAM_FORMAT,
-					    i2s->variant->pcm_formats);
+	ret = snd_pcm_hw_constraint_mask64(runtime, SNDRV_PCM_HW_PARAM_FORMAT,
+					   i2s->variant->pcm_formats);
+	if (ret < 0)
+		return ret;
+
+	/*
+	 * The two-slot formats refuse more than two channels in hw_params
+	 * (sun8i_i2s_check_two_slot_format()); say so in the constraints too,
+	 * so a client's hw_params_any() sees the channels the stream can run.
+	 */
+	if ((i2s->variant->set_chan_cfg == sun8i_i2s_set_chan_cfg ||
+	     i2s->variant->set_chan_cfg == sun50i_h6_i2s_set_chan_cfg) &&
+	    sun8i_i2s_check_two_slot_format(i2s, 3))
+		return snd_pcm_hw_constraint_minmax(runtime, SNDRV_PCM_HW_PARAM_CHANNELS,
+						    1, 2);
+
+	return 0;
 }
 
 static const struct snd_soc_dai_ops sun4i_i2s_dai_ops = {
@@ -1423,6 +1500,8 @@ static const struct sun4i_i2s_quirks sun8i_a83t_i2s_quirks = {
 
 static const struct sun4i_i2s_quirks sun8i_h3_i2s_quirks = {
 	.has_reset		= true,
+	.rx_flush_keeps_word	= true,
+	.has_loopback		= true,
 	.pcm_formats		= SUN4I_FORMATS_H3,
 	.reg_offset_txdata	= SUN8I_I2S_FIFO_TX_REG,
 	.sun4i_i2s_regmap	= &sun8i_i2s_regmap_config,
@@ -1605,7 +1684,9 @@ static int sun4i_i2s_probe(struct platform_device *pdev)
 		goto err_suspend;
 	}
 
-	ret = devm_snd_dmaengine_pcm_register(&pdev->dev, NULL, 0);
+	/* the DMA does not snoop: map the capture buffer cached and sync it */
+	ret = devm_snd_dmaengine_pcm_register(&pdev->dev, NULL,
+					      SND_DMAENGINE_PCM_FLAG_CACHED_CAPTURE);
 	if (ret) {
 		dev_err(&pdev->dev, "Could not register PCM\n");
 		goto err_suspend;

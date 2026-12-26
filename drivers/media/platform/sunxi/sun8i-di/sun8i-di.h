@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Allwinner Deinterlace driver
+ * Allwinner Deinterlace driver -- the register map.
  *
  * Copyright (C) 2019 Jernej Skrabec <jernej.skrabec@siol.net>
+ *
+ * The block's registers, their fields, and the geometry limits the format
+ * helper enforces. Only the hardware half includes this; the structs and the
+ * few symbols the two units share are in sun8i-di-priv.h.
  */
 
 #ifndef _SUN8I_DEINTERLACE_H_
@@ -71,6 +75,16 @@
 #define DEINTERLACE_INT_STATUS_WRITEBACK		BIT(7)
 
 #define DEINTERLACE_STATUS			0x68
+/*
+ * frm_busy and wb_status are the two bits that say the block is still working;
+ * mainline never read them until reset() needed them. The vendor map names the
+ * whole register (allwinner-bsp drivers/di/drv_div2x/lowlevel_v1x/di_ebios.h:
+ * 347-366, DI_STATUS_REG_t: frm_busy 0, wb_status 1, cfg_pending 2,
+ * dram_status 4, coef_access_status 11, wb_err_status 12), and the two bits
+ * below are the ones it agrees with mainline on.
+ */
+#define DEINTERLACE_STATUS_FRM_BUSY			BIT(0)
+#define DEINTERLACE_STATUS_WB_STATUS			BIT(1)
 #define DEINTERLACE_STATUS_COEF_STATUS			BIT(11)
 #define DEINTERLACE_STATUS_WB_ERROR			BIT(12)
 
@@ -79,9 +93,18 @@
 #define DEINTERLACE_CTRL			0xa0
 #define DEINTERLACE_CTRL_EN				BIT(0)
 #define DEINTERLACE_CTRL_FLAG_OUT_EN			BIT(8)
-#define DEINTERLACE_CTRL_MODE_PASSTROUGH		(0 << 16)
-#define DEINTERLACE_CTRL_MODE_WEAVE			(1 << 16)
-#define DEINTERLACE_CTRL_MODE_BOB			(2 << 16)
+/*
+ * The mode field, named by what each value was measured to write on the H2+'s DI v1 from a frame of independent pseudo-random samples, one field kept per capture:
+ * 0 writes the source frame unchanged, both fields (weave); 1 builds each missing line as
+ * the mean of the kept lines above and below (bob); 2 and 3 both read the previous frame,
+ * 3 being the vendor driver's one setting (motion adaptive) and 2 a temporal mode that is
+ * neither of the others and is not characterised. The names these values had before
+ * (PASSTROUGH, WEAVE, BOB for 0, 1, 2) did not match the hardware.
+ */
+#define DEINTERLACE_CTRL_MODE_MSK			(3 << 16)
+#define DEINTERLACE_CTRL_MODE_WEAVE			(0 << 16)
+#define DEINTERLACE_CTRL_MODE_BOB			(1 << 16)
+#define DEINTERLACE_CTRL_MODE_TEMPORAL2			(2 << 16)
 #define DEINTERLACE_CTRL_MODE_MIXED			(3 << 16)
 #define DEINTERLACE_CTRL_DIAG_INTP_EN			BIT(24)
 #define DEINTERLACE_CTRL_TEMP_DIFF_EN			BIT(25)
@@ -184,6 +207,7 @@
 
 #define DEINTERLACE_MODE_UV_COMBINED	2
 
+#define DEINTERLACE_IN_FMT_YUV422	1
 #define DEINTERLACE_IN_FMT_YUV420	2
 
 #define DEINTERLACE_OUT_FMT_YUV420SP	13
@@ -194,44 +218,5 @@
 #define DEINTERLACE_IDENTITY_COEF	0x4000
 
 #define DEINTERLACE_SIZE(w, h)	(((h) - 1) << 16 | ((w) - 1))
-
-struct deinterlace_ctx {
-	struct v4l2_fh		fh;
-	struct deinterlace_dev	*dev;
-
-	struct v4l2_pix_format	src_fmt;
-	struct v4l2_pix_format	dst_fmt;
-
-	void			*flag1_buf;
-	dma_addr_t		flag1_buf_dma;
-
-	void			*flag2_buf;
-	dma_addr_t		flag2_buf_dma;
-
-	struct vb2_v4l2_buffer	*prev;
-
-	unsigned int		first_field;
-	unsigned int		field;
-
-	int			aborting;
-};
-
-struct deinterlace_dev {
-	struct v4l2_device	v4l2_dev;
-	struct video_device	vfd;
-	struct device		*dev;
-	struct v4l2_m2m_dev	*m2m_dev;
-
-	/* Device file mutex */
-	struct mutex		dev_mutex;
-
-	void __iomem		*base;
-
-	struct clk		*bus_clk;
-	struct clk		*mod_clk;
-	struct clk		*ram_clk;
-
-	struct reset_control	*rstc;
-};
 
 #endif

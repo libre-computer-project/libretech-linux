@@ -21,6 +21,8 @@
 #define CCU_FEATURE_CLOSEST_RATE	BIT(9)
 #define CCU_FEATURE_DUAL_DIV		BIT(10)
 #define CCU_FEATURE_UPDATE_BIT		BIT(11)
+/* set by ccu_pll_notifier_register: the notifier relocks after set_rate */
+#define CCU_FEATURE_PLL_NOTIFIER	BIT(12)
 
 /* MMC timing mode switch bit */
 #define CCU_MMC_NEW_TIMING_MODE		BIT(30)
@@ -28,6 +30,7 @@
 /* Some clocks need this bit to actually apply register changes */
 #define CCU_SUNXI_UPDATE_BIT		BIT(27)
 
+struct ccu_mux_nb;
 struct device_node;
 
 struct ccu_common {
@@ -42,6 +45,14 @@ struct ccu_common {
 	unsigned long	features;
 	spinlock_t	*lock;
 	struct clk_hw	hw;
+
+	/* set_rate left this notifier PLL locked on new N/K: skip the relock */
+	bool		pll_locked;
+
+	/* CPU mux that set_rate parks itself, with interrupts off */
+	struct ccu_mux_nb	*cpu_mux;
+	/* latched at PRE_RATE_CHANGE: this change parks inside set_rate */
+	bool		cpu_mux_inline;
 };
 
 static inline struct ccu_common *hw_to_ccu_common(struct clk_hw *hw)
@@ -60,6 +71,9 @@ struct sunxi_ccu_desc {
 };
 
 void ccu_helper_wait_for_lock(struct ccu_common *common, u32 lock);
+void ccu_helper_wait_for_nk_lock(struct ccu_common *common, u32 lock);
+void ccu_helper_set_parked(struct ccu_common *common, u32 mask, u32 val,
+			   u32 relock_mask, u32 enable, u32 lock);
 
 bool ccu_is_better_rate(struct ccu_common *common,
 			unsigned long target_rate,

@@ -14,10 +14,13 @@
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/types.h>
+#include <linux/usb/typec_dp.h>
+#include <linux/usb/typec_mux.h>
 #include <linux/wait.h>
 #include <linux/bitfield.h>
 
@@ -426,6 +429,15 @@ struct debugfs_entries {
 	const struct file_operations *fops;
 };
 
+struct it6505;
+
+/* One Type-C port the IT6505's DP output can be switched to. */
+struct it6505_port_data {
+	bool dp_connected;
+	struct typec_mux_dev *typec_mux;
+	struct it6505 *it6505;
+};
+
 struct it6505 {
 	struct drm_dp_aux aux;
 	struct drm_bridge bridge;
@@ -478,6 +490,7 @@ struct it6505 {
 	struct device *codec_dev;
 	struct delayed_work delayed_audio;
 	struct it6505_audio_data audio;
+	struct platform_device *audio_pdev;
 	struct dentry *debugfs;
 
 	/* it6505 driver hold option */
@@ -486,6 +499,10 @@ struct it6505 {
 	const struct drm_edid *cached_edid;
 
 	int irq;
+
+	/* Type-C mode switches, one per port (the "switches" DT node) */
+	int num_typec_switches;
+	struct it6505_port_data *typec_ports;
 };
 
 struct it6505_step_train_para {
@@ -2960,7 +2977,7 @@ static void it6505_remove_notifier_module(struct it6505 *it6505)
 	}
 }
 
-static void __maybe_unused it6505_delayed_audio(struct work_struct *work)
+static void it6505_delayed_audio(struct work_struct *work)
 {
 	struct it6505 *it6505 = container_of(work, struct it6505,
 					     delayed_audio.work);
@@ -2974,9 +2991,8 @@ static void __maybe_unused it6505_delayed_audio(struct work_struct *work)
 		it6505_enable_audio(it6505);
 }
 
-static int __maybe_unused it6505_audio_setup_hw_params(struct it6505 *it6505,
-						       struct hdmi_codec_params
-						       *params)
+static int it6505_audio_setup_hw_params(struct it6505 *it6505,
+					struct hdmi_codec_params *params)
 {
 	struct device *dev = it6505->dev;
 	int i = 0;
@@ -2985,8 +3001,17 @@ static int __maybe_unused it6505_audio_setup_hw_params(struct it6505 *it6505,
 			     params->sample_rate, params->sample_width,
 			     params->cea.channels);
 
+	/*
+	 * The it6505 hdmi-codec can share an I2S bus with a second codec (e.g. a
+	 * speaker amp on the same machine dai-link, as on MT8186 Chromebooks where
+	 * I2S3 fans out to both this bridge and an rt1019p). When no DP sink is
+	 * attached the bridge has no encoder, but returning an error here would
+	 * fail hw_params for the whole shared backend and block the co-located
+	 * codec's playback. Accept the params as a no-op instead; actual DP audio
+	 * output is separately gated on it6505->powered in the enable path.
+	 */
 	if (!it6505->bridge.encoder)
-		return -ENODEV;
+		return 0;
 
 	if (params->cea.channels <= 1 || params->cea.channels > 8) {
 		DRM_DEV_DEBUG_DRIVER(dev, "channel number: %d not support",
@@ -3031,7 +3056,7 @@ static int __maybe_unused it6505_audio_setup_hw_params(struct it6505 *it6505,
 	return 0;
 }
 
-static void __maybe_unused it6505_audio_shutdown(struct device *dev, void *data)
+static void it6505_audio_shutdown(struct device *dev, void *data)
 {
 	struct it6505 *it6505 = dev_get_drvdata(dev);
 
@@ -3039,16 +3064,66 @@ static void __maybe_unused it6505_audio_shutdown(struct device *dev, void *data)
 		it6505_disable_audio(it6505);
 }
 
-static int __maybe_unused it6505_audio_hook_plugged_cb(struct device *dev,
-						       void *data,
-						       hdmi_codec_plugged_cb fn,
-						       struct device *codec_dev)
+static int it6505_audio_hook_plugged_cb(struct device *dev,
+					void *data,
+					hdmi_codec_plugged_cb fn,
+					struct device *codec_dev)
 {
 	struct it6505 *it6505 = data;
 
 	it6505->plugged_cb = fn;
 	it6505->codec_dev = codec_dev;
 	it6505_plugged_status_to_codec(it6505);
+
+	return 0;
+}
+
+static int it6505_audio_startup(struct device *dev, void *data)
+{
+	struct it6505 *it6505 = data;
+
+	if (it6505->powered)
+		schedule_delayed_work(&it6505->delayed_audio, 0);
+
+	return 0;
+}
+
+static int it6505_audio_hw_params(struct device *dev, void *data,
+				  struct hdmi_codec_daifmt *fmt,
+				  struct hdmi_codec_params *params)
+{
+	struct it6505 *it6505 = data;
+
+	return it6505_audio_setup_hw_params(it6505, params);
+}
+
+static const struct hdmi_codec_ops it6505_audio_codec_ops = {
+	.hw_params = it6505_audio_hw_params,
+	.audio_startup = it6505_audio_startup,
+	.audio_shutdown = it6505_audio_shutdown,
+	.hook_plugged_cb = it6505_audio_hook_plugged_cb,
+};
+
+static int it6505_register_audio_driver(struct device *dev)
+{
+	struct it6505 *it6505 = dev_get_drvdata(dev);
+	struct hdmi_codec_pdata codec_data = {
+		.ops = &it6505_audio_codec_ops,
+		.i2s = 1,
+		.no_capture_mute = 1,
+		.max_i2s_channels = 8,
+		.data = it6505,
+	};
+	struct platform_device *pdev;
+
+	pdev = platform_device_register_data(dev, HDMI_CODEC_DRV_NAME,
+					     PLATFORM_DEVID_AUTO, &codec_data,
+					     sizeof(codec_data));
+	if (IS_ERR(pdev))
+		return PTR_ERR(pdev);
+
+	it6505->audio_pdev = pdev;
+	DRM_DEV_DEBUG_DRIVER(dev, "bound to %s", HDMI_CODEC_DRV_NAME);
 
 	return 0;
 }
@@ -3547,10 +3622,162 @@ static void it6505_shutdown(struct i2c_client *client)
 		it6505_lane_off(it6505);
 }
 
+/*
+ * With two switches, the DP lane pair picks the port: lanes 0/1 go to port 0
+ * and lanes 2/3 (lane swap) to port 1. When both ports are in DP mode, keep
+ * the one already in use.
+ */
+static void it6505_typec_ports_update(struct it6505 *it6505)
+{
+	if (it6505->num_typec_switches < 2 || it6505->lane_swap_disabled)
+		return;
+
+	if (it6505->typec_ports[0].dp_connected &&
+	    it6505->typec_ports[1].dp_connected)
+		return;
+	else if (it6505->typec_ports[0].dp_connected)
+		it6505->lane_swap = false;
+	else if (it6505->typec_ports[1].dp_connected)
+		it6505->lane_swap = true;
+}
+
+static bool it6505_typec_any_dp(struct it6505 *it6505)
+{
+	int i;
+
+	for (i = 0; i < it6505->num_typec_switches; i++)
+		if (it6505->typec_ports[i].dp_connected)
+			return true;
+
+	return false;
+}
+
+/*
+ * The Type-C counterpart of it6505_extcon_work(): power the bridge up when
+ * the first port enters DP alternate mode and down when the last one leaves.
+ */
+static int it6505_typec_mux_set(struct typec_mux_dev *mux,
+				struct typec_mux_state *state)
+{
+	struct it6505_port_data *data = typec_mux_get_drvdata(mux);
+	struct it6505 *it6505 = data->it6505;
+	struct device *dev = it6505->dev;
+	bool was_dp, is_dp;
+	int ret;
+
+	mutex_lock(&it6505->extcon_lock);
+
+	was_dp = it6505_typec_any_dp(it6505);
+	data->dp_connected = state->alt &&
+			     state->alt->svid == USB_TYPEC_DP_SID &&
+			     state->alt->mode == USB_TYPEC_DP_MODE;
+	is_dp = it6505_typec_any_dp(it6505);
+
+	DRM_DEV_DEBUG_DRIVER(dev, "typec mux: port %td dp=%d, any dp %d -> %d",
+			     data - it6505->typec_ports, data->dp_connected,
+			     was_dp, is_dp);
+
+	if (it6505->enable_drv_hold)
+		goto unlock;
+
+	it6505_typec_ports_update(it6505);
+
+	if (!was_dp && is_dp) {
+		ret = pm_runtime_get_sync(dev);
+
+		/*
+		 * On system resume, mux_set can come before
+		 * pm_runtime_force_resume re-enables runtime power management.
+		 */
+		if (ret < 0)
+			it6505_poweron(it6505);
+
+		complete_all(&it6505->extcon_completion);
+	} else if (was_dp && !is_dp) {
+		pm_runtime_put_sync(dev);
+		reinit_completion(&it6505->extcon_completion);
+
+		if (it6505->bridge.dev)
+			drm_helper_hpd_irq_event(it6505->bridge.dev);
+		memset(it6505->dpcd, 0, sizeof(it6505->dpcd));
+	}
+
+unlock:
+	mutex_unlock(&it6505->extcon_lock);
+	return 0;
+}
+
+static void it6505_unregister_typec_switches(void *data)
+{
+	struct it6505 *it6505 = data;
+	int i;
+
+	for (i = 0; i < it6505->num_typec_switches; i++)
+		typec_mux_unregister(it6505->typec_ports[i].typec_mux);
+}
+
+static int it6505_register_typec_switches(struct it6505 *it6505,
+					  struct device_node *switches)
+{
+	struct device *dev = it6505->dev;
+	struct typec_mux_desc mux_desc = {};
+	struct it6505_port_data *port;
+	char name[32];
+	u32 port_num;
+	int i, ret;
+
+	it6505->typec_ports = devm_kcalloc(dev, it6505->num_typec_switches,
+					   sizeof(*it6505->typec_ports),
+					   GFP_KERNEL);
+	if (!it6505->typec_ports)
+		return -ENOMEM;
+
+	for (i = 0; i < it6505->num_typec_switches; i++)
+		it6505->typec_ports[i].it6505 = it6505;
+
+	for_each_available_child_of_node_scoped(switches, sw) {
+		if (!of_property_read_bool(sw, "mode-switch"))
+			continue;
+
+		ret = of_property_read_u32(sw, "reg", &port_num);
+		if (ret)
+			goto err;
+		if (port_num >= it6505->num_typec_switches) {
+			dev_err(dev, "invalid Type-C switch port %u\n", port_num);
+			ret = -EINVAL;
+			goto err;
+		}
+
+		port = &it6505->typec_ports[port_num];
+		snprintf(name, sizeof(name), "%s-%u", sw->name, port_num);
+		mux_desc.fwnode = of_fwnode_handle(sw);
+		mux_desc.drvdata = port;
+		mux_desc.name = name;
+		mux_desc.set = it6505_typec_mux_set;
+
+		port->typec_mux = typec_mux_register(dev, &mux_desc);
+		if (IS_ERR(port->typec_mux)) {
+			ret = PTR_ERR(port->typec_mux);
+			port->typec_mux = NULL;
+			dev_err(dev, "Type-C mode switch %u: %d\n", port_num, ret);
+			goto err;
+		}
+	}
+
+	return devm_add_action_or_reset(dev, it6505_unregister_typec_switches,
+					it6505);
+
+err:
+	it6505_unregister_typec_switches(it6505);
+	return ret;
+}
+
 static int it6505_i2c_probe(struct i2c_client *client)
 {
 	struct it6505 *it6505;
 	struct device *dev = &client->dev;
+	struct device_node *switches __free(device_node) =
+		of_get_child_by_name(client->dev.of_node, "switches");
 	struct extcon_dev *extcon;
 	int err;
 
@@ -3568,13 +3795,22 @@ static int it6505_i2c_probe(struct i2c_client *client)
 	it6505->dev = &client->dev;
 	i2c_set_clientdata(client, it6505);
 
-	/* get extcon device from DTS */
+	/*
+	 * DP hot-plug comes from either an extcon (one port) or Type-C mode
+	 * switches, one per port the DP output can be switched to.
+	 */
+	if (switches)
+		it6505->num_typec_switches = of_get_child_count(switches);
+
 	extcon = extcon_get_edev_by_phandle(dev, 0);
 	if (PTR_ERR(extcon) == -EPROBE_DEFER)
 		return -EPROBE_DEFER;
 	if (IS_ERR(extcon)) {
-		dev_err(dev, "can not get extcon device!");
-		return PTR_ERR(extcon);
+		if (!it6505->num_typec_switches) {
+			dev_err(dev, "neither an extcon nor Type-C switches\n");
+			return PTR_ERR(extcon);
+		}
+		extcon = NULL;
 	}
 
 	it6505->extcon = extcon;
@@ -3615,6 +3851,7 @@ static int it6505_i2c_probe(struct i2c_client *client)
 	INIT_WORK(&it6505->link_works, it6505_link_training_work);
 	INIT_WORK(&it6505->hdcp_wait_ksv_list, it6505_hdcp_wait_ksv_list);
 	INIT_DELAYED_WORK(&it6505->hdcp_work, it6505_hdcp_work);
+	INIT_DELAYED_WORK(&it6505->delayed_audio, it6505_delayed_audio);
 	init_completion(&it6505->extcon_completion);
 	memset(it6505->dpcd, 0, sizeof(it6505->dpcd));
 	it6505->powered = false;
@@ -3637,6 +3874,21 @@ static int it6505_i2c_probe(struct i2c_client *client)
 			     DRM_BRIDGE_OP_HPD;
 	drm_bridge_add(&it6505->bridge);
 
+	/* Last: a switch's set() can run as soon as it is registered. */
+	if (it6505->num_typec_switches) {
+		err = it6505_register_typec_switches(it6505, switches);
+		if (err) {
+			drm_bridge_remove(&it6505->bridge);
+			return err;
+		}
+	}
+
+	err = it6505_register_audio_driver(dev);
+	if (err) {
+		drm_bridge_remove(&it6505->bridge);
+		return err;
+	}
+
 	return 0;
 }
 
@@ -3644,6 +3896,14 @@ static void it6505_i2c_remove(struct i2c_client *client)
 {
 	struct it6505 *it6505 = i2c_get_clientdata(client);
 
+	/* No mux_set() may reach a bridge that is going away. */
+	if (it6505->typec_ports)
+		devm_release_action(it6505->dev,
+				    it6505_unregister_typec_switches, it6505);
+
+	platform_device_unregister(it6505->audio_pdev);
+	/* The audio path schedules this; it must not run on freed memory. */
+	cancel_delayed_work_sync(&it6505->delayed_audio);
 	drm_bridge_remove(&it6505->bridge);
 	drm_dp_aux_unregister(&it6505->aux);
 	it6505_debugfs_remove(it6505);

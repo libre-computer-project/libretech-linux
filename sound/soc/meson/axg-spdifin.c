@@ -19,6 +19,7 @@
 #define  SPDIFIN_CTRL0_WIDTH_SEL	BIT(24)
 #define  SPDIFIN_CTRL0_STATUS_CH_SHIFT	11
 #define  SPDIFIN_CTRL0_STATUS_SEL	GENMASK(10, 8)
+#define  SPDIFIN_CTRL0_SRC_SEL_SHIFT	4
 #define  SPDIFIN_CTRL0_SRC_SEL		GENMASK(5, 4)
 #define  SPDIFIN_CTRL0_CHK_VALID	BIT(3)
 #define SPDIFIN_CTRL1			0x04
@@ -333,6 +334,18 @@ static SOC_ENUM_SINGLE_DECL(axg_spdifin_chsts_src_enum, SPDIFIN_CTRL0,
 			    SPDIFIN_CTRL0_STATUS_CH_SHIFT,
 			    spdifin_chsts_src_texts);
 
+/*
+ * Biphase input: the SPDIFIN pad, or the SoC's own SPDIFOUT looped back
+ * inside the audio block (a self-test path that needs no cable).
+ */
+static const char * const spdifin_input_src_texts[] = {
+	"Pad", "SPDIFOUT Loopback", "Reserved", "HDMIRX",
+};
+
+static SOC_ENUM_SINGLE_DECL(axg_spdifin_input_src_enum, SPDIFIN_CTRL0,
+			    SPDIFIN_CTRL0_SRC_SEL_SHIFT,
+			    spdifin_input_src_texts);
+
 static int axg_spdifin_rate_lock_info(struct snd_kcontrol *kcontrol,
 				      struct snd_ctl_elem_info *uinfo)
 {
@@ -370,6 +383,7 @@ static const struct snd_kcontrol_new axg_spdifin_controls[] = {
 	SOC_DOUBLE("Capture Switch", SPDIFIN_CTRL0, 7, 6, 1, 1),
 	SOC_ENUM(SNDRV_CTL_NAME_IEC958("", CAPTURE, NONE) "Src",
 		 axg_spdifin_chsts_src_enum),
+	SOC_ENUM("Input Source", axg_spdifin_input_src_enum),
 	AXG_SPDIFIN_IEC958_MASK,
 	AXG_SPDIFIN_IEC958_STATUS,
 };

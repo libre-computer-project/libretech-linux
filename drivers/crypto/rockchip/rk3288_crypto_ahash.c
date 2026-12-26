@@ -26,17 +26,19 @@
 
 static bool rk_ahash_need_fallback(struct ahash_request *req)
 {
+	unsigned int left = req->nbytes;
 	struct scatterlist *sg;
+	unsigned int len;
 
-	sg = req->src;
-	while (sg) {
-		if (!IS_ALIGNED(sg->offset, sizeof(u32))) {
+	/*
+	 * Look at the message only: its last entry may be longer than what is
+	 * left of it, and more entries may follow.
+	 */
+	for (sg = req->src; sg && left; sg = sg_next(sg)) {
+		len = min(left, sg->length);
+		if (!IS_ALIGNED(sg->offset, sizeof(u32)) || len % 4)
 			return true;
-		}
-		if (sg->length % 4) {
-			return true;
-		}
-		sg = sg_next(sg);
+		left -= len;
 	}
 	return false;
 }
@@ -87,16 +89,29 @@ static void rk_ahash_reg_init(struct ahash_request *req,
 			      struct rk_crypto_info *dev)
 {
 	struct rk_ahash_rctx *rctx = ahash_request_ctx(req);
-	int reg_status;
 
-	reg_status = CRYPTO_READ(dev, RK_CRYPTO_CTRL) |
-		     RK_CRYPTO_HASH_FLUSH | _SBF(0xffff, 16);
-	CRYPTO_WRITE(dev, RK_CRYPTO_CTRL, reg_status);
-
-	reg_status = CRYPTO_READ(dev, RK_CRYPTO_CTRL);
-	reg_status &= (~RK_CRYPTO_HASH_FLUSH);
-	reg_status |= _SBF(0xffff, 16);
-	CRYPTO_WRITE(dev, RK_CRYPTO_CTRL, reg_status);
+	/*
+	 * Pulse HASH_FLUSH.  RK_CRYPTO_CTRL is hiword-masked -- bit n is only
+	 * written when bit n+16 is set, which is why crypto_ahash_dma_start()
+	 * and crypto_dma_start() write "(BIT << 16) | BIT" -- so the flush bit
+	 * can be set and cleared on its own.
+	 *
+	 * This used to be a read-modify-write under a full _SBF(0xffff, 16)
+	 * write mask, which wrote every other bit of the register back at the
+	 * value it happened to read.  The cipher and hash start bits are safe
+	 * that way because the crypto engine serialises those requests, but
+	 * TRNG_START is not: rk_crypto_trng_read() runs from the hwrng kthread
+	 * outside the engine, so a trigger raised between the read and the
+	 * write was silently dropped.  The TRNG then polled a START bit that
+	 * was already clear, "succeeded" immediately, and read out whatever
+	 * the previous trigger had left in TRNG_DOUT -- a stale value scored
+	 * as fresh entropy.  Touching only HASH_FLUSH removes the window;
+	 * the health test in rk_crypto_trng_read() catches the repeat if any
+	 * comparable path is ever added.
+	 */
+	CRYPTO_WRITE(dev, RK_CRYPTO_CTRL,
+		     RK_CRYPTO_HASH_FLUSH | (RK_CRYPTO_HASH_FLUSH << 16));
+	CRYPTO_WRITE(dev, RK_CRYPTO_CTRL, RK_CRYPTO_HASH_FLUSH << 16);
 
 	memset_io(dev->reg + RK_CRYPTO_HASH_DOUT_0, 0, 32);
 
@@ -224,10 +239,11 @@ static int rk_ahash_digest(struct ahash_request *req)
 	return crypto_transfer_hash_request_to_engine(engine, req);
 }
 
-static void crypto_ahash_dma_start(struct rk_crypto_info *dev, struct scatterlist *sg)
+static void crypto_ahash_dma_start(struct rk_crypto_info *dev,
+				   struct scatterlist *sg, unsigned int len)
 {
 	CRYPTO_WRITE(dev, RK_CRYPTO_HRDMAS, sg_dma_address(sg));
-	CRYPTO_WRITE(dev, RK_CRYPTO_HRDMAL, sg_dma_len(sg) / 4);
+	CRYPTO_WRITE(dev, RK_CRYPTO_HRDMAL, len / 4);
 	CRYPTO_WRITE(dev, RK_CRYPTO_CTRL, RK_CRYPTO_HASH_START |
 					  (RK_CRYPTO_HASH_START << 16));
 }
@@ -266,6 +282,8 @@ static int rk_hash_run(struct crypto_engine *engine, void *breq)
 	struct rk_crypto_tmp *algt = container_of(alg, struct rk_crypto_tmp, alg.hash.base);
 	struct scatterlist *sg = areq->src;
 	struct rk_crypto_info *rkc = rctx->dev;
+	unsigned int left = areq->nbytes;
+	unsigned int len;
 	int err;
 	int i;
 	u32 v;
@@ -300,10 +318,23 @@ static int rk_hash_run(struct crypto_engine *engine, void *breq)
 
 	rk_ahash_reg_init(areq, rkc);
 
-	while (sg) {
+	/*
+	 * Feed the engine nbytes and no more: the last entry may be longer than
+	 * what is left of the message, and more entries may follow it.
+	 */
+	for (; left; sg = sg_next(sg)) {
+		if (!sg) {
+			dev_err(rkc->dev, "SG list too short\n");
+			err = -EINVAL;
+			goto theend;
+		}
+		len = min(left, sg_dma_len(sg));
+		if (!len)
+			continue;
+		left -= len;
 		reinit_completion(&rkc->complete);
 		rkc->status = 0;
-		crypto_ahash_dma_start(rkc, sg);
+		crypto_ahash_dma_start(rkc, sg, len);
 		wait_for_completion_interruptible_timeout(&rkc->complete,
 							  msecs_to_jiffies(2000));
 		if (!rkc->status) {
@@ -311,7 +342,6 @@ static int rk_hash_run(struct crypto_engine *engine, void *breq)
 			err = -EFAULT;
 			goto theend;
 		}
-		sg = sg_next(sg);
 	}
 
 	/*
@@ -323,8 +353,20 @@ static int rk_hash_run(struct crypto_engine *engine, void *breq)
 	 * 10us makes system not call here frequently wasting
 	 * efficiency, and make it response quickly when dma
 	 * complete.
+	 *
+	 * HASH_STS bit 0 is HASH_DONE: it reads 1 once the digest is in
+	 * HASH_DOUT (0x00000001 after a 64-byte digest on the RK3328, read
+	 * back after the request had completed).  The poll used to wait
+	 * for the register to read 0, which a finished hash never does; that
+	 * cost a silent 1 ms per request while the result was ignored, and
+	 * failed every engine digest with -ETIMEDOUT once it was not.
 	 */
-	readl_poll_timeout(rkc->reg + RK_CRYPTO_HASH_STS, v, v == 0, 10, 1000);
+	err = readl_poll_timeout(rkc->reg + RK_CRYPTO_HASH_STS, v,
+				 v & RK_CRYPTO_HASH_DONE, 10, 1000);
+	if (err) {
+		dev_err(rkc->dev, "HASH done timeout\n");
+		goto theend;
+	}
 
 	for (i = 0; i < crypto_ahash_digestsize(tfm) / 4; i++) {
 		v = readl(rkc->reg + RK_CRYPTO_HASH_DOUT_0 + i * 4);
@@ -347,17 +389,40 @@ static int rk_hash_init_tfm(struct crypto_ahash *tfm)
 {
 	struct rk_ahash_ctx *tctx = crypto_ahash_ctx(tfm);
 	const char *alg_name = crypto_ahash_alg_name(tfm);
-	struct ahash_alg *alg = crypto_ahash_alg(tfm);
-	struct rk_crypto_tmp *algt = container_of(alg, struct rk_crypto_tmp, alg.hash.base);
 
 	/* for fallback */
 	tctx->fallback_tfm = crypto_alloc_ahash(alg_name, 0,
 						CRYPTO_ALG_NEED_FALLBACK);
 	if (IS_ERR(tctx->fallback_tfm)) {
-		dev_err(algt->dev->dev, "Could not load fallback driver.\n");
+		/*
+		 * rk_crypto_diag_dev(), not a device cached in the alg: the
+		 * algs are registered once for all instances of the IP and
+		 * outlive any one of them, so a cached pointer dangles as soon
+		 * as the instance that registered it is removed while another
+		 * is still up (RK3399 has two crypto nodes).
+		 */
+		dev_err(rk_crypto_diag_dev(),
+			"Could not load fallback driver.\n");
 		return PTR_ERR(tctx->fallback_tfm);
 	}
 
+	/*
+	 * ->export() and ->import() are delegated to the fallback, so the state
+	 * this tfm hands out is the FALLBACK's, and its size is the fallback's
+	 * too.  The static .statesize (sizeof(struct sha1_state) and friends)
+	 * is one byte short of what the 6.18 lib-backed generic hashes export
+	 * (crypto/sha1.c SHA1_SHASH_STATE_SIZE = sizeof(struct sha1_ctx) + 1),
+	 * so every export overran the caller's state buffer by a byte and the
+	 * full self-tests rejected all three rk-* hashes:
+	 *
+	 *   alg: ahash: rk-sha1 export() overran state buffer on test vector 0
+	 *   alg: self-tests for sha1 using rk-sha1 failed (rc=-75)
+	 *
+	 * Take the size from the fallback, as sun8i-ce does; the static value
+	 * only sizes the state before this runs.
+	 */
+	crypto_ahash_set_statesize(tfm,
+				   crypto_ahash_statesize(tctx->fallback_tfm));
 	crypto_ahash_set_reqsize(tfm,
 				 sizeof(struct rk_ahash_rctx) +
 				 crypto_ahash_reqsize(tctx->fallback_tfm));

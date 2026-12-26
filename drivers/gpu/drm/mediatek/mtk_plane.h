@@ -8,12 +8,30 @@
 #define _MTK_PLANE_H_
 
 #include <drm/drm_crtc.h>
+#include <drm/drm_fourcc.h>
+#include <linux/align.h>
 #include <linux/types.h>
 
 #define AFBC_DATA_BLOCK_WIDTH 32
 #define AFBC_DATA_BLOCK_HEIGHT 8
 #define AFBC_HEADER_BLOCK_SIZE 16
-#define AFBC_HEADER_ALIGNMENT 1024
+#define AFBC_HEADER_ALIGNMENT 128
+
+/*
+ * Widest AFBC layer the OVL decodes correctly, in decoded (superblock-aligned)
+ * pixels: on MT8195 a layer of 60 superblocks (1920) scans out clean and one of
+ * 61 (1952) or more shows short horizontal strips, at any height, even when
+ * every superblock is a solid colour. A wider AFBC plane is split across two
+ * adjacent OVL layers (mtk_ovl_layer_config).
+ */
+#define MTK_OVL_AFBC_MAX_WIDTH 1920
+
+static inline bool mtk_plane_afbc_needs_split(u64 modifier, unsigned int x_in_block,
+					      unsigned int width)
+{
+	return modifier != DRM_FORMAT_MOD_LINEAR &&
+	       ALIGN(x_in_block + width, AFBC_DATA_BLOCK_WIDTH) > MTK_OVL_AFBC_MAX_WIDTH;
+}
 
 struct mtk_plane_pending_state {
 	bool				config;
@@ -28,6 +46,7 @@ struct mtk_plane_pending_state {
 	unsigned int			y;
 	unsigned int			width;
 	unsigned int			height;
+	unsigned int			afbc_x_in_block;
 	unsigned int			rotation;
 	bool				dirty;
 	bool				async_dirty;

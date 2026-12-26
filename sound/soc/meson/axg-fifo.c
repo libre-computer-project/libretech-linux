@@ -5,11 +5,13 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/module.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
+#include <linux/scmi_lc_dram_hold.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/soc-dai.h>
@@ -71,6 +73,15 @@ static void __dma_enable(struct axg_fifo *fifo,  bool enable)
 			   enable ? CTRL0_DMA_EN : 0);
 }
 
+/* The playback hold taken at prepare, dropped once (axg_fifo_pcm_playback_prepare). */
+static void axg_fifo_dram_release(struct axg_fifo *fifo)
+{
+	if (fifo->dram_held) {
+		fifo->dram_held = false;
+		lc_dram_hold_put();
+	}
+}
+
 int axg_fifo_pcm_trigger(struct snd_soc_component *component,
 			 struct snd_pcm_substream *ss, int cmd)
 {
@@ -95,6 +106,62 @@ int axg_fifo_pcm_trigger(struct snd_soc_component *component,
 }
 EXPORT_SYMBOL_GPL(axg_fifo_pcm_trigger);
 
+/*
+ * The capture buffer is cached and the DMA does not snoop. ALSA's explicit sync
+ * is left off: it covers the whole buffer each time, and a program that gets
+ * the position with a plain SYNC_PTR never asks for it and would read old
+ * samples. The driver makes what was written since the last call visible to
+ * the CPU before it reports the new position instead.
+ */
+static void axg_fifo_sync_capture(struct axg_fifo *fifo,
+				  struct snd_pcm_substream *ss,
+				  unsigned int pos)
+{
+	struct device *dev = snd_pcm_get_dma_buf(ss)->dev.dev;
+	dma_addr_t addr = ss->runtime->dma_addr;
+	size_t size = ss->runtime->dma_bytes;
+	unsigned int last = fifo->sync_pos;
+
+	if (pos >= size)
+		pos = 0;
+
+	if (ss->runtime->no_period_wakeup) {
+		/* with no interrupt a whole lap can go by unseen */
+		dma_sync_single_range_for_cpu(dev, addr, 0, size,
+					      DMA_FROM_DEVICE);
+	} else if (pos > last) {
+		dma_sync_single_range_for_cpu(dev, addr, last, pos - last,
+					      DMA_FROM_DEVICE);
+	} else if (pos < last) {
+		dma_sync_single_range_for_cpu(dev, addr, last, size - last,
+					      DMA_FROM_DEVICE);
+		if (pos)
+			dma_sync_single_range_for_cpu(dev, addr, 0, pos,
+						      DMA_FROM_DEVICE);
+	}
+
+	fifo->sync_pos = pos;
+}
+
+int axg_fifo_pcm_capture_prepare(struct snd_soc_component *component,
+				 struct snd_pcm_substream *ss)
+{
+	struct axg_fifo *fifo = axg_fifo_data(ss);
+
+	/*
+	 * Hand the buffer to the device, so that lines the CPU left dirty,
+	 * such as the zeroes ALSA fills it with, cannot be evicted on top of
+	 * new samples later.
+	 */
+	dma_sync_single_for_device(snd_pcm_get_dma_buf(ss)->dev.dev,
+				   ss->runtime->dma_addr,
+				   ss->runtime->dma_bytes, DMA_FROM_DEVICE);
+	fifo->sync_pos = 0;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(axg_fifo_pcm_capture_prepare);
+
 snd_pcm_uframes_t axg_fifo_pcm_pointer(struct snd_soc_component *component,
 				       struct snd_pcm_substream *ss)
 {
@@ -103,6 +170,10 @@ snd_pcm_uframes_t axg_fifo_pcm_pointer(struct snd_soc_component *component,
 	unsigned int addr;
 
 	regmap_read(fifo->map, FIFO_STATUS2, &addr);
+
+	if (ss->stream == SNDRV_PCM_STREAM_CAPTURE)
+		axg_fifo_sync_capture(fifo, ss,
+				      addr - (unsigned int)runtime->dma_addr);
 
 	return bytes_to_frames(runtime, addr - (unsigned int)runtime->dma_addr);
 }
@@ -132,8 +203,13 @@ int axg_fifo_pcm_hw_params(struct snd_soc_component *component,
 	 * Start the fifo request on the smallest of the following:
 	 * - Half the fifo size
 	 * - Half the period size
+	 *
+	 * A playback fifo which is refilled too late runs dry and replays its
+	 * old content, without any error reported. Use an eighth of the fifo
+	 * size for playback, to ride out longer memory stalls at high rates.
 	 */
-	threshold = min(period / 2, fifo->depth / 2);
+	threshold = ss->stream == SNDRV_PCM_STREAM_PLAYBACK ? 8 : 2;
+	threshold = min(period / 2, fifo->depth / threshold);
 
 	/*
 	 * With the threshold in bytes, register value is:
@@ -181,9 +257,36 @@ int axg_fifo_pcm_hw_free(struct snd_soc_component *component,
 	regmap_update_bits(fifo->map, FIFO_CTRL0,
 			   CTRL0_INT_EN, 0);
 
+	axg_fifo_dram_release(fifo);
+
 	return 0;
 }
 EXPORT_SYMBOL_GPL(axg_fifo_pcm_hw_free);
+
+/*
+ * A playback FIFO at full rate (256 bytes on FRDDR_B..D, about 9 us at 32
+ * channels x 192 kHz) replays old samples through any DRAM stop, and the
+ * Amlogic open SC's refresh governor makes them: a once-a-second MR4 read and
+ * a park at each interval change. Hold the SC off them from prepare, the
+ * last sleepable step before the trigger enables the DMA, until hw_free or
+ * close (SCMI 0x86 lc-dram-hold). The get returns once the SC's own park to
+ * 2x is done; it waits for a display blanking window, so a stream from 1x
+ * may start up to about 250 ms later. Device probes that open and close
+ * without preparing take no hold. A no-op where the SC does not list it.
+ */
+int axg_fifo_pcm_playback_prepare(struct snd_soc_component *component,
+				  struct snd_pcm_substream *ss)
+{
+	struct axg_fifo *fifo = axg_fifo_data(ss);
+
+	if (!fifo->dram_held) {
+		lc_dram_hold_get();
+		fifo->dram_held = true;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(axg_fifo_pcm_playback_prepare);
 
 static void axg_fifo_ack_irq(struct axg_fifo *fifo, u8 mask)
 {
@@ -244,17 +347,10 @@ int axg_fifo_pcm_open(struct snd_soc_component *component,
 	if (ret)
 		return ret;
 
-	/* Use the threaded irq handler only with non-atomic links */
-	ret = request_threaded_irq(fifo->irq, NULL,
-				   axg_fifo_pcm_irq_block,
-				   IRQF_ONESHOT, dev_name(dev), ss);
-	if (ret)
-		return ret;
-
 	/* Enable pclk to access registers and clock the fifo ip */
 	ret = clk_prepare_enable(fifo->pclk);
 	if (ret)
-		goto free_irq;
+		return ret;
 
 	/* Setup status2 so it reports the memory pointer */
 	regmap_update_bits(fifo->map, FIFO_CTRL1,
@@ -271,17 +367,24 @@ int axg_fifo_pcm_open(struct snd_soc_component *component,
 	/* Clear any pending interrupt */
 	axg_fifo_ack_irq(fifo, FIFO_INT_MASK);
 
-	/* Take memory arbitror out of reset */
-	ret = reset_control_deassert(fifo->arb);
+	/* Use the threaded irq handler only with non-atomic links */
+	ret = request_threaded_irq(fifo->irq, NULL,
+				   axg_fifo_pcm_irq_block,
+				   IRQF_ONESHOT, dev_name(dev), ss);
 	if (ret)
 		goto free_clk;
 
+	/* Take memory arbitror out of reset */
+	ret = reset_control_deassert(fifo->arb);
+	if (ret)
+		goto free_irq;
+
 	return 0;
 
-free_clk:
-	clk_disable_unprepare(fifo->pclk);
 free_irq:
 	free_irq(fifo->irq, ss);
+free_clk:
+	clk_disable_unprepare(fifo->pclk);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(axg_fifo_pcm_open);
@@ -295,11 +398,13 @@ int axg_fifo_pcm_close(struct snd_soc_component *component,
 	/* Put the memory arbitror back in reset */
 	ret = reset_control_assert(fifo->arb);
 
-	/* Disable fifo ip and register access */
-	clk_disable_unprepare(fifo->pclk);
+	axg_fifo_dram_release(fifo);
 
 	/* remove IRQ */
 	free_irq(fifo->irq, ss);
+
+	/* Disable fifo ip and register access */
+	clk_disable_unprepare(fifo->pclk);
 
 	return ret;
 }
@@ -309,9 +414,17 @@ int axg_fifo_pcm_new(struct snd_soc_pcm_runtime *rtd, unsigned int type)
 {
 	struct snd_card *card = rtd->card->snd_card;
 	size_t size = axg_fifo_hw.buffer_bytes_max;
+	struct snd_pcm_substream *ss = rtd->pcm->streams[type].substream;
 
-	snd_pcm_set_managed_buffer(rtd->pcm->streams[type].substream,
-				   SNDRV_DMA_TYPE_DEV, card->dev,
+	if (type == SNDRV_PCM_STREAM_CAPTURE) {
+		snd_pcm_set_managed_buffer(ss, SNDRV_DMA_TYPE_NONCOHERENT,
+					   card->dev, size, size);
+		/* axg_fifo_sync_capture() does it */
+		ss->dma_buffer.dev.need_sync = false;
+		return 0;
+	}
+
+	snd_pcm_set_managed_buffer(ss, SNDRV_DMA_TYPE_DEV, card->dev,
 				   size, size);
 	return 0;
 }
@@ -386,6 +499,12 @@ int axg_fifo_probe(struct platform_device *pdev)
 		fifo->depth = 256;
 		dev_warn(dev, "fifo depth not found, assume %u bytes\n",
 			 fifo->depth);
+	}
+
+	if (data->init) {
+		ret = data->init(dev, fifo);
+		if (ret)
+			return ret;
 	}
 
 	return devm_snd_soc_register_component(dev, data->component_drv,

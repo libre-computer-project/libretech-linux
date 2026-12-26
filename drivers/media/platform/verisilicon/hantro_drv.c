@@ -10,9 +10,13 @@
  * Copyright (C) 2011 Samsung Electronics Co., Ltd.
  */
 
+#include <drm/twod.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/iommu.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
@@ -34,6 +38,11 @@ int hantro_debug;
 module_param_named(debug, hantro_debug, int, 0644);
 MODULE_PARM_DESC(debug,
 		 "Debug level - higher value produces more verbose messages");
+
+static bool hantro_h264_enc_stateless = true;
+module_param_named(h264_enc_stateless, hantro_h264_enc_stateless, bool, 0644);
+MODULE_PARM_DESC(h264_enc_stateless,
+		 "H.264 encode through the stateless uAPI (V4L2_CID_STATELESS_H264_ENCODE_PARAMS) instead of the stateful one; read at open (default: Y; N gives the stateful encoder)");
 
 void *hantro_get_ctrl(struct hantro_ctx *ctx, u32 id)
 {
@@ -114,6 +123,34 @@ void hantro_irq_done(struct hantro_dev *vpu,
 	}
 }
 
+/*
+ * A job that times out may have left the core waiting on a memory access its
+ * IOMMU cannot translate: the IOMMU holds the access as a page fault, the
+ * core never finishes it, and the IOMMU, with its fault still active, then
+ * refuses the stall request every later enable or disable begins with, so no
+ * later job runs until a reboot. Rockchip's own driver resets the core
+ * through its reset lines and then reprograms the IOMMU; do the same. The
+ * register reset in codec_ops->reset does not end an access in flight.
+ * Attaching an empty domain and detaching it again makes the IOMMU driver
+ * reset and reprogram the IOMMU, as rkvdec does after an error.
+ */
+static void hantro_recover(struct hantro_dev *vpu)
+{
+	if (vpu->resets) {
+		reset_control_assert(vpu->resets);
+		udelay(5);
+		reset_control_deassert(vpu->resets);
+	}
+	if (vpu->empty_domain) {
+		int ret = iommu_attach_device(vpu->empty_domain, vpu->dev);
+
+		if (ret)
+			dev_err(vpu->dev, "IOMMU reset after a timeout failed: %d\n", ret);
+		else
+			iommu_detach_device(vpu->empty_domain, vpu->dev);
+	}
+}
+
 void hantro_watchdog(struct work_struct *work)
 {
 	struct hantro_dev *vpu;
@@ -126,6 +163,7 @@ void hantro_watchdog(struct work_struct *work)
 		vpu_err("frame processing timed out!\n");
 		if (ctx->codec_ops->reset)
 			ctx->codec_ops->reset(ctx);
+		hantro_recover(vpu);
 		hantro_job_finish(vpu, ctx, VB2_BUF_STATE_ERROR);
 	}
 }
@@ -166,6 +204,24 @@ void hantro_end_prepare_run(struct hantro_ctx *ctx)
 			      msecs_to_jiffies(2000));
 }
 
+void hantro_abort_prepare_run(struct hantro_ctx *ctx)
+{
+	struct vb2_v4l2_buffer *src_buf;
+
+	/*
+	 * A ->run() callback that fails after hantro_start_prepare_run() has
+	 * already called v4l2_ctrl_request_setup() must still complete the
+	 * request, or the requesting fd's media request stays queued forever.
+	 * Complete it here, but -- unlike hantro_end_prepare_run() -- do not
+	 * arm the watchdog: the job is aborted before the hardware was ever
+	 * kicked, so no completion IRQ will arrive to cancel the timer and a
+	 * stray watchdog would later fire against an unrelated job.
+	 */
+	src_buf = hantro_get_src_buf(ctx);
+	v4l2_ctrl_request_complete(src_buf->vb2_buf.req_obj.req,
+				   &ctx->ctrl_handler);
+}
+
 static void device_run(void *priv)
 {
 	struct hantro_ctx *ctx = priv;
@@ -175,21 +231,57 @@ static void device_run(void *priv)
 	src = hantro_get_src_buf(ctx);
 	dst = hantro_get_dst_buf(ctx);
 
+	if (!ctx->is_encoder && ctx->vpu_src_fmt &&
+	    ctx->vpu_src_fmt->fourcc != V4L2_PIX_FMT_JPEG)
+		twod_decoder_report_job(ctx->dev->twod_dec_reg);
+
+	/*
+	 * Three ways out of here fail the job, and they hold different
+	 * amounts of state, so they must not share one unwind label:
+	 *
+	 *  - pm_runtime_resume_and_get() failing already dropped the usage
+	 *    count itself, so nothing is held.
+	 *  - clk_bulk_enable() failing leaves the PM reference taken and the
+	 *    clocks off.
+	 *  - ->run() failing leaves both taken; that is what hantro_job_finish()
+	 *    releases on every normal completion.
+	 *
+	 * hantro_job_finish_no_pm() releases neither, so reaching it with
+	 * either resource held leaks it: the usage count never returns to its
+	 * resting value and the device never autosuspends again. ->run() has
+	 * been able to fail since the driver gained hantro_g1_h264_dec_run()
+	 * and friends -- rockchip_vpu2_h264_enc_run()'s CAPTURE-buffer refusal
+	 * (5d410e25ead1c) only made it reachable from userspace on demand.
+	 *
+	 * The contract that makes the ->run() arm correct, and which every
+	 * implementation must keep: a non-zero return means the job was NOT
+	 * started and has NOT been finished, so device_run() owns the entire
+	 * unwind. A ->run() that both finishes the job itself and returns
+	 * non-zero is unwound twice -- two pm_runtime_put_autosuspend() for one
+	 * get, two clk_bulk_disable() for one enable, two
+	 * v4l2_m2m_buf_done_and_job_finish(). An abort path that has already
+	 * called hantro_start_prepare_run() calls hantro_abort_prepare_run()
+	 * and returns the error; it must not call hantro_irq_done().
+	 */
 	ret = pm_runtime_resume_and_get(ctx->dev->dev);
 	if (ret < 0)
 		goto err_cancel_job;
 
 	ret = clk_bulk_enable(ctx->dev->variant->num_clocks, ctx->dev->clocks);
 	if (ret)
-		goto err_cancel_job;
+		goto err_cancel_job_pm;
 
 	v4l2_m2m_buf_copy_metadata(src, dst, true);
 
-	if (ctx->codec_ops->run(ctx))
-		goto err_cancel_job;
+	if (ctx->codec_ops->run(ctx)) {
+		hantro_job_finish(ctx->dev, ctx, VB2_BUF_STATE_ERROR);
+		return;
+	}
 
 	return;
 
+err_cancel_job_pm:
+	pm_runtime_put_autosuspend(ctx->dev->dev);
 err_cancel_job:
 	hantro_job_finish_no_pm(ctx->dev, ctx, VB2_BUF_STATE_ERROR);
 }
@@ -213,10 +305,13 @@ queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_vq)
 	/*
 	 * Driver does mostly sequential access, so sacrifice TLB efficiency
 	 * for faster allocation. Also, no CPU access on the source queue,
-	 * so no kernel mapping needed.
+	 * so no kernel mapping needed -- except for the JPEG decoder, which
+	 * parses the picture's headers in the kernel.
 	 */
-	src_vq->dma_attrs = DMA_ATTR_ALLOC_SINGLE_PAGES |
-			    DMA_ATTR_NO_KERNEL_MAPPING;
+	src_vq->dma_attrs = DMA_ATTR_ALLOC_SINGLE_PAGES;
+	if (ctx->is_encoder ||
+	    !(ctx->dev->variant->codec & HANTRO_JPEG_DECODER))
+		src_vq->dma_attrs |= DMA_ATTR_NO_KERNEL_MAPPING;
 	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
 	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	src_vq->lock = &ctx->dev->vpu_mutex;
@@ -243,7 +338,10 @@ queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_vq)
 	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
 	dst_vq->drv_priv = ctx;
 	dst_vq->ops = &hantro_queue_ops;
-	dst_vq->buf_struct_size = sizeof(struct hantro_decoded_buffer);
+	if (ctx->is_encoder)
+		dst_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	else
+		dst_vq->buf_struct_size = sizeof(struct hantro_decoded_buffer);
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst_vq->lock = &ctx->dev->vpu_mutex;
 	dst_vq->dev = ctx->dev->v4l2_dev.dev;
@@ -282,6 +380,29 @@ static int hantro_try_ctrl(struct v4l2_ctrl *ctrl)
 
 		if (sequence->bit_depth != 8 && sequence->bit_depth != 10)
 			return -EINVAL;
+	} else if (ctrl->id == V4L2_CID_STATELESS_MPEG4_SEQUENCE) {
+		const struct v4l2_ctrl_mpeg4_sequence *seq = ctrl->p_new.p_mpeg4_sequence;
+
+		/*
+		 * The VDPU2 MPEG-4 mode (Rockchip MPP hal_m4vd_vdpu2.c) has no
+		 * sprite / GMC path and no register for data partitioning or
+		 * reversible VLC, so refuse those streams rather than decode
+		 * them wrongly. The short video header has a mode of its own;
+		 * it is progressive.
+		 */
+		if (seq->sprite_enable != V4L2_MPEG4_SPRITE_NONE)
+			return -EINVAL;
+		if (seq->flags & (V4L2_MPEG4_SEQ_FLAG_DATA_PARTITIONED |
+				  V4L2_MPEG4_SEQ_FLAG_REVERSIBLE_VLC))
+			return -EINVAL;
+		if ((seq->flags & V4L2_MPEG4_SEQ_FLAG_SHORT_VIDEO_HEADER) &&
+		    (seq->flags & V4L2_MPEG4_SEQ_FLAG_INTERLACED))
+			return -EINVAL;
+	} else if (ctrl->id == V4L2_CID_STATELESS_MPEG4_PICTURE) {
+		const struct v4l2_ctrl_mpeg4_picture *pic = ctrl->p_new.p_mpeg4_picture;
+
+		if (pic->vop_coding_type == V4L2_MPEG4_VOP_CODING_TYPE_S)
+			return -EINVAL;
 	}
 
 	return 0;
@@ -300,6 +421,45 @@ static int hantro_jpeg_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_JPEG_COMPRESSION_QUALITY:
 		ctx->jpeg_quality = ctrl->val;
 		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int hantro_mpeg2_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct hantro_ctx *ctx;
+
+	ctx = container_of(ctrl->handler,
+			   struct hantro_ctx, ctrl_handler);
+
+	switch (ctrl->id) {
+	case V4L2_CID_STATELESS_MPEG2_SEQUENCE: {
+		const struct hantro_postproc_ops *pp = ctx->dev->variant->postproc_ops;
+		bool field_pictures = !(ctrl->p_new.p_mpeg2_sequence->flags &
+					V4L2_MPEG2_SEQ_FLAG_PROGRESSIVE);
+		int ret;
+
+		if (ctx->field_pictures == field_pictures)
+			return 0;
+
+		/*
+		 * A frames_only post-processor's formats are not offered for
+		 * a sequence that may carry field pictures; a capture format
+		 * that is one of them goes back to a native format.
+		 */
+		ctx->field_pictures = field_pictures;
+		if (!field_pictures || !pp || !pp->frames_only ||
+		    !hantro_needs_postproc(ctx, ctx->vpu_dst_fmt))
+			return 0;
+
+		ret = hantro_reset_raw_fmt(ctx, ctx->bit_depth, HANTRO_AUTO_POSTPROC);
+		if (ret)
+			ctx->field_pictures = false;
+		return ret;
+	}
 	default:
 		return -EINVAL;
 	}
@@ -392,6 +552,26 @@ static const struct v4l2_ctrl_ops hantro_jpeg_ctrl_ops = {
 	.s_ctrl = hantro_jpeg_s_ctrl,
 };
 
+/* The H.264 encoder's run reads and clears force_key at its next frame */
+static int hantro_enc_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct hantro_ctx *ctx = container_of(ctrl->handler,
+					      struct hantro_ctx, ctrl_handler);
+
+	if (ctrl->id != V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME)
+		return -EINVAL;
+	WRITE_ONCE(ctx->force_key, true);
+	return 0;
+}
+
+static const struct v4l2_ctrl_ops hantro_enc_ctrl_ops = {
+	.s_ctrl = hantro_enc_s_ctrl,
+};
+
+static const struct v4l2_ctrl_ops hantro_mpeg2_ctrl_ops = {
+	.s_ctrl = hantro_mpeg2_s_ctrl,
+};
+
 static const struct v4l2_ctrl_ops hantro_vp9_ctrl_ops = {
 	.s_ctrl = hantro_vp9_s_ctrl,
 };
@@ -439,9 +619,248 @@ static const struct hantro_ctrl controls[] = {
 			.flags = V4L2_CTRL_FLAG_READ_ONLY,
 		},
 	}, {
+		.codec = HANTRO_H264_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_H264_PROFILE,
+			.min = V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE,
+			.max = V4L2_MPEG_VIDEO_H264_PROFILE_MAIN,
+			.menu_skip_mask = 0,
+			.def = V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE,
+		},
+	}, {
+		.codec = HANTRO_H264_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+			.min = V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
+			.max = V4L2_MPEG_VIDEO_H264_LEVEL_4_1,
+			.def = V4L2_MPEG_VIDEO_H264_LEVEL_4_0,
+		},
+	}, {
+		/* Both H.264 encoders: the QPs used while rate control is off */
+		.codec = HANTRO_H264_ENCODER | HANTRO_H264_SL_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP,
+			.min = 0,
+			.max = 51,
+			.step = 1,
+			.def = 26,
+		},
+	}, {
+		.codec = HANTRO_H264_ENCODER | HANTRO_H264_SL_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP,
+			.min = 0,
+			.max = 51,
+			.step = 1,
+			.def = 26,
+		},
+	}, {
+		/*
+		 * Key frame interval of both encoders: a key frame (IDR) and
+		 * then GOP_SIZE - 1 inter frames; 0 codes every frame intra.
+		 */
+		.codec = HANTRO_H264_ENCODER | HANTRO_VP8_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_GOP_SIZE,
+			.min = 0,
+			.max = 300,
+			.step = 1,
+			.def = 30,
+		},
+	}, {
+		/*
+		 * An IDR now, whatever the GOP counter says: a client that
+		 * starts or recovers a stream mid-GOP (a screen-sharing
+		 * encoder whose host lost a frame) needs one on demand.
+		 */
+		.codec = HANTRO_H264_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME,
+			.ops = &hantro_enc_ctrl_ops,
+		},
+	}, {
+		/*
+		 * Target rate of every encoder's rate controller. One row per
+		 * control ID: a second row for the same ID would register twice
+		 * in a context allowed both codecs.
+		 */
+		.codec = HANTRO_H264_ENCODER | HANTRO_H264_SL_ENCODER |
+			 HANTRO_VP8_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_BITRATE,
+			.min = 10000,
+			.max = 40000000,
+			.step = 1,
+			.def = 4000000,
+		},
+	}, {
+		.codec = HANTRO_H264_ENCODER | HANTRO_H264_SL_ENCODER |
+			 HANTRO_VP8_ENCODER,
+		.cfg = {
+			/*
+			 * Without this control the encoder had no reachable
+			 * constant-QP mode at all. BITRATE above has
+			 * .min = 10000, so the driver's "bitrate == 0 means
+			 * CQP" test could never be false: every `else` branch
+			 * behind it was dead code, and the file header
+			 * documented a mode userspace had no way to select.
+			 *
+			 * Only CBR and CQ are offered. VARIABLE_BITRATE is
+			 * masked out because nothing here implements it, and
+			 * advertising a mode that silently behaves as CBR is
+			 * the same defect one level up.
+			 */
+			.id = V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+			.min = V4L2_MPEG_VIDEO_BITRATE_MODE_VBR,
+			.max = V4L2_MPEG_VIDEO_BITRATE_MODE_CQ,
+			.menu_skip_mask =
+				BIT(V4L2_MPEG_VIDEO_BITRATE_MODE_VBR),
+			.def = V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
+		},
+	}, {
+		/*
+		 * The stateless H.264 encoder: the V4L2 H.264 encode core reads
+		 * these from the context's handler (v4l2-h264-enc.c
+		 * state_prepare*()); I/P QP, BITRATE and BITRATE_MODE are the
+		 * shared rows above.
+		 */
+		.codec = HANTRO_H264_SL_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_STATELESS_H264_SPS,
+		},
+	}, {
+		.codec = HANTRO_H264_SL_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_STATELESS_H264_PPS,
+		},
+	}, {
+		.codec = HANTRO_H264_SL_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_STATELESS_H264_ENCODE_PARAMS,
+		},
+	}, {
+		/* The block writes no start code; the driver writes Annex B */
+		.codec = HANTRO_H264_SL_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_STATELESS_H264_START_CODE,
+			.min = V4L2_STATELESS_H264_START_CODE_ANNEX_B,
+			.max = V4L2_STATELESS_H264_START_CODE_ANNEX_B,
+			.def = V4L2_STATELESS_H264_START_CODE_ANNEX_B,
+		},
+	}, {
+		.codec = HANTRO_H264_SL_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_AU_DELIMITER,
+			.min = 0,
+			.max = 1,
+			.step = 1,
+			.def = 0,
+		},
+	}, {
+		.codec = HANTRO_H264_SL_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR,
+			.min = 0,
+			.max = 1,
+			.step = 1,
+			.def = 1,
+		},
+	}, {
+		.codec = HANTRO_H264_SL_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE,
+			.min = 0,
+			.max = 1,
+			.step = 1,
+			.def = 0,
+		},
+	}, {
+		.codec = HANTRO_H264_SL_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_H264_MIN_QP,
+			.min = 0,
+			.max = 51,
+			.step = 1,
+			.def = 0,
+		},
+	}, {
+		.codec = HANTRO_H264_SL_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_H264_MAX_QP,
+			.min = 0,
+			.max = 51,
+			.step = 1,
+			.def = 51,
+		},
+	}, {
+		.codec = HANTRO_H264_SL_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_CONSTANT_QUALITY,
+			.min = 0,
+			.max = 100,
+			.step = 1,
+			.def = 80,
+		},
+	}, {
+		/*
+		 * With BITRATE_MODE CQ the VP8 encoder codes every key frame
+		 * at this quantizer index and every inter frame at the next
+		 * one (RFC 6386 y_ac_qi, 0..127).
+		 */
+		.codec = HANTRO_VP8_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_VPX_I_FRAME_QP,
+			.min = 0,
+			.max = 127,
+			.step = 1,
+			.def = 36,
+		},
+	}, {
+		.codec = HANTRO_VP8_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_VPX_P_FRAME_QP,
+			.min = 0,
+			.max = 127,
+			.step = 1,
+			.def = 36,
+		},
+	}, {
+		/* The VP8 rate controller's quantizer index range */
+		.codec = HANTRO_VP8_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_VPX_MIN_QP,
+			.min = 0,
+			.max = 127,
+			.step = 1,
+			.def = 0,
+		},
+	}, {
+		.codec = HANTRO_VP8_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_VPX_MAX_QP,
+			.min = 0,
+			.max = 127,
+			.step = 1,
+			.def = 127,
+		},
+	}, {
+		/*
+		 * The frame tag's version field. The encoder writes version 1
+		 * (bilinear prediction filter), as Rockchip MPP's VP8 encoder
+		 * for this block does, and nothing else.
+		 */
+		.codec = HANTRO_VP8_ENCODER,
+		.cfg = {
+			.id = V4L2_CID_MPEG_VIDEO_VP8_PROFILE,
+			.min = V4L2_MPEG_VIDEO_VP8_PROFILE_1,
+			.max = V4L2_MPEG_VIDEO_VP8_PROFILE_1,
+			.def = V4L2_MPEG_VIDEO_VP8_PROFILE_1,
+		},
+	}, {
 		.codec = HANTRO_MPEG2_DECODER,
 		.cfg = {
 			.id = V4L2_CID_STATELESS_MPEG2_SEQUENCE,
+			.ops = &hantro_mpeg2_ctrl_ops,
 		},
 	}, {
 		.codec = HANTRO_MPEG2_DECODER,
@@ -452,6 +871,23 @@ static const struct hantro_ctrl controls[] = {
 		.codec = HANTRO_MPEG2_DECODER,
 		.cfg = {
 			.id = V4L2_CID_STATELESS_MPEG2_QUANTISATION,
+		},
+	}, {
+		.codec = HANTRO_MPEG4_DECODER,
+		.cfg = {
+			.id = V4L2_CID_STATELESS_MPEG4_SEQUENCE,
+			.ops = &hantro_ctrl_ops,
+		},
+	}, {
+		.codec = HANTRO_MPEG4_DECODER,
+		.cfg = {
+			.id = V4L2_CID_STATELESS_MPEG4_PICTURE,
+			.ops = &hantro_ctrl_ops,
+		},
+	}, {
+		.codec = HANTRO_MPEG4_DECODER,
+		.cfg = {
+			.id = V4L2_CID_STATELESS_MPEG4_QUANTISATION,
 		},
 	}, {
 		.codec = HANTRO_VP8_DECODER,
@@ -647,6 +1083,17 @@ static int hantro_open(struct file *filp)
 	if (func->id == MEDIA_ENT_F_PROC_VIDEO_ENCODER) {
 		allowed_codecs = vpu->variant->codec & HANTRO_ENCODERS;
 		ctx->is_encoder = true;
+		/*
+		 * One node, one H.264 encoder: the two would drive the same
+		 * block. The parameter is read at open, so a context keeps the
+		 * encoder it opened with.
+		 */
+		if (hantro_h264_enc_stateless &&
+		    (allowed_codecs & HANTRO_H264_ENCODER)) {
+			allowed_codecs &= ~HANTRO_H264_ENCODER;
+			allowed_codecs |= HANTRO_H264_SL_ENCODER;
+			ctx->h264_sl_enc = true;
+		}
 	} else if (func->id == MEDIA_ENT_F_PROC_VIDEO_DECODER) {
 		allowed_codecs = vpu->variant->codec & HANTRO_DECODERS;
 		ctx->is_encoder = false;
@@ -715,6 +1162,7 @@ static const struct of_device_id of_hantro_match[] = {
 	{ .compatible = "rockchip,rk3036-vpu", .data = &rk3036_vpu_variant, },
 	{ .compatible = "rockchip,rk3066-vpu", .data = &rk3066_vpu_variant, },
 	{ .compatible = "rockchip,rk3288-vpu", .data = &rk3288_vpu_variant, },
+	{ .compatible = "rockchip,rk3328-vepu", .data = &rk3328_vepu_variant, },
 	{ .compatible = "rockchip,rk3328-vpu", .data = &rk3328_vpu_variant, },
 	{ .compatible = "rockchip,rk3399-vpu", .data = &rk3399_vpu_variant, },
 	{ .compatible = "rockchip,rk3568-vepu", .data = &rk3568_vepu_variant, },
@@ -915,8 +1363,13 @@ static int hantro_add_func(struct hantro_dev *vpu, unsigned int funcid)
 		vpu->decoder = func;
 		v4l2_disable_ioctl(vfd, VIDIOC_TRY_ENCODER_CMD);
 		v4l2_disable_ioctl(vfd, VIDIOC_ENCODER_CMD);
-		v4l2_disable_ioctl(vfd, VIDIOC_G_SELECTION);
+		v4l2_disable_ioctl(vfd, VIDIOC_ENUM_FRAMEINTERVALS);
+		/* the JPEG decoder's CAPTURE has a visible size to read */
+		if (!(vpu->variant->codec & HANTRO_JPEG_DECODER))
+			v4l2_disable_ioctl(vfd, VIDIOC_G_SELECTION);
 		v4l2_disable_ioctl(vfd, VIDIOC_S_SELECTION);
+		v4l2_disable_ioctl(vfd, VIDIOC_G_PARM);
+		v4l2_disable_ioctl(vfd, VIDIOC_S_PARM);
 	}
 
 	video_set_drvdata(vfd, vpu);
@@ -1033,6 +1486,41 @@ static int hantro_disable_multicore(struct hantro_dev *vpu)
 	}
 
 	return 0;
+}
+
+static struct v4l2_m2m_dev *hantro_get_v4l2_m2m_dev(struct hantro_dev *vpu)
+{
+	struct device_node *node;
+	struct hantro_dev *shared_vpu;
+
+	if (!vpu->variant || !vpu->variant->shared_devices)
+		goto init_new_m2m_dev;
+
+	for_each_matching_node(node, vpu->variant->shared_devices) {
+		struct platform_device *pdev;
+		struct v4l2_m2m_dev *m2m_dev;
+
+		pdev = of_find_device_by_node(node);
+		if (!pdev)
+			continue;
+
+		shared_vpu = platform_get_drvdata(pdev);
+		if (IS_ERR_OR_NULL(shared_vpu) || shared_vpu == vpu) {
+			platform_device_put(pdev);
+			continue;
+		}
+
+		v4l2_m2m_get(shared_vpu->m2m_dev);
+		m2m_dev = shared_vpu->m2m_dev;
+		platform_device_put(pdev);
+
+		of_node_put(node);
+
+		return m2m_dev;
+	}
+
+init_new_m2m_dev:
+	return v4l2_m2m_init(&vpu_m2m_ops);
 }
 
 static int hantro_probe(struct platform_device *pdev)
@@ -1176,7 +1664,7 @@ static int hantro_probe(struct platform_device *pdev)
 	ret = clk_bulk_prepare(vpu->variant->num_clocks, vpu->clocks);
 	if (ret) {
 		dev_err(&pdev->dev, "Failed to prepare clocks\n");
-		goto err_rst_assert;
+		goto err_pm_disable_assert_reset;
 	}
 
 	ret = v4l2_device_register(&pdev->dev, &vpu->v4l2_dev);
@@ -1186,7 +1674,7 @@ static int hantro_probe(struct platform_device *pdev)
 	}
 	platform_set_drvdata(pdev, vpu);
 
-	vpu->m2m_dev = v4l2_m2m_init(&vpu_m2m_ops);
+	vpu->m2m_dev = hantro_get_v4l2_m2m_dev(vpu);
 	if (IS_ERR(vpu->m2m_dev)) {
 		v4l2_err(&vpu->v4l2_dev, "Failed to init mem2mem device\n");
 		ret = PTR_ERR(vpu->m2m_dev);
@@ -1217,6 +1705,17 @@ static int hantro_probe(struct platform_device *pdev)
 		goto err_rm_dec_func;
 	}
 
+	if (iommu_get_domain_for_dev(vpu->dev)) {
+		vpu->empty_domain = iommu_paging_domain_alloc(vpu->dev);
+		if (IS_ERR(vpu->empty_domain)) {
+			vpu->empty_domain = NULL;
+			dev_warn(vpu->dev, "no empty IOMMU domain: a timed-out job cannot reset the IOMMU\n");
+		}
+	}
+
+	if (vpu->decoder)
+		vpu->twod_dec_reg = twod_decoder_register_global("hantro", 100, 130000);
+
 	return 0;
 
 err_rm_dec_func:
@@ -1225,13 +1724,16 @@ err_rm_enc_func:
 	hantro_remove_enc_func(vpu);
 err_m2m_rel:
 	media_device_cleanup(&vpu->mdev);
-	v4l2_m2m_release(vpu->m2m_dev);
+	v4l2_m2m_put(vpu->m2m_dev);
 err_v4l2_unreg:
 	v4l2_device_unregister(&vpu->v4l2_dev);
 err_clk_unprepare:
 	clk_bulk_unprepare(vpu->variant->num_clocks, vpu->clocks);
-err_rst_assert:
+err_pm_disable_assert_reset:
+	pm_runtime_dont_use_autosuspend(vpu->dev);
+	pm_runtime_disable(vpu->dev);
 	reset_control_assert(vpu->resets);
+	return ret;
 err_pm_disable:
 	pm_runtime_dont_use_autosuspend(vpu->dev);
 	pm_runtime_disable(vpu->dev);
@@ -1244,16 +1746,21 @@ static void hantro_remove(struct platform_device *pdev)
 
 	v4l2_info(&vpu->v4l2_dev, "Removing %s\n", pdev->name);
 
+	twod_decoder_unregister(vpu->twod_dec_reg);
+	vpu->twod_dec_reg = NULL;
+
 	media_device_unregister(&vpu->mdev);
 	hantro_remove_dec_func(vpu);
 	hantro_remove_enc_func(vpu);
 	media_device_cleanup(&vpu->mdev);
-	v4l2_m2m_release(vpu->m2m_dev);
+	v4l2_m2m_put(vpu->m2m_dev);
 	v4l2_device_unregister(&vpu->v4l2_dev);
 	clk_bulk_unprepare(vpu->variant->num_clocks, vpu->clocks);
-	reset_control_assert(vpu->resets);
 	pm_runtime_dont_use_autosuspend(vpu->dev);
 	pm_runtime_disable(vpu->dev);
+	reset_control_assert(vpu->resets);
+	if (vpu->empty_domain)
+		iommu_domain_free(vpu->empty_domain);
 }
 
 #ifdef CONFIG_PM
@@ -1268,9 +1775,42 @@ static int hantro_runtime_resume(struct device *dev)
 }
 #endif
 
+#ifdef CONFIG_PM_SLEEP
+/*
+ * User space is frozen by now, but the requests it queued still run one after
+ * the other. Let the running one end, by its interrupt or by the watchdog, and
+ * start no other before the resume.
+ */
+static int hantro_suspend(struct device *dev)
+{
+	struct hantro_dev *vpu = dev_get_drvdata(dev);
+	int ret;
+
+	v4l2_m2m_suspend(vpu->m2m_dev);
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		v4l2_m2m_resume(vpu->m2m_dev);
+
+	return ret;
+}
+
+static int hantro_resume(struct device *dev)
+{
+	struct hantro_dev *vpu = dev_get_drvdata(dev);
+	int ret;
+
+	ret = pm_runtime_force_resume(dev);
+
+	/* Also after an error: each job tries to resume again, or ends with an error */
+	v4l2_m2m_resume(vpu->m2m_dev);
+
+	return ret;
+}
+#endif
+
 static const struct dev_pm_ops hantro_pm_ops = {
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
-				pm_runtime_force_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(hantro_suspend, hantro_resume)
 	SET_RUNTIME_PM_OPS(NULL, hantro_runtime_resume, NULL)
 };
 

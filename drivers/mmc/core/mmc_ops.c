@@ -472,7 +472,13 @@ static int mmc_busy_cb(void *cb_data, bool *busy)
 	u32 status = 0;
 	int err;
 
-	if (data->busy_cmd != MMC_BUSY_IO && host->ops->card_busy) {
+	/*
+	 * A card with MMC_QUIRK_BROKEN_SD_ERASE_BUSY may report prg while it
+	 * holds no busy on DAT0, so ask it with CMD13 when an erase is done.
+	 */
+	if (data->busy_cmd != MMC_BUSY_IO && host->ops->card_busy &&
+	    !(data->busy_cmd == MMC_BUSY_ERASE &&
+	      mmc_card_broken_sd_erase_busy(data->card))) {
 		*busy = host->ops->card_busy(host);
 		return 0;
 	}

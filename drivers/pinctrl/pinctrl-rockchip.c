@@ -32,6 +32,7 @@
 #include <linux/clk.h>
 #include <linux/regmap.h>
 #include <linux/mfd/syscon.h>
+#include <linux/mutex.h>
 #include <linux/string_helpers.h>
 
 #include <dt-bindings/pinctrl/rockchip.h>
@@ -265,9 +266,9 @@ static inline const struct rockchip_pin_group *pinctrl_name_to_group(
 					const struct rockchip_pinctrl *info,
 					const char *name)
 {
-	int i;
+	unsigned int i, n = smp_load_acquire(&info->ngroups);
 
-	for (i = 0; i < info->ngroups; i++) {
+	for (i = 0; i < n; i++) {
 		if (!strcmp(info->groups[i].name, name))
 			return &info->groups[i];
 	}
@@ -313,7 +314,7 @@ static int rockchip_get_groups_count(struct pinctrl_dev *pctldev)
 {
 	struct rockchip_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
 
-	return info->ngroups;
+	return smp_load_acquire(&info->ngroups);
 }
 
 static const char *rockchip_get_group_name(struct pinctrl_dev *pctldev,
@@ -330,13 +331,135 @@ static int rockchip_get_group_pins(struct pinctrl_dev *pctldev,
 {
 	struct rockchip_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
 
-	if (selector >= info->ngroups)
+	if (selector >= smp_load_acquire(&info->ngroups))
 		return -EINVAL;
 
 	*pins = info->groups[selector].pins;
 	*npins = info->groups[selector].npins;
 
 	return 0;
+}
+
+#define ROCKCHIP_DYN_GROUPS	64
+#define ROCKCHIP_DYN_FUNCTIONS	32
+
+static int rockchip_pinctrl_parse_groups(struct device_node *np,
+					 struct rockchip_pin_group *grp,
+					 struct rockchip_pinctrl *info,
+					 u32 index);
+
+/*
+ * A DT overlay applied after probe can add a pin group, and the function
+ * node holding it, that the tables built at probe do not have. Add it in a
+ * spare slot. An entry is complete before the count that makes it visible
+ * is published; a function's group-name array is replaced by a larger copy
+ * and the old one is kept, so a lockless reader holding it stays valid.
+ * Names are copied, because the overlay's nodes go when it is removed. The
+ * group then stays in the table, and a group of the same name added later
+ * reuses it.
+ */
+static const struct rockchip_pin_group *
+rockchip_pinctrl_add_group(struct rockchip_pinctrl *info, struct device_node *np)
+{
+	struct device *dev = info->dev;
+	const struct rockchip_pin_group *found;
+	struct rockchip_pmx_func *func = NULL;
+	struct rockchip_pin_group *grp;
+	struct device_node *parent, *pctl;
+	const char **names, *gname, *fname;
+	unsigned int i, ng, nf;
+	bool new_func = false;
+	int ret;
+
+	parent = of_get_parent(np);
+	if (!parent)
+		return ERR_PTR(-EINVAL);
+	pctl = of_get_parent(parent);
+	of_node_put(pctl);
+	/* a function node has no compatible; a GPIO bank node has one */
+	if (pctl != dev->of_node || of_property_present(parent, "compatible")) {
+		of_node_put(parent);
+		return ERR_PTR(-EINVAL);
+	}
+
+	guard(mutex)(&info->dyn_lock);
+
+	found = pinctrl_name_to_group(info, np->name);
+	if (found)
+		goto out;
+
+	ng = info->ngroups;
+	nf = info->nfunctions;
+	for (i = 0; i < nf; i++) {
+		if (!strcmp(info->functions[i].name, parent->name)) {
+			func = &info->functions[i];
+			break;
+		}
+	}
+	if (ng >= info->groups_cap || (!func && nf >= info->functions_cap) ||
+	    (func && func->ngroups == U8_MAX)) {
+		found = ERR_PTR(-ENOSPC);
+		goto out;
+	}
+
+	gname = devm_kstrdup_const(dev, np->name, GFP_KERNEL);
+	if (!gname) {
+		found = ERR_PTR(-ENOMEM);
+		goto out;
+	}
+
+	grp = &info->groups[ng];
+	ret = rockchip_pinctrl_parse_groups(np, grp, info, ng);
+	if (ret) {
+		found = ERR_PTR(ret);
+		goto out;
+	}
+	grp->name = gname;
+
+	if (!func) {
+		fname = devm_kstrdup_const(dev, parent->name, GFP_KERNEL);
+		if (!fname) {
+			found = ERR_PTR(-ENOMEM);
+			goto out;
+		}
+		func = &info->functions[nf];
+		func->name = fname;
+		func->groups = NULL;
+		func->ngroups = 0;
+		func->groups_cap = 0;
+		new_func = true;
+	}
+
+	if (func->ngroups == func->groups_cap) {
+		unsigned int cap = min_t(unsigned int, U8_MAX,
+					 max(2U * func->groups_cap, 4U));
+
+		names = devm_kcalloc(dev, cap, sizeof(*names), GFP_KERNEL);
+		if (!names) {
+			found = ERR_PTR(-ENOMEM);
+			goto out;
+		}
+		if (func->ngroups)
+			memcpy(names, func->groups,
+			       func->ngroups * sizeof(*names));
+		names[func->ngroups] = gname;
+		func->groups_cap = cap;
+		smp_store_release(&func->groups, names);
+	} else {
+		func->groups[func->ngroups] = gname;
+	}
+
+	smp_store_release(&info->ngroups, ng + 1);
+	smp_store_release(&func->ngroups, func->ngroups + 1);
+	if (new_func)
+		smp_store_release(&info->nfunctions, nf + 1);
+
+	dev_info(dev, "added pin group %s (function %s) after probe\n",
+		 gname, func->name);
+	found = grp;
+out:
+	of_node_put(parent);
+	return found;
 }
 
 static int rockchip_dt_node_to_map(struct pinctrl_dev *pctldev,
@@ -357,8 +480,12 @@ static int rockchip_dt_node_to_map(struct pinctrl_dev *pctldev,
 	 */
 	grp = pinctrl_name_to_group(info, np->name);
 	if (!grp) {
-		dev_err(dev, "unable to find group for node %pOFn\n", np);
-		return -EINVAL;
+		grp = rockchip_pinctrl_add_group(info, np);
+		if (IS_ERR(grp)) {
+			dev_err(dev, "unable to find group for node %pOFn: %pe\n",
+				np, grp);
+			return PTR_ERR(grp);
+		}
 	}
 
 	map_num += grp->npins;
@@ -3123,7 +3250,7 @@ static int rockchip_pmx_get_funcs_count(struct pinctrl_dev *pctldev)
 {
 	struct rockchip_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
 
-	return info->nfunctions;
+	return smp_load_acquire(&info->nfunctions);
 }
 
 static const char *rockchip_pmx_get_func_name(struct pinctrl_dev *pctldev,
@@ -3139,9 +3266,11 @@ static int rockchip_pmx_get_groups(struct pinctrl_dev *pctldev,
 				unsigned * const num_groups)
 {
 	struct rockchip_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
+	struct rockchip_pmx_func *func = &info->functions[selector];
 
-	*groups = info->functions[selector].groups;
-	*num_groups = info->functions[selector].ngroups;
+	/* count first: a runtime add publishes the array, then the count */
+	*num_groups = smp_load_acquire(&func->ngroups);
+	*groups = smp_load_acquire(&func->groups);
 
 	return 0;
 }
@@ -3184,10 +3313,9 @@ static int rockchip_pmx_set(struct pinctrl_dev *pctldev, unsigned selector,
 	return 0;
 }
 
-static int rockchip_pmx_gpio_set_direction(struct pinctrl_dev *pctldev,
-					   struct pinctrl_gpio_range *range,
-					   unsigned offset,
-					   bool input)
+static int rockchip_pmx_gpio_request_enable(struct pinctrl_dev *pctldev,
+					    struct pinctrl_gpio_range *range,
+					    unsigned int offset)
 {
 	struct rockchip_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
 	struct rockchip_pin_bank *bank;
@@ -3201,7 +3329,7 @@ static const struct pinmux_ops rockchip_pmx_ops = {
 	.get_function_name	= rockchip_pmx_get_func_name,
 	.get_function_groups	= rockchip_pmx_get_groups,
 	.set_mux		= rockchip_pmx_set,
-	.gpio_set_direction	= rockchip_pmx_gpio_set_direction,
+	.gpio_request_enable	= rockchip_pmx_gpio_request_enable,
 };
 
 /*
@@ -3547,6 +3675,7 @@ static int rockchip_pinctrl_parse_functions(struct device_node *np,
 	/* Initialise function */
 	func->name = np->name;
 	func->ngroups = of_get_child_count(np);
+	func->groups_cap = func->ngroups;
 	if (func->ngroups <= 0)
 		return 0;
 
@@ -3578,11 +3707,21 @@ static int rockchip_pinctrl_parse_dt(struct platform_device *pdev,
 	dev_dbg(dev, "nfunctions = %d\n", info->nfunctions);
 	dev_dbg(dev, "ngroups = %d\n", info->ngroups);
 
-	info->functions = devm_kcalloc(dev, info->nfunctions, sizeof(*info->functions), GFP_KERNEL);
+	ret = devm_mutex_init(dev, &info->dyn_lock);
+	if (ret)
+		return ret;
+
+	/* spare slots for groups an overlay adds after probe */
+	info->functions_cap = info->nfunctions + ROCKCHIP_DYN_FUNCTIONS;
+	info->groups_cap = info->ngroups + ROCKCHIP_DYN_GROUPS;
+
+	info->functions = devm_kcalloc(dev, info->functions_cap,
+				       sizeof(*info->functions), GFP_KERNEL);
 	if (!info->functions)
 		return -ENOMEM;
 
-	info->groups = devm_kcalloc(dev, info->ngroups, sizeof(*info->groups), GFP_KERNEL);
+	info->groups = devm_kcalloc(dev, info->groups_cap,
+				    sizeof(*info->groups), GFP_KERNEL);
 	if (!info->groups)
 		return -ENOMEM;
 
@@ -3676,6 +3815,16 @@ static struct rockchip_pin_ctrl *rockchip_pinctrl_get_soc_data(
 	pmu_offs = ctrl->pmu_mux_offset;
 	drv_pmu_offs = ctrl->pmu_drv_offset;
 	drv_grf_offs = ctrl->grf_drv_offset;
+
+	/*
+	 * This function mutates the static per-SoC data. Most of it is
+	 * idempotent: recalculated iomux and drv offsets anchor at the
+	 * values calculated by a previous run. The pin count is not, so
+	 * reset it here; otherwise it accumulates when the probe runs
+	 * again after a probe deferral, shifting every bank's pin_base.
+	 */
+	ctrl->nr_pins = 0;
+
 	bank = ctrl->pin_banks;
 	for (i = 0; i < ctrl->nr_banks; ++i, ++bank) {
 		int bank_pins = 0;

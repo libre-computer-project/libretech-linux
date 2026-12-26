@@ -42,14 +42,20 @@ properties:
     minItems: 1
 
   clocks:
+    minItems: 2
     items:
       - description: Core clock
       - description: Interface clock
+      - description: Clock of the master the MMU's registers sit behind, where
+          a register access stalls without it (the RK3328 H.265 encoder core
+          clock)
 
   clock-names:
+    minItems: 2
     items:
       - const: aclk
       - const: iface
+      - const: core
 
   "#iommu-cells":
     const: 0

@@ -63,7 +63,9 @@ hantro_get_postproc_formats(const struct hantro_ctx *ctx,
 {
 	struct hantro_dev *vpu = ctx->dev;
 
-	if (ctx->is_encoder || !vpu->variant->postproc_fmts) {
+	if (ctx->is_encoder || !vpu->variant->postproc_fmts ||
+	    (ctx->field_pictures && vpu->variant->postproc_ops &&
+	     vpu->variant->postproc_ops->frames_only)) {
 		*num_fmts = 0;
 		return NULL;
 	}
@@ -109,6 +111,38 @@ hantro_check_depth_match(const struct hantro_fmt *fmt, int bit_depth)
 	return fmt_depth == bit_depth;
 }
 
+/*
+ * Whether an encoder's raw format is one only the H.264 encoder reads: RGB
+ * (only it programs the RGB-to-YUV conversion) and NV12 in one buffer (only
+ * it points the chroma input past the luma).  JPEG and VP8 program the first
+ * plane alone.
+ */
+static bool hantro_enc_fmt_h264_only(const struct hantro_fmt *fmt)
+{
+	return fmt->enc_fmt == ROCKCHIP_VPU_ENC_FMT_RGB888 ||
+	       fmt->fourcc == V4L2_PIX_FMT_NV12;
+}
+
+/*
+ * A decoder raw format tied to one coded format is offered only with it.  An
+ * encoder raw format only the H.264 encoder reads is offered only while the
+ * coded format is H.264, so ENUM_FMT and TRY_FMT do not hand a client a
+ * format that start_streaming would then refuse.
+ */
+static bool
+hantro_fmt_available(const struct hantro_ctx *ctx, const struct hantro_fmt *fmt)
+{
+	if (ctx->is_encoder)
+		return fmt->codec_mode != HANTRO_MODE_NONE ||
+		       !hantro_enc_fmt_h264_only(fmt) || !ctx->vpu_dst_fmt ||
+		       ctx->vpu_dst_fmt->codec_mode == HANTRO_MODE_H264_ENC;
+	if (!fmt->dec_src_fourcc)
+		return true;
+
+	return ctx->vpu_src_fmt &&
+	       ctx->vpu_src_fmt->fourcc == fmt->dec_src_fourcc;
+}
+
 static const struct hantro_fmt *
 hantro_find_format(const struct hantro_ctx *ctx, u32 fourcc)
 {
@@ -117,7 +151,8 @@ hantro_find_format(const struct hantro_ctx *ctx, u32 fourcc)
 
 	formats = hantro_get_formats(ctx, &num_fmts, HANTRO_AUTO_POSTPROC);
 	for (i = 0; i < num_fmts; i++)
-		if (formats[i].fourcc == fourcc)
+		if (formats[i].fourcc == fourcc &&
+		    hantro_fmt_available(ctx, &formats[i]))
 			return &formats[i];
 
 	formats = hantro_get_postproc_formats(ctx, &num_fmts);
@@ -156,7 +191,8 @@ hantro_get_default_fmt(const struct hantro_ctx *ctx, bool bitstream,
 	for (i = 0; i < num_fmts; i++) {
 		if (bitstream == (formats[i].codec_mode !=
 				  HANTRO_MODE_NONE) &&
-		    hantro_check_depth_match(&formats[i], bit_depth))
+		    hantro_check_depth_match(&formats[i], bit_depth) &&
+		    !formats[i].dec_src_fourcc)
 			return &formats[i];
 	}
 
@@ -180,6 +216,12 @@ static int vidioc_querycap(struct file *file, void *priv,
 	strscpy(cap->driver, vpu->dev->driver->name, sizeof(cap->driver));
 	strscpy(cap->card, vdev->name, sizeof(cap->card));
 	return 0;
+}
+
+static bool hantro_is_jpeg_dec(const struct hantro_ctx *ctx)
+{
+	return !ctx->is_encoder && ctx->vpu_src_fmt &&
+	       ctx->vpu_src_fmt->codec_mode == HANTRO_MODE_JPEG_DEC;
 }
 
 static int vidioc_enum_framesizes(struct file *file, void *priv,
@@ -209,6 +251,49 @@ static int vidioc_enum_framesizes(struct file *file, void *priv,
 
 	fsize->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fsize->stepwise = fmt->frmsize;
+	/*
+	 * A picture of any size: S_FMT rounds it up to whole macroblocks, and
+	 * the rest is cropped away (G_SELECTION).
+	 */
+	if (fmt->codec_mode == HANTRO_MODE_JPEG_DEC) {
+		fsize->stepwise.step_width = 1;
+		fsize->stepwise.step_height = 1;
+	}
+
+	return 0;
+}
+
+static int vidioc_enum_frameintervals(struct file *file, void *priv,
+				      struct v4l2_frmivalenum *fival)
+{
+	struct v4l2_frmsizeenum fsize = { 0 };
+	unsigned int width = fival->width;
+	unsigned int height = fival->height;
+	int ret;
+
+	if (fival->index > 0)
+		return -EINVAL;
+
+	/* First check that the provided format and dimensions are valid. */
+	fsize.pixel_format = fival->pixel_format;
+	ret = vidioc_enum_framesizes(file, priv, &fsize);
+	if (ret)
+		return ret;
+
+	if (width < fsize.stepwise.min_width ||
+	    width > fsize.stepwise.max_width ||
+	    height < fsize.stepwise.min_height ||
+	    height > fsize.stepwise.max_height)
+		return -EINVAL;
+
+	/* Any possible frame interval is acceptable. */
+	fival->type = V4L2_FRMIVAL_TYPE_CONTINUOUS;
+	fival->stepwise.min.numerator = 1;
+	fival->stepwise.min.denominator = USHRT_MAX;
+	fival->stepwise.max.numerator = USHRT_MAX;
+	fival->stepwise.max.denominator = 1;
+	fival->stepwise.step.numerator = 1;
+	fival->stepwise.step.denominator = 1;
 
 	return 0;
 }
@@ -222,6 +307,7 @@ static int vidioc_enum_fmt(struct file *file, void *priv,
 	unsigned int num_fmts, i, j = 0;
 	bool skip_mode_none, enum_all_formats;
 	u32 index = f->index & ~V4L2_FMTDESC_FLAG_ENUM_ALL;
+	bool need_postproc = ctx->need_postproc;
 
 	/*
 	 * If the V4L2_FMTDESC_FLAG_ENUM_ALL flag is set, we want to enumerate all
@@ -229,6 +315,9 @@ static int vidioc_enum_fmt(struct file *file, void *priv,
 	 */
 	enum_all_formats = !!(f->index & V4L2_FMTDESC_FLAG_ENUM_ALL);
 	f->index = index;
+
+	if (enum_all_formats)
+		need_postproc = HANTRO_AUTO_POSTPROC;
 
 	/*
 	 * When dealing with an encoder:
@@ -242,7 +331,7 @@ static int vidioc_enum_fmt(struct file *file, void *priv,
 	 */
 	skip_mode_none = capture == ctx->is_encoder;
 
-	formats = hantro_get_formats(ctx, &num_fmts, HANTRO_AUTO_POSTPROC);
+	formats = hantro_get_formats(ctx, &num_fmts, need_postproc);
 	for (i = 0; i < num_fmts; i++) {
 		bool mode_none = formats[i].codec_mode == HANTRO_MODE_NONE;
 		fmt = &formats[i];
@@ -250,6 +339,8 @@ static int vidioc_enum_fmt(struct file *file, void *priv,
 		if (skip_mode_none == mode_none)
 			continue;
 		if (!hantro_check_depth_match(fmt, ctx->bit_depth) && !enum_all_formats)
+			continue;
+		if (!hantro_fmt_available(ctx, fmt) && !enum_all_formats)
 			continue;
 		if (j == index) {
 			f->pixelformat = fmt->fourcc;
@@ -315,6 +406,19 @@ static int vidioc_g_fmt_cap_mplane(struct file *file, void *priv,
 	vpu_debug(4, "f->type = %d\n", f->type);
 
 	*pix_mp = ctx->dst_fmt;
+
+	/*
+	 * An encoder that converts RGB input itself makes full-range YUV by
+	 * one of two matrices (rockchip_vpu2_hw_h264_enc.c,
+	 * h264_enc_rgb_conversion()), and says so in its SPS. Report the coded
+	 * stream as it is, whatever the program set on the raw format.
+	 */
+	if (ctx->is_encoder &&
+	    ctx->vpu_src_fmt->enc_fmt == ROCKCHIP_VPU_ENC_FMT_RGB888) {
+		pix_mp->ycbcr_enc = hantro_enc_rgb_709(&ctx->src_fmt) ?
+				    V4L2_YCBCR_ENC_709 : V4L2_YCBCR_ENC_601;
+		pix_mp->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	}
 
 	return 0;
 }
@@ -415,10 +519,20 @@ hantro_reset_fmt(struct v4l2_pix_format_mplane *fmt,
 
 	fmt->pixelformat = vpu_fmt->fourcc;
 	fmt->field = V4L2_FIELD_NONE;
-	fmt->colorspace = V4L2_COLORSPACE_JPEG;
-	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
-	fmt->quantization = V4L2_QUANTIZATION_DEFAULT;
-	fmt->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+
+	if (fmt->pixelformat == V4L2_PIX_FMT_JPEG) {
+		fmt->colorspace = V4L2_COLORSPACE_JPEG;
+		fmt->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(fmt->colorspace);
+		fmt->quantization =
+			V4L2_MAP_QUANTIZATION_DEFAULT(false, fmt->colorspace,
+						      fmt->ycbcr_enc);
+		fmt->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(fmt->colorspace);
+	} else {
+		fmt->colorspace = V4L2_COLORSPACE_DEFAULT;
+		fmt->ycbcr_enc = V4L2_XFER_FUNC_DEFAULT;
+		fmt->quantization = V4L2_QUANTIZATION_DEFAULT;
+		fmt->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+	}
 }
 
 static void
@@ -443,13 +557,15 @@ hantro_reset_encoded_fmt(struct hantro_ctx *ctx)
 int
 hantro_reset_raw_fmt(struct hantro_ctx *ctx, int bit_depth, bool need_postproc)
 {
-	const struct hantro_fmt *raw_vpu_fmt;
+	const struct hantro_fmt *raw_vpu_fmt, *old_vpu_src_fmt;
 	struct v4l2_pix_format_mplane raw_fmt, *encoded_fmt;
 	int ret;
 
 	raw_vpu_fmt = hantro_get_default_fmt(ctx, false, bit_depth, need_postproc);
 	if (!raw_vpu_fmt)
 		return -EINVAL;
+
+	old_vpu_src_fmt = ctx->vpu_src_fmt;
 
 	if (ctx->is_encoder) {
 		encoded_fmt = &ctx->dst_fmt;
@@ -469,15 +585,50 @@ hantro_reset_raw_fmt(struct hantro_ctx *ctx, int bit_depth, bool need_postproc)
 	if (!ret) {
 		ctx->bit_depth = bit_depth;
 		ctx->need_postproc = need_postproc;
+	} else if (ctx->is_encoder) {
+		/*
+		 * The raw format was NOT reset -- ctx->src_fmt still describes
+		 * whatever the application set. Put ctx->vpu_src_fmt back so it
+		 * keeps describing the same thing.
+		 *
+		 * hantro_set_fmt_out() returns -EBUSY for an encoder once the
+		 * OUTPUT queue has buffers, which is exactly what happens when
+		 * an application re-sets the (unchanged) CAPTURE format after
+		 * REQBUFS -- v4l2-ctl does this on every streaming run. Leaving
+		 * the assignment above committed then desynchronises the two:
+		 * ctx->src_fmt says NV12M (2 planes) while ctx->vpu_src_fmt is
+		 * the default YUV420M, so the encoder programs
+		 * VEPU_REG_IN_IMG_CTRL_FMT = YUV420P and the hardware goes
+		 * looking for a third plane in VEPU_REG_ADDR_IN_PLANE_2, which
+		 * the 2-plane path never wrote. It reads IOVA 0 and the VPU
+		 * IOMMU faults:
+		 *   rk_iommu ff650800.iommu: Page fault at 0x280 of type read
+		 * followed by a watchdog timeout, a stuck stall request and an
+		 * IRQ storm that takes the whole block down.
+		 */
+		ctx->vpu_src_fmt = old_vpu_src_fmt;
 	}
 
 	return ret;
+}
+
+static void
+hantro_reset_timeperframe(struct hantro_ctx *ctx)
+{
+	struct v4l2_fract *timeperframe = &ctx->src_timeperframe;
+	struct v4l2_fract *timeperframe_propagate = &ctx->dst_timeperframe;
+
+	timeperframe->numerator = 1;
+	timeperframe->denominator = 25;
+
+	*timeperframe_propagate = *timeperframe;
 }
 
 void hantro_reset_fmts(struct hantro_ctx *ctx)
 {
 	hantro_reset_encoded_fmt(ctx);
 	hantro_reset_raw_fmt(ctx, HANTRO_DEFAULT_BIT_DEPTH, HANTRO_AUTO_POSTPROC);
+	hantro_reset_timeperframe(ctx);
 }
 
 static void
@@ -488,6 +639,8 @@ hantro_update_requires_request(struct hantro_ctx *ctx, u32 fourcc)
 		ctx->fh.m2m_ctx->out_q_ctx.q.requires_requests = false;
 		break;
 	case V4L2_PIX_FMT_MPEG2_SLICE:
+	case V4L2_PIX_FMT_MPEG1_SLICE:
+	case V4L2_PIX_FMT_MPEG4_SLICE:
 	case V4L2_PIX_FMT_VP8_FRAME:
 	case V4L2_PIX_FMT_H264_SLICE:
 	case V4L2_PIX_FMT_HEVC_SLICE:
@@ -509,13 +662,22 @@ hantro_update_requires_hold_capture_buf(struct hantro_ctx *ctx, u32 fourcc)
 
 	switch (fourcc) {
 	case V4L2_PIX_FMT_JPEG:
-	case V4L2_PIX_FMT_MPEG2_SLICE:
+	case V4L2_PIX_FMT_MPEG4_SLICE:	/* interlaced VOPs are frame pictures */
+	case V4L2_PIX_FMT_MPEG1_SLICE:	/* MPEG-1 has frame pictures only */
 	case V4L2_PIX_FMT_VP8_FRAME:
 	case V4L2_PIX_FMT_HEVC_SLICE:
 	case V4L2_PIX_FMT_VP9_FRAME:
 		vq->subsystem_flags &= ~(VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF);
 		break;
 	case V4L2_PIX_FMT_H264_SLICE:
+	case V4L2_PIX_FMT_MPEG2_SLICE:
+		/*
+		 * Field-coded MPEG-2 (every ISO 13818-4 main-profile vector but
+		 * one) is two requests into ONE capture buffer, and the G1 already
+		 * decodes a field picture into its frame buffer (PIC_FIELDMODE_E /
+		 * PIC_TOPFIELD_E in hantro_g1_mpeg2_dec.c); without the hold flag
+		 * the request-API clients refuse the second field.
+		 */
 		vq->subsystem_flags |= VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF;
 		break;
 	default:
@@ -527,6 +689,7 @@ static int hantro_set_fmt_out(struct hantro_ctx *ctx,
 			      struct v4l2_pix_format_mplane *pix_mp,
 			      bool need_postproc)
 {
+	u32 req_width = pix_mp->width, req_height = pix_mp->height;
 	struct vb2_queue *vq;
 	int ret;
 
@@ -556,6 +719,35 @@ static int hantro_set_fmt_out(struct hantro_ctx *ctx,
 
 	ctx->vpu_src_fmt = hantro_find_format(ctx, pix_mp->pixelformat);
 	ctx->src_fmt = *pix_mp;
+
+	ctx->visible_width = pix_mp->width;
+	ctx->visible_height = pix_mp->height;
+	if (round_up(req_width, MB_DIM) == pix_mp->width &&
+	    round_up(req_height, MB_DIM) == pix_mp->height) {
+		ctx->visible_width = req_width;
+		ctx->visible_height = req_height;
+	}
+
+	/*
+	 * An encoder's OUTPUT is rounded up to whole macroblocks (1920x1080
+	 * becomes 1920x1088). The visible size the encoder writes (the JPEG
+	 * frame header, the overfill registers) is ctx->dst_fmt's, which
+	 * vidioc_s_selection() sets as the OUTPUT crop. Make the requested size
+	 * the default crop, as s_selection would take it, so that a client that
+	 * never sets a crop gets the frame it asked for and not 8 rows of
+	 * padding.
+	 */
+	if (ctx->is_encoder) {
+		if (req_width && req_height &&
+		    round_up(req_width, MB_DIM) == pix_mp->width &&
+		    round_up(req_height, MB_DIM) == pix_mp->height) {
+			ctx->dst_fmt.width = round_up(req_width, 4);
+			ctx->dst_fmt.height = req_height;
+		} else {
+			ctx->dst_fmt.width = pix_mp->width;
+			ctx->dst_fmt.height = pix_mp->height;
+		}
+	}
 
 	/*
 	 * Current raw format might have become invalid with newly
@@ -589,6 +781,7 @@ static int hantro_set_fmt_out(struct hantro_ctx *ctx,
 static int hantro_set_fmt_cap(struct hantro_ctx *ctx,
 			      struct v4l2_pix_format_mplane *pix_mp)
 {
+	u32 req_width = pix_mp->width, req_height = pix_mp->height;
 	int ret;
 
 	if (ctx->is_encoder) {
@@ -614,6 +807,29 @@ static int hantro_set_fmt_cap(struct hantro_ctx *ctx,
 
 	ctx->vpu_dst_fmt = hantro_find_format(ctx, pix_mp->pixelformat);
 	ctx->dst_fmt = *pix_mp;
+	/*
+	 * The stateless H.264 encoder takes each frame's SPS, PPS and
+	 * ENCODE_PARAMS from a request, so its OUTPUT queue requires one: a
+	 * stateful client is refused at QBUF (-EBADR) instead of getting every
+	 * job back as an error buffer. JPEG and VP8 on the same node stay
+	 * stateful.
+	 */
+	if (ctx->is_encoder)
+		ctx->fh.m2m_ctx->out_q_ctx.q.requires_requests =
+			ctx->h264_sl_enc &&
+			pix_mp->pixelformat == V4L2_PIX_FMT_H264;
+	/*
+	 * An encoder's CAPTURE is rounded up to whole macroblocks too. Keep the
+	 * requested size as the visible size, so the raw format reset below
+	 * (and so hantro_set_fmt_out()) takes it as the default crop whichever
+	 * of the two formats the client sets last.
+	 */
+	if (ctx->is_encoder && req_width && req_height &&
+	    round_up(req_width, MB_DIM) == pix_mp->width &&
+	    round_up(req_height, MB_DIM) == pix_mp->height) {
+		ctx->dst_fmt.width = req_width;
+		ctx->dst_fmt.height = req_height;
+	}
 	ret = hantro_set_reference_frames_format(ctx);
 	if (ret)
 		return ret;
@@ -662,8 +878,33 @@ static int vidioc_g_selection(struct file *file, void *priv,
 {
 	struct hantro_ctx *ctx = file_to_ctx(file);
 
+	if (hantro_is_jpeg_dec(ctx)) {
+		if (sel->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+			return -EINVAL;
+
+		sel->r.top = 0;
+		sel->r.left = 0;
+		switch (sel->target) {
+		case V4L2_SEL_TGT_CROP_BOUNDS:
+		case V4L2_SEL_TGT_COMPOSE_BOUNDS:
+		case V4L2_SEL_TGT_COMPOSE_PADDED:
+			sel->r.width = ctx->dst_fmt.width;
+			sel->r.height = ctx->dst_fmt.height;
+			return 0;
+		case V4L2_SEL_TGT_CROP:
+		case V4L2_SEL_TGT_CROP_DEFAULT:
+		case V4L2_SEL_TGT_COMPOSE:
+		case V4L2_SEL_TGT_COMPOSE_DEFAULT:
+			sel->r.width = ctx->visible_width;
+			sel->r.height = ctx->visible_height;
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	}
+
 	/* Crop only supported on source. */
-	if (sel->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
+	if (!ctx->is_encoder || sel->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
 		return -EINVAL;
 
 	switch (sel->target) {
@@ -729,6 +970,54 @@ static int vidioc_s_selection(struct file *file, void *priv,
 	return 0;
 }
 
+static int vidioc_g_parm(struct file *file, void *priv,
+			 struct v4l2_streamparm *parm)
+{
+	struct hantro_ctx *ctx = file_to_ctx(file);
+	struct v4l2_fract *timeperframe;
+
+	if (V4L2_TYPE_IS_OUTPUT(parm->type)) {
+		timeperframe = &ctx->src_timeperframe;
+		parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+		parm->parm.output.timeperframe = *timeperframe;
+	} else {
+		timeperframe = &ctx->dst_timeperframe;
+		parm->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
+		parm->parm.capture.timeperframe = *timeperframe;
+	}
+
+	return 0;
+}
+
+static int vidioc_s_parm(struct file *file, void *priv,
+			 struct v4l2_streamparm *parm)
+{
+	struct hantro_ctx *ctx = file_to_ctx(file);
+	struct v4l2_fract *timeperframe_propagate;
+	struct v4l2_fract *timeperframe_ctx;
+	struct v4l2_fract *timeperframe;
+
+	if (V4L2_TYPE_IS_OUTPUT(parm->type)) {
+		parm->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+		timeperframe = &parm->parm.output.timeperframe;
+		timeperframe_ctx = &ctx->src_timeperframe;
+		timeperframe_propagate = &ctx->dst_timeperframe;
+	} else {
+		parm->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
+		timeperframe = &parm->parm.capture.timeperframe;
+		timeperframe_ctx = &ctx->dst_timeperframe;
+		timeperframe_propagate = NULL;
+	}
+
+	*timeperframe_ctx = *timeperframe;
+
+	/* Propagate from source to destination. */
+	if (timeperframe_propagate)
+		*timeperframe_propagate = *timeperframe;
+
+	return 0;
+}
+
 static const struct v4l2_event hantro_eos_event = {
 	.type = V4L2_EVENT_EOS
 };
@@ -761,9 +1050,72 @@ static int vidioc_encoder_cmd(struct file *file, void *priv,
 	return 0;
 }
 
+/*
+ * The JPEG decoder takes whole pictures and no requests: its OUTPUT queue is
+ * drained like a stateful decoder's, with STOP.
+ */
+static int vidioc_try_decoder_cmd(struct file *file, void *priv,
+				  struct v4l2_decoder_cmd *dc)
+{
+	if (hantro_is_jpeg_dec(file_to_ctx(file)))
+		return v4l2_m2m_ioctl_try_decoder_cmd(file, priv, dc);
+
+	return v4l2_m2m_ioctl_stateless_try_decoder_cmd(file, priv, dc);
+}
+
+static int vidioc_decoder_cmd(struct file *file, void *priv,
+			      struct v4l2_decoder_cmd *dc)
+{
+	struct hantro_ctx *ctx = file_to_ctx(file);
+	int ret;
+
+	if (!hantro_is_jpeg_dec(ctx))
+		return v4l2_m2m_ioctl_stateless_decoder_cmd(file, priv, dc);
+
+	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, priv, dc);
+	if (ret < 0)
+		return ret;
+
+	if (!vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
+	    !vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
+		return 0;
+
+	ret = v4l2_m2m_ioctl_decoder_cmd(file, priv, dc);
+	if (ret < 0)
+		return ret;
+
+	if (dc->cmd == V4L2_DEC_CMD_STOP &&
+	    v4l2_m2m_has_stopped(ctx->fh.m2m_ctx))
+		v4l2_event_queue_fh(&ctx->fh, &hantro_eos_event);
+
+	if (dc->cmd == V4L2_DEC_CMD_START)
+		vb2_clear_last_buffer_dequeued(&ctx->fh.m2m_ctx->cap_q_ctx.q);
+
+	return 0;
+}
+
+static int vidioc_subscribe_event(struct v4l2_fh *fh,
+				  const struct v4l2_event_subscription *sub)
+{
+	struct hantro_ctx *ctx = container_of(fh, struct hantro_ctx, fh);
+
+	switch (sub->type) {
+	case V4L2_EVENT_EOS:
+		return v4l2_event_subscribe(fh, sub, 0, NULL);
+	case V4L2_EVENT_SOURCE_CHANGE:
+		if (ctx->is_encoder ||
+		    !(ctx->dev->variant->codec & HANTRO_JPEG_DECODER))
+			return -EINVAL;
+		return v4l2_src_change_event_subscribe(fh, sub);
+	default:
+		return v4l2_ctrl_subscribe_event(fh, sub);
+	}
+}
+
 const struct v4l2_ioctl_ops hantro_ioctl_ops = {
 	.vidioc_querycap = vidioc_querycap,
 	.vidioc_enum_framesizes = vidioc_enum_framesizes,
+	.vidioc_enum_frameintervals = vidioc_enum_frameintervals,
 
 	.vidioc_try_fmt_vid_cap_mplane = vidioc_try_fmt_cap_mplane,
 	.vidioc_try_fmt_vid_out_mplane = vidioc_try_fmt_out_mplane,
@@ -783,7 +1135,7 @@ const struct v4l2_ioctl_ops hantro_ioctl_ops = {
 	.vidioc_remove_bufs = v4l2_m2m_ioctl_remove_bufs,
 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 
-	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
+	.vidioc_subscribe_event = vidioc_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 
 	.vidioc_streamon = v4l2_m2m_ioctl_streamon,
@@ -791,9 +1143,11 @@ const struct v4l2_ioctl_ops hantro_ioctl_ops = {
 
 	.vidioc_g_selection = vidioc_g_selection,
 	.vidioc_s_selection = vidioc_s_selection,
+	.vidioc_g_parm = vidioc_g_parm,
+	.vidioc_s_parm = vidioc_s_parm,
 
-	.vidioc_decoder_cmd = v4l2_m2m_ioctl_stateless_decoder_cmd,
-	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_stateless_try_decoder_cmd,
+	.vidioc_decoder_cmd = vidioc_decoder_cmd,
+	.vidioc_try_decoder_cmd = vidioc_try_decoder_cmd,
 
 	.vidioc_try_encoder_cmd = v4l2_m2m_ioctl_try_encoder_cmd,
 	.vidioc_encoder_cmd = vidioc_encoder_cmd,
@@ -883,6 +1237,50 @@ static int hantro_buf_prepare(struct vb2_buffer *vb)
 	return 0;
 }
 
+/*
+ * The first picture queued while CAPTURE has no buffers sets the CAPTURE format
+ * and the visible size, and a source change event tells the client so. Once
+ * CAPTURE has buffers the client has chosen its format: a picture that does not
+ * fit it is an error when it is decoded.
+ */
+static void hantro_parse_first_picture(struct hantro_ctx *ctx,
+				       struct vb2_buffer *vb)
+{
+	static const struct v4l2_event source_change = {
+		.type = V4L2_EVENT_SOURCE_CHANGE,
+		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION,
+	};
+	const struct hantro_codec_ops *ops =
+		&ctx->dev->variant->codec_ops[HANTRO_MODE_JPEG_DEC];
+	struct v4l2_pix_format_mplane pix_mp = ctx->dst_fmt;
+	u32 width, height, fourcc, coded_width, coded_height;
+
+	if (ctx->source_change_sent || !ops->parse_header ||
+	    vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
+		return;
+
+	if (ops->parse_header(vb, &width, &height, &fourcc) < 0)
+		return;
+
+	coded_width = width;
+	coded_height = height;
+	v4l2_apply_frmsize_constraints(&coded_width, &coded_height,
+				       &ctx->vpu_src_fmt->frmsize);
+	if (coded_width < width || coded_height < height)
+		return;
+
+	ctx->src_fmt.width = coded_width;
+	ctx->src_fmt.height = coded_height;
+	pix_mp.pixelformat = fourcc;
+	if (hantro_set_fmt_cap(ctx, &pix_mp) < 0)
+		return;
+
+	ctx->visible_width = width;
+	ctx->visible_height = height;
+	ctx->source_change_sent = true;
+	v4l2_event_queue_fh(&ctx->fh, &source_change);
+}
+
 static void hantro_buf_queue(struct vb2_buffer *vb)
 {
 	struct hantro_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
@@ -904,6 +1302,9 @@ static void hantro_buf_queue(struct vb2_buffer *vb)
 		return;
 	}
 
+	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) && hantro_is_jpeg_dec(ctx))
+		hantro_parse_first_picture(ctx, vb);
+
 	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
 }
 
@@ -921,10 +1322,12 @@ static int hantro_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	v4l2_m2m_update_start_streaming_state(ctx->fh.m2m_ctx, q);
 
-	if (V4L2_TYPE_IS_OUTPUT(q->type))
+	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
 		ctx->sequence_out = 0;
-	else
+		ctx->source_change_sent = false;
+	} else {
 		ctx->sequence_cap = 0;
+	}
 
 	if (hantro_vq_is_coded(q)) {
 		enum hantro_codec_mode codec_mode;
@@ -935,6 +1338,20 @@ static int hantro_start_streaming(struct vb2_queue *q, unsigned int count)
 			codec_mode = ctx->vpu_dst_fmt->codec_mode;
 
 		vpu_debug(4, "Codec mode = %d\n", codec_mode);
+		/*
+		 * hantro_fmt_available() keeps an H.264-only raw format from
+		 * being chosen with another codec; this catches a raw format
+		 * set before the coded format was changed.
+		 */
+		if (ctx->is_encoder && codec_mode != HANTRO_MODE_H264_ENC &&
+		    hantro_enc_fmt_h264_only(ctx->vpu_src_fmt))
+			return -EINVAL;
+		/*
+		 * The format table names one H.264 encoder mode; a context opened
+		 * with hantro.h264_enc_stateless runs the stateless one instead.
+		 */
+		if (ctx->h264_sl_enc && codec_mode == HANTRO_MODE_H264_ENC)
+			codec_mode = HANTRO_MODE_H264_SL_ENC;
 		ctx->codec_ops = &ctx->dev->variant->codec_ops[codec_mode];
 		if (ctx->codec_ops->init) {
 			ret = ctx->codec_ops->init(ctx);
@@ -947,6 +1364,21 @@ static int hantro_start_streaming(struct vb2_queue *q, unsigned int count)
 			if (ret)
 				goto err_codec_exit;
 		}
+	} else if (ctx->codec_ops && ctx->codec_ops->reset_state) {
+		/*
+		 * The NON-coded queue -- for an encoder, the OUTPUT queue.
+		 * codec_ops->init and ->exit fire only for the coded queue, so
+		 * restarting just this one used to leave the codec's per-session
+		 * sequencing state (frame_num, GOP position, reference-buffer
+		 * index, rate-control accumulator) exactly as the previous run
+		 * left it, and the first frame of the new session came out as a
+		 * P-frame with no SPS/PPS, referencing the old session's
+		 * reconstruction buffer.
+		 *
+		 * codec_ops is NULL if the coded queue has not started yet; that
+		 * case needs nothing, because its .init will do this anyway.
+		 */
+		ctx->codec_ops->reset_state(ctx);
 	}
 	return ret;
 

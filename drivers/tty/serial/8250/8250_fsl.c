@@ -64,6 +64,7 @@ int fsl8250_handle_irq(struct uart_port *port)
 	/* Process incoming characters first */
 	if ((lsr & (UART_LSR_DR | UART_LSR_BI)) &&
 	    (up->ier & (UART_IER_RLSI | UART_IER_RDI))) {
+		serial8250_rx_wake_request(port);
 		lsr = serial8250_rx_chars(up, lsr);
 	}
 

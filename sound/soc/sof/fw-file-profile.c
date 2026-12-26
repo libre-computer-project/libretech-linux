@@ -95,6 +95,76 @@ static bool sof_platform_uses_generic_loader(struct snd_sof_dev *sdev)
 		sdev->pdata->desc->ops->load_firmware == snd_sof_load_firmware_memcpy);
 }
 
+#define SOF_FW_VENDOR_SUFFIX "-libre-computer"
+
+/* <stem>-libre-computer<ext>; an extension is a dot in the last path component */
+static const char *sof_vendor_file_name(struct device *dev, const char *name)
+{
+	const char *dot = strrchr(name, '.');
+	const char *slash = strrchr(name, '/');
+
+	if (!dot || (slash && dot < slash))
+		dot = name + strlen(name);
+
+	return devm_kasprintf(dev, GFP_KERNEL, "%.*s" SOF_FW_VENDOR_SUFFIX "%s",
+			      (int)(dot - name), name, dot);
+}
+
+/*
+ * The distribution's firmware package owns the default firmware and topology
+ * names. A vendor package installs its own pair beside them, with
+ * -libre-computer before the extension, and it is used when both files of the
+ * pair exist: a firmware and its topology are built for each other, so the
+ * vendor firmware is never mixed with the distribution's topology or the
+ * other way round. A path or name given as a module parameter is used as
+ * given.
+ */
+static void sof_prefer_vendor_files(struct snd_sof_dev *sdev,
+				    struct sof_loadable_file_profile *base_profile,
+				    struct sof_loadable_file_profile *profile)
+{
+	struct snd_sof_pdata *plat_data = sdev->pdata;
+	struct sof_loadable_file_profile vendor;
+	struct device *dev = sdev->dev;
+
+	if (base_profile->fw_path || base_profile->fw_name ||
+	    base_profile->tplg_path || base_profile->tplg_name)
+		return;
+
+	if (!profile->fw_name || !profile->tplg_path || !profile->tplg_name ||
+	    strstr(profile->tplg_name, "dummy"))
+		return;
+
+	if (plat_data->machine && plat_data->machine->get_function_tplg_files &&
+	    !plat_data->disable_function_topology)
+		return;
+
+	vendor = *profile;
+	vendor.fw_name = sof_vendor_file_name(dev, profile->fw_name);
+	vendor.tplg_name = sof_vendor_file_name(dev, profile->tplg_name);
+	if (!vendor.fw_name || !vendor.tplg_name)
+		goto out_free;
+
+	if (sof_test_topology_file(dev, &vendor))
+		goto out_free;
+
+	if (sof_test_firmware_file(dev, &vendor, NULL))
+		goto out_free;
+
+	dev_info(dev, "Using %s/%s and %s/%s (instead of %s and %s)\n",
+		 vendor.fw_path, vendor.fw_name, vendor.tplg_path,
+		 vendor.tplg_name, profile->fw_name, profile->tplg_name);
+	profile->fw_name = vendor.fw_name;
+	profile->tplg_name = vendor.tplg_name;
+	return;
+
+out_free:
+	if (vendor.fw_name)
+		devm_kfree(dev, vendor.fw_name);
+	if (vendor.tplg_name)
+		devm_kfree(dev, vendor.tplg_name);
+}
+
 static int
 sof_file_profile_for_ipc_type(struct snd_sof_dev *sdev,
 			      enum sof_ipc_type ipc_type,
@@ -323,6 +393,9 @@ int sof_create_ipc_file_profile(struct snd_sof_dev *sdev,
 	}
 
 out:
+	if (!ret)
+		sof_prefer_vendor_files(sdev, base_profile, out_profile);
+
 	if (ret)
 		sof_print_missing_firmware_info(sdev, base_profile->ipc_type,
 						base_profile);

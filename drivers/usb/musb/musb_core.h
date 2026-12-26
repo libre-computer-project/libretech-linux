@@ -143,6 +143,7 @@ struct musb_io;
  */
 struct musb_platform_ops {
 
+#define MUSB_NO_ULPI_BUSCTL	BIT(10)	/* no ULPI bus control register */
 #define MUSB_G_NO_SKB_RESERVE	BIT(9)
 #define MUSB_DA8XX		BIT(8)
 #define MUSB_PRESERVE_SESSION	BIT(7)
@@ -288,6 +289,8 @@ struct musb {
 	struct delayed_work	deassert_reset_work;
 	struct delayed_work	finish_resume_work;
 	struct delayed_work	gadget_work;
+	struct work_struct	rx_kick_work;	/* unloads an Rx packet that came before its request */
+	u16			rx_kick;	/* Rx endpoints rx_kick_work owes an unload, one bit each */
 	u16			hwvers;
 
 	u16			intrrxe;
@@ -373,6 +376,9 @@ struct musb {
 	unsigned		hb_iso_rx:1;	/* high bandwidth iso rx? */
 	unsigned		hb_iso_tx:1;	/* high bandwidth iso tx? */
 	unsigned		dyn_fifo:1;	/* dynamic FIFO supported? */
+	unsigned		fifo_bulk:1;	/* gadget_fifo_map "bulk": config->fifo_cfg_bulk */
+	unsigned		fifo_pinned:1;	/* gadget_fifo_map written "default" or "bulk" */
+	unsigned		g_nonbulk:1;	/* the gadget claimed a non-bulk endpoint */
 
 	unsigned		bulk_split:1;
 #define	can_bulk_split(musb, type) \
@@ -492,6 +498,7 @@ extern const char musb_driver_name[];
 
 extern void musb_stop(struct musb *musb);
 extern void musb_start(struct musb *musb);
+extern int musb_fifo_map_set(struct musb *musb, bool bulk);
 
 extern void musb_write_fifo(struct musb_hw_ep *ep, u16 len, const u8 *src);
 extern void musb_read_fifo(struct musb_hw_ep *ep, u16 len, u8 *dst);

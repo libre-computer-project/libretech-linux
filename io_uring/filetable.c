@@ -22,6 +22,10 @@ static int io_file_bitmap_get(struct io_ring_ctx *ctx)
 	if (!table->bitmap)
 		return -ENFILE;
 
+	if (table->alloc_hint < ctx->file_alloc_start ||
+	    table->alloc_hint >= ctx->file_alloc_end)
+		table->alloc_hint = ctx->file_alloc_start;
+
 	do {
 		ret = find_next_zero_bit(table->bitmap, nr, table->alloc_hint);
 		if (ret != nr)
@@ -62,6 +66,9 @@ static int io_install_fixed_file(struct io_ring_ctx *ctx, struct file *file,
 	struct io_rsrc_node *node;
 
 	if (io_is_uring_fops(file))
+		return -EBADF;
+	/* Registered files come from fget(), which refuses these too */
+	if (file->f_mode & FMODE_PATH)
 		return -EBADF;
 	if (!ctx->file_table.data.nr)
 		return -ENXIO;

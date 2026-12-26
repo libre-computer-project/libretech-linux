@@ -205,7 +205,7 @@ static SIMPLE_DEV_PM_OPS(scmi_imx_bbm_pm_key_ops, scmi_imx_bbm_key_suspend,
 			 scmi_imx_bbm_key_resume);
 
 static const struct scmi_device_id scmi_id_table[] = {
-	{ SCMI_PROTOCOL_IMX_BBM, "imx-bbm-key" },
+	{ SCMI_PROTOCOL_IMX_BBM, "imx-bbm-key", SCMI_IMX_VENDOR },
 	{ },
 };
 MODULE_DEVICE_TABLE(scmi, scmi_id_table);

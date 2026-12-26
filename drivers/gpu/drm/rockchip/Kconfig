@@ -34,6 +34,18 @@ config ROCKCHIP_VOP
 	  This selects support for the VOP driver. You should enable it
 	  on older SoCs.
 
+config ROCKCHIP_VOP_WB_V4L2
+	tristate "Rockchip VOP writeback as a V4L2 capture device"
+	depends on ROCKCHIP_VOP && VIDEO_DEV
+	select VIDEOBUF2_DMA_SG
+	default m
+	help
+	  A video capture node that delivers the display's output (every
+	  window, after the VOP's blend) as NV12 frames through the VOP_BIG
+	  writeback block (RK3399), without DRM master. For a USB display or
+	  camera gadget, or a stream of the desktop under any compositor. If
+	  M is selected the module will be called rockchip_vop_wb_v4l2.
+
 config ROCKCHIP_VOP2
 	bool "Rockchip VOP2 driver"
 	help
@@ -64,6 +76,7 @@ config ROCKCHIP_CDN_DP
 
 config ROCKCHIP_DW_DP
 	bool "Rockchip specific extensions for Synopsys DW DP"
+	select DRM_BRIDGE_CONNECTOR
 	help
 	  This selects support for Rockchip SoC specific extensions
 	  to enable Synopsys DesignWare Cores based DisplayPort transmit
@@ -141,8 +154,22 @@ config ROCKCHIP_RGB
 config ROCKCHIP_RK3066_HDMI
 	bool "Rockchip specific extensions for RK3066 HDMI"
 	depends on DRM_ROCKCHIP
+	select DRM_DISPLAY_HELPER
+	select DRM_BRIDGE_CONNECTOR
 	help
 	  This selects support for Rockchip SoC specific extensions
 	  for the RK3066 HDMI driver. If you want to enable
 	  HDMI on RK3066 based SoC, you should select this option.
+
+config ROCKCHIP_TVE
+	bool "Rockchip TV Encoder (CVBS) support"
+	depends on DRM_ROCKCHIP
+	help
+	  This selects support for the Rockchip TV Encoder (TVE) which
+	  provides composite video (CVBS) output. The TVE generates
+	  NTSC (720x480i@60) and PAL (720x576i@50) analog video signals
+	  through an integrated video DAC.
+
+	  This is found on the RK3328 and similar SoCs. If you want to
+	  enable composite video output, select this option.
 endif

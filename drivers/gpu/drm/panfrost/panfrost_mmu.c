@@ -258,7 +258,7 @@ static int panfrost_mmu_cfg_init(struct panfrost_mmu *mmu,
 	}
 }
 
-u32 panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
+int panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 {
 	int as;
 
@@ -270,10 +270,11 @@ u32 panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 		u32 mask = BIT(as) | BIT(16 + as);
 
 		/*
-		 * AS can be retained by active jobs or a perfcnt context,
-		 * hence the '+ 1' here.
+		 * AS can be retained by up to two active jobs per slot
+		 * (HEAD + NEXT in pfdev->jobs[NUM_JOB_SLOTS][2]) plus a
+		 * perfcnt context.
 		 */
-		WARN_ON(en >= (NUM_JOB_SLOTS + 1));
+		WARN_ON(en > (NUM_JOB_SLOTS * 2 + 1));
 
 		list_move(&mmu->list, &pfdev->as_lru_list);
 
@@ -300,13 +301,30 @@ u32 panfrost_mmu_as_get(struct panfrost_device *pfdev, struct panfrost_mmu *mmu)
 			if (!atomic_read(&lru_mmu->as_count))
 				break;
 		}
-		WARN_ON(&lru_mmu->list == &pfdev->as_lru_list);
+		if (WARN_ON(&lru_mmu->list == &pfdev->as_lru_list)) {
+			as = -EBUSY;
+			goto out;
+		}
 
 		list_del_init(&lru_mmu->list);
 		as = lru_mmu->as;
 
 		WARN_ON(as < 0);
 		lru_mmu->as = -1;
+	}
+
+	/* The previous owner of this AS may have left it marked faulty: the
+	 * mark is per AS number and outlives the address space that took the
+	 * fault. Clear and unmask its interrupts, or a page fault of the new
+	 * owner is never serviced and its job hangs until the scheduler
+	 * timeout.
+	 */
+	if (pfdev->as_faulty_mask & (BIT(as) | BIT(16 + as))) {
+		u32 mask = BIT(as) | BIT(16 + as);
+
+		mmu_write(pfdev, MMU_INT_CLEAR, mask);
+		pfdev->as_faulty_mask &= ~mask;
+		mmu_write(pfdev, MMU_INT_MASK, ~pfdev->as_faulty_mask);
 	}
 
 	/* Assign the free or reclaimed AS to the FD */
@@ -330,6 +348,12 @@ void panfrost_mmu_as_put(struct panfrost_device *pfdev, struct panfrost_mmu *mmu
 	WARN_ON(atomic_read(&mmu->as_count) < 0);
 }
 
+static void panfrost_mmu_enable_interrupts(struct panfrost_device *pfdev)
+{
+	mmu_write(pfdev, MMU_INT_CLEAR, ~0);
+	mmu_write(pfdev, MMU_INT_MASK, ~0);
+}
+
 void panfrost_mmu_reset(struct panfrost_device *pfdev)
 {
 	struct panfrost_mmu *mmu, *mmu_tmp;
@@ -349,8 +373,7 @@ void panfrost_mmu_reset(struct panfrost_device *pfdev)
 
 	spin_unlock(&pfdev->as_lock);
 
-	mmu_write(pfdev, MMU_INT_CLEAR, ~0);
-	mmu_write(pfdev, MMU_INT_MASK, ~0);
+	panfrost_mmu_enable_interrupts(pfdev);
 }
 
 static size_t get_pgsize(u64 addr, size_t size, size_t *count)
@@ -390,13 +413,32 @@ static void panfrost_mmu_flush_range(struct panfrost_device *pfdev,
 	pm_runtime_put_autosuspend(pfdev->dev);
 }
 
+static void mmu_unmap_range(struct panfrost_mmu *mmu, u64 iova, size_t len)
+{
+	struct io_pgtable_ops *ops = mmu->pgtbl_ops;
+	size_t pgsize, unmapped_len = 0;
+	size_t unmapped_page, pgcount;
+
+	while (unmapped_len < len) {
+		pgsize = get_pgsize(iova, len - unmapped_len, &pgcount);
+
+		unmapped_page = ops->unmap_pages(ops, iova, pgsize, pgcount, NULL);
+		WARN_ON(unmapped_page != pgsize * pgcount);
+
+		iova += pgsize * pgcount;
+		unmapped_len += pgsize * pgcount;
+	}
+}
+
 static int mmu_map_sg(struct panfrost_device *pfdev, struct panfrost_mmu *mmu,
 		      u64 iova, int prot, struct sg_table *sgt)
 {
 	unsigned int count;
 	struct scatterlist *sgl;
 	struct io_pgtable_ops *ops = mmu->pgtbl_ops;
+	size_t total_mapped = 0;
 	u64 start_iova = iova;
+	int ret;
 
 	for_each_sgtable_dma_sg(sgt, sgl, count) {
 		unsigned long paddr = sg_dma_address(sgl);
@@ -408,10 +450,14 @@ static int mmu_map_sg(struct panfrost_device *pfdev, struct panfrost_mmu *mmu,
 			size_t pgcount, mapped = 0;
 			size_t pgsize = get_pgsize(iova | paddr, len, &pgcount);
 
-			ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot,
+			ret = ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot,
 				       GFP_KERNEL, &mapped);
+			if (ret)
+				goto err_unmap_pages;
+
 			/* Don't get stuck if things have gone wrong */
 			mapped = max(mapped, pgsize);
+			total_mapped += mapped;
 			iova += mapped;
 			paddr += mapped;
 			len -= mapped;
@@ -421,6 +467,10 @@ static int mmu_map_sg(struct panfrost_device *pfdev, struct panfrost_mmu *mmu,
 	panfrost_mmu_flush_range(pfdev, mmu, start_iova, iova - start_iova);
 
 	return 0;
+
+err_unmap_pages:
+	mmu_unmap_range(mmu, start_iova, total_mapped);
+	return ret;
 }
 
 int panfrost_mmu_map(struct panfrost_gem_mapping *mapping)
@@ -431,6 +481,7 @@ int panfrost_mmu_map(struct panfrost_gem_mapping *mapping)
 	struct panfrost_device *pfdev = to_panfrost_device(obj->dev);
 	struct sg_table *sgt;
 	int prot = IOMMU_READ | IOMMU_WRITE | IOMMU_CACHE;
+	int ret;
 
 	if (WARN_ON(mapping->active))
 		return 0;
@@ -439,14 +490,25 @@ int panfrost_mmu_map(struct panfrost_gem_mapping *mapping)
 		prot |= IOMMU_NOEXEC;
 
 	sgt = drm_gem_shmem_get_pages_sgt(shmem);
-	if (WARN_ON(IS_ERR(sgt)))
+	if (IS_ERR(sgt)) {
+		dev_err_ratelimited(pfdev->dev,
+				    "failed to get pages sgt for BO map: %ld\n",
+				    PTR_ERR(sgt));
 		return PTR_ERR(sgt);
+	}
 
-	mmu_map_sg(pfdev, mapping->mmu, mapping->mmnode.start << PAGE_SHIFT,
-		   prot, sgt);
+	ret = mmu_map_sg(pfdev, mapping->mmu, mapping->mmnode.start << PAGE_SHIFT,
+			 prot, sgt);
+	if (ret)
+		goto err_put_pages;
+
 	mapping->active = true;
 
 	return 0;
+
+err_put_pages:
+	drm_gem_shmem_put_pages_locked(shmem);
+	return ret;
 }
 
 void panfrost_mmu_unmap(struct panfrost_gem_mapping *mapping)
@@ -544,12 +606,12 @@ out:
 static int panfrost_mmu_map_fault_addr(struct panfrost_device *pfdev, int as,
 				       u64 addr)
 {
-	int ret, i;
+	int ret;
 	struct panfrost_gem_mapping *bomapping;
 	struct panfrost_gem_object *bo;
 	struct address_space *mapping;
 	struct drm_gem_object *obj;
-	pgoff_t page_offset;
+	pgoff_t page_offset, nr_pages;
 	struct sg_table *sgt;
 	struct page **pages;
 
@@ -570,6 +632,7 @@ static int panfrost_mmu_map_fault_addr(struct panfrost_device *pfdev, int as,
 	addr &= ~((u64)SZ_2M - 1);
 	page_offset = addr >> PAGE_SHIFT;
 	page_offset -= bomapping->mmnode.start;
+	nr_pages = bo->base.base.size >> PAGE_SHIFT;
 
 	obj = &bo->base.base;
 
@@ -583,8 +646,7 @@ static int panfrost_mmu_map_fault_addr(struct panfrost_device *pfdev, int as,
 			goto err_unlock;
 		}
 
-		pages = kvmalloc_array(bo->base.base.size >> PAGE_SHIFT,
-				       sizeof(struct page *), GFP_KERNEL | __GFP_ZERO);
+		pages = kvmalloc_array(nr_pages, sizeof(struct page *), GFP_KERNEL | __GFP_ZERO);
 		if (!pages) {
 			kvfree(bo->sgts);
 			bo->sgts = NULL;
@@ -595,32 +657,51 @@ static int panfrost_mmu_map_fault_addr(struct panfrost_device *pfdev, int as,
 		refcount_set(&bo->base.pages_use_count, 1);
 	} else {
 		pages = bo->base.pages;
-		if (pages[page_offset]) {
-			/* Pages are already mapped, bail out. */
-			goto out;
-		}
+	}
+
+	sgt = &bo->sgts[page_offset / (SZ_2M / PAGE_SIZE)];
+	if (sgt->sgl) {
+		/*
+		 * Pages are already mapped: a second fault on this 2 MB block
+		 * arrived before the GPU saw the PTEs written for the first.
+		 * The faulting access only retries after an MMU operation on
+		 * the address space, which the mapping path issues through
+		 * mmu_map_sg() and this path would otherwise skip, leaving the
+		 * job stalled until the scheduler times it out.
+		 */
+		panfrost_mmu_flush_range(pfdev, bomapping->mmu, addr, SZ_2M);
+		goto out;
 	}
 
 	mapping = bo->base.base.filp->f_mapping;
 	mapping_set_unevictable(mapping);
 
-	for (i = page_offset; i < page_offset + NUM_FAULT_PAGES; i++) {
-		/* Can happen if the last fault only partially filled this
-		 * section of the pages array before failing. In that case
-		 * we skip already filled pages.
-		 */
-		if (pages[i])
-			continue;
+	for (pgoff_t pg = page_offset; pg < page_offset + NUM_FAULT_PAGES;) {
+		bool already_owned = false;
+		struct folio *folio;
 
-		pages[i] = shmem_read_mapping_page(mapping, i);
-		if (IS_ERR(pages[i])) {
-			ret = PTR_ERR(pages[i]);
-			pages[i] = NULL;
+		folio = shmem_read_folio(mapping, pg);
+		if (IS_ERR(folio)) {
+			ret = PTR_ERR(folio);
 			goto err_unlock;
 		}
+
+		pg &= ~(folio_nr_pages(folio) - 1);
+		for (u32 i = 0; i < folio_nr_pages(folio) && pg < nr_pages; i++) {
+			if (pages[pg])
+				already_owned = true;
+
+			pages[pg++] = folio_page(folio, i);
+		}
+
+		/* We always fill the page array at a folio granularity so
+		 * there's no valid reason for a folio range to be partially
+		 * populated.
+		 */
+		if (drm_WARN_ON(pfdev->ddev, already_owned))
+			folio_put(folio);
 	}
 
-	sgt = &bo->sgts[page_offset / (SZ_2M / PAGE_SIZE)];
 	ret = sg_alloc_table_from_pages(sgt, pages + page_offset,
 					NUM_FAULT_PAGES, 0, SZ_2M, GFP_KERNEL);
 	if (ret)
@@ -630,8 +711,10 @@ static int panfrost_mmu_map_fault_addr(struct panfrost_device *pfdev, int as,
 	if (ret)
 		goto err_map;
 
-	mmu_map_sg(pfdev, bomapping->mmu, addr,
-		   IOMMU_WRITE | IOMMU_READ | IOMMU_CACHE | IOMMU_NOEXEC, sgt);
+	ret = mmu_map_sg(pfdev, bomapping->mmu, addr,
+			 IOMMU_WRITE | IOMMU_READ | IOMMU_CACHE | IOMMU_NOEXEC, sgt);
+	if (ret)
+		goto err_mmu_map_sg;
 
 	bomapping->active = true;
 	bo->heap_rss_size += SZ_2M;
@@ -645,6 +728,8 @@ out:
 
 	return 0;
 
+err_mmu_map_sg:
+	dma_unmap_sgtable(pfdev->dev, sgt, DMA_BIDIRECTIONAL, 0);
 err_map:
 	sg_free_table(sgt);
 err_unlock:
@@ -742,8 +827,42 @@ struct panfrost_mmu *panfrost_mmu_ctx_create(struct panfrost_device *pfdev)
 	mmu->pfdev = pfdev;
 	spin_lock_init(&mmu->mm_lock);
 
-	/* 4G enough for now. can be 48-bit */
-	drm_mm_init(&mmu->mm, SZ_32M >> PAGE_SHIFT, (SZ_4G - SZ_32M) >> PAGE_SHIFT);
+	/*
+	 * Open the GPU VA window to the HW's full reported VA range
+	 * (MMU_FEATURES.VA_BITS, 48-bit on Valhall/Bifrost) instead of the
+	 * historical hardcoded 4 GiB. The io-pgtable below already uses
+	 * .ias = va_bits, so the page tables span the same range; the old
+	 * 4 GiB drm_mm cap was the only thing keeping large GPU-BO mappings
+	 * (e.g. LLM weights, PanVK's lazy multi-GiB varying/heap BOs) from
+	 * using the address space the HW supports, and it exhausted the VA
+	 * pool with ENOSPC long before RAM ran out.
+	 *
+	 * Executable (shader) BOs stay correctly constrained regardless of
+	 * the window width: panfrost_drm_mm_color_adjust() forbids them from
+	 * starting/ending on or straddling a 4 GiB boundary (the 24-bit
+	 * program counter must not cross a 16 MB boundary, and exec BOs are
+	 * size-aligned in panfrost_gem.c). That callback is relative to each
+	 * 4 GiB segment, not anchored to the low 4 GiB, so widening the
+	 * window does not change exec-BO placement rules.
+	 *
+	 * Clamp to drm_mm's 63-bit node-size limit for safety; va_bits is at
+	 * most 48 on current Mali, so this is a defensive cap.
+	 *
+	 * Midgard (no AARCH64_MMU) keeps the 4 GiB window: a Mali-T860 reports
+	 * VA_BITS=48, yet with every BO placed in 0x102000000..0x10a347000 its
+	 * jobs faulted below 4 GiB, at those addresses with bit 32 clear
+	 * (page fault at 0xA08B000, JOB_BUS_FAULT head=0xa08b300), while the
+	 * same dEQP slice passed with the BOs below 4 GiB.
+	 */
+	{
+		u64 va_size = (va_bits >= 63) ? (~0ULL >> 1) : (1ULL << va_bits);
+
+		if (!panfrost_has_hw_feature(pfdev, HW_FEATURE_AARCH64_MMU))
+			va_size = SZ_4G;
+
+		drm_mm_init(&mmu->mm, SZ_32M >> PAGE_SHIFT,
+			    (va_size - SZ_32M) >> PAGE_SHIFT);
+	}
 	mmu->mm.color_adjust = panfrost_drm_mm_color_adjust;
 
 	INIT_LIST_HEAD(&mmu->list);
@@ -911,6 +1030,8 @@ int panfrost_mmu_init(struct panfrost_device *pfdev)
 		return err;
 	}
 
+	panfrost_mmu_enable_interrupts(pfdev);
+
 	return 0;
 }
 
@@ -925,4 +1046,30 @@ void panfrost_mmu_suspend_irq(struct panfrost_device *pfdev)
 
 	mmu_write(pfdev, MMU_INT_MASK, 0);
 	synchronize_irq(pfdev->mmu_irq);
+}
+
+/*
+ * Read the fault the MMU latched for an address space, without touching anything.
+ *
+ * The job slot's own fault line prints JS_HEAD_LO/JS_TAIL_LO, which are the job descriptor address, not the
+ * access that faulted; the faulting VA lives only in these registers. The IRQ path prints them once and then
+ * sets as_faulty_mask and disables the AS (panfrost_mmu_irq_handler), so a second job on that AS faults with no
+ * address printed anywhere. This reader takes no lock, clears no interrupt, sets no faulty bit and changes no
+ * AS state: it exists so a job-slot fault can be reported with the access that caused it.
+ *
+ * @as comes from panfrost_mmu_as_get(), which assigned it; a negative value means the job never had an AS and
+ * the outputs stay zeroed.
+ */
+void panfrost_mmu_read_latched_fault(struct panfrost_device *pfdev, int as,
+				     u32 *status, u64 *addr)
+{
+	*status = 0;
+	*addr = 0;
+
+	if (as < 0)
+		return;
+
+	*status = mmu_read(pfdev, AS_FAULTSTATUS(as));
+	*addr = mmu_read(pfdev, AS_FAULTADDRESS_LO(as)) |
+		((u64)mmu_read(pfdev, AS_FAULTADDRESS_HI(as)) << 32);
 }

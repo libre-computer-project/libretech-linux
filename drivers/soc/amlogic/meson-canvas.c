@@ -30,6 +30,17 @@
 #define DMC_CAV_LUT_ADDR	0x08
 	#define CANVAS_LUT_WR_EN	BIT(9)
 	#define CANVAS_LUT_RD_EN	BIT(8)
+/*
+ * Read-back data registers.  The Amlogic BSP canvas driver
+ * (common_drivers/drivers/media/common/canvas/canvas_reg.h:14-18) places
+ * DC_CAV_LUT_DATAL/DATAH/ADDR/RDATAL/RDATAH at (0x12..0x16) << 2, so relative
+ * to this driver's base (DATAL) RDATAL is +0x0c and RDATAH is +0x10, both
+ * inside the 0x14-byte "amlogic,canvas" reg window.  The read sequence
+ * (ADDR = RD_EN | index, then RDATAL, RDATAH) is the BSP's canvas_read_hw(),
+ * common_drivers/drivers/media/common/canvas/canvas.c:176-196 (kernel aml-5.15).
+ */
+#define DMC_CAV_LUT_RDATAL	0x0c
+#define DMC_CAV_LUT_RDATAH	0x10
 
 struct meson_canvas {
 	struct device *dev;
@@ -73,10 +84,9 @@ struct meson_canvas *meson_canvas_get(struct device *dev)
 	 * current state, this driver probe cannot return -EPROBE_DEFER
 	 */
 	canvas = dev_get_drvdata(&canvas_pdev->dev);
-	if (!canvas) {
-		put_device(&canvas_pdev->dev);
+	put_device(&canvas_pdev->dev);
+	if (!canvas)
 		return ERR_PTR(-EINVAL);
-	}
 
 	return canvas;
 }
@@ -93,6 +103,37 @@ int meson_canvas_config(struct meson_canvas *canvas, u8 canvas_index,
 	if (endian && !canvas->supports_endianness) {
 		dev_err(canvas->dev,
 			"Endianness is not supported on this SoC\n");
+		return -EINVAL;
+	}
+
+	/*
+	 * Every field of the LUT entry is fixed-width, and the DMC neither
+	 * clips an oversized argument nor refuses one: it is written as
+	 * shifted bits, so a value past its field lands in the field above it.
+	 * The width -- the stride in 8-byte words -- is 12 bits, so past
+	 * MESON_CANVAS_MAX_STRIDE the overflow rewrites the height, the wrap,
+	 * the block mode and the endianness along with itself; the height is
+	 * 13 bits, so past MESON_CANVAS_MAX_HEIGHT it rewrites the last three.
+	 * Finding K77's round-8 amendment: the writeback capture node's stride
+	 * came from userspace and reached this write unbounded, which is how
+	 * one client's S_FMT set another engine's canvas settings.
+	 *
+	 * Refused, not masked: a caller that meant 8192 lines and got 0 is not
+	 * being asked to check its own answer, and the masked forms of these
+	 * two writes (the vendor's masks the height and leaves the width's
+	 * high bits to spill) produce a picture that is wrong somewhere else.
+	 * A caller that bounds its own geometry never reaches this; the check
+	 * is the defence for the ones that do not (finding K77).
+	 */
+	if (stride > MESON_CANVAS_MAX_STRIDE || height > MESON_CANVAS_MAX_HEIGHT ||
+	    wrap > MESON_CANVAS_MAX_WRAP || blkmode > MESON_CANVAS_MAX_BLKMODE ||
+	    endian > MESON_CANVAS_MAX_ENDIAN) {
+		dev_err_ratelimited(canvas->dev,
+				    "canvas %u out of range: stride %u/%u height %u/%u wrap %u/%u blkmode %u/%u endian %u/%u\n",
+				    canvas_index, stride, MESON_CANVAS_MAX_STRIDE, height,
+				    MESON_CANVAS_MAX_HEIGHT, wrap, MESON_CANVAS_MAX_WRAP,
+				    blkmode, MESON_CANVAS_MAX_BLKMODE, endian,
+				    MESON_CANVAS_MAX_ENDIAN);
 		return -EINVAL;
 	}
 
@@ -127,6 +168,30 @@ int meson_canvas_config(struct meson_canvas *canvas, u8 canvas_index,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(meson_canvas_config);
+
+/*
+ * meson_canvas_read_raw() -- read one canvas LUT entry back from the DMC.
+ *
+ * Diagnostic read of the 64-bit LUT entry as the hardware holds it (any index,
+ * allocated or not): *datal = bits [31:0], *datah = bits [63:32].  Field
+ * layout is the one meson_canvas_config() packs.  Taken under the provider
+ * lock so it cannot interleave with a concurrent config's DATAL/DATAH/ADDR
+ * sequence (meson-drm reconfigures canvases on every plane update).
+ */
+int meson_canvas_read_raw(struct meson_canvas *canvas, u8 canvas_index,
+			  u32 *datal, u32 *datah)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&canvas->lock, flags);
+	canvas_write(canvas, DMC_CAV_LUT_ADDR, CANVAS_LUT_RD_EN | canvas_index);
+	*datal = canvas_read(canvas, DMC_CAV_LUT_RDATAL);
+	*datah = canvas_read(canvas, DMC_CAV_LUT_RDATAH);
+	spin_unlock_irqrestore(&canvas->lock, flags);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(meson_canvas_read_raw);
 
 int meson_canvas_alloc(struct meson_canvas *canvas, u8 *canvas_index)
 {

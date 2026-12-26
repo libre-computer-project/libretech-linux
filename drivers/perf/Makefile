@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0
-obj-$(CONFIG_ARM_CCI_PMU) += arm-cci.o
+# Not "arm-cci": ARM_CCI_PMU selects ARM_CCI, whose bus driver is
+# drivers/bus/arm-cci.o and always built in, so a module of that name is
+# shadowed by modules.builtin and never loads.
+obj-$(CONFIG_ARM_CCI_PMU) += arm-cci-pmu.o
+arm-cci-pmu-y := arm-cci.o
 obj-$(CONFIG_ARM_CCN) += arm-ccn.o
 obj-$(CONFIG_ARM_CMN) += arm-cmn.o
 obj-$(CONFIG_ARM_DSU_PMU) += arm_dsu_pmu.o

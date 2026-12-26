@@ -205,6 +205,9 @@ static void meson_encoder_cvbs_atomic_disable(struct drm_bridge *bridge,
 		regmap_write(priv->hhi, HHI_VDAC_CNTL0, 0);
 		regmap_write(priv->hhi, HHI_VDAC_CNTL1, 8);
 	}
+
+	/* vclk2 back to its owner, for a DSI panel enabled after this */
+	meson_vclk_cvbs_release(priv);
 }
 
 static const struct drm_bridge_funcs meson_encoder_cvbs_bridge_funcs = {

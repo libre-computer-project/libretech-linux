@@ -423,8 +423,8 @@ void dpcm_dapm_stream_event(struct snd_soc_pcm_runtime *fe, int dir, int event)
 	snd_soc_dapm_stream_event(fe, dir, event);
 }
 
-static void soc_pcm_set_dai_params(struct snd_soc_dai *dai,
-				   struct snd_pcm_hw_params *params)
+void soc_pcm_set_dai_params(struct snd_soc_dai *dai,
+			    struct snd_pcm_hw_params *params)
 {
 	if (params) {
 		dai->symmetric_rate	   = params_rate(params);
@@ -1075,7 +1075,9 @@ static int __soc_pcm_hw_params(struct snd_pcm_substream *substream,
 		goto out;
 
 	for_each_rtd_codec_dais(rtd, i, codec_dai) {
-		unsigned int tdm_mask = snd_soc_dai_tdm_mask_get(codec_dai, substream->stream);
+		unsigned int ch_mask = snd_soc_dai_tdm_mask_get(codec_dai, substream->stream);
+		struct snd_soc_dai_link_ch_map *ch_maps;
+		int j;
 
 		/*
 		 * Skip CODECs which don't support the current stream type,
@@ -1097,9 +1099,15 @@ static int __soc_pcm_hw_params(struct snd_pcm_substream *substream,
 		/* copy params for each codec */
 		tmp_params = *params;
 
-		/* fixup params based on TDM slot masks */
-		if (tdm_mask)
-			soc_pcm_codec_params_fixup(&tmp_params, tdm_mask);
+		/* fixup params based on TDM or ch_map masks */
+		if (!ch_mask) {
+			for_each_rtd_ch_maps(rtd, j, ch_maps)
+				if (ch_maps->codec == i)
+					ch_mask |= ch_maps->codec_ch_mask;
+		}
+
+		if (ch_mask)
+			soc_pcm_codec_params_fixup(&tmp_params, ch_mask);
 
 		ret = snd_soc_dai_hw_params(codec_dai, substream,
 					    &tmp_params);
@@ -1133,7 +1141,7 @@ static int __soc_pcm_hw_params(struct snd_pcm_substream *substream,
 		 */
 		for_each_rtd_ch_maps(rtd, j, ch_maps)
 			if (ch_maps->cpu == i)
-				ch_mask |= ch_maps->ch_mask;
+				ch_mask |= ch_maps->cpu_ch_mask;
 
 		/* fixup cpu channel number */
 		if (ch_mask)
@@ -1393,11 +1401,24 @@ void dpcm_be_disconnect(struct snd_soc_pcm_runtime *fe, int stream)
 	snd_pcm_stream_unlock_irq(substream);
 
 	while (!list_empty(&deleted_dpcms)) {
+		struct snd_soc_pcm_runtime *be;
+
 		dpcm = list_first_entry(&deleted_dpcms, struct snd_soc_dpcm,
 					list_fe);
+		be = dpcm->be;
 		list_del(&dpcm->list_fe);
 		dpcm_remove_debugfs_state(dpcm);
 		kfree(dpcm);
+
+		/*
+		 * dpcm_be_connect() forces a BE nonatomic for a nonatomic FE.
+		 * Once no FE is left on the BE, give it back its own setting,
+		 * or an atomic FE can never connect to it again.
+		 */
+		if (be->pcm &&
+		    list_empty(&be->dpcm[SNDRV_PCM_STREAM_PLAYBACK].fe_clients) &&
+		    list_empty(&be->dpcm[SNDRV_PCM_STREAM_CAPTURE].fe_clients))
+			be->pcm->nonatomic = be->dai_link->nonatomic;
 	}
 }
 
@@ -2856,6 +2877,32 @@ static int soc_get_playback_capture(struct snd_soc_pcm_runtime *rtd,
 	return 0;
 }
 
+static struct lock_class_key dpcm_be_stream_lock_key;
+static struct lock_class_key dpcm_be_stream_mutex_key;
+
+/*
+ * A back end's stream lock is taken only inside its front end's (the BE
+ * trigger, under the FE stream lock), at SINGLE_DEPTH_NESTING. When the front
+ * end is in a link group, snd_pcm_action_group() already holds the other
+ * members at that subclass, and every stream lock comes from the same
+ * snd_pcm_group_init() call site, so lockdep reports the back end as
+ * recursive locking although front ends always come first. Give the back
+ * ends a class of their own: ordering among them is still checked.
+ */
+static void dpcm_be_set_stream_lock_class(struct snd_pcm *pcm)
+{
+	struct snd_pcm_substream *s;
+	int stream;
+
+	for_each_pcm_streams(stream)
+		for (s = pcm->streams[stream].substream; s; s = s->next) {
+			lockdep_set_class(&s->self_group.lock,
+					  &dpcm_be_stream_lock_key);
+			lockdep_set_class(&s->self_group.mutex,
+					  &dpcm_be_stream_mutex_key);
+		}
+}
+
 static int soc_create_pcm(struct snd_pcm **pcm,
 			  struct snd_soc_pcm_runtime *rtd,
 			  int playback, int capture)
@@ -2876,6 +2923,8 @@ static int soc_create_pcm(struct snd_pcm **pcm,
 
 		ret = snd_pcm_new_internal(rtd->card->snd_card, new_name, rtd->id,
 				playback, capture, pcm);
+		if (!ret)
+			dpcm_be_set_stream_lock_class(*pcm);
 	} else {
 		if (rtd->dai_link->dynamic)
 			snprintf(new_name, sizeof(new_name), "%s (*)",

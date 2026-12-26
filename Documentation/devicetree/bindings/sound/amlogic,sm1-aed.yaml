@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/amlogic,sm1-aed.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic G12A and SM1 audio effect (EQ/DRC) block
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description:
+  The AED applies EQ and DRC to one audio output of the audio fabric.
+  A register access with its peripheral clock gated stalls the bus.
+  The G12A/G12B block runs from its peripheral clock alone; the SM1 block
+  also has a separate processing clock.
+
+properties:
+  compatible:
+    enum:
+      - amlogic,g12a-aed
+      - amlogic,sm1-aed
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    minItems: 1
+    items:
+      - description: Peripheral clock
+      - description: EQ/DRC processing clock
+
+  clock-names:
+    minItems: 1
+    items:
+      - const: pclk
+      - const: eqdrc
+
+  "#sound-dai-cells":
+    const: 0
+    description:
+      SM1 only. The block is a codec on the back-end link of the TDM
+      interface whose output it processes.
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - clock-names
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: amlogic,g12a-aed
+    then:
+      properties:
+        clocks:
+          maxItems: 1
+        clock-names:
+          maxItems: 1
+        "#sound-dai-cells": false
+    else:
+      properties:
+        clocks:
+          minItems: 2
+        clock-names:
+          minItems: 2
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/axg-audio-clkc.h>
+
+    audio-controller@ff662000 {
+        compatible = "amlogic,sm1-aed";
+        reg = <0xff662000 0x21c>;
+        clocks = <&clkc_audio AUD_CLKID_EQDRC>,
+                 <&clkc_audio AUD_CLKID_EQDRC_CLK>;
+        clock-names = "pclk", "eqdrc";
+        #sound-dai-cells = <0>;
+    };

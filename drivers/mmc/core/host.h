@@ -13,6 +13,33 @@
 int mmc_register_host_class(void);
 void mmc_unregister_host_class(void);
 
+#ifdef CONFIG_DEBUG_FS
+/* Platform-agnostic eye-scan facility (drivers/mmc/core/eye.c) */
+void mmc_add_eye_debugfs(struct mmc_host *host, struct dentry *root);
+#else
+static inline void mmc_add_eye_debugfs(struct mmc_host *host,
+				       struct dentry *root) { }
+#endif
+
+/*
+ * A re-tune or card reset that starts with more than this many data-CRC errors
+ * accrued at the current bus speed is treated as a persistent storm, driving
+ * the ->crc_downgrade ladder.
+ */
+#define MMC_CRC_STORM_LIMIT	32
+
+/*
+ * A data phase that stalls at a tuned bus speed (no DTO, no CRC, the transfer
+ * never finishes and the host times it out) is a worse symptom of the same
+ * marginal link than a CRC error: the block layer cannot retry it in place, it
+ * resets and re-initialises the card, after the third stall of a request at
+ * the latest (measured on the RK3328: stalls at counts 9, 17, 25, then the
+ * reset), and the count must cross MMC_CRC_STORM_LIMIT by then for
+ * mmc_sd_hw_reset() to step the ladder. So each stall counts as just over half
+ * the limit: the second one is enough.
+ */
+#define MMC_DATA_STALL_WEIGHT	(MMC_CRC_STORM_LIMIT / 2 + 1)
+
 void mmc_retune_enable(struct mmc_host *host);
 void mmc_retune_disable(struct mmc_host *host);
 void mmc_retune_hold(struct mmc_host *host);
@@ -56,7 +83,8 @@ static inline int mmc_host_can_access_boot(struct mmc_host *host)
 
 static inline int mmc_host_can_uhs(struct mmc_host *host)
 {
-	return host->caps &
+	return !host->sd_uhs_disabled &&
+	       host->caps &
 		(MMC_CAP_UHS_SDR12 | MMC_CAP_UHS_SDR25 |
 		 MMC_CAP_UHS_SDR50 | MMC_CAP_UHS_SDR104 |
 		 MMC_CAP_UHS_DDR50) &&

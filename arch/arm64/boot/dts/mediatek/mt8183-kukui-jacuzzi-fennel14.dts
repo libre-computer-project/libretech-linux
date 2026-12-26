@@ -16,3 +16,12 @@
 &qca_wifi {
 	qcom,ath10k-calibration-variant = "GO_FENNEL14";
 };
+
+/*
+ * sku0 is this unit. Other kukui boards keep scp.img from mt8183-kukui.dtsi.
+ * Our open SCP linked for the stock scp-mem window at 0x50000000
+ * (scp-libre-computer.img is linked for MED-MT83-ACE's 0x40100000).
+ */
+&scp {
+	firmware-name = "mediatek/mt8183/scp-libre-computer-dram50000000.img";
+};

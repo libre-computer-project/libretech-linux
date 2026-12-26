@@ -40,6 +40,10 @@
 #define RKISP1_EXT_PARAMS_BLOCK_GROUP_OTHERS	BIT(0)
 #define RKISP1_EXT_PARAMS_BLOCK_GROUP_LSC	BIT(1)
 
+#define RKISP1_PARAMS_STATE_SIZE \
+	max(sizeof(struct rkisp1_params_cfg), \
+	    sizeof(struct rkisp1_ext_params_cfg))
+
 union rkisp1_ext_params_config {
 	struct rkisp1_ext_params_block_header header;
 	struct rkisp1_ext_params_bls_config bls;
@@ -409,12 +413,6 @@ static void rkisp1_flt_config(struct rkisp1_params *params,
 	rkisp1_write(params->rkisp1, RKISP1_CIF_ISP_FILT_LUM_WEIGHT,
 		     arg->lum_weight);
 
-	rkisp1_write(params->rkisp1, RKISP1_CIF_ISP_FILT_MODE,
-		     (arg->mode ? RKISP1_CIF_ISP_FLT_MODE_DNR : 0) |
-		     RKISP1_CIF_ISP_FLT_CHROMA_V_MODE(arg->chr_v_mode) |
-		     RKISP1_CIF_ISP_FLT_CHROMA_H_MODE(arg->chr_h_mode) |
-		     RKISP1_CIF_ISP_FLT_GREEN_STAGE1(arg->grn_stage1));
-
 	/* avoid to override the old enable value */
 	filt_mode = rkisp1_read(params->rkisp1, RKISP1_CIF_ISP_FILT_MODE);
 	filt_mode &= RKISP1_CIF_ISP_FLT_ENA;
@@ -545,19 +543,17 @@ static void rkisp1_awb_meas_config_v10(struct rkisp1_params *params,
 				       const struct rkisp1_cif_isp_awb_meas_config *arg)
 {
 	u32 reg_val = 0;
-	/* based on the mode,configure the awb module */
-	if (arg->awb_mode == RKISP1_CIF_ISP_AWB_MODE_YCBCR) {
-		/* Reference Cb and Cr */
-		rkisp1_write(params->rkisp1, RKISP1_CIF_ISP_AWB_REF_V10,
-			     RKISP1_CIF_ISP_AWB_REF_CR_SET(arg->awb_ref_cr) |
-			     arg->awb_ref_cb);
-		/* Yc Threshold */
-		rkisp1_write(params->rkisp1, RKISP1_CIF_ISP_AWB_THRESH_V10,
-			     RKISP1_CIF_ISP_AWB_MAX_Y_SET(arg->max_y) |
-			     RKISP1_CIF_ISP_AWB_MIN_Y_SET(arg->min_y) |
-			     RKISP1_CIF_ISP_AWB_MAX_CS_SET(arg->max_csum) |
-			     arg->min_c);
-	}
+
+	/* Reference Cb and Cr, or the largest blue and red in RGB mode */
+	rkisp1_write(params->rkisp1, RKISP1_CIF_ISP_AWB_REF_V10,
+		     RKISP1_CIF_ISP_AWB_REF_CR_SET(arg->awb_ref_cr) |
+		     arg->awb_ref_cb);
+	/* Yc threshold; in RGB mode min_y is the largest green */
+	rkisp1_write(params->rkisp1, RKISP1_CIF_ISP_AWB_THRESH_V10,
+		     RKISP1_CIF_ISP_AWB_MAX_Y_SET(arg->max_y) |
+		     RKISP1_CIF_ISP_AWB_MIN_Y_SET(arg->min_y) |
+		     RKISP1_CIF_ISP_AWB_MAX_CS_SET(arg->max_csum) |
+		     arg->min_c);
 
 	reg_val = rkisp1_read(params->rkisp1, RKISP1_CIF_ISP_AWB_PROP_V10);
 	if (arg->enable_ymax_cmp)
@@ -585,19 +581,17 @@ static void rkisp1_awb_meas_config_v12(struct rkisp1_params *params,
 				       const struct rkisp1_cif_isp_awb_meas_config *arg)
 {
 	u32 reg_val = 0;
-	/* based on the mode,configure the awb module */
-	if (arg->awb_mode == RKISP1_CIF_ISP_AWB_MODE_YCBCR) {
-		/* Reference Cb and Cr */
-		rkisp1_write(params->rkisp1, RKISP1_CIF_ISP_AWB_REF_V12,
-			     RKISP1_CIF_ISP_AWB_REF_CR_SET(arg->awb_ref_cr) |
-			     arg->awb_ref_cb);
-		/* Yc Threshold */
-		rkisp1_write(params->rkisp1, RKISP1_CIF_ISP_AWB_THRESH_V12,
-			     RKISP1_CIF_ISP_AWB_MAX_Y_SET(arg->max_y) |
-			     RKISP1_CIF_ISP_AWB_MIN_Y_SET(arg->min_y) |
-			     RKISP1_CIF_ISP_AWB_MAX_CS_SET(arg->max_csum) |
-			     arg->min_c);
-	}
+
+	/* Reference Cb and Cr, or the largest blue and red in RGB mode */
+	rkisp1_write(params->rkisp1, RKISP1_CIF_ISP_AWB_REF_V12,
+		     RKISP1_CIF_ISP_AWB_REF_CR_SET(arg->awb_ref_cr) |
+		     arg->awb_ref_cb);
+	/* Yc threshold; in RGB mode min_y is the largest green */
+	rkisp1_write(params->rkisp1, RKISP1_CIF_ISP_AWB_THRESH_V12,
+		     RKISP1_CIF_ISP_AWB_MAX_Y_SET(arg->max_y) |
+		     RKISP1_CIF_ISP_AWB_MIN_Y_SET(arg->min_y) |
+		     RKISP1_CIF_ISP_AWB_MAX_CS_SET(arg->max_csum) |
+		     arg->min_c);
 
 	reg_val = rkisp1_read(params->rkisp1, RKISP1_CIF_ISP_AWB_PROP_V12);
 	if (arg->enable_ymax_cmp)
@@ -2213,6 +2207,65 @@ static const struct rkisp1_ext_params_handler {
 	},
 };
 
+/* Start over with an empty copy if there is none in the format in use. */
+static void rkisp1_params_state_prepare(struct rkisp1_params *params)
+{
+	if (params->state_format == params->metafmt->dataformat)
+		return;
+
+	memset(params->state, 0, RKISP1_PARAMS_STATE_SIZE);
+	params->state_format = params->metafmt->dataformat;
+}
+
+/* The copy has a slot for each type of block, in the order of the types. */
+static union rkisp1_ext_params_config *
+rkisp1_ext_params_state_slot(struct rkisp1_params *params, unsigned int type)
+{
+	struct rkisp1_ext_params_cfg *state = params->state;
+	size_t offset = 0;
+
+	for (unsigned int i = 0; i < type; i++)
+		offset += rkisp1_ext_params_handlers[i].size;
+
+	return (union rkisp1_ext_params_config *)&state->data[offset];
+}
+
+static void
+rkisp1_ext_params_state_save(struct rkisp1_params *params,
+			     const union rkisp1_ext_params_config *block)
+{
+	union rkisp1_ext_params_config *slot =
+		rkisp1_ext_params_state_slot(params, block->header.type);
+	u16 enable = slot->header.flags & RKISP1_EXT_PARAMS_FL_BLOCK_ENABLE;
+
+	memcpy(slot, block, block->header.size);
+
+	/* A block with neither flag only updates one that may be enabled. */
+	if (!(block->header.flags & (RKISP1_EXT_PARAMS_FL_BLOCK_ENABLE |
+				     RKISP1_EXT_PARAMS_FL_BLOCK_DISABLE)))
+		slot->header.flags |= enable;
+}
+
+static void rkisp1_ext_params_state_restore(struct rkisp1_params *params,
+					    u32 block_group_mask)
+{
+	u32 enabled_blocks = params->enabled_blocks;
+
+	/* The hardware has lost the enable bits, so have the handlers set them. */
+	params->enabled_blocks = 0;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(rkisp1_ext_params_handlers); i++) {
+		const union rkisp1_ext_params_config *slot =
+			rkisp1_ext_params_state_slot(params, i);
+
+		if (slot->header.size &&
+		    rkisp1_ext_params_handlers[i].group & block_group_mask)
+			rkisp1_ext_params_handlers[i].handler(params, slot);
+	}
+
+	params->enabled_blocks = enabled_blocks;
+}
+
 static void rkisp1_ext_params_config(struct rkisp1_params *params,
 				     struct rkisp1_ext_params_cfg *cfg,
 				     u32 block_group_mask)
@@ -2221,6 +2274,8 @@ static void rkisp1_ext_params_config(struct rkisp1_params *params,
 
 	if (WARN_ON(!cfg))
 		return;
+
+	rkisp1_params_state_prepare(params);
 
 	/* Walk the list of parameter blocks and process them. */
 	while (block_offset < cfg->data_size) {
@@ -2244,12 +2299,88 @@ static void rkisp1_ext_params_config(struct rkisp1_params *params,
 			continue;
 
 		block_handler->handler(params, block);
+		rkisp1_ext_params_state_save(params, block);
 
 		if (block->header.flags & RKISP1_EXT_PARAMS_FL_BLOCK_DISABLE)
 			params->enabled_blocks &= ~BIT(block->header.type);
 		else if (block->header.flags & RKISP1_EXT_PARAMS_FL_BLOCK_ENABLE)
 			params->enabled_blocks |= BIT(block->header.type);
 	}
+}
+
+#define RKISP1_PARAMS_MODULE(module, member) \
+	{ \
+		.mask = RKISP1_CIF_ISP_MODULE_ ## module, \
+		.offset = offsetof(struct rkisp1_params_cfg, member), \
+		.size = sizeof_field(struct rkisp1_params_cfg, member), \
+	}
+
+static const struct {
+	u32 mask;
+	u32 offset;
+	u32 size;
+} rkisp1_params_modules[] = {
+	RKISP1_PARAMS_MODULE(DPCC, others.dpcc_config),
+	RKISP1_PARAMS_MODULE(BLS, others.bls_config),
+	RKISP1_PARAMS_MODULE(SDG, others.sdg_config),
+	RKISP1_PARAMS_MODULE(LSC, others.lsc_config),
+	RKISP1_PARAMS_MODULE(AWB_GAIN, others.awb_gain_config),
+	RKISP1_PARAMS_MODULE(FLT, others.flt_config),
+	RKISP1_PARAMS_MODULE(BDM, others.bdm_config),
+	RKISP1_PARAMS_MODULE(CTK, others.ctk_config),
+	RKISP1_PARAMS_MODULE(GOC, others.goc_config),
+	RKISP1_PARAMS_MODULE(DPF, others.dpf_config),
+	RKISP1_PARAMS_MODULE(DPF_STRENGTH, others.dpf_strength_config),
+	RKISP1_PARAMS_MODULE(CPROC, others.cproc_config),
+	RKISP1_PARAMS_MODULE(IE, others.ie_config),
+	RKISP1_PARAMS_MODULE(AWB, meas.awb_meas_config),
+	RKISP1_PARAMS_MODULE(HST, meas.hst_config),
+	RKISP1_PARAMS_MODULE(AEC, meas.aec_config),
+	RKISP1_PARAMS_MODULE(AFC, meas.afc_config),
+};
+
+static void rkisp1_params_state_save(struct rkisp1_params *params,
+				     const struct rkisp1_params_cfg *cfg)
+{
+	struct rkisp1_params_cfg *state = params->state;
+
+	rkisp1_params_state_prepare(params);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(rkisp1_params_modules); i++) {
+		u32 offset = rkisp1_params_modules[i].offset;
+
+		if (cfg->module_cfg_update & rkisp1_params_modules[i].mask)
+			memcpy((u8 *)state + offset, (const u8 *)cfg + offset,
+			       rkisp1_params_modules[i].size);
+	}
+
+	state->module_cfg_update |= cfg->module_cfg_update;
+	state->module_en_update |= cfg->module_en_update;
+	state->module_ens &= ~cfg->module_en_update;
+	state->module_ens |= cfg->module_ens & cfg->module_en_update;
+}
+
+/* Write the parameters in effect again after the ISP has lost its registers. */
+static void rkisp1_params_state_restore(struct rkisp1_params *params,
+					u32 block_group_mask)
+{
+	lockdep_assert_held(&params->config_lock);
+
+	if (!params->state_format)
+		return;
+
+	if (params->state_format == V4L2_META_FMT_RK_ISP1_EXT_PARAMS) {
+		rkisp1_ext_params_state_restore(params, block_group_mask);
+	} else if (block_group_mask & RKISP1_EXT_PARAMS_BLOCK_GROUP_LSC) {
+		rkisp1_isp_isr_lsc_config(params, params->state);
+	} else {
+		rkisp1_isp_isr_other_config(params, params->state);
+		rkisp1_isp_isr_meas_config(params, params->state);
+	}
+
+	/* update shadow register immediately */
+	rkisp1_param_set_bits(params, RKISP1_CIF_ISP_CTRL,
+			      RKISP1_CIF_ISP_CTRL_ISP_CFG_UPD);
 }
 
 static void rkisp1_params_complete_buffer(struct rkisp1_params *params,
@@ -2278,6 +2409,7 @@ void rkisp1_params_isr(struct rkisp1_device *rkisp1)
 		rkisp1_isp_isr_other_config(params, cur_buf->cfg);
 		rkisp1_isp_isr_lsc_config(params, cur_buf->cfg);
 		rkisp1_isp_isr_meas_config(params, cur_buf->cfg);
+		rkisp1_params_state_save(params, cur_buf->cfg);
 	} else {
 		rkisp1_ext_params_config(params, cur_buf->cfg,
 					 RKISP1_EXT_PARAMS_BLOCK_GROUP_OTHERS |
@@ -2375,6 +2507,15 @@ void rkisp1_params_pre_configure(struct rkisp1_params *params,
 
 	spin_lock_irq(&params->config_lock);
 
+	/* The queued buffers are for the frames to come, leave them there. */
+	if (params->rkisp1->resuming) {
+		rkisp1_params_state_restore(params,
+					    RKISP1_EXT_PARAMS_BLOCK_GROUP_OTHERS);
+		goto unlock;
+	}
+
+	params->state_format = 0;
+
 	/* apply the first buffer if there is one already */
 
 	cur_buf = list_first_entry_or_null(&params->params,
@@ -2412,16 +2553,24 @@ void rkisp1_params_post_configure(struct rkisp1_params *params)
 	 * ordering doesn't affect other ISP versions negatively, do so
 	 * unconditionally.
 	 */
+	if (params->rkisp1->resuming) {
+		rkisp1_params_state_restore(params,
+					    RKISP1_EXT_PARAMS_BLOCK_GROUP_LSC);
+		goto unlock;
+	}
+
 	cur_buf = list_first_entry_or_null(&params->params,
 					   struct rkisp1_params_buffer, queue);
 	if (!cur_buf)
 		goto unlock;
 
-	if (params->metafmt->dataformat == V4L2_META_FMT_RK_ISP1_PARAMS)
+	if (params->metafmt->dataformat == V4L2_META_FMT_RK_ISP1_PARAMS) {
 		rkisp1_isp_isr_lsc_config(params, cur_buf->cfg);
-	else
+		rkisp1_params_state_save(params, cur_buf->cfg);
+	} else {
 		rkisp1_ext_params_config(params, cur_buf->cfg,
 					 RKISP1_EXT_PARAMS_BLOCK_GROUP_LSC);
+	}
 
 	/* update shadow register immediately */
 	rkisp1_param_set_bits(params, RKISP1_CIF_ISP_CTRL,
@@ -2875,6 +3024,11 @@ int rkisp1_params_register(struct rkisp1_device *rkisp1)
 	int ret;
 
 	params->rkisp1 = rkisp1;
+	params->state = devm_kzalloc(rkisp1->dev, RKISP1_PARAMS_STATE_SIZE,
+				     GFP_KERNEL);
+	if (!params->state)
+		return -ENOMEM;
+
 	mutex_init(&node->vlock);
 	INIT_LIST_HEAD(&params->params);
 	spin_lock_init(&params->config_lock);

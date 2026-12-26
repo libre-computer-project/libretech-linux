@@ -12,7 +12,7 @@ maintainers:
 
 description: |
   Rockchip RK818 series PMIC. This device consists of an i2c controlled MFD
-  that includes regulators, an RTC, and a power button.
+  that includes regulators, an RTC, a power button, and a battery charger.
 
 properties:
   compatible:
@@ -103,6 +103,41 @@ properties:
         type: object
         $ref: /schemas/regulator/regulator.yaml#
         unevaluatedProperties: false
+    unevaluatedProperties: false
+
+  charger:
+    type: object
+    $ref: /schemas/power/supply/power-supply.yaml
+    description:
+      The RK818 battery charger and fuel gauge.
+
+    properties:
+      compatible:
+        const: rockchip,rk818-charger
+
+      monitored-battery:
+        description: |
+          A phandle to a monitored battery node that contains a valid
+          value for:
+          charge-full-design-microamp-hours,
+          constant-charge-current-max-microamp,
+          constant-charge-voltage-max-microvolt,
+          voltage-max-design-microvolt,
+          voltage-min-design-microvolt,
+          and a valid ocv-capacity table.
+
+      rockchip,resistor-sense-micro-ohms:
+        description: |
+          Value in microohms of the battery sense resistor. This value is
+          used by the driver to set the correct divisor value to translate
+          ADC readings into the proper units of measure.
+        enum: [10000, 20000]
+        default: 20000
+
+    required:
+      - compatible
+      - monitored-battery
+
     unevaluatedProperties: false
 
 required:

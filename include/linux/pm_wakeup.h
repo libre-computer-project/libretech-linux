@@ -94,6 +94,46 @@ static inline void device_set_wakeup_path(struct device *dev)
 	dev->power.wakeup_path = true;
 }
 
+/*
+ * The arm's origin: true once the user has written power/wakeup (an unchanged
+ * value included), or a driver applied a boot-time wake key the user set
+ * (PM_WAKEKEY_SET). A driver's own device_set_wakeup_enable() never sets it.
+ * The suspend-depth decision moves the depth only for user arms.
+ */
+static inline bool device_wakeup_user(struct device *dev)
+{
+	return dev->power.wakeup_user;
+}
+
+/*
+ * wakeup_user shares a bitfield word with flags the PM core writes under
+ * power.lock (no_pm_callbacks in device_pm_check_callbacks()), so an unlocked
+ * read-modify-write here could lose that update. Process context only.
+ */
+static inline void device_wakeup_mark_user(struct device *dev)
+{
+	spin_lock_irq(&dev->power.lock);
+	dev->power.wakeup_user = true;
+	spin_unlock_irq(&dev->power.lock);
+}
+
+/*
+ * Held: the always-on firmware wakes a firmware sleep (PM_SUSPEND_MEM) and, if
+ * it can, power-off on this device whatever power/wakeup says. Set by the
+ * client of the firmware that reports it, under power.lock as above.
+ */
+static inline bool device_wakeup_held(struct device *dev)
+{
+	return dev->power.wakeup_held;
+}
+
+static inline void device_wakeup_set_held(struct device *dev, bool held)
+{
+	spin_lock_irq(&dev->power.lock);
+	dev->power.wakeup_held = held;
+	spin_unlock_irq(&dev->power.lock);
+}
+
 /* drivers/base/power/wakeup.c */
 extern struct wakeup_source *wakeup_source_register(struct device *dev,
 						    const char *name);
@@ -149,6 +189,20 @@ static inline int device_set_wakeup_enable(struct device *dev, bool enable)
 	dev->power.should_wakeup = enable;
 	return 0;
 }
+
+static inline bool device_wakeup_user(struct device *dev)
+{
+	return false;
+}
+
+static inline void device_wakeup_mark_user(struct device *dev) {}
+
+static inline bool device_wakeup_held(struct device *dev)
+{
+	return false;
+}
+
+static inline void device_wakeup_set_held(struct device *dev, bool held) {}
 
 static inline bool device_may_wakeup(struct device *dev)
 {

@@ -9,5 +9,18 @@
 
 / {
 	model = "Libre Computer Board ALL-H3-CC H2+";
-	compatible = "libretech,all-h3-cc-h2-plus", "allwinner,sun8i-h2-plus";
+	compatible = "libretech,all-h3-cc-h2p", "allwinner,sun8i-h2-plus";
+};
+
+/* Composite video: the TV encoder's DAC is wired to the 3.5 mm combo jack */
+&mixer1 {
+	status = "okay";
+};
+
+&tcon1 {
+	status = "okay";
+};
+
+&tve {
+	status = "okay";
 };

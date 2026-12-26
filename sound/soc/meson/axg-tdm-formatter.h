@@ -20,7 +20,15 @@ struct axg_tdm_formatter_hw {
 
 struct axg_tdm_formatter_ops {
 	struct axg_tdm_stream *(*get_stream)(struct snd_soc_dapm_widget *w);
-	void (*enable)(struct regmap *map);
+	/* Reset the formatter's lane and slot state; clocks running, disabled */
+	void (*reset)(struct regmap *map);
+	/*
+	 * The register and bit whose one write starts the formatter on the
+	 * next frame: written without a read, so a group's enables land
+	 * back to back
+	 */
+	unsigned int enable_reg;
+	u32 enable_mask;
 	void (*disable)(struct regmap *map);
 	int (*prepare)(struct regmap *map,
 		       const struct axg_tdm_formatter_hw *quirks,
@@ -32,6 +40,7 @@ struct axg_tdm_formatter_driver {
 	const struct regmap_config *regmap_cfg;
 	const struct axg_tdm_formatter_ops *ops;
 	const struct axg_tdm_formatter_hw *quirks;
+	bool reset_on_stop;
 };
 
 int axg_tdm_formatter_set_channel_masks(struct regmap *map,

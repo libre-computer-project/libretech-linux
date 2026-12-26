@@ -119,6 +119,7 @@ enum rkisp1_isp_pad {
  * @RKISP1_FEATURE_DMA_34BIT: The ISP uses 34-bit DMA addresses
  * @RKISP1_FEATURE_BLS: The ISP has a dedicated BLS block
  * @RKISP1_FEATURE_COMPAND: The ISP has a companding block
+ * @RKISP1_FEATURE_DMA_READ: The ISP can read its input frames from memory
  *
  * The ISP features are stored in a bitmask in &rkisp1_info.features and allow
  * the driver to implement support for features present in some ISP versions
@@ -132,6 +133,7 @@ enum rkisp1_feature {
 	RKISP1_FEATURE_DMA_34BIT = BIT(4),
 	RKISP1_FEATURE_BLS = BIT(5),
 	RKISP1_FEATURE_COMPAND = BIT(6),
+	RKISP1_FEATURE_DMA_READ = BIT(7),
 };
 
 #define rkisp1_has_feature(rkisp1, feature) \
@@ -227,6 +229,7 @@ struct rkisp1_isp {
 	struct media_pad pads[RKISP1_ISP_PAD_MAX];
 	const struct rkisp1_mbus_info *sink_fmt;
 	__u32 frame_sequence;
+	bool frame_active;
 };
 
 /*
@@ -250,7 +253,8 @@ struct rkisp1_vdev_node {
  *
  * @vb:		vb2 buffer
  * @queue:	entry of the buffer in the queue
- * @buff_addr:	dma addresses of each plane, used only by the capture devices: selfpath, mainpath
+ * @buff_addr:	dma addresses of each plane, used by the capture devices (selfpath, mainpath)
+ *		and, plane 0 only, by the memory input
  */
 struct rkisp1_buffer {
 	struct vb2_v4l2_buffer vb;
@@ -303,6 +307,7 @@ struct rkisp1_device;
  * @ops:	  list of callbacks to configure the capture device.
  * @config:	  a pointer to the list of registers to configure the capture format.
  * @is_streaming: device is streaming
+ * @suspended:	  device was streaming when the system went to sleep
  * @is_stopping:  stop_streaming callback was called and the device is in the process of
  *		  stopping the streaming.
  * @done:	  when stop_streaming callback is called, the device waits for the next irq
@@ -329,6 +334,7 @@ struct rkisp1_capture {
 	const struct rkisp1_capture_config *config;
 	bool is_streaming;
 	bool is_stopping;
+	bool suspended;
 	wait_queue_head_t done;
 	unsigned int stride;
 	struct {
@@ -344,6 +350,47 @@ struct rkisp1_capture {
 		const struct v4l2_format_info *info;
 		struct v4l2_pix_format_mplane fmt;
 	} pix;
+};
+
+/* What the current frame of the memory input still waits for */
+#define RKISP1_DMARX_PENDING_READ		BIT(0)
+#define RKISP1_DMARX_PENDING_ISP		BIT(1)
+#define RKISP1_DMARX_PENDING_CAP(id)		BIT(2 + (id))
+
+struct rkisp1_dmarx_fmt;
+
+/*
+ * struct rkisp1_dmarx - Memory input video device
+ *
+ * @vnode:	  video node
+ * @rkisp1:	  pointer to the rkisp1 device
+ * @fmt:	  buffer format
+ * @info:	  hardware settings of the buffer format
+ * @idle:	  woken up when no frame is being processed
+ * @lock:	  protects all the fields below
+ * @queue:	  queued buffers
+ * @curr:	  the buffer being processed
+ * @pending:	  RKISP1_DMARX_PENDING_* flags of the frame being processed
+ * @is_streaming: the video device is streaming
+ * @isp_running:  the ISP is started and takes its input from memory
+ * @paused:	  no new frame may start, a capture device is changing state
+ * @hung:	  a frame never ended, the ISP needs a reset
+ */
+struct rkisp1_dmarx {
+	struct rkisp1_vdev_node vnode;
+	struct rkisp1_device *rkisp1;
+	struct v4l2_pix_format_mplane fmt;
+	const struct rkisp1_dmarx_fmt *info;
+	wait_queue_head_t idle;
+
+	spinlock_t lock;
+	struct list_head queue;
+	struct rkisp1_buffer *curr;
+	u32 pending;
+	bool is_streaming;
+	bool isp_running;
+	bool paused;
+	bool hung;
 };
 
 struct rkisp1_stats;
@@ -410,6 +457,8 @@ struct rkisp1_params_ops {
  * @quantization:	the quantization configured on the isp's src pad
  * @ycbcr_encoding	the YCbCr encoding
  * @raw_type:		the bayer pattern on the isp video sink pad
+ * @state:		the parameters in effect, to write them again after a power loss
+ * @state_format:	the V4L2_META_FMT_* format of @state, 0 when it is empty
  * @enabled_blocks:	bitmask of enabled ISP blocks
  */
 struct rkisp1_params {
@@ -429,6 +478,9 @@ struct rkisp1_params {
 	enum rkisp1_fmt_raw_pat_type raw_type;
 
 	u32 enabled_blocks;
+
+	void *state;
+	u32 state_format;
 };
 
 /*
@@ -499,6 +551,7 @@ struct rkisp1_debug {
  * @isp:	   ISP sub-device
  * @resizer_devs:  resizer sub-devices
  * @capture_devs:  capture devices
+ * @dmarx:	   memory input device
  * @stats:	   ISP statistics metadata capture device
  * @params:	   ISP parameters metadata output device
  * @pipe:	   media pipeline
@@ -506,6 +559,7 @@ struct rkisp1_debug {
  * @debug:	   debug params to be exposed on debugfs
  * @info:	   version-specific ISP information
  * @irqs:          IRQ line numbers
+ * @resuming:	   the ISP is being started again after system sleep
  * @irqs_enabled:  the hardware is enabled and can cause interrupts
  */
 struct rkisp1_device {
@@ -524,6 +578,7 @@ struct rkisp1_device {
 	struct rkisp1_isp isp;
 	struct rkisp1_resizer resizer_devs[2];
 	struct rkisp1_capture capture_devs[2];
+	struct rkisp1_dmarx dmarx;
 	struct rkisp1_stats stats;
 	struct rkisp1_params params;
 	struct media_pipeline pipe;
@@ -532,6 +587,7 @@ struct rkisp1_device {
 	const struct rkisp1_info *info;
 	int irqs[RKISP1_NUM_IRQS];
 	bool irqs_enabled;
+	bool resuming;
 };
 
 /*
@@ -661,6 +717,17 @@ void rkisp1_params_post_configure(struct rkisp1_params *params);
  */
 void rkisp1_params_disable(struct rkisp1_params *params);
 
+/* start of a frame: a vertical sync, or a frame started from memory */
+void rkisp1_isp_sof(struct rkisp1_isp *isp);
+
+/* memory input */
+bool rkisp1_dmarx_is_source(struct rkisp1_device *rkisp1);
+void rkisp1_dmarx_isp_start(struct rkisp1_device *rkisp1);
+bool rkisp1_dmarx_isp_stop(struct rkisp1_device *rkisp1);
+void rkisp1_dmarx_pause(struct rkisp1_device *rkisp1);
+void rkisp1_dmarx_resume(struct rkisp1_device *rkisp1);
+void rkisp1_dmarx_frame_done(struct rkisp1_device *rkisp1, u32 mask);
+
 /* irq handlers */
 irqreturn_t rkisp1_isp_isr(int irq, void *ctx);
 irqreturn_t rkisp1_csi_isr(int irq, void *ctx);
@@ -670,7 +737,12 @@ void rkisp1_params_isr(struct rkisp1_device *rkisp1);
 
 /* register/unregisters functions of the entities */
 int rkisp1_capture_devs_register(struct rkisp1_device *rkisp1);
+void rkisp1_capture_devs_suspend(struct rkisp1_device *rkisp1);
+void rkisp1_capture_devs_resume(struct rkisp1_device *rkisp1);
 void rkisp1_capture_devs_unregister(struct rkisp1_device *rkisp1);
+
+int rkisp1_dmarx_register(struct rkisp1_device *rkisp1);
+void rkisp1_dmarx_unregister(struct rkisp1_device *rkisp1);
 
 int rkisp1_isp_register(struct rkisp1_device *rkisp1);
 void rkisp1_isp_unregister(struct rkisp1_device *rkisp1);

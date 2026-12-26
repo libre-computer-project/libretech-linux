@@ -82,11 +82,30 @@ static int vidioc_venc_s_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_PROFILE:
 		mtk_v4l2_venc_dbg(2, ctx, "V4L2_CID_MPEG_VIDEO_H264_PROFILE val = %d", ctrl->val);
-		p->h264_profile = ctrl->val;
+		p->profile = ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
 		mtk_v4l2_venc_dbg(2, ctx, "V4L2_CID_MPEG_VIDEO_H264_LEVEL val = %d", ctrl->val);
-		p->h264_level = ctrl->val;
+		p->level = ctrl->val;
+		break;
+	case V4L2_CID_MPEG_VIDEO_HEVC_PROFILE:
+		/* Main 10 needs the firmware's Main 10; the menu is built
+		 * before the first open asks the firmware */
+		if (ctrl->val == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10 &&
+		    !ctx->dev->hevc_main10) {
+			ret = -EINVAL;
+			break;
+		}
+		fallthrough;
+	case V4L2_CID_MPEG_VIDEO_HEVC_LEVEL:
+		/*
+		 * HEVC encodes Main from 8-bit input and Main 10 from P010
+		 * (the profile follows the OUTPUT format), at the level its
+		 * picture size needs (venc_hevc_level_for_size); the controls
+		 * exist so clients can read and set them (GStreamer's
+		 * v4l2h265enc negotiates on them).
+		 */
+		mtk_v4l2_venc_dbg(2, ctx, "HEVC profile/level ctrl %x val = %d", ctrl->id, ctrl->val);
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_I_PERIOD:
 		mtk_v4l2_venc_dbg(2, ctx, "V4L2_CID_MPEG_VIDEO_H264_I_PERIOD val = %d", ctrl->val);
@@ -122,33 +141,46 @@ static const struct v4l2_ctrl_ops mtk_vcodec_enc_ctrl_ops = {
 	.s_ctrl = vidioc_venc_s_ctrl,
 };
 
-static int vidioc_enum_fmt(struct v4l2_fmtdesc *f,
-			   const struct mtk_video_fmt *formats,
-			   size_t num_formats)
+/*
+ * A capture format the device offers: HEVC only when the firmware answered
+ * an HEVC INIT (mtk_venc_probe_hevc, on the first open).
+ */
+static bool mtk_venc_cap_offered(const struct mtk_vcodec_enc_dev *dev,
+				 const struct mtk_video_fmt *fmt)
 {
-	if (f->index >= num_formats)
-		return -EINVAL;
+	return fmt->fourcc != V4L2_PIX_FMT_HEVC || dev->hevc_fw > 0;
+}
 
-	f->pixelformat = formats[f->index].fourcc;
+/*
+ * An output format the context offers: P010 only while the capture format is
+ * HEVC and the firmware encodes Main 10 (the stateful encoder interface lets
+ * the OUTPUT formats depend on the CAPTURE format).
+ */
+static bool mtk_venc_out_offered(const struct mtk_vcodec_enc_ctx *ctx,
+				 const struct mtk_video_fmt *fmt)
+{
+	const struct mtk_video_fmt *cap = ctx->q_data[MTK_Q_DATA_DST].fmt;
 
-	return 0;
+	return fmt->fourcc != V4L2_PIX_FMT_P010 ||
+	       (ctx->dev->hevc_main10 && cap && cap->fourcc == V4L2_PIX_FMT_HEVC);
 }
 
 static const struct mtk_video_fmt *
-mtk_venc_find_format(u32 fourcc, const struct mtk_vcodec_enc_pdata *pdata)
+mtk_venc_find_format(u32 fourcc, const struct mtk_vcodec_enc_ctx *ctx)
 {
+	const struct mtk_vcodec_enc_pdata *pdata = ctx->dev->venc_pdata;
 	const struct mtk_video_fmt *fmt;
 	unsigned int k;
 
 	for (k = 0; k < pdata->num_capture_formats; k++) {
 		fmt = &pdata->capture_formats[k];
-		if (fmt->fourcc == fourcc)
+		if (fmt->fourcc == fourcc && mtk_venc_cap_offered(ctx->dev, fmt))
 			return fmt;
 	}
 
 	for (k = 0; k < pdata->num_output_formats; k++) {
 		fmt = &pdata->output_formats[k];
-		if (fmt->fourcc == fourcc)
+		if (fmt->fourcc == fourcc && mtk_venc_out_offered(ctx, fmt))
 			return fmt;
 	}
 
@@ -164,8 +196,7 @@ static int vidioc_enum_framesizes(struct file *file, void *fh,
 	if (fsize->index != 0)
 		return -EINVAL;
 
-	fmt = mtk_venc_find_format(fsize->pixel_format,
-				   ctx->dev->venc_pdata);
+	fmt = mtk_venc_find_format(fsize->pixel_format, ctx);
 	if (!fmt)
 		return -EINVAL;
 
@@ -182,50 +213,48 @@ static int vidioc_enum_framesizes(struct file *file, void *fh,
 static int vidioc_enum_fmt_vid_cap(struct file *file, void *priv,
 				   struct v4l2_fmtdesc *f)
 {
-	const struct mtk_vcodec_enc_pdata *pdata =
-		file_to_enc_ctx(file)->dev->venc_pdata;
+	const struct mtk_vcodec_enc_dev *dev = file_to_enc_ctx(file)->dev;
+	const struct mtk_vcodec_enc_pdata *pdata = dev->venc_pdata;
+	unsigned int k, n = 0;
 
-	return vidioc_enum_fmt(f, pdata->capture_formats,
-			       pdata->num_capture_formats);
+	for (k = 0; k < pdata->num_capture_formats; k++) {
+		if (!mtk_venc_cap_offered(dev, &pdata->capture_formats[k]))
+			continue;
+		if (n++ == f->index) {
+			f->pixelformat = pdata->capture_formats[k].fourcc;
+			return 0;
+		}
+	}
+	return -EINVAL;
 }
 
 static int vidioc_enum_fmt_vid_out(struct file *file, void *priv,
 				   struct v4l2_fmtdesc *f)
 {
-	const struct mtk_vcodec_enc_pdata *pdata =
-		file_to_enc_ctx(file)->dev->venc_pdata;
+	const struct mtk_vcodec_enc_ctx *ctx = file_to_enc_ctx(file);
+	const struct mtk_vcodec_enc_pdata *pdata = ctx->dev->venc_pdata;
+	unsigned int k, n = 0;
 
-	return vidioc_enum_fmt(f, pdata->output_formats,
-			       pdata->num_output_formats);
-}
-
-static int mtk_vcodec_enc_get_chip_name(struct mtk_vcodec_enc_ctx *ctx)
-{
-	struct device *dev = &ctx->dev->plat_dev->dev;
-
-	if (of_device_is_compatible(dev->of_node, "mediatek,mt8173-vcodec-enc"))
-		return 8173;
-	else if (of_device_is_compatible(dev->of_node, "mediatek,mt8183-vcodec-enc"))
-		return 8183;
-	else if (of_device_is_compatible(dev->of_node, "mediatek,mt8192-vcodec-enc"))
-		return 8192;
-	else if (of_device_is_compatible(dev->of_node, "mediatek,mt8195-vcodec-enc"))
-		return 8195;
-	else if (of_device_is_compatible(dev->of_node, "mediatek,mt8188-vcodec-enc"))
-		return 8188;
-	else
-		return 8173;
+	for (k = 0; k < pdata->num_output_formats; k++) {
+		if (!mtk_venc_out_offered(ctx, &pdata->output_formats[k]))
+			continue;
+		if (n++ == f->index) {
+			f->pixelformat = pdata->output_formats[k].fourcc;
+			return 0;
+		}
+	}
+	return -EINVAL;
 }
 
 static int vidioc_venc_querycap(struct file *file, void *priv,
 				struct v4l2_capability *cap)
 {
 	struct mtk_vcodec_enc_ctx *ctx = file_to_enc_ctx(file);
+	const struct mtk_vcodec_enc_pdata *pdata = ctx->dev->venc_pdata;
 	struct device *dev = &ctx->dev->plat_dev->dev;
-	int platform_name = mtk_vcodec_enc_get_chip_name(ctx);
 
 	strscpy(cap->driver, dev->driver->name, sizeof(cap->driver));
-	snprintf(cap->card, sizeof(cap->card), "MT%d video encoder", platform_name);
+	snprintf(cap->card, sizeof(cap->card), "MT%d video encoder", pdata->venc_model_num);
 
 	return 0;
 }
@@ -340,7 +369,15 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 			((ALIGN(pix_fmt_mp->width, 16) * 2) * 16);
 	pix_fmt_mp->plane_fmt[0].bytesperline = pix_fmt_mp->width;
 
-	if (pix_fmt_mp->num_planes == 2) {
+	if (fmt->fourcc == V4L2_PIX_FMT_P010) {
+		/* one buffer: 16-bit luma, then 16-bit CbCr at
+		 * bytesperline * height (mtk_venc_worker), each with the
+		 * 8-bit planes' tail padding doubled */
+		pix_fmt_mp->plane_fmt[0].bytesperline = pix_fmt_mp->width * 2;
+		pix_fmt_mp->plane_fmt[0].sizeimage =
+			pix_fmt_mp->width * pix_fmt_mp->height * 3 +
+			ALIGN(pix_fmt_mp->width, 16) * 16 * 6;
+	} else if (pix_fmt_mp->num_planes == 2) {
 		pix_fmt_mp->plane_fmt[1].sizeimage =
 			(pix_fmt_mp->width * pix_fmt_mp->height) / 2 +
 			(ALIGN(pix_fmt_mp->width, 16) * 16);
@@ -382,12 +419,15 @@ static void mtk_venc_set_param(struct mtk_vcodec_enc_ctx *ctx,
 	case V4L2_PIX_FMT_NV21M:
 		param->input_yuv_fmt = VENC_YUV_FORMAT_NV21;
 		break;
+	case V4L2_PIX_FMT_P010:
+		param->input_yuv_fmt = VENC_YUV_FORMAT_P010;
+		break;
 	default:
 		mtk_v4l2_venc_err(ctx, "Unsupported fourcc =%d", q_data_src->fmt->fourcc);
 		break;
 	}
-	param->h264_profile = enc_params->h264_profile;
-	param->h264_level = enc_params->h264_level;
+	param->profile = enc_params->profile;
+	param->level = enc_params->level;
 
 	/* Config visible resolution */
 	param->width = q_data_src->visible_width;
@@ -403,8 +443,8 @@ static void mtk_venc_set_param(struct mtk_vcodec_enc_ctx *ctx,
 
 	mtk_v4l2_venc_dbg(0, ctx,
 			  "fmt 0x%x, P/L %d/%d w/h %d/%d buf %d/%d fps/bps %d/%d gop %d i_per %d",
-			  param->input_yuv_fmt, param->h264_profile,
-			  param->h264_level, param->width, param->height,
+			  param->input_yuv_fmt, param->profile,
+			  param->level, param->width, param->height,
 			  param->buf_width, param->buf_height,
 			  param->frm_rate, param->bitrate,
 			  param->gop_size, param->intra_period);
@@ -414,7 +454,6 @@ static int vidioc_venc_s_fmt_cap(struct file *file, void *priv,
 			     struct v4l2_format *f)
 {
 	struct mtk_vcodec_enc_ctx *ctx = file_to_enc_ctx(file);
-	const struct mtk_vcodec_enc_pdata *pdata = ctx->dev->venc_pdata;
 	struct vb2_queue *vq;
 	struct mtk_q_data *q_data = mtk_venc_get_q_data(ctx, f->type);
 	int i, ret;
@@ -431,7 +470,7 @@ static int vidioc_venc_s_fmt_cap(struct file *file, void *priv,
 		return -EBUSY;
 	}
 
-	fmt = mtk_venc_find_format(f->fmt.pix.pixelformat, pdata);
+	fmt = mtk_venc_find_format(f->fmt.pix.pixelformat, ctx);
 	if (!fmt) {
 		fmt = &ctx->dev->venc_pdata->capture_formats[0];
 		f->fmt.pix.pixelformat = fmt->fourcc;
@@ -469,7 +508,6 @@ static int vidioc_venc_s_fmt_out(struct file *file, void *priv,
 			     struct v4l2_format *f)
 {
 	struct mtk_vcodec_enc_ctx *ctx = file_to_enc_ctx(file);
-	const struct mtk_vcodec_enc_pdata *pdata = ctx->dev->venc_pdata;
 	struct vb2_queue *vq;
 	struct mtk_q_data *q_data = mtk_venc_get_q_data(ctx, f->type);
 	int ret, i;
@@ -486,7 +524,7 @@ static int vidioc_venc_s_fmt_out(struct file *file, void *priv,
 		return -EBUSY;
 	}
 
-	fmt = mtk_venc_find_format(f->fmt.pix.pixelformat, pdata);
+	fmt = mtk_venc_find_format(f->fmt.pix.pixelformat, ctx);
 	if (!fmt) {
 		fmt = &ctx->dev->venc_pdata->output_formats[0];
 		f->fmt.pix.pixelformat = fmt->fourcc;
@@ -507,6 +545,23 @@ static int vidioc_venc_s_fmt_out(struct file *file, void *priv,
 	ctx->ycbcr_enc = f->fmt.pix_mp.ycbcr_enc;
 	ctx->quantization = f->fmt.pix_mp.quantization;
 	ctx->xfer_func = f->fmt.pix_mp.xfer_func;
+
+	/*
+	 * Scale the coded (CAPTURE) bitstream buffer with the encode resolution.
+	 * The DST sizeimage is initialised once to MTK_VENC_MIN_W * MTK_VENC_MIN_H
+	 * (160 * 128 = 20480) and is otherwise only changed by an explicit CAPTURE
+	 * S_FMT, so a client that just sets the source resolution keeps the 20 KB
+	 * default at any resolution. A larger frame (e.g. a CAVLC H.264 Baseline
+	 * I-frame at 1080p, which is bigger than the CABAC High one) then overflows
+	 * the buffer mid-encode and the VENC firmware raises
+	 * MTK_VENC_IRQ_STATUS_DRAM instead of _FRM, which the driver reports as
+	 * "irq_status=8 failed" (-EIO) with only the SPS/PPS emitted. Size the coded
+	 * buffer at one byte per pixel, which bounds any single compressed
+	 * H.264/HEVC frame (and matches what userspace VA-API backends request).
+	 */
+	ctx->q_data[MTK_Q_DATA_DST].sizeimage[0] =
+		max_t(u32, ctx->q_data[MTK_Q_DATA_DST].sizeimage[0],
+		      q_data->coded_width * q_data->coded_height);
 
 	for (i = 0; i < f->fmt.pix_mp.num_planes; i++) {
 		struct v4l2_plane_pix_format *plane_fmt;
@@ -557,9 +612,8 @@ static int vidioc_try_fmt_vid_cap_mplane(struct file *file, void *priv,
 {
 	const struct mtk_video_fmt *fmt;
 	struct mtk_vcodec_enc_ctx *ctx = file_to_enc_ctx(file);
-	const struct mtk_vcodec_enc_pdata *pdata = ctx->dev->venc_pdata;
 
-	fmt = mtk_venc_find_format(f->fmt.pix.pixelformat, pdata);
+	fmt = mtk_venc_find_format(f->fmt.pix.pixelformat, ctx);
 	if (!fmt) {
 		fmt = &ctx->dev->venc_pdata->capture_formats[0];
 		f->fmt.pix.pixelformat = fmt->fourcc;
@@ -579,9 +633,8 @@ static int vidioc_try_fmt_vid_out_mplane(struct file *file, void *priv,
 {
 	const struct mtk_video_fmt *fmt;
 	struct mtk_vcodec_enc_ctx *ctx = file_to_enc_ctx(file);
-	const struct mtk_vcodec_enc_pdata *pdata = ctx->dev->venc_pdata;
 
-	fmt = mtk_venc_find_format(f->fmt.pix.pixelformat, pdata);
+	fmt = mtk_venc_find_format(f->fmt.pix.pixelformat, ctx);
 	if (!fmt) {
 		fmt = &ctx->dev->venc_pdata->output_formats[0];
 		f->fmt.pix.pixelformat = fmt->fourcc;
@@ -864,7 +917,7 @@ static void vb2ops_venc_buf_queue(struct vb2_buffer *vb)
 static int vb2ops_venc_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct mtk_vcodec_enc_ctx *ctx = vb2_get_drv_priv(q);
-	struct venc_enc_param param;
+	struct venc_enc_param param = { };
 	int ret;
 	int i;
 
@@ -885,6 +938,14 @@ static int vb2ops_venc_start_streaming(struct vb2_queue *q, unsigned int count)
 			return 0;
 	}
 
+	/* P010 set while the capture format was HEVC, then the capture format
+	 * changed */
+	if (!mtk_venc_out_offered(ctx, ctx->q_data[MTK_Q_DATA_SRC].fmt)) {
+		mtk_v4l2_venc_err(ctx, "P010 input needs HEVC capture with Main 10");
+		ret = -EINVAL;
+		ctx->state = MTK_STATE_ABORT;
+		goto err_start_stream;
+	}
 	mtk_venc_set_param(ctx, &param);
 	ret = venc_if_set_param(ctx, VENC_SET_PARAM_ENC, &param);
 	if (ret) {
@@ -894,7 +955,8 @@ static int vb2ops_venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	}
 	ctx->param_change = MTK_ENCODE_PARAM_NONE;
 
-	if ((ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_H264) &&
+	if ((ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_H264 ||
+	     ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_HEVC) &&
 	    (ctx->enc_params.seq_hdr_mode !=
 				V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE)) {
 		ret = venc_if_set_param(ctx,
@@ -1018,7 +1080,7 @@ static int mtk_venc_encode_header(void *priv)
 	int ret;
 	struct vb2_v4l2_buffer *src_buf, *dst_buf;
 	struct mtk_vcodec_mem bs_buf;
-	struct venc_done_result enc_result;
+	struct venc_done_result enc_result = { };
 
 	dst_buf = v4l2_m2m_dst_buf_remove(ctx->m2m_ctx);
 	if (!dst_buf) {
@@ -1139,7 +1201,7 @@ static void mtk_venc_worker(struct work_struct *work)
 	struct vb2_v4l2_buffer *src_buf, *dst_buf;
 	struct venc_frm_buf frm_buf;
 	struct mtk_vcodec_mem bs_buf;
-	struct venc_done_result enc_result;
+	struct venc_done_result enc_result = { };
 	int ret, i;
 
 	/* check dst_buf, dst_buf may be removed in device_run
@@ -1174,6 +1236,18 @@ static void mtk_venc_worker(struct work_struct *work)
 		frm_buf.fb_addr[i].size =
 				(size_t)src_buf->vb2_buf.planes[i].length;
 	}
+	frm_buf.num_planes = src_buf->vb2_buf.num_planes;
+	if (ctx->q_data[MTK_Q_DATA_SRC].fmt->fourcc == V4L2_PIX_FMT_P010) {
+		/* one buffer: the firmware takes the CbCr plane as the second */
+		size_t ysize = (size_t)ctx->q_data[MTK_Q_DATA_SRC].bytesperline[0] *
+			       ctx->q_data[MTK_Q_DATA_SRC].coded_height;
+
+		frm_buf.fb_addr[1].dma_addr = frm_buf.fb_addr[0].dma_addr + ysize;
+		frm_buf.fb_addr[1].size = frm_buf.fb_addr[0].size - ysize;
+		frm_buf.fb_addr[0].size = ysize;
+		frm_buf.num_planes = 2;
+	}
+
 	bs_buf.va = vb2_plane_vaddr(&dst_buf->vb2_buf, 0);
 	bs_buf.dma_addr = vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0);
 	bs_buf.size = (size_t)dst_buf->vb2_buf.planes[0].length;
@@ -1216,9 +1290,10 @@ static void m2mops_venc_device_run(void *priv)
 {
 	struct mtk_vcodec_enc_ctx *ctx = priv;
 
-	if ((ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_H264) &&
+	if ((ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_H264 ||
+	     ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_HEVC) &&
 	    (ctx->state != MTK_STATE_HEADER)) {
-		/* encode h264 sps/pps header */
+		/* encode the h264 sps/pps or hevc vps/sps/pps header */
 		mtk_venc_encode_header(ctx);
 		queue_work(ctx->dev->encode_workqueue, &ctx->encode_work);
 		return;
@@ -1318,6 +1393,7 @@ int mtk_vcodec_enc_ctrls_setup(struct mtk_vcodec_enc_ctx *ctx)
 {
 	const struct v4l2_ctrl_ops *ops = &mtk_vcodec_enc_ctrl_ops;
 	struct v4l2_ctrl_handler *handler = &ctx->ctrl_hdl;
+	unsigned int k;
 	u8 h264_max_level;
 
 	if (ctx->dev->enc_capability & MTK_VENC_4K_CAPABILITY_ENABLE)
@@ -1361,6 +1437,20 @@ int mtk_vcodec_enc_ctrls_setup(struct mtk_vcodec_enc_ctx *ctx)
 			       0, V4L2_MPEG_VIDEO_H264_LEVEL_4_0);
 	v4l2_ctrl_new_std_menu(handler, ops, V4L2_CID_MPEG_VIDEO_VP8_PROFILE,
 			       V4L2_MPEG_VIDEO_VP8_PROFILE_0, 0, V4L2_MPEG_VIDEO_VP8_PROFILE_0);
+	for (k = 0; k < ctx->dev->venc_pdata->num_capture_formats; k++)
+		if (ctx->dev->venc_pdata->capture_formats[k].fourcc == V4L2_PIX_FMT_HEVC)
+			break;
+	if (k < ctx->dev->venc_pdata->num_capture_formats) {
+		/* HEVC (venc_hevc_if.c): Main, Main 10, level by picture size */
+		v4l2_ctrl_new_std_menu(handler, ops, V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
+				       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10,
+				       ~(BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN) |
+					 BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10)),
+				       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+		v4l2_ctrl_new_std_menu(handler, ops, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
+				       V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1, 0,
+				       V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1);
+	}
 	v4l2_ctrl_new_std_menu(handler, ops, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
 			       V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
 			       ~(1 << V4L2_MPEG_VIDEO_BITRATE_MODE_CBR),

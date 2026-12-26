@@ -44,6 +44,12 @@ properties:
   clocks:
     maxItems: 1
 
+  iommus:
+    description:
+      The engine's memory port, through which it reads the grain templates
+      and scaling tables when it applies film grain. Not used in relay mode.
+    maxItems: 1
+
 required:
   - compatible
   - reg

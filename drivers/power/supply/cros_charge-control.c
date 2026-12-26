@@ -5,6 +5,7 @@
  *  Copyright (C) 2024 Thomas Weißschuh <linux@weissschuh.net>
  */
 #include <acpi/battery.h>
+#include <linux/acpi.h>
 #include <linux/container_of.h>
 #include <linux/dmi.h>
 #include <linux/lockdep.h>
@@ -14,6 +15,7 @@
 #include <linux/platform_data/cros_ec_commands.h>
 #include <linux/platform_data/cros_ec_proto.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/types.h>
 
 #define EC_CHARGE_CONTROL_BEHAVIOURS	(BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO)             | \
@@ -241,6 +243,55 @@ static int cros_chctl_remove_battery(struct power_supply *battery, struct acpi_b
 	return 0;
 }
 
+/*
+ * A devicetree Chromebook has no ACPI battery, so the battery hook never
+ * fires there: the extension goes on the first system battery the power
+ * supply class holds (the EC-tunnelled sbs-battery on MT8186 Steelix),
+ * deferring until it has registered.
+ */
+static int cros_chctl_find_battery(struct power_supply *psy, void *data)
+{
+	struct power_supply **battery = data;
+	union power_supply_propval scope;
+
+	if (psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
+		return 0;
+	/* A peripheral's battery (a Bluetooth mouse) is device scope. */
+	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_SCOPE, &scope) &&
+	    scope.intval == POWER_SUPPLY_SCOPE_DEVICE)
+		return 0;
+	get_device(&psy->dev);
+	*battery = psy;
+	return 1;
+}
+
+static void cros_chctl_detach_battery(void *data)
+{
+	struct cros_chctl_priv *priv = data;
+
+	power_supply_unregister_extension(priv->hooked_battery, priv->psy_ext);
+	power_supply_put(priv->hooked_battery);
+	priv->hooked_battery = NULL;
+}
+
+static int cros_chctl_attach_battery(struct cros_chctl_priv *priv)
+{
+	struct power_supply *battery = NULL;
+	int ret;
+
+	power_supply_for_each_psy(&battery, cros_chctl_find_battery);
+	if (!battery)
+		return dev_err_probe(priv->dev, -EPROBE_DEFER, "no battery registered yet\n");
+
+	ret = power_supply_register_extension(battery, priv->psy_ext, priv->dev, priv);
+	if (ret) {
+		power_supply_put(battery);
+		return ret;
+	}
+	priv->hooked_battery = battery;
+	return devm_add_action_or_reset(priv->dev, cros_chctl_detach_battery, priv);
+}
+
 static bool probe_with_fwk_charge_control;
 module_param(probe_with_fwk_charge_control, bool, 0644);
 MODULE_PARM_DESC(probe_with_fwk_charge_control,
@@ -294,6 +345,7 @@ static int cros_chctl_probe(struct platform_device *pdev)
 
 	priv->dev = dev;
 	priv->cros_ec = cros_ec;
+	dev_set_drvdata(dev, priv);
 
 	if (priv->cmd_version == 1)
 		priv->psy_ext = &cros_chctl_psy_ext_v1;
@@ -316,8 +368,32 @@ static int cros_chctl_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return ret;
 
+	if (acpi_disabled)
+		return cros_chctl_attach_battery(priv);
 	return devm_battery_hook_register(dev, &priv->battery_hook);
 }
+
+static int cros_chctl_resume(struct device *dev)
+{
+	struct cros_chctl_priv *priv = dev_get_drvdata(dev);
+	int ret;
+
+	/*
+	 * The EC resets its charge control state when the AP powers off, so the
+	 * configuration is lost across hibernation, while the values exposed to
+	 * userspace still describe it. The cached state is the only remaining
+	 * record of that configuration: reprogram the EC from it rather than
+	 * re-reading the EC, which would adopt the reset defaults instead.
+	 */
+	guard(mutex)(&priv->lock);
+	ret = cros_chctl_configure_ec(priv);
+	if (ret)
+		dev_err(dev, "failed to restore charge control state: %d\n", ret);
+
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(cros_chctl_pm_ops, NULL, cros_chctl_resume);
 
 static const struct platform_device_id cros_chctl_id[] = {
 	{ "cros-charge-control", 0 },
@@ -325,7 +401,10 @@ static const struct platform_device_id cros_chctl_id[] = {
 };
 
 static struct platform_driver cros_chctl_driver = {
-	.driver.name	= "cros-charge-control",
+	.driver = {
+		.name	= "cros-charge-control",
+		.pm	= pm_sleep_ptr(&cros_chctl_pm_ops),
+	},
 	.probe		= cros_chctl_probe,
 	.id_table	= cros_chctl_id,
 };

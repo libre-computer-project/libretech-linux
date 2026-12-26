@@ -102,7 +102,7 @@ static int scmi_imx_misc_ctrl_probe(struct scmi_device *sdev)
 }
 
 static const struct scmi_device_id scmi_id_table[] = {
-	{ SCMI_PROTOCOL_IMX_MISC, "imx-misc-ctrl" },
+	{ SCMI_PROTOCOL_IMX_MISC, "imx-misc-ctrl", SCMI_IMX_VENDOR },
 	{ },
 };
 MODULE_DEVICE_TABLE(scmi, scmi_id_table);

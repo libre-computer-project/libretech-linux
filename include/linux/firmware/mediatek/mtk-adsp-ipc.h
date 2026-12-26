@@ -35,6 +35,7 @@ struct mtk_adsp_chan {
 	struct mbox_chan *ch;
 	char *name;
 	int idx;
+	u32 msg;	/* the mailbox core may read it after send returns */
 };
 
 struct mtk_adsp_ipc {

@@ -288,6 +288,15 @@ static int gt_clk_rate_change_cb(struct notifier_block *nb,
 	{
 		unsigned long psv;
 
+		/*
+		 * Store the prescaler for an abort before anything can refuse:
+		 * the clock framework sends ABORT_RATE_CHANGE to every notifier,
+		 * this one included when it is the one that refused, and an
+		 * abort must then restore the live value, not one left over
+		 * from an earlier change.
+		 */
+		gt_psv_bck = gt_read_presc();
+
 		psv = DIV_ROUND_CLOSEST(ndata->new_rate, gt_target_rate);
 		if (!psv ||
 		    abs(gt_target_rate - (ndata->new_rate / psv)) > MAX_F_ERR)
@@ -299,11 +308,6 @@ static int gt_clk_rate_change_cb(struct notifier_block *nb,
 		if (!FIELD_FIT(GT_CONTROL_PRESCALER_MASK, psv))
 			return NOTIFY_BAD;
 
-		/*
-		 * store timer clock ctrl register so we can restore it in case
-		 * of an abort.
-		 */
-		gt_psv_bck = gt_read_presc();
 		gt_psv_new = psv;
 		/* scale down: adjust divider in post-change notification */
 		if (ndata->new_rate < ndata->old_rate)
@@ -351,7 +355,14 @@ static const struct gt_prescaler_config gt_prescaler_configs[] = {
 	 * 50.
 	 */
 	{ .compatible = "ti,am43", .prescaler = 50 },
-	{ .compatible = "xlnx,zynq-7000", .prescaler = 2 },
+	/*
+	 * On Zynq-7000 the timer clock is CPU_3x2x, half the CPU clock, and the
+	 * cadence TTC beside it follows only power-of-two steps of the CPU
+	 * clock. 4 keeps every such step down to a quarter of the boot rate a
+	 * whole multiple of the target: 667 / 333 MHz from a 667 MHz boot, and
+	 * 1000 / 500 / 250 MHz from a 1000 MHz one (2 allowed only one step).
+	 */
+	{ .compatible = "xlnx,zynq-7000", .prescaler = 4 },
 	{ .compatible = NULL }
 };
 

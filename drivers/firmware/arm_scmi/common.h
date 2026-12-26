@@ -20,6 +20,7 @@
 #include <linux/refcount.h>
 #include <linux/scmi_protocol.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/types.h>
 
 #include <linux/unaligned.h>
@@ -32,6 +33,8 @@
 #define SCMI_MAX_RESPONSE_TIMEOUT	(2 * MSEC_PER_SEC)
 
 #define SCMI_SHMEM_MAX_PAYLOAD_SIZE	104
+
+#define SCMI_TRANSPORT_DEVNAME_PREFIX	"__scmi_transport_device"
 
 enum scmi_error_codes {
 	SCMI_SUCCESS = 0,	/* Success */
@@ -149,9 +152,35 @@ extern const struct bus_type scmi_bus_type;
 #define SCMI_BUS_NOTIFY_DEVICE_UNREQUEST	1
 extern struct blocking_notifier_head scmi_requested_devices_nh;
 
+/**
+ * scmi_device_id_vendor_match  - Check a device id's vendor against an instance
+ *
+ * @id: The device id; a NULL or empty @id->vendor_id matches any firmware.
+ * @rev: The SCMI instance's BASE discovery (vendor and sub-vendor identifiers).
+ *
+ * Return: true if @id names no vendor, or names the vendor (and, if given, the
+ *	   sub-vendor) @rev reports.
+ */
+static inline bool
+scmi_device_id_vendor_match(const struct scmi_device_id *id,
+			    const struct scmi_revision_info *rev)
+{
+	if (!id->vendor_id || !id->vendor_id[0])
+		return true;
+
+	if (!rev || strncmp(id->vendor_id, rev->vendor_id,
+			    sizeof(rev->vendor_id)))
+		return false;
+
+	return !id->sub_vendor_id || !id->sub_vendor_id[0] ||
+	       !strncmp(id->sub_vendor_id, rev->sub_vendor_id,
+			sizeof(rev->sub_vendor_id));
+}
+
 struct scmi_device *scmi_device_create(struct device_node *np,
-				       struct device *parent, int protocol,
-				       const char *name);
+				       struct device *parent,
+				       const struct scmi_revision_info *rev,
+				       int protocol, const char *name);
 void scmi_device_destroy(struct device *parent, int protocol, const char *name);
 
 int scmi_protocol_acquire(const struct scmi_handle *handle, u8 protocol_id);
@@ -275,6 +304,28 @@ static inline bool is_polling_enabled(struct scmi_chan_info *cinfo,
 {
 	return is_polling_required(cinfo, desc) &&
 		is_transport_polling_capable(desc);
+}
+
+/**
+ * scmi_xfer_async_response_arm  - Arm the delayed response completion
+ *
+ * @xfer: A reference to the xfer to arm
+ * @async_done: The completion to signal upon reception of a delayed response,
+ *		or NULL to disarm @xfer.
+ */
+static inline void scmi_xfer_async_response_arm(struct scmi_xfer *xfer,
+						struct completion *async_done)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&xfer->lock, flags);
+	xfer->async_done = async_done;
+	spin_unlock_irqrestore(&xfer->lock, flags);
+}
+
+static inline void scmi_xfer_async_response_disarm(struct scmi_xfer *xfer)
+{
+	scmi_xfer_async_response_arm(xfer, NULL);
 }
 
 void scmi_xfer_raw_put(const struct scmi_handle *handle,

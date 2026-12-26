@@ -17,11 +17,15 @@
 #define _CEDRUS_HW_H_
 
 int cedrus_engine_enable(struct cedrus_ctx *ctx);
-void cedrus_engine_disable(struct cedrus_dev *dev);
 
 void cedrus_dst_format_set(struct cedrus_dev *dev,
 			   struct v4l2_pix_format *fmt);
 
+/* Flag the capture buffer LAST if the job ends a V4L2_DEC_CMD_STOP drain */
+void cedrus_mark_last_if_drained(struct cedrus_ctx *ctx);
+
+void cedrus_hw_reset(struct cedrus_dev *dev);
+void cedrus_decoder_reset(struct cedrus_dev *dev);
 int cedrus_hw_suspend(struct device *device);
 int cedrus_hw_resume(struct device *device);
 

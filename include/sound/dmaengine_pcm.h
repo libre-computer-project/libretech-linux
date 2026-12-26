@@ -113,6 +113,11 @@ int snd_dmaengine_pcm_refine_runtime_hwparams(
  * playback.
  */
 #define SND_DMAENGINE_PCM_FLAG_HALF_DUPLEX BIT(3)
+/*
+ * Map the capture buffer cached. The DMA must not snoop the CPU caches; the
+ * pointer callback syncs what the DMA wrote before it reports the position.
+ */
+#define SND_DMAENGINE_PCM_FLAG_CACHED_CAPTURE BIT(4)
 
 /**
  * struct snd_dmaengine_pcm_config - Configuration data for dmaengine based PCM
@@ -177,6 +182,8 @@ struct dmaengine_pcm {
 	const struct snd_dmaengine_pcm_config *config;
 	struct snd_soc_component component;
 	unsigned int flags;
+	/* with FLAG_CACHED_CAPTURE: the capture buffer is synced up to here */
+	unsigned int capture_sync_pos;
 };
 
 static inline struct dmaengine_pcm *soc_component_to_pcm(struct snd_soc_component *p)

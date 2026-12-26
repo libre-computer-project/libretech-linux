@@ -109,6 +109,7 @@ static const struct meson_ee_pwrc_top_domain sm1_pwrc_nna = SM1_EE_PD(16);
 static const struct meson_ee_pwrc_top_domain sm1_pwrc_usb = SM1_EE_PD(17);
 static const struct meson_ee_pwrc_top_domain sm1_pwrc_pci = SM1_EE_PD(18);
 static const struct meson_ee_pwrc_top_domain sm1_pwrc_ge2d = SM1_EE_PD(19);
+static const struct meson_ee_pwrc_top_domain sm1_pwrc_csi = SM1_EE_PD(6);
 
 static const struct meson_ee_pwrc_top_domain g12a_pwrc_nna = {
 	.sleep_reg = GX_AO_RTI_GEN_PWR_SLEEP0,
@@ -199,8 +200,8 @@ static const struct meson_ee_pwrc_mem_domain sm1_pwrc_mem_vpu[] = {
 };
 
 static const struct meson_ee_pwrc_mem_domain sm1_pwrc_mem_nna[] = {
-	{ HHI_NANOQ_MEM_PD_REG0, 0xff },
-	{ HHI_NANOQ_MEM_PD_REG1, 0xff },
+	{ HHI_NANOQ_MEM_PD_REG0, GENMASK(31, 0) },
+	{ HHI_NANOQ_MEM_PD_REG1, GENMASK(31, 0) },
 };
 
 static const struct meson_ee_pwrc_mem_domain sm1_pwrc_mem_usb[] = {
@@ -213,6 +214,11 @@ static const struct meson_ee_pwrc_mem_domain sm1_pwrc_mem_pcie[] = {
 
 static const struct meson_ee_pwrc_mem_domain sm1_pwrc_mem_ge2d[] = {
 	{ HHI_MEM_PD_REG0, GENMASK(25, 18) },
+};
+
+/* CSI-2 host and adapter memories (the vendor's sm1_pwrc_mem_csi) */
+static const struct meson_ee_pwrc_mem_domain sm1_pwrc_mem_csi[] = {
+	{ HHI_MEM_PD_REG0, GENMASK(7, 6) },
 };
 
 static const struct meson_ee_pwrc_mem_domain axg_pwrc_mem_audio[] = {
@@ -326,6 +332,8 @@ static const struct meson_ee_pwrc_domain_desc sm1_pwrc_domains[] = {
 				    pwrc_ee_is_powered_off),
 	[PWRC_SM1_AUDIO_ID] = MEM_PD("AUDIO", sm1_pwrc_mem_audio),
 	[PWRC_SM1_ETH_ID] = MEM_PD("ETH", meson_pwrc_mem_eth),
+	[PWRC_SM1_CSI_ID] = TOP_PD("CSI", &sm1_pwrc_csi, sm1_pwrc_mem_csi,
+				    pwrc_ee_is_powered_off),
 };
 
 struct meson_ee_pwrc_domain {
@@ -556,6 +564,19 @@ static int meson_ee_pwrc_probe(struct platform_device *pdev)
 		ret = meson_ee_pwrc_init_domain(pdev, pwrc, dom);
 		if (ret)
 			return ret;
+
+		/*
+		 * The ETH memory power domain feeds the MAC's SRAM, which the
+		 * PMT magic-packet matcher needs. Without ACTIVE_WAKEUP,
+		 * genpd_finish_suspend() gates it at suspend_noirq even when
+		 * the MAC is the declared wake path. G12-wide: the G12A/G12B
+		 * ethmac node (meson-g12.dtsi) sits in PWRC_G12A_ETH_ID and
+		 * the SM1 node (meson-sm1.dtsi) in PWRC_SM1_ETH_ID, both from
+		 * the same unflagged MEM_PD entry.
+		 */
+		if ((match->domains == g12a_pwrc_domains && i == PWRC_G12A_ETH_ID) ||
+		    (match->domains == sm1_pwrc_domains && i == PWRC_SM1_ETH_ID))
+			dom->base.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 
 		pwrc->xlate.domains[i] = &dom->base;
 	}

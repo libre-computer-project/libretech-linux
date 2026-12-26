@@ -12,7 +12,11 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 
+#include <linux/media-bus-format.h>
+
 #include <drm/bridge/dw_hdmi.h>
+#include <drm/drm_atomic.h>
+#include <drm/drm_bridge.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_of.h>
 #include <drm/drm_probe_helper.h>
@@ -259,6 +263,28 @@ dw_hdmi_rockchip_mode_valid(struct dw_hdmi *dw_hdmi, void *data,
 	return MODE_OK;
 }
 
+static enum drm_mode_status
+dw_hdmi_rk3328_mode_valid(struct dw_hdmi *dw_hdmi, void *data,
+			    const struct drm_display_info *info,
+			    const struct drm_display_mode *mode)
+{
+	/* reject resolution higher than 1920 */
+	if (mode->hdisplay < 320 || mode->hdisplay > 1920)
+		return MODE_BAD_HVALUE;
+
+	if (mode->vdisplay < 320 || mode->vdisplay > 1920)
+		return MODE_BAD_VVALUE;
+
+	/*
+	 * The RK3328 drives the Innosilicon HDMI PHY, not the Synopsys one, so
+	 * rockchip_mpll_cfg does not describe it: an exact match against that
+	 * table rejected 148.5 MHz (1080p60) and 74.25 MHz (720p60). The rates
+	 * the PHY can make are the ones its pre-PLL clock rounds to, which is
+	 * what the common check asks.
+	 */
+	return dw_hdmi_rockchip_mode_valid(dw_hdmi, data, info, mode);
+}
+
 static void dw_hdmi_rockchip_encoder_disable(struct drm_encoder *encoder)
 {
 }
@@ -277,7 +303,16 @@ static void dw_hdmi_rockchip_encoder_mode_set(struct drm_encoder *encoder,
 {
 	struct rockchip_hdmi *hdmi = to_rockchip_hdmi(encoder);
 
-	clk_set_rate(hdmi->ref_clk, adj_mode->clock * 1000);
+	/*
+	 * The reference is the big VOP's pixel PLL. Fed by the little VOP, HDMI
+	 * takes that VOP's own dclk, and retuning the PLL would move the big
+	 * VOP's display under it.
+	 */
+	if (hdmi->chip_data->lcdsel_grf_reg >= 0 &&
+	    drm_of_encoder_active_endpoint_id(hdmi->dev->of_node, encoder) > 0)
+		return;
+
+	clk_set_rate(hdmi->ref_clk, adj_mode->clock * 1000UL);
 }
 
 static void dw_hdmi_rockchip_encoder_enable(struct drm_encoder *encoder)
@@ -314,10 +349,51 @@ dw_hdmi_rockchip_encoder_atomic_check(struct drm_encoder *encoder,
 				      struct drm_crtc_state *crtc_state,
 				      struct drm_connector_state *conn_state)
 {
+	struct rockchip_hdmi *hdmi = to_rockchip_hdmi(encoder);
 	struct rockchip_crtc_state *s = to_rockchip_crtc_state(crtc_state);
+	struct drm_bridge *bridge = drm_bridge_chain_get_first_bridge(encoder);
+	struct drm_bridge_state *bridge_state = NULL;
+	u32 bus_format = MEDIA_BUS_FMT_FIXED;
 
-	s->output_mode = ROCKCHIP_OUT_MODE_AAAA;
+	if (bridge)
+		bridge_state = drm_atomic_get_new_bridge_state(conn_state->state,
+							       bridge);
+	if (bridge_state)
+		bus_format = bridge_state->input_bus_cfg.format;
+
+	/*
+	 * Same mapping as dw_dp-rockchip.c: VOP1 programs DSP_CTRL0[3:0]
+	 * from output_mode. UYYVYY → YUV420 (14). UYVY → S888_DUMMY (12),
+	 * the 4:2:2 packing. RGB / YUV444 stay AAAA (RGB10); dw-hdmi CSC
+	 * turns VOP RGB into YUV444 on the wire when the output bus is YUV8.
+	 */
+	switch (bus_format) {
+	case MEDIA_BUS_FMT_UYYVYY10_0_5X30:
+	case MEDIA_BUS_FMT_UYYVYY8_0_5X24:
+	case MEDIA_BUS_FMT_UYYVYY12_0_5X36:
+	case MEDIA_BUS_FMT_UYYVYY16_0_5X48:
+		s->output_mode = ROCKCHIP_OUT_MODE_YUV420;
+		break;
+	case MEDIA_BUS_FMT_UYVY8_1X16:
+	case MEDIA_BUS_FMT_UYVY10_1X20:
+	case MEDIA_BUS_FMT_UYVY12_1X24:
+		s->output_mode = ROCKCHIP_OUT_MODE_S888_DUMMY;
+		break;
+	default:
+		s->output_mode = ROCKCHIP_OUT_MODE_AAAA;
+		break;
+	}
+
 	s->output_type = DRM_MODE_CONNECTOR_HDMIA;
+	s->bus_format = bus_format;
+
+	if (s->output_mode == ROCKCHIP_OUT_MODE_YUV420)
+		dev_info(hdmi->dev, "hdmi 420: out_mode=%d bus_fmt=%#x\n",
+			 s->output_mode, bus_format);
+	else if (bus_format && bus_format != MEDIA_BUS_FMT_FIXED &&
+		 bus_format != MEDIA_BUS_FMT_RGB888_1X24)
+		dev_info(hdmi->dev, "hdmi fmt: out_mode=%d bus_fmt=%#x\n",
+			 s->output_mode, bus_format);
 
 	return 0;
 }
@@ -459,7 +535,7 @@ static struct rockchip_hdmi_chip_data rk3328_chip_data = {
 };
 
 static const struct dw_hdmi_plat_data rk3328_hdmi_drv_data = {
-	.mode_valid = dw_hdmi_rockchip_mode_valid,
+	.mode_valid = dw_hdmi_rk3328_mode_valid,
 	.phy_data = &rk3328_chip_data,
 	.phy_ops = &rk3328_hdmi_phy_ops,
 	.phy_name = "inno_dw_hdmi_phy2",
@@ -481,6 +557,8 @@ static const struct dw_hdmi_plat_data rk3399_hdmi_drv_data = {
 	.phy_config = rockchip_phy_config,
 	.phy_data = &rk3399_chip_data,
 	.use_drm_infoframe = true,
+	/* HDMI 2.0: 4K@60 YCbCr 4:2:0 halves TMDS vs 4:4:4. */
+	.ycbcr_420_allowed = true,
 };
 
 static struct rockchip_hdmi_chip_data rk3568_chip_data = {
@@ -603,9 +681,13 @@ static int dw_hdmi_rockchip_bind(struct device *dev, struct device *master,
 		goto err_bind;
 	}
 
+	dev_info(hdmi->dev, "ycbcr_420_allowed=%d max_tmds=%d kHz\n",
+		 plat_data->ycbcr_420_allowed, hdmi->chip_data->max_tmds_clock);
+
 	return 0;
 
 err_bind:
+	platform_set_drvdata(pdev, NULL);
 	drm_encoder_cleanup(encoder);
 
 	return ret;
@@ -618,6 +700,8 @@ static void dw_hdmi_rockchip_unbind(struct device *dev, struct device *master,
 
 	dw_hdmi_unbind(hdmi->hdmi);
 	drm_encoder_cleanup(&hdmi->encoder.encoder);
+	/* hdmi is devm memory of the bind; it is freed after this returns */
+	dev_set_drvdata(dev, NULL);
 }
 
 static const struct component_ops dw_hdmi_rockchip_ops = {
@@ -635,17 +719,18 @@ static void dw_hdmi_rockchip_remove(struct platform_device *pdev)
 	component_del(&pdev->dev, &dw_hdmi_rockchip_ops);
 }
 
-static int __maybe_unused dw_hdmi_rockchip_resume(struct device *dev)
+static int __maybe_unused dw_hdmi_rockchip_resume_early(struct device *dev)
 {
 	struct rockchip_hdmi *hdmi = dev_get_drvdata(dev);
 
-	dw_hdmi_resume(hdmi->hdmi);
+	if (hdmi)
+		dw_hdmi_resume(hdmi->hdmi);
 
 	return 0;
 }
 
 static const struct dev_pm_ops dw_hdmi_rockchip_pm = {
-	SET_SYSTEM_SLEEP_PM_OPS(NULL, dw_hdmi_rockchip_resume)
+	SET_LATE_SYSTEM_SLEEP_PM_OPS(NULL, dw_hdmi_rockchip_resume_early)
 };
 
 struct platform_driver dw_hdmi_rockchip_pltfm_driver = {

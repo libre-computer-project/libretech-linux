@@ -139,10 +139,20 @@ struct drm_lima_gem_wait {
 
 /**
  * create a context
+ *
+ * @priority: scheduling priority. 0=NORMAL (default), 1=HIGH.
+ *            Backward compatible: existing callers pass 0.
+ *
+ * The ioctl is read-write: drm_ioctl() copies an argument in only when both
+ * the caller's and the driver's command carry the IN direction, so a caller
+ * still using the old read-only number creates a NORMAL context.
  */
+#define LIMA_CTX_PRIORITY_NORMAL  0
+#define LIMA_CTX_PRIORITY_HIGH    1
+
 struct drm_lima_ctx_create {
 	__u32 id;          /* out, context handle */
-	__u32 _pad;        /* pad, must be zero */
+	__u32 priority;    /* in, LIMA_CTX_PRIORITY_* (0=NORMAL for compat) */
 };
 
 /**
@@ -166,7 +176,7 @@ struct drm_lima_ctx_free {
 #define DRM_IOCTL_LIMA_GEM_INFO DRM_IOWR(DRM_COMMAND_BASE + DRM_LIMA_GEM_INFO, struct drm_lima_gem_info)
 #define DRM_IOCTL_LIMA_GEM_SUBMIT DRM_IOW(DRM_COMMAND_BASE + DRM_LIMA_GEM_SUBMIT, struct drm_lima_gem_submit)
 #define DRM_IOCTL_LIMA_GEM_WAIT DRM_IOW(DRM_COMMAND_BASE + DRM_LIMA_GEM_WAIT, struct drm_lima_gem_wait)
-#define DRM_IOCTL_LIMA_CTX_CREATE DRM_IOR(DRM_COMMAND_BASE + DRM_LIMA_CTX_CREATE, struct drm_lima_ctx_create)
+#define DRM_IOCTL_LIMA_CTX_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_LIMA_CTX_CREATE, struct drm_lima_ctx_create)
 #define DRM_IOCTL_LIMA_CTX_FREE DRM_IOW(DRM_COMMAND_BASE + DRM_LIMA_CTX_FREE, struct drm_lima_ctx_free)
 
 #if defined(__cplusplus)

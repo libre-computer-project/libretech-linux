@@ -768,8 +768,24 @@ static void assemble_hw_rps(struct rkvdec_ctx *ctx,
 	u32 *hw_rps = priv_tbl->rps;
 	u32 i, j;
 	u16 *p = (u16 *)hw_rps;
+	u16 invalid_pic_num = 0x8000;
 
 	memset(hw_rps, 0, sizeof(priv_tbl->rps));
+
+	/*
+	 * Pick a pic_num not used by any active DPB entry (0x8000 is outside
+	 * the valid range for log2_max_frame_num_minus4 <= 11; the scan also
+	 * covers log2_max_frame_num_minus4 == 12).
+	 */
+	for (i = 0; i < ARRAY_SIZE(dec_params->dpb); ) {
+		if ((dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE) &&
+		    (u16)builder->refs[i].frame_num == invalid_pic_num) {
+			invalid_pic_num++;
+			i = 0;
+			continue;
+		}
+		i++;
+	}
 
 	/*
 	 * Assign an invalid pic_num if DPB entry at that position is inactive.
@@ -778,8 +794,10 @@ static void assemble_hw_rps(struct rkvdec_ctx *ctx,
 	 * corruption.
 	 */
 	for (i = 0; i < ARRAY_SIZE(dec_params->dpb); i++) {
-		if (!(dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE))
+		if (!(dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE)) {
+			p[i] = invalid_pic_num;
 			continue;
+		}
 
 		p[i] = builder->refs[i].frame_num;
 	}
@@ -933,7 +951,7 @@ static void config_registers(struct rkvdec_ctx *ctx,
 	writel_relaxed(rlc_addr, rkvdec->regs + RKVDEC_REG_RLCWRITE_BASE);
 
 	rlc_len = vb2_get_plane_payload(&src_buf->vb2_buf, 0);
-	reg = RKVDEC_STRM_LEN(rlc_len);
+	reg = RKVDEC_STRM_LEN(rkvdec_stream_len(&src_buf->vb2_buf, 0, rlc_len));
 	writel_relaxed(reg, rkvdec->regs + RKVDEC_REG_STRM_LEN);
 
 	/* config cabac table */
@@ -1028,11 +1046,11 @@ static int rkvdec_h264_adjust_fmt(struct rkvdec_ctx *ctx,
 }
 
 static enum rkvdec_image_fmt rkvdec_h264_get_image_fmt(struct rkvdec_ctx *ctx,
-						       struct v4l2_ctrl *ctrl)
+						       u32 id, union v4l2_ctrl_ptr p)
 {
-	const struct v4l2_ctrl_h264_sps *sps = ctrl->p_new.p_h264_sps;
+	const struct v4l2_ctrl_h264_sps *sps = p.p_h264_sps;
 
-	if (ctrl->id != V4L2_CID_STATELESS_H264_SPS)
+	if (id != V4L2_CID_STATELESS_H264_SPS)
 		return RKVDEC_IMG_FMT_ANY;
 
 	if (sps->bit_depth_luma_minus8 == 0) {

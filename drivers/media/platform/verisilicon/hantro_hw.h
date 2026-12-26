@@ -13,10 +13,11 @@
 #include <linux/v4l2-controls.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-vp9.h>
+#include <media/v4l2-h264-enc.h>
 #include <media/videobuf2-core.h>
 
 #include "rockchip_av1_entropymode.h"
-#include "rockchip_av1_filmgrain.h"
+#include <media/v4l2-av1.h>
 
 #define DEC_8190_ALIGN_MASK	0x07U
 
@@ -171,9 +172,46 @@ struct hantro_hevc_dec_hw_ctx {
  * struct hantro_mpeg2_dec_hw_ctx
  *
  * @qtable:		Quantization table
+ * @first_field:	Picture structure (V4L2_MPEG2_PIC_TOP_FIELD or
+ *			V4L2_MPEG2_PIC_BOTTOM_FIELD) of a decoded first field
+ *			whose second field has not been decoded yet, 0 if none.
+ * @first_field_buf:	Index of the CAPTURE buffer that first field went into.
  */
+struct hantro_jpeg_dec_hw_ctx {
+	struct hantro_aux_buf tables;
+};
+
 struct hantro_mpeg2_dec_hw_ctx {
 	struct hantro_aux_buf qtable;
+	u32 first_field;
+	u32 first_field_buf;
+};
+
+/**
+ * struct hantro_mpeg2_field_order - decode-order field information
+ *
+ * @second_field:	This field picture is the second field of its frame.
+ * @top_field_first:	The first field of the frame is (was) the top field.
+ *			For a frame picture this is the bitstream flag.
+ */
+struct hantro_mpeg2_field_order {
+	bool second_field;
+	bool top_field_first;
+};
+
+/**
+ * struct hantro_mpeg4_dec_hw_ctx
+ *
+ * @qtable:		Quantisation table: intra then non-intra, 64 bytes each
+ * @mv:			Direct-mode motion vectors: written while decoding a
+ *			P-VOP, read by the B-VOPs that follow it
+ * @strm:		A B-VOP's stream without its empty video packets,
+ *			allocated the first time one has them
+ */
+struct hantro_mpeg4_dec_hw_ctx {
+	struct hantro_aux_buf qtable;
+	struct hantro_aux_buf mv;
+	struct hantro_aux_buf strm;
 };
 
 /**
@@ -185,6 +223,101 @@ struct hantro_mpeg2_dec_hw_ctx {
 struct hantro_vp8_dec_hw_ctx {
 	struct hantro_aux_buf segment_map;
 	struct hantro_aux_buf prob_tbl;
+};
+
+/**
+ * struct hantro_h264_enc_hw_ctx
+ *
+ * @enc:		V4L2 H.264 encode core state (parameter sets,
+ *			references, rate control, RBSP writer).
+ * @cabac_tbl:		CABAC context init table the encoder reads.
+ * @cabac_init_idc:	cabac_init_idc @cabac_tbl was filled for.
+ * @mv_out:		Motion vector output (written only when enabled).
+ * @hdr_bytes:		Bytes ahead of the slice in the CAPTURE buffer: the
+ *			core's AUD/SPS/PPS, padding and the slice start code.
+ */
+struct hantro_h264_enc_hw_ctx {
+	struct v4l2_h264_enc enc;
+	struct hantro_aux_buf cabac_tbl;
+	u32 cabac_init_idc;
+	struct hantro_aux_buf mv_out;
+	u32 hdr_bytes;
+};
+
+/**
+ * struct hantro_vp8_enc_hw_ctx
+ *
+ * @prob_tbl:		Probability table the encoder reads.
+ * @prob_cnt:		Symbol counts the encoder writes.
+ * @size_tbl:		Partition sizes the encoder writes.
+ * @segment_map:	Segment map (segmentation is not used).
+ * @mv_out:		Motion vector output (written only when enabled).
+ * @rec_buf:		Reconstructions; one is the last frame the decoder
+ *			holds, the other takes the frame being coded.
+ * @rec_cur:		Index of @rec_buf the frame being coded writes.
+ * @hdr_bytes:		First-partition bytes the driver's bool encoder wrote.
+ * @hw_skip:		Bytes of those the hardware rewrote from the stream
+ *			header remainder registers (first_free_bit / 8).
+ * @tag_bytes:		Frame tag bytes ahead of the first partition (10 for a
+ *			key frame, 3 for an inter frame).
+ * @dct_offset:		Offset of the DCT partition in the CAPTURE buffer.
+ * @dct_end:		End of the space the DCT partition may use.
+ * @qp:			Quantizer index the frame in the hardware was coded with.
+ * @frame_cnt:		Frames started since the coded queue started.
+ * @gop_counter:	Frames completed since the last key frame.
+ * @key:		The frame in the hardware is a key frame.
+ * @ref_valid:		rec_buf[rec_cur ^ 1] holds the decoder's last frame.
+ * @counts_valid:	@prob_cnt holds the counts of a frame that completed.
+ * @coeff_probs:	Token probabilities of the frame being coded: the
+ *			header's updates and the table the hardware reads.
+ * @old_coeff_probs:	What the decoder holds before this frame's updates.
+ * @dec_coeff_probs:	What the decoder holds after the last completed frame.
+ * @mv_probs:		MV probabilities of the frame being coded.
+ * @old_mv_probs:	What the decoder holds before this frame's updates.
+ * @dec_mv_probs:	What the decoder holds after the last completed frame.
+ * @rc_cbr:		The frame in the hardware is rate-controlled.
+ * @rc_active:		The rate controller has a quantizer index from a frame
+ *			it scored (or its first-frame estimate).
+ * @rc_q:		The rate controller's quantizer index for the next frame.
+ * @rc_bitrate:		Target bit rate the frame in the hardware was coded for.
+ * @rc_gop:		GOP size the frame in the hardware was coded with.
+ * @rc_min_q:		Lowest quantizer index the controller may use.
+ * @rc_max_q:		Highest quantizer index the controller may use.
+ * @rc_balance:		Bits spent minus bits budgeted, bounded to one window.
+ */
+struct hantro_vp8_enc_hw_ctx {
+	struct hantro_aux_buf prob_tbl;
+	struct hantro_aux_buf prob_cnt;
+	struct hantro_aux_buf size_tbl;
+	struct hantro_aux_buf segment_map;
+	struct hantro_aux_buf mv_out;
+	struct hantro_aux_buf rec_buf[2];
+	u32 rec_cur;
+	u32 hdr_bytes;
+	u32 hw_skip;
+	u32 tag_bytes;
+	u32 dct_offset;
+	u32 dct_end;
+	u32 qp;
+	u32 frame_cnt;
+	u32 gop_counter;
+	bool key;
+	bool ref_valid;
+	bool counts_valid;
+	u8 coeff_probs[4][8][3][11];
+	u8 old_coeff_probs[4][8][3][11];
+	u8 dec_coeff_probs[4][8][3][11];
+	u8 mv_probs[2][19];
+	u8 old_mv_probs[2][19];
+	u8 dec_mv_probs[2][19];
+	bool rc_cbr;
+	bool rc_active;
+	u32 rc_q;
+	u32 rc_bitrate;
+	s32 rc_gop;
+	u32 rc_min_q;
+	u32 rc_max_q;
+	s64 rc_balance;
 };
 
 /**
@@ -358,11 +491,15 @@ struct hantro_postproc_ctx {
  * @enum_framesizes:	Enumerate possible scaled output formats.
  *			Returns zero if OK, a negative value in error cases.
  *			Optional.
+ * @frames_only:	The post-processor cannot take field pictures, so
+ *			its formats are not offered for a stream that may
+ *			carry them.
  */
 struct hantro_postproc_ops {
 	void (*enable)(struct hantro_ctx *ctx);
 	void (*disable)(struct hantro_ctx *ctx);
 	int (*enum_framesizes)(struct hantro_ctx *ctx, struct v4l2_frmsizeenum *fsize);
+	bool frames_only;
 };
 
 /**
@@ -378,6 +515,17 @@ struct hantro_postproc_ops {
  *		negative value in error cases.
  * @done:	Read back processing results and additional data from hardware.
  * @reset:	Reset the hardware in case of a timeout.
+ * @parse_header: Read a coded buffer's picture size and the CAPTURE fourcc it
+ *		decodes to. Optional; a decoder that has it gets a source change
+ *		event and the CAPTURE format set from its first picture. Returns
+ *		a negative value for a buffer it cannot decode.
+ * @reset_state: Return the codec's per-SESSION sequencing state to its
+ *		start-of-stream values without touching anything .init
+ *		allocated. Called when the queue that is NOT the coded one
+ *		starts streaming, which for an encoder is the OUTPUT queue --
+ *		the one .init and .exit never see, because
+ *		hantro_vq_is_coded() is true only for the bitstream side.
+ *		Optional and called from process context.
  */
 struct hantro_codec_ops {
 	int (*init)(struct hantro_ctx *ctx);
@@ -385,6 +533,9 @@ struct hantro_codec_ops {
 	int (*run)(struct hantro_ctx *ctx);
 	void (*done)(struct hantro_ctx *ctx);
 	void (*reset)(struct hantro_ctx *ctx);
+	void (*reset_state)(struct hantro_ctx *ctx);
+	int (*parse_header)(struct vb2_buffer *vb, u32 *width, u32 *height,
+			    u32 *fourcc);
 };
 
 /**
@@ -394,13 +545,31 @@ struct hantro_codec_ops {
  * @ROCKCHIP_VPU_ENC_FMT_YUV420SP: Y/CbCr 4:2:0 semi-planar format
  * @ROCKCHIP_VPU_ENC_FMT_YUYV422: YUV 4:2:2 packed format (YUYV)
  * @ROCKCHIP_VPU_ENC_FMT_UYVY422: YUV 4:2:2 packed format (UYVY)
+ * @ROCKCHIP_VPU_ENC_FMT_RGB888: 32-bit RGB, one pixel per word, converted to
+ *				  YUV by the encoder (Rockchip MPP's
+ *				  VEPU_FMT_RGB888); only the VEPU2 H.264
+ *				  encoder programs the conversion
  */
 enum hantro_enc_fmt {
 	ROCKCHIP_VPU_ENC_FMT_YUV420P = 0,
 	ROCKCHIP_VPU_ENC_FMT_YUV420SP = 1,
 	ROCKCHIP_VPU_ENC_FMT_YUYV422 = 2,
 	ROCKCHIP_VPU_ENC_FMT_UYVY422 = 3,
+	ROCKCHIP_VPU_ENC_FMT_RGB888 = 7,
 };
+
+/*
+ * The matrix the encoder converts RGB input by: BT.709's when the raw format
+ * asks for it, else BT.601's.
+ */
+static inline bool hantro_enc_rgb_709(const struct v4l2_pix_format_mplane *raw)
+{
+	enum v4l2_ycbcr_encoding enc = raw->ycbcr_enc;
+
+	if (enc == V4L2_YCBCR_ENC_DEFAULT)
+		enc = V4L2_MAP_YCBCR_ENC_DEFAULT(raw->colorspace);
+	return enc == V4L2_YCBCR_ENC_709 || enc == V4L2_YCBCR_ENC_XV709;
+}
 
 extern const struct hantro_variant imx8mm_vpu_g1_variant;
 extern const struct hantro_variant imx8mq_vpu_g1_variant;
@@ -413,6 +582,7 @@ extern const struct hantro_variant rk3288_vpu_variant;
 extern const struct hantro_variant rk3328_vpu_variant;
 extern const struct hantro_variant rk3399_vpu_variant;
 extern const struct hantro_variant rk3568_vepu_variant;
+extern const struct hantro_variant rk3328_vepu_variant;
 extern const struct hantro_variant rk3568_vpu_variant;
 extern const struct hantro_variant rk3588_vpu981_variant;
 extern const struct hantro_variant sama5d4_vdec_variant;
@@ -423,6 +593,7 @@ extern const struct hantro_variant stm32mp25_venc_variant;
 extern const struct hantro_postproc_ops hantro_g1_postproc_ops;
 extern const struct hantro_postproc_ops hantro_g2_postproc_ops;
 extern const struct hantro_postproc_ops rockchip_vpu981_postproc_ops;
+extern const struct hantro_postproc_ops rockchip_vpu2_postproc_ops;
 
 extern const u32 hantro_vp8_dec_mc_filter[8][6];
 
@@ -432,6 +603,7 @@ void hantro_irq_done(struct hantro_dev *vpu,
 		     enum vb2_buffer_state result);
 void hantro_start_prepare_run(struct hantro_ctx *ctx);
 void hantro_end_prepare_run(struct hantro_ctx *ctx);
+void hantro_abort_prepare_run(struct hantro_ctx *ctx);
 
 irqreturn_t hantro_g1_irq(int irq, void *dev_id);
 void hantro_g1_reset(struct hantro_ctx *ctx);
@@ -440,6 +612,22 @@ int hantro_h1_jpeg_enc_run(struct hantro_ctx *ctx);
 int rockchip_vpu2_jpeg_enc_run(struct hantro_ctx *ctx);
 void hantro_h1_jpeg_enc_done(struct hantro_ctx *ctx);
 void rockchip_vpu2_jpeg_enc_done(struct hantro_ctx *ctx);
+
+int rockchip_vpu2_h264_enc_run(struct hantro_ctx *ctx);
+void rockchip_vpu2_h264_enc_done(struct hantro_ctx *ctx);
+int rockchip_vpu2_h264_enc_init(struct hantro_ctx *ctx);
+void rockchip_vpu2_h264_enc_exit(struct hantro_ctx *ctx);
+void rockchip_vpu2_h264_enc_reset_state(struct hantro_ctx *ctx);
+int rockchip_vpu2_h264_sl_enc_run(struct hantro_ctx *ctx);
+void rockchip_vpu2_h264_sl_enc_done(struct hantro_ctx *ctx);
+int rockchip_vpu2_h264_sl_enc_init(struct hantro_ctx *ctx);
+void rockchip_vpu2_h264_sl_enc_exit(struct hantro_ctx *ctx);
+
+int rockchip_vpu2_vp8_enc_run(struct hantro_ctx *ctx);
+void rockchip_vpu2_vp8_enc_done(struct hantro_ctx *ctx);
+int rockchip_vpu2_vp8_enc_init(struct hantro_ctx *ctx);
+void rockchip_vpu2_vp8_enc_exit(struct hantro_ctx *ctx);
+void rockchip_vpu2_vp8_enc_reset_state(struct hantro_ctx *ctx);
 
 dma_addr_t hantro_h264_get_ref_buf(struct hantro_ctx *ctx,
 				   unsigned int dpb_idx);
@@ -568,8 +756,31 @@ int hantro_g1_mpeg2_dec_run(struct hantro_ctx *ctx);
 int rockchip_vpu2_mpeg2_dec_run(struct hantro_ctx *ctx);
 void hantro_mpeg2_dec_copy_qtable(u8 *qtable,
 				  const struct v4l2_ctrl_mpeg2_quantisation *ctrl);
+dma_addr_t hantro_mpeg2_get_ref(struct hantro_ctx *ctx, u64 ts,
+				const char *which, bool own_field_ref);
+void hantro_mpeg2_trace_dst(const struct v4l2_ctrl_mpeg2_picture *pic,
+			    const struct vb2_buffer *dst, dma_addr_t addr);
+void hantro_mpeg2_dec_field_order(struct hantro_ctx *ctx,
+				  const struct v4l2_ctrl_mpeg2_picture *pic,
+				  const struct vb2_buffer *dst_buf,
+				  struct hantro_mpeg2_field_order *order);
 int hantro_mpeg2_dec_init(struct hantro_ctx *ctx);
 void hantro_mpeg2_dec_exit(struct hantro_ctx *ctx);
+int rockchip_vpu2_jpeg_dec_run(struct hantro_ctx *ctx);
+int rockchip_vpu2_jpeg_dec_init(struct hantro_ctx *ctx);
+void rockchip_vpu2_jpeg_dec_exit(struct hantro_ctx *ctx);
+int rockchip_vpu2_jpeg_dec_parse_header(struct vb2_buffer *vb, u32 *width,
+					u32 *height, u32 *fourcc);
+
+int rockchip_vpu2_mpeg4_dec_run(struct hantro_ctx *ctx);
+void hantro_mpeg4_dec_copy_qtable(u8 *qtable,
+				  const struct v4l2_ctrl_mpeg4_quantisation *ctrl);
+size_t hantro_mpeg4_dec_fix_packets(u8 *dst, size_t dst_size, const u8 *src,
+				    size_t len, size_t start,
+				    unsigned int mb_count, bool strip_empty,
+				    bool widen);
+int hantro_mpeg4_dec_init(struct hantro_ctx *ctx);
+void hantro_mpeg4_dec_exit(struct hantro_ctx *ctx);
 
 int hantro_g1_vp8_dec_run(struct hantro_ctx *ctx);
 int rockchip_vpu2_vp8_dec_run(struct hantro_ctx *ctx);
@@ -583,6 +794,7 @@ void hantro_g2_vp9_dec_done(struct hantro_ctx *ctx);
 int hantro_vp9_dec_init(struct hantro_ctx *ctx);
 void hantro_vp9_dec_exit(struct hantro_ctx *ctx);
 void hantro_g2_check_idle(struct hantro_dev *vpu);
+void hantro_g2_reset(struct hantro_ctx *ctx);
 irqreturn_t hantro_g2_irq(int irq, void *dev_id);
 
 #endif /* HANTRO_HW_H_ */

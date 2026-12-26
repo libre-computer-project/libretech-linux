@@ -24,8 +24,12 @@ properties:
       - enum:
           - mediatek,mt8183-mdp3-rdma
           - mediatek,mt8188-mdp3-rdma
+          - mediatek,mt8189-mdp3-rdma
           - mediatek,mt8195-mdp3-rdma
           - mediatek,mt8195-vdo1-rdma
+      - items:
+          - const: mediatek,mt8186-mdp3-rdma
+          - const: mediatek,mt8183-mdp3-rdma
       - items:
           - const: mediatek,mt8188-vdo1-rdma
           - const: mediatek,mt8195-vdo1-rdma
@@ -102,11 +106,33 @@ allOf:
         compatible:
           contains:
             const: mediatek,mt8183-mdp3-rdma
+          not:
+            contains:
+              const: mediatek,mt8186-mdp3-rdma
 
     then:
       properties:
         clocks:
           minItems: 2
+
+        mboxes:
+          minItems: 2
+
+      required:
+        - mboxes
+        - mediatek,gce-events
+
+  # MT8186 gives RSZ1 its own clock on the RSZ1 node, so RDMA has one
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt8186-mdp3-rdma
+
+    then:
+      properties:
+        clocks:
+          maxItems: 1
 
         mboxes:
           minItems: 2

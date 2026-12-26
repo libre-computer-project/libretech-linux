@@ -38,6 +38,7 @@ enum mtk_jpeg_color {
 	MTK_JPEG_COLOR_422V		= 0x00121111,
 	MTK_JPEG_COLOR_422X2		= 0x00412121,
 	MTK_JPEG_COLOR_422VX2		= 0x00222121,
+	MTK_JPEG_COLOR_422HX2		= 0x00221212,
 	MTK_JPEG_COLOR_400		= 0x00110000
 };
 
@@ -69,7 +70,23 @@ static int mtk_jpeg_decide_format(struct mtk_jpeg_dec_param *param)
 			   (param->sampling_h[2]);
 
 	param->uv_brz_w = 0;
+	param->restack = 0;
 	switch (param->src_color) {
+	case MTK_JPEG_COLOR_422HX2:
+		/*
+		 * Y 2x2 / C 1x2 (16x16 MCU, what ffmpeg's mjpeg encoder
+		 * writes). The write-out takes 8 lines per MCU row and, per
+		 * DMA group, 128 luma and 64 chroma pixels per line, so the
+		 * lower half of the MCU cannot be written below the upper
+		 * half. The hardware is programmed as 422X2 instead (Y 4x1,
+		 * C 2x1, mtk_jpeg_dec_set_config()): the same 8 blocks in the
+		 * same order with the same tables, written side by side. The
+		 * user-visible geometry below stays the real one, and the done
+		 * handler restacks every plane (mtk_jpeg_dec_restack()).
+		 */
+		param->restack = 1;
+		param->dst_fourcc = V4L2_PIX_FMT_YUV422M;
+		break;
 	case MTK_JPEG_COLOR_444:
 		param->uv_brz_w = 1;
 		param->dst_fourcc = V4L2_PIX_FMT_YUV422M;
@@ -194,6 +211,10 @@ static int mtk_jpeg_calc_dst_size(struct mtk_jpeg_dec_param *param)
 		param->comp_size[i] = param->mem_stride[i] * ds_row_h[i] *
 				      param->mcu_h;
 	}
+
+	/* The restack programs twice the stride into 16-bit registers. */
+	if (param->restack && 2 * param->img_stride[0] > 0xffff)
+		return -1;
 
 	param->y_size = param->comp_size[0];
 	param->uv_size = param->comp_size[1];
@@ -456,25 +477,96 @@ void mtk_jpeg_dec_set_config(void __iomem *base,
 				 cfg->comp_id[2]);
 	mtk_jpeg_dec_set_q_table(base, cfg->qtbl_num[0],
 				 cfg->qtbl_num[1], cfg->qtbl_num[2]);
-	mtk_jpeg_dec_set_sampling_factor(base, cfg->comp_num,
-					 cfg->sampling_w[0],
-					 cfg->sampling_h[0],
-					 cfg->sampling_w[1],
-					 cfg->sampling_h[1],
-					 cfg->sampling_w[2],
-					 cfg->sampling_h[2]);
-	mtk_jpeg_dec_set_mem_stride(base, cfg->mem_stride[0],
-				    cfg->mem_stride[1]);
-	mtk_jpeg_dec_set_img_stride(base, cfg->img_stride[0],
-				    cfg->img_stride[1]);
+	if (cfg->restack) {
+		/*
+		 * Program 422X2 (Y 4x1, C 2x1, 4 MCUs per DMA group) at twice
+		 * the real strides: each 8-line band then holds one real
+		 * 16-line MCU row (see MTK_JPEG_COLOR_422HX2).
+		 */
+		u32 group = DIV_ROUND_UP(cfg->mcu_w, 4);
+		u32 last = cfg->mcu_w - (group - 1) * 4;
+
+		mtk_jpeg_dec_set_sampling_factor(base, cfg->comp_num,
+						 4, 1, 2, 1, 2, 1);
+		mtk_jpeg_dec_set_mem_stride(base, 2 * cfg->mem_stride[0],
+					    2 * cfg->mem_stride[1]);
+		mtk_jpeg_dec_set_img_stride(base, 2 * cfg->img_stride[0],
+					    2 * cfg->img_stride[1]);
+		mtk_jpeg_dec_set_dma_group(base, 4, group, last);
+	} else {
+		mtk_jpeg_dec_set_sampling_factor(base, cfg->comp_num,
+						 cfg->sampling_w[0],
+						 cfg->sampling_h[0],
+						 cfg->sampling_w[1],
+						 cfg->sampling_h[1],
+						 cfg->sampling_w[2],
+						 cfg->sampling_h[2]);
+		mtk_jpeg_dec_set_mem_stride(base, cfg->mem_stride[0],
+					    cfg->mem_stride[1]);
+		mtk_jpeg_dec_set_img_stride(base, cfg->img_stride[0],
+					    cfg->img_stride[1]);
+		mtk_jpeg_dec_set_dma_group(base, cfg->dma_mcu, cfg->dma_group,
+					   cfg->dma_last_mcu);
+	}
 	mtk_jpeg_dec_set_dst_bank0(base, support_34bits, fb->plane_addr[0],
 				   fb->plane_addr[1], fb->plane_addr[2]);
 	mtk_jpeg_dec_set_dst_bank1(base, support_34bits, 0, 0, 0);
-	mtk_jpeg_dec_set_dma_group(base, cfg->dma_mcu, cfg->dma_group,
-				   cfg->dma_last_mcu);
 	mtk_jpeg_dec_set_pause_mcu_idx(base, cfg->total_mcu);
 }
 EXPORT_SYMBOL_GPL(mtk_jpeg_dec_set_config);
+
+/*
+ * Restack a Y 2x2 / C 1x2 decode (programmed as 422X2) into YUV422M. Per
+ * plane of real stride S, the hardware wrote each MCU row as a band of 8
+ * lines of 2 * S bytes holding, per MCU, the upper half (q bytes: 16 luma,
+ * 8 chroma) then the lower half (q bytes). The same band is 16 lines of S
+ * bytes in YUV422M, so each band is permuted in place through one copy.
+ * The buffer is read through its kernel mapping, which for MMAP buffers on
+ * this queue is the coherent allocation the hardware wrote, so no cache
+ * sync is needed; other memory types are refused.
+ */
+static int mtk_jpeg_dec_restack(struct vb2_buffer *vb,
+				const struct mtk_jpeg_dec_param *param)
+{
+	u32 band = MTK_JPEG_DCTSIZE * 2 * param->mem_stride[0];
+	u32 i, k, j, m;
+	u8 *tmp;
+
+	if (vb->memory != VB2_MEMORY_MMAP)
+		return -EINVAL;
+
+	tmp = kvmalloc(band, GFP_KERNEL);
+	if (!tmp)
+		return -ENOMEM;
+
+	for (i = 0; i < param->comp_num && i < MTK_JPEG_COMP_MAX; i++) {
+		u32 s = param->mem_stride[i], q = i ? 8 : 16;
+		u32 len = MTK_JPEG_DCTSIZE * 2 * s;
+		u8 *p = vb2_plane_vaddr(vb, i);
+
+		if (!p) {
+			kvfree(tmp);
+			return -EFAULT;
+		}
+		for (k = 0; k < param->mcu_h; k++) {
+			u8 *b = p + k * len;
+
+			memcpy(tmp, b, len);
+			for (j = 0; j < MTK_JPEG_DCTSIZE; j++) {
+				const u8 *src = tmp + j * 2 * s;
+				u8 *top = b + j * s;
+				u8 *bot = b + (MTK_JPEG_DCTSIZE + j) * s;
+
+				for (m = 0; m < param->mcu_w; m++) {
+					memcpy(top + q * m, src + 2 * q * m, q);
+					memcpy(bot + q * m, src + 2 * q * m + q, q);
+				}
+			}
+		}
+	}
+	kvfree(tmp);
+	return 0;
+}
 
 static void mtk_jpegdec_put_buf(struct mtk_jpegdec_comp_dev *jpeg)
 {
@@ -510,6 +602,12 @@ static void mtk_jpegdec_put_buf(struct mtk_jpegdec_comp_dev *jpeg)
 			if (tmp_dst_done_buf->frame_num ==
 				ctx->last_done_frame_num) {
 				list_del(&tmp_dst_done_buf->list);
+				/* the frame that ends a drain (V4L2_DEC_CMD_STOP) */
+				if (tmp_dst_done_buf->last) {
+					tmp_dst_done_buf->last = false;
+					tmp_dst_done_buf->b.flags |= V4L2_BUF_FLAG_LAST;
+					v4l2_m2m_mark_stopped(ctx->fh.m2m_ctx);
+				}
 				v4l2_m2m_buf_done(&tmp_dst_done_buf->b,
 						  VB2_BUF_STATE_DONE);
 				ctx->last_done_frame_num++;
@@ -526,7 +624,12 @@ static void mtk_jpegdec_timeout_work(struct work_struct *work)
 		container_of(work, struct mtk_jpegdec_comp_dev,
 			     job_timeout_work.work);
 	struct mtk_jpeg_dev *master_jpeg = cjpeg->master_dev;
+	struct mtk_jpeg_ctx *ctx = cjpeg->hw_param.curr_ctx;
 	struct vb2_v4l2_buffer *src_buf, *dst_buf;
+
+	/* the IRQ completed this job already */
+	if (atomic_cmpxchg(&cjpeg->job_claim, 1, 0) != 1)
+		return;
 
 	src_buf = cjpeg->hw_param.src_buffer;
 	dst_buf = cjpeg->hw_param.dst_buffer;
@@ -535,11 +638,16 @@ static void mtk_jpegdec_timeout_work(struct work_struct *work)
 	mtk_jpeg_dec_reset(cjpeg->reg_base);
 	clk_disable_unprepare(cjpeg->jdec_clk.clks->clk);
 	pm_runtime_put(cjpeg->dev);
+	/*
+	 * Return the buffers before the core is marked idle: once it is, the
+	 * worker may hand it a new job and overwrite hw_param.
+	 */
+	v4l2_m2m_buf_done(src_buf, buf_state);
+	mtk_jpegdec_put_buf(cjpeg);
 	cjpeg->hw_state = MTK_JPEG_HW_IDLE;
 	atomic_inc(&master_jpeg->hw_rdy);
 	wake_up(&master_jpeg->hw_wq);
-	v4l2_m2m_buf_done(src_buf, buf_state);
-	mtk_jpegdec_put_buf(cjpeg);
+	mtk_jpeg_job_left_hw(master_jpeg, ctx);
 }
 
 static irqreturn_t mtk_jpegdec_hw_irq_handler(int irq, void *priv)
@@ -555,6 +663,16 @@ static irqreturn_t mtk_jpegdec_hw_irq_handler(int irq, void *priv)
 	struct mtk_jpegdec_comp_dev *jpeg = priv;
 	struct mtk_jpeg_dev *master_jpeg = jpeg->master_dev;
 
+	/*
+	 * Read and acknowledge the status first. Nothing pending: not ours
+	 * (a timeout reset the core, which may already run a newer job).
+	 * Then take the job; if the timeout work took it, it completes it.
+	 */
+	irq_status = mtk_jpeg_dec_get_int_status(jpeg->reg_base);
+	if (!irq_status)
+		return IRQ_NONE;
+	if (atomic_cmpxchg(&jpeg->job_claim, 1, 0) != 1)
+		return IRQ_HANDLED;
 	cancel_delayed_work(&jpeg->job_timeout_work);
 
 	ctx = jpeg->hw_param.curr_ctx;
@@ -562,7 +680,6 @@ static irqreturn_t mtk_jpegdec_hw_irq_handler(int irq, void *priv)
 	dst_buf = jpeg->hw_param.dst_buffer;
 	v4l2_m2m_buf_copy_metadata(src_buf, dst_buf, true);
 
-	irq_status = mtk_jpeg_dec_get_int_status(jpeg->reg_base);
 	dec_irq_ret = mtk_jpeg_dec_enum_result(irq_status);
 	if (dec_irq_ret >= MTK_JPEG_DEC_RESULT_UNDERFLOW)
 		mtk_jpeg_dec_reset(jpeg->reg_base);
@@ -577,15 +694,26 @@ static irqreturn_t mtk_jpegdec_hw_irq_handler(int irq, void *priv)
 		vb2_set_plane_payload(&dst_buf->vb2_buf, i,
 				      jpeg_src_buf->dec_param.comp_size[i]);
 
+	if (jpeg_src_buf->dec_param.restack &&
+	    mtk_jpeg_dec_restack(&dst_buf->vb2_buf, &jpeg_src_buf->dec_param)) {
+		dev_err(jpeg->dev, "cannot restack the 4:2:2 decode\n");
+		dst_buf->flags |= V4L2_BUF_FLAG_ERROR;
+	}
+
 	buf_state = VB2_BUF_STATE_DONE;
 	v4l2_m2m_buf_done(src_buf, buf_state);
 	mtk_jpegdec_put_buf(jpeg);
-	pm_runtime_put(ctx->jpeg->dev);
+	pm_runtime_put(jpeg->dev);
 	clk_disable_unprepare(jpeg->jdec_clk.clks->clk);
 
 	jpeg->hw_state = MTK_JPEG_HW_IDLE;
-	wake_up(&master_jpeg->hw_wq);
+	/*
+	 * Increment hw_rdy BEFORE waking the worker to avoid a lost wakeup --
+	 * see mtk_jpegenc_hw_irq_handler(). Match mtk_jpegdec_timeout_work().
+	 */
 	atomic_inc(&master_jpeg->hw_rdy);
+	wake_up(&master_jpeg->hw_wq);
+	mtk_jpeg_job_left_hw(master_jpeg, ctx);
 
 	return IRQ_HANDLED;
 }
@@ -599,13 +727,18 @@ static int mtk_jpegdec_hw_init_irq(struct mtk_jpegdec_comp_dev *dev)
 	if (dev->jpegdec_irq < 0)
 		return dev->jpegdec_irq;
 
-	ret = devm_request_irq(&pdev->dev,
-			       dev->jpegdec_irq,
-			       mtk_jpegdec_hw_irq_handler,
-			       0,
-			       pdev->name, dev);
+	/*
+	 * Threaded: the handler ends the job with clk_disable_unprepare(),
+	 * which takes the clk prepare mutex and may sleep.
+	 */
+	ret = devm_request_threaded_irq(&pdev->dev,
+					dev->jpegdec_irq,
+					NULL,
+					mtk_jpegdec_hw_irq_handler,
+					IRQF_ONESHOT,
+					pdev->name, dev);
 	if (ret) {
-		dev_err(&pdev->dev, "Failed to devm_request_irq %d (%d)",
+		dev_err(&pdev->dev, "Failed to request irq %d (%d)",
 			dev->jpegdec_irq, ret);
 		return ret;
 	}

@@ -352,7 +352,28 @@ static int __maybe_unused rkisp1_runtime_resume(struct device *dev)
 	return 0;
 }
 
+/*
+ * The pipeline has to stop before the sensor is suspended, and can start again
+ * only after the sensor has been resumed. Nothing orders the two devices, so do
+ * it in the phases that come before the first and after the last device.
+ */
+static int __maybe_unused rkisp1_pm_prepare(struct device *dev)
+{
+	rkisp1_capture_devs_suspend(dev_get_drvdata(dev));
+
+	return 0;
+}
+
+static void __maybe_unused rkisp1_pm_complete(struct device *dev)
+{
+	rkisp1_capture_devs_resume(dev_get_drvdata(dev));
+}
+
 static const struct dev_pm_ops rkisp1_pm_ops = {
+#ifdef CONFIG_PM_SLEEP
+	.prepare = rkisp1_pm_prepare,
+	.complete = rkisp1_pm_complete,
+#endif
 	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
 				pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(rkisp1_runtime_suspend, rkisp1_runtime_resume, NULL)
@@ -375,6 +396,15 @@ static int rkisp1_create_links(struct rkisp1_device *rkisp1)
 					    &rkisp1->isp.sd.entity,
 					    RKISP1_ISP_PAD_SINK_VIDEO,
 					    MEDIA_LNK_FL_ENABLED);
+		if (ret)
+			return ret;
+	}
+
+	if (rkisp1_has_feature(rkisp1, DMA_READ)) {
+		/* Link the memory input to the ISP, sensors come first. */
+		ret = media_create_pad_link(&rkisp1->dmarx.vnode.vdev.entity, 0,
+					    &rkisp1->isp.sd.entity,
+					    RKISP1_ISP_PAD_SINK_VIDEO, 0);
 		if (ret)
 			return ret;
 	}
@@ -422,6 +452,8 @@ static void rkisp1_entities_unregister(struct rkisp1_device *rkisp1)
 {
 	if (rkisp1_has_feature(rkisp1, MIPI_CSI2))
 		rkisp1_csi_unregister(rkisp1);
+	if (rkisp1_has_feature(rkisp1, DMA_READ))
+		rkisp1_dmarx_unregister(rkisp1);
 	rkisp1_params_unregister(rkisp1);
 	rkisp1_stats_unregister(rkisp1);
 	rkisp1_capture_devs_unregister(rkisp1);
@@ -455,6 +487,12 @@ static int rkisp1_entities_register(struct rkisp1_device *rkisp1)
 
 	if (rkisp1_has_feature(rkisp1, MIPI_CSI2)) {
 		ret = rkisp1_csi_register(rkisp1);
+		if (ret)
+			goto error;
+	}
+
+	if (rkisp1_has_feature(rkisp1, DMA_READ)) {
+		ret = rkisp1_dmarx_register(rkisp1);
 		if (ret)
 			goto error;
 	}
@@ -524,7 +562,8 @@ static const struct rkisp1_info rk3399_isp_info = {
 	.features = RKISP1_FEATURE_MIPI_CSI2
 		  | RKISP1_FEATURE_SELF_PATH
 		  | RKISP1_FEATURE_DUAL_CROP
-		  | RKISP1_FEATURE_BLS,
+		  | RKISP1_FEATURE_BLS
+		  | RKISP1_FEATURE_DMA_READ,
 	.max_width = 4416,
 	.max_height = 3312,
 };

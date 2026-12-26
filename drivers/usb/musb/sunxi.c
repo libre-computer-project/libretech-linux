@@ -21,6 +21,7 @@
 #include <linux/soc/sunxi/sunxi_sram.h>
 #include <linux/usb/musb.h>
 #include <linux/usb/of.h>
+#include <linux/usb/role.h>
 #include <linux/usb/usb_phy_generic.h>
 #include <linux/workqueue.h>
 #include "musb_core.h"
@@ -91,6 +92,9 @@ struct sunxi_glue {
 	struct work_struct	work;
 	struct extcon_dev	*extcon;
 	struct notifier_block	host_nb;
+	/* a port the DT fixes as host or peripheral: its role switch */
+	struct usb_role_switch	*role_sw;
+	enum usb_role		role;
 };
 
 /* phy_power_on / off may sleep, so we use a workqueue  */
@@ -98,6 +102,14 @@ static void sunxi_musb_work(struct work_struct *work)
 {
 	struct sunxi_glue *glue = container_of(work, struct sunxi_glue, work);
 	bool vbus_on, phy_on;
+
+	/*
+	 * PHY0's mode is the PHY's to follow even while the MUSB is disabled
+	 * (a role switch with no gadget bound): it touches no MUSB register,
+	 * and the host notifier it may raise waits for the enable below.
+	 */
+	if (test_and_clear_bit(SUNXI_MUSB_FL_PHY_MODE_PEND, &glue->flags))
+		phy_set_mode(glue->phy, glue->phy_mode);
 
 	if (!test_bit(SUNXI_MUSB_FL_ENABLED, &glue->flags))
 		return;
@@ -138,9 +150,6 @@ static void sunxi_musb_work(struct work_struct *work)
 			clear_bit(SUNXI_MUSB_FL_PHY_ON, &glue->flags);
 		}
 	}
-
-	if (test_and_clear_bit(SUNXI_MUSB_FL_PHY_MODE_PEND, &glue->flags))
-		phy_set_mode(glue->phy, glue->phy_mode);
 }
 
 static void sunxi_musb_set_vbus(struct musb *musb, int is_on)
@@ -225,6 +234,7 @@ static int sunxi_musb_init(struct musb *musb)
 	int ret;
 
 	sunxi_musb = musb;
+	glue->musb = musb;
 	musb->phy = glue->phy;
 	musb->xceiv = glue->xceiv;
 
@@ -356,6 +366,21 @@ static int sunxi_musb_set_mode(struct musb *musb, u8 mode)
 		return -EINVAL;
 	}
 
+	/*
+	 * A port the DT fixes runs dual role under its role switch, and this
+	 * is the one path that changes its role (the switch and the core's
+	 * "mode" file alike): PHY0's fixed role moves with it, so the PHY
+	 * takes the request below and keeps ignoring an HCD's. "otg" means
+	 * nothing on a port with no ID pin and leaves the role as it is.
+	 */
+	if (glue->role != USB_ROLE_NONE) {
+		if (mode == MUSB_OTG)
+			return 0;
+		sun4i_usb_phy_set_fixed_role(glue->phy, new_mode);
+		glue->role = mode == MUSB_HOST ? USB_ROLE_HOST :
+						 USB_ROLE_DEVICE;
+	}
+
 	if (musb->port1_status & USB_PORT_STAT_ENABLE)
 		musb_root_disconnect(musb);
 
@@ -382,6 +407,41 @@ static int sunxi_musb_recover(struct musb *musb)
 	schedule_work(&glue->work);
 
 	return 0;
+}
+
+/*
+ * The role switch of a port the DT fixes as host or peripheral: the MUSB runs
+ * in dual role mode under it and starts in the DT's role. No owner reports
+ * "none" here, so it keeps the role.
+ */
+static int sunxi_musb_role_set(struct usb_role_switch *sw, enum usb_role role)
+{
+	struct sunxi_glue *glue = usb_role_switch_get_drvdata(sw);
+	struct musb *musb = glue->musb;
+	unsigned long flags;
+	int ret;
+
+	if (role == USB_ROLE_NONE || role == glue->role)
+		return 0;
+	if (!musb)
+		return -EAGAIN;
+
+	spin_lock_irqsave(&musb->lock, flags);
+	ret = sunxi_musb_set_mode(musb, role == USB_ROLE_HOST ?
+				  MUSB_HOST : MUSB_PERIPHERAL);
+	spin_unlock_irqrestore(&musb->lock, flags);
+	if (ret)
+		return ret;
+
+	dev_info(glue->dev, "role %s\n", usb_role_string(role));
+	return 0;
+}
+
+static enum usb_role sunxi_musb_role_get(struct usb_role_switch *sw)
+{
+	struct sunxi_glue *glue = usb_role_switch_get_drvdata(sw);
+
+	return glue->role;
 }
 
 /*
@@ -605,7 +665,7 @@ static void sunxi_musb_writew(void __iomem *addr, unsigned offset, u16 data)
 }
 
 static const struct musb_platform_ops sunxi_musb_ops = {
-	.quirks		= MUSB_INDEXED_EP,
+	.quirks		= MUSB_INDEXED_EP | MUSB_NO_ULPI_BUSCTL,
 	.init		= sunxi_musb_init,
 	.exit		= sunxi_musb_exit,
 	.enable		= sunxi_musb_enable,
@@ -642,16 +702,63 @@ static const struct musb_fifo_cfg sunxi_musb_mode_cfg_5eps[] = {
 	MUSB_EP_FIFO_SINGLE(5, FIFO_RX, 512),
 };
 
-/* H3/V3s OTG supports only 4 endpoints */
+/*
+ * H3/V3s OTG supports only 4 endpoints. EP1 TX gets 1 KiB, so an
+ * isochronous IN endpoint can send high speed's largest packet (the
+ * vendor's UDC gives its iso endpoint 1 KiB too): the PIO path's cost is
+ * per packet, so 1 KiB packets carry about twice the bytes a second. The
+ * map stays inside 4 KiB (the vendor's size for this FIFO RAM): ep0's 64 B,
+ * 1 KiB, five 512 B and EP4's two 64 B, 3776 B.
+ */
 static const struct musb_fifo_cfg sunxi_musb_mode_cfg_4eps[] = {
-	MUSB_EP_FIFO_SINGLE(1, FIFO_TX, 512),
+	MUSB_EP_FIFO_SINGLE(1, FIFO_TX, 1024),
 	MUSB_EP_FIFO_SINGLE(1, FIFO_RX, 512),
 	MUSB_EP_FIFO_SINGLE(2, FIFO_TX, 512),
 	MUSB_EP_FIFO_SINGLE(2, FIFO_RX, 512),
 	MUSB_EP_FIFO_SINGLE(3, FIFO_TX, 512),
 	MUSB_EP_FIFO_SINGLE(3, FIFO_RX, 512),
-	MUSB_EP_FIFO_SINGLE(4, FIFO_TX, 512),
-	MUSB_EP_FIFO_SINGLE(4, FIFO_RX, 512),
+	MUSB_EP_FIFO_SINGLE(4, FIFO_TX, 64),
+	MUSB_EP_FIFO_SINGLE(4, FIFO_RX, 64),
+};
+
+/*
+ * The same RAM for a gadget of bulk endpoints only (gadget_fifo_map "bulk"):
+ * EP1 TX's 1 KiB as two 512 B halves, double-buffered, so the PIO path loads
+ * one packet while the other is sent. On the H5 usb-display's bulk IN went
+ * from 12.7-12.9 MB/s to 21.0-21.1 MB/s. No 1 KiB isochronous packet fits,
+ * which is why it is not the default.
+ */
+static const struct musb_fifo_cfg sunxi_musb_mode_cfg_4eps_bulk[] = {
+	MUSB_EP_FIFO_DOUBLE(1, FIFO_TX, 512),
+	MUSB_EP_FIFO_SINGLE(1, FIFO_RX, 512),
+	MUSB_EP_FIFO_SINGLE(2, FIFO_TX, 512),
+	MUSB_EP_FIFO_SINGLE(2, FIFO_RX, 512),
+	MUSB_EP_FIFO_SINGLE(3, FIFO_TX, 512),
+	MUSB_EP_FIFO_SINGLE(3, FIFO_RX, 512),
+	MUSB_EP_FIFO_SINGLE(4, FIFO_TX, 64),
+	MUSB_EP_FIFO_SINGLE(4, FIFO_RX, 64),
+};
+
+/*
+ * The H5's "bulk" map: EP1 and EP2 double-buffered both ways, so the PIO path
+ * unloads one OUT packet while the next lands, as well as loading one IN
+ * packet while the other is sent. It is U-Boot's layout (lc-master
+ * 9384fd892a8), under which the ALL-H3-CC H5's gadget wrote a RAM disk at
+ * 30.5-31.3 MB/s against 14.5 single-buffered. It takes ep0's 64 B, four
+ * 1 KiB pairs, two 512 B and two 64 B, 5312 B: past the vendor's 4 KiB but
+ * inside the 8 KiB the core checks (SUNXI_MUSB_RAM_BITS). The H3 cannot use
+ * it: the same double buffers silenced its U-Boot app console, and its FIFO
+ * RAM's size is unmeasured, so H3 and V3s keep the 4 KiB map above.
+ */
+static const struct musb_fifo_cfg sunxi_musb_mode_cfg_4eps_bulk_h5[] = {
+	MUSB_EP_FIFO_DOUBLE(1, FIFO_TX, 512),
+	MUSB_EP_FIFO_DOUBLE(1, FIFO_RX, 512),
+	MUSB_EP_FIFO_DOUBLE(2, FIFO_TX, 512),
+	MUSB_EP_FIFO_DOUBLE(2, FIFO_RX, 512),
+	MUSB_EP_FIFO_SINGLE(3, FIFO_TX, 512),
+	MUSB_EP_FIFO_SINGLE(3, FIFO_RX, 512),
+	MUSB_EP_FIFO_SINGLE(4, FIFO_TX, 64),
+	MUSB_EP_FIFO_SINGLE(4, FIFO_RX, 64),
 };
 
 static const struct musb_hdrc_config sunxi_musb_hdrc_config_5eps = {
@@ -667,6 +774,26 @@ static const struct musb_hdrc_config sunxi_musb_hdrc_config_5eps = {
 static const struct musb_hdrc_config sunxi_musb_hdrc_config_4eps = {
 	.fifo_cfg       = sunxi_musb_mode_cfg_4eps,
 	.fifo_cfg_size  = ARRAY_SIZE(sunxi_musb_mode_cfg_4eps),
+	.fifo_cfg_bulk  = sunxi_musb_mode_cfg_4eps_bulk,
+	.fifo_cfg_bulk_size = ARRAY_SIZE(sunxi_musb_mode_cfg_4eps_bulk),
+	.multipoint	= true,
+	.dyn_fifo	= true,
+	/* Two FIFOs per endpoint, plus ep_0. */
+	.num_eps	= (ARRAY_SIZE(sunxi_musb_mode_cfg_4eps) / 2) + 1,
+	.ram_bits	= SUNXI_MUSB_RAM_BITS,
+};
+
+/*
+ * The H5 shares the H3's compatible; only its "bulk" map differs, and only
+ * the H5's is measured as a gadget's default (mass storage, 0 stalls), so
+ * only the H5 takes it by itself for a gadget of bulk endpoints.
+ */
+static const struct musb_hdrc_config sunxi_musb_hdrc_config_4eps_h5 = {
+	.fifo_cfg       = sunxi_musb_mode_cfg_4eps,
+	.fifo_cfg_size  = ARRAY_SIZE(sunxi_musb_mode_cfg_4eps),
+	.fifo_cfg_bulk  = sunxi_musb_mode_cfg_4eps_bulk_h5,
+	.fifo_cfg_bulk_size = ARRAY_SIZE(sunxi_musb_mode_cfg_4eps_bulk_h5),
+	.fifo_cfg_bulk_auto = true,
 	.multipoint	= true,
 	.dyn_fifo	= true,
 	/* Two FIFOs per endpoint, plus ep_0. */
@@ -698,12 +825,14 @@ static int sunxi_musb_probe(struct platform_device *pdev)
 	case USB_DR_MODE_HOST:
 		pdata.mode = MUSB_HOST;
 		glue->phy_mode = PHY_MODE_USB_HOST;
+		glue->role = USB_ROLE_HOST;
 		break;
 #endif
 #if defined CONFIG_USB_MUSB_DUAL_ROLE || defined CONFIG_USB_MUSB_GADGET
 	case USB_DR_MODE_PERIPHERAL:
 		pdata.mode = MUSB_PERIPHERAL;
 		glue->phy_mode = PHY_MODE_USB_DEVICE;
+		glue->role = USB_ROLE_DEVICE;
 		break;
 #endif
 #ifdef CONFIG_USB_MUSB_DUAL_ROLE
@@ -716,6 +845,15 @@ static int sunxi_musb_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "Invalid or missing 'dr_mode' property\n");
 		return -EINVAL;
 	}
+#ifdef CONFIG_USB_MUSB_DUAL_ROLE
+	/*
+	 * A fixed role is where the port starts, as on Meson's USB glue: the
+	 * MUSB runs in dual role mode, so its UDC exists, and the role switch
+	 * registered below moves the port to the other role and back.
+	 */
+	if (glue->role != USB_ROLE_NONE)
+		pdata.mode = MUSB_OTG;
+#endif
 	pdata.platform_ops	= &sunxi_musb_ops;
 
 	cfg = of_device_get_match_data(&pdev->dev);
@@ -723,6 +861,9 @@ static int sunxi_musb_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	pdata.config = cfg->hdrc_config;
+	if (pdata.config == &sunxi_musb_hdrc_config_4eps &&
+	    of_machine_is_compatible("allwinner,sun50i-h5"))
+		pdata.config = &sunxi_musb_hdrc_config_4eps_h5;
 
 	glue->dev = &pdev->dev;
 	INIT_WORK(&glue->work, sunxi_musb_work);
@@ -795,6 +936,23 @@ static int sunxi_musb_probe(struct platform_device *pdev)
 		goto err_unregister_usb_phy;
 	}
 
+	if (pdata.mode == MUSB_OTG && glue->role != USB_ROLE_NONE) {
+		struct usb_role_switch_desc desc = {
+			.udc = &glue->musb_pdev->dev,
+			.allow_userspace_control = true,
+			.set = sunxi_musb_role_set,
+			.get = sunxi_musb_role_get,
+			.driver_data = glue,
+		};
+
+		glue->role_sw = usb_role_switch_register(&pdev->dev, &desc);
+		if (IS_ERR(glue->role_sw)) {
+			dev_warn(&pdev->dev, "no role switch: %ld\n",
+				 PTR_ERR(glue->role_sw));
+			glue->role_sw = NULL;
+		}
+	}
+
 	return 0;
 
 err_unregister_usb_phy:
@@ -807,6 +965,7 @@ static void sunxi_musb_remove(struct platform_device *pdev)
 	struct sunxi_glue *glue = platform_get_drvdata(pdev);
 	struct platform_device *usb_phy = glue->usb_phy;
 
+	usb_role_switch_unregister(glue->role_sw);
 	platform_device_unregister(glue->musb_pdev);
 	usb_phy_generic_unregister(usb_phy);
 }

@@ -19,6 +19,7 @@
 #include "mt8183-mmsys.h"
 #include "mt8186-mmsys.h"
 #include "mt8188-mmsys.h"
+#include "mt8189-mmsys.h"
 #include "mt8192-mmsys.h"
 #include "mt8195-mmsys.h"
 #include "mt8365-mmsys.h"
@@ -100,6 +101,17 @@ static const struct mtk_mmsys_driver_data mt8188_vdosys1_driver_data = {
 	.rst_tb = mmsys_mt8188_vdo1_rst_tb,
 	.num_resets = ARRAY_SIZE(mmsys_mt8188_vdo1_rst_tb),
 	.vsync_len = 1,
+};
+
+/*
+ * The MT8189 display clocks are a separate "mediatek,mt8189-dispsys" provider
+ * inside the mmsys register block, so mmsys spawns no clock driver.
+ */
+static const struct mtk_mmsys_driver_data mt8189_mmsys_driver_data = {
+	.routes = mmsys_mt8189_routing_table,
+	.num_routes = ARRAY_SIZE(mmsys_mt8189_routing_table),
+	.sw0_rst_offset = MT8189_MMSYS_SW0_RST_B,
+	.num_resets = 32,
 };
 
 static const struct mtk_mmsys_driver_data mt8188_vppsys0_driver_data = {
@@ -283,11 +295,17 @@ void mtk_mmsys_vpp_rsz_merge_config(struct device *dev, u32 id, bool enable,
 {
 	u32 reg;
 
+	/*
+	 * @id is the MERGE the RSZ feeds, identified by its id within the MERGE
+	 * type (0 = the one on SVPP2, 1 = the one on SVPP3), which is the same on
+	 * every SoC that has these switches. It is NOT the RSZ's own alias: MT8195
+	 * numbers RSZ2/RSZ3 2/3 while MT8188 numbers the same two instances 1/2.
+	 */
 	switch (id) {
-	case 2:
+	case 0:
 		reg = MT8195_SVPP2_BUF_BF_RSZ_SWITCH;
 		break;
-	case 3:
+	case 1:
 		reg = MT8195_SVPP3_BUF_BF_RSZ_SWITCH;
 		break;
 	default:
@@ -426,11 +444,16 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, mmsys);
 
-	clks = platform_device_register_data(&pdev->dev, mmsys->data->clk_driver,
-					     PLATFORM_DEVID_AUTO, NULL, 0);
-	if (IS_ERR(clks))
-		return PTR_ERR(clks);
-	mmsys->clks_pdev = clks;
+	/* MT8189 registers its display clocks from their own DT node */
+	if (mmsys->data->clk_driver) {
+		clks = platform_device_register_data(&pdev->dev, mmsys->data->clk_driver,
+						     PLATFORM_DEVID_AUTO, NULL, 0);
+		if (IS_ERR(clks))
+			return PTR_ERR(clks);
+		mmsys->clks_pdev = clks;
+	} else {
+		clks = NULL;
+	}
 
 	if (mmsys->data->is_vppsys)
 		goto out_probe_done;
@@ -469,6 +492,7 @@ static const struct of_device_id of_match_mtk_mmsys[] = {
 	{ .compatible = "mediatek,mt8188-vdosys1", .data = &mt8188_vdosys1_driver_data },
 	{ .compatible = "mediatek,mt8188-vppsys0", .data = &mt8188_vppsys0_driver_data },
 	{ .compatible = "mediatek,mt8188-vppsys1", .data = &mt8188_vppsys1_driver_data },
+	{ .compatible = "mediatek,mt8189-mmsys", .data = &mt8189_mmsys_driver_data },
 	{ .compatible = "mediatek,mt8192-mmsys", .data = &mt8192_mmsys_driver_data },
 	/* "mediatek,mt8195-mmsys" compatible is deprecated */
 	{ .compatible = "mediatek,mt8195-mmsys", .data = &mt8195_vdosys0_driver_data },

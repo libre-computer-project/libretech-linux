@@ -11,6 +11,7 @@
  * Copyright (c) 2013, Carlo Caione <carlo.caione@gmail.com>
  */
 
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/clk/sunxi-ng.h>
@@ -28,6 +29,7 @@
 #include <linux/rtc.h>
 #include <linux/slab.h>
 #include <linux/types.h>
+#include <linux/uaccess.h>
 
 /* Control register */
 #define SUN6I_LOSC_CTRL				0x0000
@@ -115,7 +117,42 @@
 #define SUN6I_YEAR_MIN				1970
 #define SUN6I_YEAR_OFF				(SUN6I_YEAR_MIN - 1900)
 
+/* The 6-bit year field's span, 1970-01-01 to 2033-12-31, in years and seconds */
+#define SUN6I_YEAR_SPAN				64
+#define SUN6I_CALENDAR_SECS			2019686400LL
+
 #define SECS_PER_DAY				(24 * 3600ULL)
+
+/*
+ * The H3/H5 RTC (RTC_LEAP_BIT_FROZEN) does not update its leap-year bit at
+ * a year rollover, and its day counter follows the bit: measured on an H5,
+ * with the bit 0 in 2028 02-28 is followed by 03-01, and with the bit 1 in a
+ * common year the chip counts a 02-29. Only set_time writes the bit, so a
+ * clock set in year W keeps W's bit for ever. The other variants are not
+ * measured and are left alone: on one that does update the bit, the read
+ * condition below can still hold and the conversion would be a day wrong.
+ *
+ * set_time therefore records W in general-purpose word 6, which a power cut
+ * clears together with the date:
+ *   bits 31..16  magic 0x4c43
+ *   bits 15..14  lost-time marker: 0 unknown, 1 lost, 2 valid. U-Boot writes
+ *                lost when it finds a power-on reset over a marker that is
+ *                not valid; a successful set (here, or U-Boot's) writes valid.
+ *                RTC_VL_READ reports lost as RTC_VL_DATA_INVALID; unknown is
+ *                not known lost, so it reports nothing.
+ *   bits  6..0   W - 1970
+ *   other bits   0
+ * read_time converts the chip's calendar (year W correct, every later year
+ * 365 + bit days) back to the Gregorian date when the record is ours, the
+ * chip's bit equals is_leap_year(W) and the displayed year is >= W; any
+ * other state is a foreign write and is returned as displayed.
+ */
+#define SUN6I_YEAR_REC_WORD			6
+#define SUN6I_YEAR_REC_MAGIC			0x4c43
+#define SUN6I_YEAR_REC_KEEP			GENMASK(15, 14)
+#define SUN6I_YEAR_REC_YEAR			GENMASK(6, 0)
+#define SUN6I_YEAR_REC_MARK_LOST		1
+#define SUN6I_YEAR_REC_MARK_VALID		2
 
 /*
  * There are other differences between models, including:
@@ -140,6 +177,8 @@ struct sun6i_rtc_clk_data {
 };
 
 #define RTC_LINEAR_DAY	BIT(0)
+/* the leap bit is not updated at a rollover (SUN6I_YEAR_REC_*) */
+#define RTC_LEAP_BIT_FROZEN	BIT(1)
 
 struct sun6i_rtc_dev {
 	struct rtc_device *rtc;
@@ -457,6 +496,51 @@ static void sun6i_rtc_setaie(int to, struct sun6i_rtc_dev *chip)
 	spin_unlock_irqrestore(&chip->lock, flags);
 }
 
+/* Days in month @mon (1..12) when February has @feb days. */
+static int sun6i_rtc_leap_mdays(int mon, int feb)
+{
+	static const unsigned char mdays[12] = {
+		31, 0, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+	};
+
+	return mon == 2 ? feb : mdays[mon - 1];
+}
+
+/*
+ * Convert the chip's displayed date to the Gregorian one, for a clock last
+ * set in year @w whose leap bit reads @b (see SUN6I_YEAR_REC_*). Leaves the
+ * date unchanged unless @b == is_leap_year(@w) and *@year >= @w. After
+ * 2033-12-31 the chip's year restarts at 1970: one below 2000 beside a later
+ * @w is that restart, and the date returned is then the real one, 2034 on.
+ */
+static void sun6i_rtc_leap_correct(int w, int b, int *year, int *mon, int *mday)
+{
+	long days = 0;
+	int y, m, shown = *year;
+
+	if (shown < 2000 && w >= 2000)
+		shown += SUN6I_YEAR_SPAN;
+	if (b != (is_leap_year(w) ? 1 : 0) || shown < w)
+		return;
+
+	/* days from w-01-01 in the chip's calendar */
+	for (y = w; y < shown; y++)
+		days += 365 + b;
+	for (m = 1; m < *mon; m++)
+		days += sun6i_rtc_leap_mdays(m, 28 + b);
+	days += *mday - 1;
+
+	/* the same count from w-01-01 in the Gregorian calendar */
+	for (y = w; days >= 365 + (is_leap_year(y) ? 1 : 0); y++)
+		days -= 365 + (is_leap_year(y) ? 1 : 0);
+	for (m = 1; days >= sun6i_rtc_leap_mdays(m, 28 + (is_leap_year(y) ? 1 : 0)); m++)
+		days -= sun6i_rtc_leap_mdays(m, 28 + (is_leap_year(y) ? 1 : 0));
+
+	*year = y;
+	*mon = m;
+	*mday = days + 1;
+}
+
 static int sun6i_rtc_gettime(struct device *dev, struct rtc_time *rtc_tm)
 {
 	struct sun6i_rtc_dev *chip = dev_get_drvdata(dev);
@@ -480,15 +564,25 @@ static int sun6i_rtc_gettime(struct device *dev, struct rtc_time *rtc_tm)
 		 */
 		rtc_time64_to_tm((date & 0xffff) * SECS_PER_DAY, rtc_tm);
 	} else {
-		rtc_tm->tm_mday = SUN6I_DATE_GET_DAY_VALUE(date);
-		rtc_tm->tm_mon  = SUN6I_DATE_GET_MON_VALUE(date) - 1;
-		rtc_tm->tm_year = SUN6I_DATE_GET_YEAR_VALUE(date);
+		int year = SUN6I_DATE_GET_YEAR_VALUE(date) + SUN6I_YEAR_MIN;
+		int mon = SUN6I_DATE_GET_MON_VALUE(date);
+		int mday = SUN6I_DATE_GET_DAY_VALUE(date);
+		u32 rec = 0;
 
-		/*
-		 * switch from (data_year->min)-relative offset to
-		 * a (1900)-relative one
-		 */
-		rtc_tm->tm_year += SUN6I_YEAR_OFF;
+		if (chip->flags & RTC_LEAP_BIT_FROZEN)
+			rec = readl(chip->base + SUN6I_GP_DATA +
+				    4 * SUN6I_YEAR_REC_WORD);
+
+		if ((rec >> 16) == SUN6I_YEAR_REC_MAGIC)
+			sun6i_rtc_leap_correct(SUN6I_YEAR_MIN +
+					       (rec & SUN6I_YEAR_REC_YEAR),
+					       SUN6I_LEAP_GET_VALUE(date),
+					       &year, &mon, &mday);
+
+		rtc_tm->tm_mday = mday;
+		rtc_tm->tm_mon  = mon - 1;
+		/* switch from the hardware's 1970 base to a 1900 one */
+		rtc_tm->tm_year = year - 1900;
 	}
 
 	rtc_tm->tm_sec  = SUN6I_TIME_GET_SEC_VALUE(time);
@@ -549,6 +643,18 @@ static int sun6i_rtc_setalarm(struct device *dev, struct rtc_wkalrm *wkalrm)
 		}
 
 		time_now = rtc_tm_to_time64(&tm_now);
+
+		/*
+		 * With a start-year the core maps the end of the window onto
+		 * the years below it, so an alarm past the calendar's wrap
+		 * (2034-01-01) arrives as an earlier date than now. The core
+		 * has refused real past times already; one that slipped into
+		 * the past since is seconds behind, not a day.
+		 */
+		if (chip->rtc->offset_secs &&
+		    time_now - time_set > (time64_t)SECS_PER_DAY)
+			time_now -= SUN6I_CALENDAR_SECS;
+
 		if (time_set <= time_now) {
 			dev_err(dev, "Date to set in the past\n");
 			return -EINVAL;
@@ -627,6 +733,23 @@ static int sun6i_rtc_settime(struct device *dev, struct rtc_time *rtc_tm)
 		return -EBUSY;
 	}
 
+	/*
+	 * Record the year being written before the date itself: a reset
+	 * between the two then leaves the new record beside the old date, which
+	 * the read leaves alone when that date is from an earlier year
+	 * (displayed year < W), rather than an old record beside the new date.
+	 * tm_year is 1970-based here.
+	 */
+	if (chip->flags & RTC_LEAP_BIT_FROZEN) {
+		void __iomem *reg = chip->base + SUN6I_GP_DATA +
+				    4 * SUN6I_YEAR_REC_WORD;
+		u32 rec = readl(reg) & SUN6I_YEAR_REC_KEEP;
+
+		rec |= SUN6I_YEAR_REC_MAGIC << 16;
+		rec |= rtc_tm->tm_year & SUN6I_YEAR_REC_YEAR;
+		writel(rec, reg);
+	}
+
 	writel(time, chip->base + SUN6I_RTC_HMS);
 
 	/*
@@ -655,7 +778,35 @@ static int sun6i_rtc_settime(struct device *dev, struct rtc_time *rtc_tm)
 		return -ETIMEDOUT;
 	}
 
+	/* only a set that completed labels the clock valid */
+	if (chip->flags & RTC_LEAP_BIT_FROZEN) {
+		void __iomem *reg = chip->base + SUN6I_GP_DATA +
+				    4 * SUN6I_YEAR_REC_WORD;
+		u32 rec = readl(reg) & ~SUN6I_YEAR_REC_KEEP;
+
+		writel(rec | FIELD_PREP(SUN6I_YEAR_REC_KEEP,
+					SUN6I_YEAR_REC_MARK_VALID), reg);
+	}
+
 	return 0;
+}
+
+static int sun6i_rtc_ioctl(struct device *dev, unsigned int cmd,
+			   unsigned long arg)
+{
+	struct sun6i_rtc_dev *chip = dev_get_drvdata(dev);
+	unsigned int vl = 0;
+	u32 rec;
+
+	if (cmd != RTC_VL_READ || !(chip->flags & RTC_LEAP_BIT_FROZEN))
+		return -ENOIOCTLCMD;
+
+	rec = readl(chip->base + SUN6I_GP_DATA + 4 * SUN6I_YEAR_REC_WORD);
+	if ((rec >> 16) == SUN6I_YEAR_REC_MAGIC &&
+	    FIELD_GET(SUN6I_YEAR_REC_KEEP, rec) == SUN6I_YEAR_REC_MARK_LOST)
+		vl = RTC_VL_DATA_INVALID;
+
+	return put_user(vl, (unsigned int __user *)arg);
 }
 
 static int sun6i_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled)
@@ -673,7 +824,8 @@ static const struct rtc_class_ops sun6i_rtc_ops = {
 	.set_time		= sun6i_rtc_settime,
 	.read_alarm		= sun6i_rtc_getalarm,
 	.set_alarm		= sun6i_rtc_setalarm,
-	.alarm_irq_enable	= sun6i_rtc_alarm_irq_enable
+	.alarm_irq_enable	= sun6i_rtc_alarm_irq_enable,
+	.ioctl			= sun6i_rtc_ioctl,
 };
 
 static int sun6i_rtc_nvmem_read(void *priv, unsigned int offset, void *_val, size_t bytes)
@@ -709,7 +861,6 @@ static struct nvmem_config sun6i_rtc_nvmem_cfg = {
 	.stride		= 4,
 };
 
-#ifdef CONFIG_PM_SLEEP
 /* Enable IRQ wake on suspend, to wake up from RTC. */
 static int sun6i_rtc_suspend(struct device *dev)
 {
@@ -722,7 +873,7 @@ static int sun6i_rtc_suspend(struct device *dev)
 }
 
 /* Disable IRQ wake on resume. */
-static int sun6i_rtc_resume(struct device *dev)
+static int __maybe_unused sun6i_rtc_resume(struct device *dev)
 {
 	struct sun6i_rtc_dev *chip = dev_get_drvdata(dev);
 
@@ -731,7 +882,6 @@ static int sun6i_rtc_resume(struct device *dev)
 
 	return 0;
 }
-#endif
 
 static SIMPLE_DEV_PM_OPS(sun6i_rtc_pm_ops,
 	sun6i_rtc_suspend, sun6i_rtc_resume);
@@ -836,7 +986,7 @@ static int sun6i_rtc_probe(struct platform_device *pdev)
 	if (chip->flags & RTC_LINEAR_DAY)
 		chip->rtc->range_max = (65536 * SECS_PER_DAY) - 1;
 	else
-		chip->rtc->range_max = 2019686399LL; /* 2033-12-31 23:59:59 */
+		chip->rtc->range_max = SUN6I_CALENDAR_SECS - 1; /* 2033-12-31 23:59:59 */
 
 	ret = devm_rtc_register_device(chip->rtc);
 	if (ret)
@@ -850,6 +1000,11 @@ static int sun6i_rtc_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static void sun6i_rtc_shutdown(struct platform_device *pdev)
+{
+	sun6i_rtc_suspend(&pdev->dev);
+}
+
 /*
  * As far as RTC functionality goes, all models are the same. The
  * datasheets claim that different models have different number of
@@ -859,10 +1014,14 @@ static int sun6i_rtc_probe(struct platform_device *pdev)
 static const struct of_device_id sun6i_rtc_dt_ids[] = {
 	{ .compatible = "allwinner,sun6i-a31-rtc" },
 	{ .compatible = "allwinner,sun8i-a23-rtc" },
-	{ .compatible = "allwinner,sun8i-h3-rtc" },
+	{ .compatible = "allwinner,sun8i-h3-rtc",
+		.data = (void *)RTC_LEAP_BIT_FROZEN },
 	{ .compatible = "allwinner,sun8i-r40-rtc" },
 	{ .compatible = "allwinner,sun8i-v3-rtc" },
-	{ .compatible = "allwinner,sun50i-h5-rtc" },
+	/* the A64 falls back to the H3 compatible; it is not measured */
+	{ .compatible = "allwinner,sun50i-a64-rtc" },
+	{ .compatible = "allwinner,sun50i-h5-rtc",
+		.data = (void *)RTC_LEAP_BIT_FROZEN },
 	{ .compatible = "allwinner,sun50i-h6-rtc" },
 	{ .compatible = "allwinner,sun50i-h616-rtc",
 		.data = (void *)RTC_LINEAR_DAY },
@@ -874,6 +1033,7 @@ MODULE_DEVICE_TABLE(of, sun6i_rtc_dt_ids);
 
 static struct platform_driver sun6i_rtc_driver = {
 	.probe		= sun6i_rtc_probe,
+	.shutdown	= sun6i_rtc_shutdown,
 	.driver		= {
 		.name		= "sun6i-rtc",
 		.of_match_table = sun6i_rtc_dt_ids,

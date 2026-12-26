@@ -51,6 +51,7 @@ struct regulator {
 	int uA_load;
 	unsigned int enable_count;
 	unsigned int deferred_disables;
+	unsigned int suspend_holds;
 	struct regulator_voltage voltage[REGULATOR_STATES_NUM];
 	const char *supply_name;
 	struct device_attribute dev_attr;

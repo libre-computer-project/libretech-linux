@@ -133,10 +133,18 @@ static void system_heap_unmap_dma_buf(struct dma_buf_attachment *attachment,
 				      struct sg_table *table,
 				      enum dma_data_direction direction)
 {
+	struct system_heap_buffer *buffer = attachment->dmabuf->priv;
 	struct dma_heap_attachment *a = attachment->priv;
 
+	/*
+	 * This makes the CPU see what the device wrote. Do it under the lock, so
+	 * that begin_cpu_access() waits for it: that skips this attachment once
+	 * it is no longer mapped.
+	 */
+	mutex_lock(&buffer->lock);
 	a->mapped = false;
 	dma_unmap_sgtable(attachment->dev, table, direction, 0);
+	mutex_unlock(&buffer->lock);
 }
 
 static int system_heap_dma_buf_begin_cpu_access(struct dma_buf *dmabuf,

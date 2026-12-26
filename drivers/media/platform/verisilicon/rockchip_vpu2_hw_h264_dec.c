@@ -243,7 +243,7 @@ static void set_params(struct hantro_ctx *ctx, struct vb2_v4l2_buffer *src_buf)
 	      VDPU_REG_WRITE_MVS_E((sps->profile_idc > 66) && dec_param->nal_ref_idc) |
 	      VDPU_REG_SEQ_MBAFF_E(sps->flags & V4L2_H264_SPS_FLAG_MB_ADAPTIVE_FRAME_FIELD) |
 	      VDPU_REG_PICORD_COUNT_E(sps->profile_idc > 66) |
-	      VDPU_REG_DEC_TIMEOUT_E(1) |
+	      VDPU_REG_DEC_TIMEOUT_E(0) |	/* see rockchip_vpu2_vdpu_irq() */
 	      VDPU_REG_DEC_CLK_GATE_E(1);
 	vdpu_write_relaxed(vpu, reg, VDPU_SWREG(57));
 
@@ -467,14 +467,31 @@ static void set_buffers(struct hantro_ctx *ctx, struct vb2_v4l2_buffer *src_buf)
 int rockchip_vpu2_h264_dec_run(struct hantro_ctx *ctx)
 {
 	struct hantro_dev *vpu = ctx->dev;
+	const struct v4l2_ctrl_h264_sps *sps;
 	struct vb2_v4l2_buffer *src_buf;
-	u32 reg;
+	u32 reg, height_mbs;
 	int ret;
 
 	/* Prepare the H264 decoder context. */
 	ret = hantro_h264_dec_prepare_run(ctx);
 	if (ret)
 		return ret;
+
+	/*
+	 * The hardware is programmed with the format's size. A picture of
+	 * another size, like one under the 48x48 minimum the format is rounded
+	 * up to, decodes wrong and can make the hardware read outside its
+	 * buffers.
+	 */
+	sps = ctx->h264_dec.ctrls.sps;
+	height_mbs = sps->pic_height_in_map_units_minus1 + 1;
+	if (!(sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY))
+		height_mbs *= 2;
+	if (sps->pic_width_in_mbs_minus1 + 1 != MB_WIDTH(ctx->src_fmt.width) ||
+	    height_mbs != MB_HEIGHT(ctx->src_fmt.height)) {
+		hantro_abort_prepare_run(ctx);
+		return -EINVAL;
+	}
 
 	src_buf = hantro_get_src_buf(ctx);
 	set_params(ctx, src_buf);

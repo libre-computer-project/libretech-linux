@@ -52,11 +52,16 @@ struct v4l2_subdev_stream_config {
 
 #if defined(CONFIG_VIDEO_V4L2_SUBDEV_API)
 /*
- * The Streams API is an experimental feature. To use the Streams API, set
- * 'v4l2_subdev_enable_streams_api' to 1 below.
+ * The Streams API is an experimental feature, off by default. A system whose
+ * camera stack routes streams inside a subdevice (the Mali-C55 resizer's RAW
+ * bypass route, for one) turns it on with videodev.subdev_streams_api=1 on
+ * the command line, or at run time before the subdevices are opened.
  */
 
 static bool v4l2_subdev_enable_streams_api;
+module_param_named(subdev_streams_api, v4l2_subdev_enable_streams_api, bool, 0644);
+MODULE_PARM_DESC(subdev_streams_api,
+		 "Enable the experimental subdev Streams API (routing, multiplexed streams); default off");
 #endif
 
 /*
@@ -2505,6 +2510,10 @@ int v4l2_subdev_s_stream_helper(struct v4l2_subdev *sd, int enable)
 	struct media_pad *pad;
 	u64 source_mask = 0;
 	int pad_index = -1;
+
+	if (WARN_ON(!v4l2_subdev_has_op(sd, pad, enable_streams) ||
+		    !v4l2_subdev_has_op(sd, pad, disable_streams)))
+		return -ENOIOCTLCMD;
 
 	/*
 	 * Find the source pad. This helper is meant for subdevs that have a

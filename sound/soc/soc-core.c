@@ -462,8 +462,7 @@ static void soc_free_pcm_runtime(struct snd_soc_pcm_runtime *rtd)
 
 	list_del(&rtd->list);
 
-	if (delayed_work_pending(&rtd->delayed_work))
-		flush_delayed_work(&rtd->delayed_work);
+	flush_delayed_work(&rtd->delayed_work);
 	snd_soc_pcm_component_free(rtd);
 
 	/*
@@ -1579,11 +1578,17 @@ static void soc_set_name_prefix(struct snd_soc_card *card,
 	component->name_prefix = str;
 }
 
-static void soc_remove_component(struct snd_soc_component *component,
+static void soc_remove_component(struct snd_soc_card *card,
+				 struct snd_soc_component *component,
 				 int probed)
 {
-
-	if (!component->card)
+	/*
+	 * Only the card a component is bound to may remove it. When a card
+	 * fails to bind because one of its components is already bound to
+	 * another card, its cleanup still walks that component; removing it
+	 * would unlink it from the other card and free its DAPM context.
+	 */
+	if (component->card != card)
 		return;
 
 	if (probed)
@@ -1684,7 +1689,7 @@ static int soc_probe_component(struct snd_soc_card *card,
 
 err_probe:
 	if (ret < 0)
-		soc_remove_component(component, probed);
+		soc_remove_component(card, component, probed);
 
 	return ret;
 }
@@ -1731,7 +1736,7 @@ static void soc_remove_link_components(struct snd_soc_card *card)
 				if (component->driver->remove_order != order)
 					continue;
 
-				soc_remove_component(component, 1);
+				soc_remove_component(card, component, 1);
 			}
 		}
 	}
@@ -1766,7 +1771,8 @@ static void soc_unbind_aux_dev(struct snd_soc_card *card)
 	for_each_card_auxs_safe(card, component, _component) {
 		/* for snd_soc_component_init() */
 		snd_soc_component_set_aux(component, NULL);
-		list_del(&component->card_aux_list);
+		/* empty again, so soc_bind_aux_dev() can tell it is free */
+		list_del_init(&component->card_aux_list);
 	}
 }
 
@@ -1781,6 +1787,23 @@ static int soc_bind_aux_dev(struct snd_soc_card *card)
 		component = soc_find_component(&aux->dlc);
 		if (!component)
 			return -EPROBE_DEFER;
+
+		/*
+		 * card_aux_list holds one card's list at a time: a component
+		 * that is already another card's aux device cannot be added
+		 * to this card's list without corrupting that card's.
+		 * -EBUSY is not a deferral: a card refused here stays unbound
+		 * after the other card releases the component, until it is
+		 * bound again by hand.
+		 */
+		if (!list_empty(&component->card_aux_list) ||
+		    (component->card && component->card != card)) {
+			dev_err(card->dev,
+				"ASoC: aux device \"%s\" is already in use by card \"%s\"\n",
+				component->name,
+				component->card ? component->card->name : "(unbound)");
+			return -EBUSY;
+		}
 
 		/* for snd_soc_component_init() */
 		snd_soc_component_set_aux(component, aux);
@@ -1818,7 +1841,7 @@ static void soc_remove_aux_devices(struct snd_soc_card *card)
 	for_each_comp_order(order) {
 		for_each_card_auxs_safe(card, comp, _comp) {
 			if (comp->driver->remove_order == order)
-				soc_remove_component(comp, 1);
+				soc_remove_component(card, comp, 1);
 		}
 	}
 }
@@ -1861,11 +1884,14 @@ static void cleanup_dmi_name(char *name)
 
 /*
  * Check if a DMI field is valid, i.e. not containing any string
- * in the black list.
+ * in the black list and not the empty string.
  */
 static int is_dmi_valid(const char *field)
 {
 	int i = 0;
+
+	if (!field[0])
+		return 0;
 
 	while (dmi_blacklist[i]) {
 		if (strstr(field, dmi_blacklist[i]))
@@ -2119,6 +2145,9 @@ static void soc_cleanup_card_resources(struct snd_soc_card *card)
 	for_each_card_rtds(card, rtd)
 		if (rtd->initialized)
 			snd_soc_link_exit(rtd);
+	/* flush delayed work before removing DAIs and DAPM widgets */
+	snd_soc_flush_all_delayed_work(card);
+
 	/* remove and free each DAI */
 	soc_remove_link_dais(card);
 	soc_remove_link_components(card);
@@ -2840,6 +2869,7 @@ int snd_soc_component_initialize(struct snd_soc_component *component,
 	INIT_LIST_HEAD(&component->dobj_list);
 	INIT_LIST_HEAD(&component->card_list);
 	INIT_LIST_HEAD(&component->list);
+	INIT_LIST_HEAD(&component->card_aux_list);
 	mutex_init(&component->io_mutex);
 
 	if (!component->name) {
@@ -3596,7 +3626,17 @@ int snd_soc_of_get_dlc(struct device_node *of_node,
 	if (ret)
 		return ret;
 
-	return snd_soc_get_dlc(args, dlc);
+	/*
+	 * On success dlc->of_node keeps the reference the phandle parse
+	 * took, and the caller puts it. On failure (most often -EPROBE_DEFER,
+	 * the DAI's component not registered yet) nothing keeps it: put it
+	 * here, or every deferred probe leaks one.
+	 */
+	ret = snd_soc_get_dlc(args, dlc);
+	if (ret)
+		of_node_put(args->np);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(snd_soc_of_get_dlc);
 
@@ -3619,8 +3659,11 @@ int snd_soc_of_get_dai_name(struct device_node *of_node,
 	struct snd_soc_dai_link_component dlc;
 	int ret = snd_soc_of_get_dlc(of_node, NULL, &dlc, index);
 
-	if (ret == 0)
+	if (ret == 0) {
 		*dai_name = dlc.dai_name;
+		/* only the name is returned; nothing keeps the node */
+		of_node_put(dlc.of_node);
+	}
 
 	return ret;
 }
@@ -3695,6 +3738,18 @@ void snd_soc_of_put_dai_link_codecs(struct snd_soc_dai_link *dai_link)
 }
 EXPORT_SYMBOL_GPL(snd_soc_of_put_dai_link_codecs);
 
+/* dai_name belongs to the component, which can unbind before the card. */
+static int snd_soc_of_dup_dai_name(struct device *dev,
+				   struct snd_soc_dai_link_component *dlc)
+{
+	if (!dlc->dai_name)
+		return 0;
+
+	dlc->dai_name = devm_kstrdup_const(dev, dlc->dai_name, GFP_KERNEL);
+
+	return dlc->dai_name ? 0 : -ENOMEM;
+}
+
 /*
  * snd_soc_of_get_dai_link_codecs - Parse a list of CODECs in the devicetree
  * @dev: Card device
@@ -3724,6 +3779,8 @@ int snd_soc_of_get_dai_link_codecs(struct device *dev,
 	/* Parse the list */
 	for_each_link_codecs(dai_link, index, component) {
 		ret = snd_soc_of_get_dlc(of_node, NULL, component, index);
+		if (!ret)
+			ret = snd_soc_of_dup_dai_name(dev, component);
 		if (ret)
 			goto err;
 	}
@@ -3779,6 +3836,8 @@ int snd_soc_of_get_dai_link_cpus(struct device *dev,
 	/* Parse the list */
 	for_each_link_cpus(dai_link, index, component) {
 		ret = snd_soc_of_get_dlc(of_node, NULL, component, index);
+		if (!ret)
+			ret = snd_soc_of_dup_dai_name(dev, component);
 		if (ret)
 			goto err;
 	}

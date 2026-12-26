@@ -568,6 +568,7 @@ static void suspend_finish(void)
  */
 static int enter_state(suspend_state_t state)
 {
+	bool slept = false;
 	int error;
 
 	trace_suspend_resume(TPS("suspend_enter"), state, true);
@@ -583,6 +584,14 @@ static int enter_state(suspend_state_t state)
 	}
 	if (!mutex_trylock(&system_transition_mutex))
 		return -EBUSY;
+
+	/* from here on a wake request aborts this suspend, the sync included */
+	pm_suspend_start_mark(true);
+
+	pm_wake_reason_begin();
+
+	/* before anything is frozen or prepared: may move deep to s2idle */
+	state = pm_wake_depth_decide(state);
 
 	if (state == PM_SUSPEND_TO_IDLE)
 		s2idle_begin();
@@ -605,12 +614,17 @@ static int enter_state(suspend_state_t state)
 	trace_suspend_resume(TPS("suspend_enter"), state, false);
 	pm_pr_dbg("Suspending system (%s)\n", mem_sleep_labels[state]);
 	error = suspend_devices_and_enter(state);
+	slept = !error && pm_test_level == TEST_NONE;
 
  Finish:
 	events_check_enabled = false;
 	pm_pr_dbg("Finishing wakeup.\n");
 	suspend_finish();
  Unlock:
+	pm_suspend_start_mark(false);
+	pm_wake_depth_finish();
+	if (slept)
+		pm_wake_reason_end();
 	mutex_unlock(&system_transition_mutex);
 	return error;
 }

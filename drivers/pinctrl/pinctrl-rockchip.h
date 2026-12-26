@@ -446,11 +446,13 @@ struct rockchip_pin_group {
  * @name: name of the pin function, used to lookup the function.
  * @groups: one or more names of pin groups that provide this function.
  * @ngroups: number of groups included in @groups.
+ * @groups_cap: slots in @groups, the spare ones for groups added at runtime.
  */
 struct rockchip_pmx_func {
 	const char		*name;
 	const char		**groups;
 	u8			ngroups;
+	u8			groups_cap;
 };
 
 struct rockchip_pinctrl {
@@ -466,6 +468,15 @@ struct rockchip_pinctrl {
 	unsigned int			ngroups;
 	struct rockchip_pmx_func	*functions;
 	unsigned int			nfunctions;
+	/*
+	 * Groups a DT overlay adds after probe go in spare slots of groups[]
+	 * and functions[], which never move. An entry is written before the
+	 * count that makes it visible is published (release); readers load
+	 * the count (acquire) first. dyn_lock serialises the adders.
+	 */
+	unsigned int			groups_cap;
+	unsigned int			functions_cap;
+	struct mutex			dyn_lock;
 };
 
 #endif

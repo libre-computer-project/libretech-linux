@@ -19,6 +19,8 @@ struct acpi_ffh_data {
 				struct arm_smccc_1_2_regs *res);
 };
 
+static acpi_ffh_custom_handler_t ffh_custom_handler;
+
 int acpi_ffh_address_space_arch_setup(void *handler_ctxt, void **region_ctxt)
 {
 	enum arm_smccc_conduit conduit;
@@ -100,8 +102,29 @@ int acpi_ffh_address_space_arch_handler(acpi_integer *value, void *region_contex
 			memcpy(value, r, ffh_ctxt->info.length);
 		}
 	} else {
-		ret = AE_ERROR;
+		acpi_ffh_custom_handler_t handler = READ_ONCE(ffh_custom_handler);
+		int err;
+
+		if (!handler)
+			return AE_ERROR;
+		err = handler(&ffh_ctxt->info, value, region_context);
+		if (err) {
+			pr_err("ARM FFH custom offset handler returned error=%d\n", err);
+			ret = AE_ERROR;
+		}
 	}
 
 	return ret;
 }
+
+/*
+ * A platform driver may own the FFH offsets the specification leaves free
+ * (anything but 0 and 1). The DGX Spark's EC services use one to reach the EC
+ * over FF-A (drivers/platform/arm64/nvidia-ffa-ec.c). NULL unregisters.
+ */
+int acpi_arm64_ffh_update_custom_offset_handler(acpi_ffh_custom_handler_t handler)
+{
+	WRITE_ONCE(ffh_custom_handler, handler);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(acpi_arm64_ffh_update_custom_offset_handler);

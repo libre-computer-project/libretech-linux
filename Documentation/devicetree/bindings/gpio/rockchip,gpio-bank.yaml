@@ -33,6 +33,8 @@ properties:
 
   gpio-line-names: true
 
+  gpio-reserved-ranges: true
+
   "#gpio-cells":
     const: 2
 

@@ -42,6 +42,22 @@ struct xe_pat_ops;
 struct xe_pxp;
 struct xe_vram_region;
 
+/**
+ * enum xe_wedged_mode - possible wedged modes
+ * @XE_WEDGED_MODE_NEVER: Device will never be declared wedged.
+ * @XE_WEDGED_MODE_UPON_CRITICAL_ERROR: Device will be declared wedged only
+ *	when critical error occurs like GT reset failure or firmware failure.
+ *	This is the default mode.
+ * @XE_WEDGED_MODE_UPON_ANY_HANG_NO_RESET: Device will be declared wedged on
+ *	any hang. In this mode, engine resets are disabled to avoid automatic
+ *	recovery attempts. This mode is primarily intended for debugging hangs.
+ */
+enum xe_wedged_mode {
+	XE_WEDGED_MODE_NEVER = 0,
+	XE_WEDGED_MODE_UPON_CRITICAL_ERROR = 1,
+	XE_WEDGED_MODE_UPON_ANY_HANG_NO_RESET = 2,
+};
+
 #define XE_BO_INVALID_OFFSET	LONG_MAX
 
 #define GRAPHICS_VER(xe) ((xe)->info.graphics_verx100 / 100)
@@ -289,6 +305,8 @@ struct xe_device {
 		 * pcode mailbox commands.
 		 */
 		u8 has_mbx_power_limits:1;
+		/** @info.has_page_reclaim_hw_assist: Device supports page reclamation feature */
+		u8 has_page_reclaim_hw_assist:1;
 		/** @info.has_pxp: Device has PXP support */
 		u8 has_pxp:1;
 		/** @info.has_range_tlb_inval: Has range based TLB invalidations */
@@ -434,7 +452,7 @@ struct xe_device {
 	/** @unordered_wq: used to serialize unordered work */
 	struct workqueue_struct *unordered_wq;
 
-	/** @destroy_wq: used to serialize user destroy work, like queue */
+	/** @destroy_wq: used to serialize SVM pagemap destroy work */
 	struct workqueue_struct *destroy_wq;
 
 	/** @tiles: device tiles */
@@ -545,6 +563,31 @@ struct xe_device {
 	/** @pxp: Encapsulate Protected Xe Path support */
 	struct xe_pxp *pxp;
 
+	/**
+	 * @p2p_freq: GT frequency hold for peer dma-buf traffic.
+	 * A peer read does not submit a job, so SLPC otherwise stays at RPn.
+	 * Pin holders request RP0 and block GuC RC. Import holders request the
+	 * operational maximum and leave RC alone. The saved minimum is taken
+	 * once, on the transition from no holders to one, so the two paths
+	 * cannot overwrite each other's restore value.
+	 */
+	struct {
+		/** @p2p_freq.lock: serializes holders and the program below */
+		struct mutex lock;
+		/** @p2p_freq.holders: live peer2peer VRAM pins */
+		unsigned int holders;
+		/** @p2p_freq.import_holders: imported dma-bufs mapped for device DMA */
+		unsigned int import_holders;
+		/** @p2p_freq.saved_min: min freq before the first hold, per GT id */
+		u32 saved_min[8];
+		/** @p2p_freq.saved: saved_min[id] is valid */
+		bool saved[8];
+		/** @p2p_freq.raised: this GT's min was moved up */
+		bool raised[8];
+		/** @p2p_freq.rc_blocked: GuC RC was taken off this GT for a pin */
+		bool rc_blocked[8];
+	} p2p_freq;
+
 	/** @needs_flr_on_fini: requests function-reset on fini */
 	bool needs_flr_on_fini;
 
@@ -556,6 +599,8 @@ struct xe_device {
 		int mode;
 		/** @wedged.method: Recovery method to be sent in the drm device wedged uevent */
 		unsigned long method;
+		/** @wedged.inconsistent_reset: Inconsistent reset policy state between GTs */
+		bool inconsistent_reset;
 	} wedged;
 
 	/** @bo_device: Struct to control async free of BOs */

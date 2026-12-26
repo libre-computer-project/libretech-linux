@@ -73,6 +73,17 @@ properties:
       - keep
     default: off
 
+  suspend-state:
+    description:
+      The state the LED is driven to when the system suspends, for an LED the
+      core suspends (not one with retain-state-suspended), restored at resume.
+      "on" shows the board is suspended where nothing else would.
+    $ref: /schemas/types.yaml#/definitions/string
+    enum:
+      - on
+      - off
+    default: off
+
   linux,default-trigger:
     description:
       This parameter, if present, is a string defining the trigger assigned to

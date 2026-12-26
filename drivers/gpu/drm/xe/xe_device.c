@@ -423,12 +423,35 @@ struct xe_device *xe_device_create(struct pci_dev *pdev,
 {
 	struct xe_device *xe;
 	int err;
+	/*
+	 * Compute-only load (probe_display=0 or CONFIG_DRM_XE_DISPLAY=n)
+	 * must leave the firmware/EFI framebuffer alone. aperture_remove
+	 * tears down efifb + deactivates the VGA console; with no xe
+	 * display path to replace it, the panel freezes and GDM/Xorg
+	 * loop forever (no /dev/fb*, no KMS).
+	 *
+	 * Measured 2026-07-18 on a Lunar Lake laptop (LNL 8086:64a0):
+	 *   fb0: EFI VGA frame buffer device  (1920x1200)
+	 *   xe: nomodeset active; loading compute-only
+	 *   Console: switching to colour dummy device 80x25
+	 *   xe ...: vgaarb: deactivate vga console
+	 *   -> /dev/fb0 gone; GNOME Shell/Xorg fail in a restart storm.
+	 *
+	 * Matches probe_display MODULE_PARM_DESC: display HW "left
+	 * untouched" when not probed. Full KMS path still removes
+	 * conflicting FBs as before.
+	 */
+	bool probe_display = IS_ENABLED(CONFIG_DRM_XE_DISPLAY) &&
+			     xe_modparam.probe_display;
 
 	xe_display_driver_set_hooks(&driver);
 
-	err = aperture_remove_conflicting_pci_devices(pdev, driver.name);
-	if (err)
-		return ERR_PTR(err);
+	if (probe_display) {
+		err = aperture_remove_conflicting_pci_devices(pdev,
+							     driver.name);
+		if (err)
+			return ERR_PTR(err);
+	}
 
 	xe = devm_drm_dev_alloc(&pdev->dev, &driver, struct xe_device, drm);
 	if (IS_ERR(xe))
@@ -487,7 +510,7 @@ struct xe_device *xe_device_create(struct pci_dev *pdev,
 						       WQ_MEM_RECLAIM);
 	xe->ordered_wq = alloc_ordered_workqueue("xe-ordered-wq", 0);
 	xe->unordered_wq = alloc_workqueue("xe-unordered-wq", 0, 0);
-	xe->destroy_wq = alloc_workqueue("xe-destroy-wq", 0, 0);
+	xe->destroy_wq = alloc_workqueue("xe-destroy-wq", WQ_MEM_RECLAIM, 0);
 	if (!xe->ordered_wq || !xe->unordered_wq ||
 	    !xe->preempt_fence_wq || !xe->destroy_wq) {
 		/*
@@ -500,6 +523,10 @@ struct xe_device *xe_device_create(struct pci_dev *pdev,
 	}
 
 	err = drmm_mutex_init(&xe->drm, &xe->pmt.lock);
+	if (err)
+		goto err;
+
+	err = drmm_mutex_init(&xe->drm, &xe->p2p_freq.lock);
 	if (err)
 		goto err;
 
@@ -803,7 +830,9 @@ int xe_device_probe(struct xe_device *xe)
 	int err;
 	u8 id;
 
-	xe_pat_init_early(xe);
+	err = xe_pat_init_early(xe);
+	if (err)
+		return err;
 
 	err = xe_sriov_init(xe);
 	if (err)
@@ -901,9 +930,16 @@ int xe_device_probe(struct xe_device *xe)
 
 	xe_nvm_init(xe);
 
-	err = xe_heci_gsc_init(xe);
-	if (err)
-		return err;
+	/*
+	 * mei-gscfi aux device is for GSC proxy / PXP. Under compute-only
+	 * (no display) we skip async GSC load; do not publish the HECI aux
+	 * either — same LNL boot hang isolation (a Lunar Lake laptop, 2026-07-19).
+	 */
+	if (xe->info.probe_display) {
+		err = xe_heci_gsc_init(xe);
+		if (err)
+			return err;
+	}
 
 	err = xe_late_bind_init(&xe->late_bind);
 	if (err)
@@ -951,7 +987,7 @@ int xe_device_probe(struct xe_device *xe)
 
 	err = xe_i2c_probe(xe);
 	if (err)
-		goto err_unregister_display;
+		goto err_unregister_hwmon;
 
 	for_each_gt(gt, xe, id)
 		xe_gt_sanitize_freq(gt);
@@ -960,21 +996,27 @@ int xe_device_probe(struct xe_device *xe)
 
 	err = xe_sriov_init_late(xe);
 	if (err)
-		goto err_unregister_display;
+		goto err_unregister_hwmon;
 
-	return devm_add_action_or_reset(xe->drm.dev, xe_device_sanitize, xe);
+	err = devm_add_action_or_reset(xe->drm.dev, xe_device_sanitize, xe);
+	if (err)
+		goto err_unregister_hwmon;
 
+	return 0;
+
+err_unregister_hwmon:
+	xe_hwmon_unregister(xe);
 err_unregister_display:
 	xe_display_unregister(xe);
+	drm_dev_unplug(&xe->drm);
 
 	return err;
 }
 
 void xe_device_remove(struct xe_device *xe)
 {
+	xe_hwmon_unregister(xe);
 	xe_display_unregister(xe);
-
-	xe_nvm_fini(xe);
 
 	drm_dev_unplug(&xe->drm);
 
@@ -1046,11 +1088,34 @@ static void tdf_request_sync(struct xe_device *xe)
 		 * transient and need to be flushed..
 		 */
 		if (xe_mmio_wait32(&gt->mmio, XE2_TDF_CTRL, TRANSIENT_FLUSH_REQUEST, 0,
-				   150, NULL, false))
+				   300, NULL, false))
 			xe_gt_err_once(gt, "TD flush timeout\n");
 
 		xe_force_wake_put(gt_to_fw(gt), fw_ref);
 	}
+}
+
+/**
+ * xe_device_is_l2_flush_optimized - if L2 flush is optimized by HW
+ * @xe: The device to check.
+ *
+ * Return: true if the HW device optimizing L2 flush, false otherwise.
+ */
+bool xe_device_is_l2_flush_optimized(struct xe_device *xe)
+{
+	/* XA is *always* flushed, like at the end-of-submssion (and maybe other
+	 * places), just that internally as an optimisation hw doesn't need to make
+	 * that a full flush (which will also include XA) when Media is
+	 * off/powergated, since it doesn't need to worry about GT caches vs Media
+	 * coherency, and only CPU vs GPU coherency, so can make that flush a
+	 * targeted XA flush, since stuff tagged with XA now means it's shared with
+	 * the CPU. The main implication is that we now need to somehow flush non-XA before
+	 * freeing system memory pages, otherwise dirty cachelines could be flushed after the free
+	 * (like if Media suddenly turns on and does a full flush)
+	 */
+	if (GRAPHICS_VER(xe) >= 35 && !IS_DGFX(xe))
+		return true;
+	return false;
 }
 
 void xe_device_l2_flush(struct xe_device *xe)
@@ -1267,7 +1332,7 @@ void xe_device_declare_wedged(struct xe_device *xe)
 			dev_name(xe->drm.dev));
 	}
 
-	for_each_gt(gt, xe, id)
+	for_each_initialized_gt(gt, xe, id)
 		xe_gt_declare_wedged(gt);
 
 	if (xe_device_wedged(xe)) {

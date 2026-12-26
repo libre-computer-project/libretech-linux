@@ -28,3 +28,53 @@
 &i2c2 {
 	i2c-scl-internal-delay-ns = <21500>;
 };
+
+/*
+ * Fennel's top row carries the original Chromebook actions (ten keys between
+ * Esc and Power: Back, Forward, Refresh, Fullscreen, Overview, Brightness
+ * down/up, Mute, Volume down/up). Its EC predates the Vivaldi keyboard-config
+ * command, so the layout lives here: report the actions instead of F1-F10.
+ */
+&keyboard_controller {
+	function-row-physmap = <
+		MATRIX_KEY(0x00, 0x02, 0)	/* T1 */
+		MATRIX_KEY(0x03, 0x02, 0)	/* T2 */
+		MATRIX_KEY(0x02, 0x02, 0)	/* T3 */
+		MATRIX_KEY(0x01, 0x02, 0)	/* T4 */
+		MATRIX_KEY(0x03, 0x04, 0)	/* T5 */
+		MATRIX_KEY(0x02, 0x04, 0)	/* T6 */
+		MATRIX_KEY(0x01, 0x04, 0)	/* T7 */
+		MATRIX_KEY(0x02, 0x09, 0)	/* T8 */
+		MATRIX_KEY(0x01, 0x09, 0)	/* T9 */
+		MATRIX_KEY(0x00, 0x04, 0)	/* T10 */
+	>;
+
+	linux,keymap = <
+		MATRIX_KEY(0x00, 0x02, KEY_BACK)
+		MATRIX_KEY(0x03, 0x02, KEY_FORWARD)
+		MATRIX_KEY(0x02, 0x02, KEY_REFRESH)
+		MATRIX_KEY(0x01, 0x02, KEY_ZOOM)
+		MATRIX_KEY(0x03, 0x04, KEY_SCALE)
+		MATRIX_KEY(0x02, 0x04, KEY_BRIGHTNESSDOWN)
+		MATRIX_KEY(0x01, 0x04, KEY_BRIGHTNESSUP)
+		MATRIX_KEY(0x02, 0x09, KEY_MUTE)
+		MATRIX_KEY(0x01, 0x09, KEY_VOLUMEDOWN)
+		MATRIX_KEY(0x00, 0x04, KEY_VOLUMEUP)
+		CROS_STD_MAIN_KEYMAP
+	>;
+};
+
+/*
+ * Dual Cadence Vision-P6 IPU, for the gaema-engine VP6 backend (the npu-yolo
+ * demo). The nodes, power domains, clocks, SPI 292/293 and the larb2/larb3
+ * M4U ports are in mt8183.dtsi, disabled as SoC bring-up opt-in; Fennel
+ * probed both cores with a hand fdtput of status = "okay" in 2026-07. This
+ * is the source form of that, as mt8183-med-mt83-ace.dts carries for ACE.
+ */
+&vp6_core0 {
+	status = "okay";
+};
+
+&vp6_core1 {
+	status = "okay";
+};

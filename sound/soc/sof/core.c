@@ -307,6 +307,8 @@ static int sof_select_ipc_and_paths(struct snd_sof_dev *sdev)
 
 	plat_data->ipc_type = out_profile.ipc_type;
 	plat_data->fw_filename = out_profile.fw_name;
+	/* the profile can name a vendor topology in place of the default one */
+	plat_data->tplg_filename = out_profile.tplg_name;
 	plat_data->fw_filename_prefix = out_profile.fw_path;
 	plat_data->fw_lib_prefix = out_profile.fw_lib_path;
 	plat_data->tplg_filename_prefix = out_profile.tplg_path;
@@ -750,6 +752,19 @@ int snd_sof_device_remove(struct device *dev)
 	 * before freeing the snd_card.
 	 */
 	snd_sof_machine_unregister(sdev, pdata);
+
+	/*
+	 * Where the card is a device of its own (DT platforms), the machine
+	 * unregister above does not unbind it, and the component would only
+	 * go when devres releases it. devres runs last-in first-out, so it
+	 * would first free what the topology allocated on this device while
+	 * the card was bound (its DAIs among them), and the component's
+	 * unregister would then walk those freed DAIs. Unregister the
+	 * component now: the card unbinds and the topology unloads while the
+	 * memory and the IPC are still there. If it is already gone, or was
+	 * never registered, this does nothing.
+	 */
+	snd_soc_unregister_component_by_driver(dev, &sdev->plat_drv);
 
 	/*
 	 * Balance the runtime pm usage count in case we are faced with an

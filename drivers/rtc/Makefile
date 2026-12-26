@@ -10,6 +10,12 @@ obj-$(CONFIG_RTC_CLASS)		+= rtc-core.o
 obj-$(CONFIG_RTC_MC146818_LIB)	+= rtc-mc146818-lib.o
 rtc-core-y			:= class.o interface.o
 
+# RTC_BUILD_FLOOR: this build's time in seconds since the epoch, reproducible
+# where the build pins it
+rtc-build-epoch := $(or $(SOURCE_DATE_EPOCH),$(if $(KBUILD_BUILD_TIMESTAMP),$(shell LC_ALL=C date -u -d '$(KBUILD_BUILD_TIMESTAMP)' +%s)),$(shell date -u +%s))
+CFLAGS_interface.o += -DRTC_BUILD_EPOCH=$(rtc-build-epoch)LL
+CFLAGS_class.o += -DRTC_BUILD_EPOCH=$(rtc-build-epoch)LL
+
 rtc-core-$(CONFIG_RTC_NVMEM)		+= nvmem.o
 rtc-core-$(CONFIG_RTC_INTF_DEV)		+= dev.o
 rtc-core-$(CONFIG_RTC_INTF_PROC)	+= proc.o
@@ -106,6 +112,7 @@ obj-$(CONFIG_RTC_DRV_MESON_VRTC)+= rtc-meson-vrtc.o
 obj-$(CONFIG_RTC_DRV_MC13XXX)	+= rtc-mc13xxx.o
 obj-$(CONFIG_RTC_DRV_MCP795)	+= rtc-mcp795.o
 obj-$(CONFIG_RTC_DRV_MESON)	+= rtc-meson.o
+obj-$(CONFIG_RTC_DRV_MODEL)	+= rtc-model.o
 obj-$(CONFIG_RTC_DRV_MOXART)	+= rtc-moxart.o
 obj-$(CONFIG_RTC_DRV_MPC5121)	+= rtc-mpc5121.o
 obj-$(CONFIG_RTC_DRV_MSC313)	+= rtc-msc313.o

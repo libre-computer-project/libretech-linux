@@ -32,6 +32,14 @@ struct hantro_codec_ops;
 struct hantro_postproc_ops;
 
 #define HANTRO_JPEG_ENCODER	BIT(0)
+#define HANTRO_H264_ENCODER	BIT(1)
+#define HANTRO_VP8_ENCODER	BIT(2)
+/*
+ * The stateless (V4L2 H.264 encode core) controls of the block that
+ * HANTRO_H264_ENCODER drives statefully. A context gets one or the other:
+ * hantro_open() swaps the bit when hantro.h264_enc_stateless is set.
+ */
+#define HANTRO_H264_SL_ENCODER	BIT(3)
 #define HANTRO_ENCODERS		0x0000ffff
 #define HANTRO_MPEG2_DECODER	BIT(16)
 #define HANTRO_VP8_DECODER	BIT(17)
@@ -39,6 +47,8 @@ struct hantro_postproc_ops;
 #define HANTRO_HEVC_DECODER	BIT(19)
 #define HANTRO_VP9_DECODER	BIT(20)
 #define HANTRO_AV1_DECODER	BIT(21)
+#define HANTRO_JPEG_DECODER	BIT(22)
+#define HANTRO_MPEG4_DECODER	BIT(23)
 #define HANTRO_DECODERS		0xffff0000
 
 /**
@@ -77,6 +87,7 @@ struct hantro_irq {
  * @double_buffer:		core needs double buffering
  * @legacy_regs:		core uses legacy register set
  * @late_postproc:		postproc must be set up at the end of the job
+ * @shared_devices:		an array of device ids that cannot run concurrently
  */
 struct hantro_variant {
 	unsigned int enc_offset;
@@ -101,28 +112,41 @@ struct hantro_variant {
 	unsigned int double_buffer : 1;
 	unsigned int legacy_regs : 1;
 	unsigned int late_postproc : 1;
+	const struct of_device_id *shared_devices;
 };
 
 /**
  * enum hantro_codec_mode - codec operating mode.
  * @HANTRO_MODE_NONE:  No operating mode. Used for RAW video formats.
  * @HANTRO_MODE_JPEG_ENC: JPEG encoder.
+ * @HANTRO_MODE_H264_ENC: H264 encoder.
  * @HANTRO_MODE_H264_DEC: H264 decoder.
  * @HANTRO_MODE_MPEG2_DEC: MPEG-2 decoder.
  * @HANTRO_MODE_VP8_DEC: VP8 decoder.
  * @HANTRO_MODE_HEVC_DEC: HEVC decoder.
  * @HANTRO_MODE_VP9_DEC: VP9 decoder.
  * @HANTRO_MODE_AV1_DEC: AV1 decoder
+ * @HANTRO_MODE_JPEG_DEC: JPEG decoder.
+ * @HANTRO_MODE_MPEG4_DEC: MPEG-4 Part 2 decoder.
+ * @HANTRO_MODE_VP8_ENC: VP8 encoder.
+ * @HANTRO_MODE_H264_SL_ENC: H.264 encoder driven by the V4L2 H.264 encode
+ *			     core; a context selects it in place of
+ *			     HANTRO_MODE_H264_ENC.
  */
 enum hantro_codec_mode {
 	HANTRO_MODE_NONE = -1,
 	HANTRO_MODE_JPEG_ENC,
+	HANTRO_MODE_H264_ENC,
 	HANTRO_MODE_H264_DEC,
 	HANTRO_MODE_MPEG2_DEC,
 	HANTRO_MODE_VP8_DEC,
 	HANTRO_MODE_HEVC_DEC,
 	HANTRO_MODE_VP9_DEC,
 	HANTRO_MODE_AV1_DEC,
+	HANTRO_MODE_JPEG_DEC,
+	HANTRO_MODE_MPEG4_DEC,
+	HANTRO_MODE_VP8_ENC,
+	HANTRO_MODE_H264_SL_ENC,
 };
 
 /*
@@ -182,6 +206,8 @@ hantro_vdev_to_func(struct video_device *vdev)
  *			dev_ macros.
  * @clocks:		Array of clock handles.
  * @resets:		Array of reset handles.
+ * @empty_domain:	An empty IOMMU domain, attached and detached after a
+ *			timed-out job to reprogram the IOMMU (hantro_recover()).
  * @reg_bases:		Mapped addresses of VPU registers.
  * @enc_base:		Mapped address of VPU encoder register for convenience.
  * @dec_base:		Mapped address of VPU decoder register for convenience.
@@ -202,6 +228,7 @@ struct hantro_dev {
 	struct device *dev;
 	struct clk_bulk_data *clocks;
 	struct reset_control *resets;
+	struct iommu_domain *empty_domain;
 	void __iomem **reg_bases;
 	void __iomem *enc_base;
 	void __iomem *dec_base;
@@ -211,6 +238,7 @@ struct hantro_dev {
 	spinlock_t irqlock;
 	const struct hantro_variant *variant;
 	struct delayed_work watchdog_work;
+	struct twod_decoder_reg *twod_dec_reg;
 };
 
 /**
@@ -231,9 +259,17 @@ struct hantro_dev {
  *
  * @ctrl_handler:	Control handler used to register controls.
  * @jpeg_quality:	User-specified JPEG compression quality.
+ * @force_key:		The H.264 encoder codes its next frame as an IDR
+ *			(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME), then clears it.
  * @bit_depth:		Bit depth of current frame
  * @need_postproc:	Set to true if the bitstream features require to
  *			use the post-processor.
+ * @field_pictures:	The stream may carry field pictures (an MPEG-2
+ *			sequence that is not progressive).
+ *
+ * @visible_width:	Visible width of a decoded picture whose decoder parses it
+ * @visible_height:	and its height; 0 if not known
+ * @source_change_sent:	The first picture's source change event was sent
  *
  * @codec_ops:		Set of operations related to codec mode.
  * @postproc:		Post-processing context.
@@ -243,11 +279,17 @@ struct hantro_dev {
  * @hevc_dec:		HEVC-decoding context.
  * @vp9_dec:		VP9-decoding context.
  * @av1_dec:		AV1-decoding context.
+ * @mpeg4_dec:		MPEG-4 Part 2-decoding context.
+ * @vp8_enc:		VP8-encoding context.
+ * @h264_enc:		H.264 stateless-encoding context.
+ * @h264_sl_enc:	H.264 encoding goes through the V4L2 H.264 encode core
+ *			(HANTRO_H264_SL_ENCODER controls, HANTRO_MODE_H264_SL_ENC).
  */
 struct hantro_ctx {
 	struct hantro_dev *dev;
 	struct v4l2_fh fh;
 	bool is_encoder;
+	bool h264_sl_enc;
 
 	u32 sequence_cap;
 	u32 sequence_out;
@@ -258,13 +300,22 @@ struct hantro_ctx {
 	struct v4l2_pix_format_mplane dst_fmt;
 	struct v4l2_pix_format_mplane ref_fmt;
 
+	struct v4l2_fract src_timeperframe;
+	struct v4l2_fract dst_timeperframe;
+
 	struct v4l2_ctrl_handler ctrl_handler;
 	int jpeg_quality;
+	bool force_key;
 	int bit_depth;
+
+	u32 visible_width;
+	u32 visible_height;
+	bool source_change_sent;
 
 	const struct hantro_codec_ops *codec_ops;
 	struct hantro_postproc_ctx postproc;
 	bool need_postproc;
+	bool field_pictures;
 
 	/* Specific for particular codec modes. */
 	union {
@@ -274,6 +325,10 @@ struct hantro_ctx {
 		struct hantro_hevc_dec_hw_ctx hevc_dec;
 		struct hantro_vp9_dec_hw_ctx vp9_dec;
 		struct hantro_av1_dec_hw_ctx av1_dec;
+		struct hantro_jpeg_dec_hw_ctx jpeg_dec;
+		struct hantro_mpeg4_dec_hw_ctx mpeg4_dec;
+		struct hantro_vp8_enc_hw_ctx vp8_enc;
+		struct hantro_h264_enc_hw_ctx h264_enc;
 	};
 };
 
@@ -289,6 +344,9 @@ struct hantro_ctx {
  * @frmsize:	Supported range of frame sizes (only for bitstream formats).
  * @postprocessed: Indicates if this format needs the post-processor.
  * @match_depth: Indicates if format bit depth must match video bit depth
+ * @dec_src_fourcc: For a decoder's raw format: when non-zero, the format is
+ *		offered only while the OUTPUT format is this coded format
+ *		(e.g. the JPEG decoder's 4:2:2 and 4:4:4 outputs).
  */
 struct hantro_fmt {
 	char *name;
@@ -300,6 +358,7 @@ struct hantro_fmt {
 	struct v4l2_frmsize_stepwise frmsize;
 	bool postprocessed;
 	bool match_depth;
+	u32 dec_src_fourcc;
 };
 
 struct hantro_reg {

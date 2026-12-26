@@ -6,6 +6,7 @@
 #include <linux/rtnetlink.h>
 #include <linux/ptp_clock_kernel.h>
 #include <linux/phy_link_topology.h>
+#include <linux/pm_wakeup.h>
 #include <net/netdev_queues.h>
 
 #include "netlink.h"
@@ -854,9 +855,6 @@ ethtool_rxfh_ctx_alloc(const struct ethtool_ops *ops,
 	ctx->key_off = key_off;
 	ctx->priv_size = ops->rxfh_priv_size;
 
-	ctx->hfunc = ETH_RSS_HASH_NO_CHANGE;
-	ctx->input_xfrm = RXH_XFRM_NO_CHANGE;
-
 	return ctx;
 }
 
@@ -1098,6 +1096,21 @@ int ethtool_get_ts_info_by_layer(struct net_device *dev, struct kernel_ethtool_t
 	return __ethtool_get_ts_info(dev, info);
 }
 EXPORT_SYMBOL(ethtool_get_ts_info_by_layer);
+
+/*
+ * A Wake-on-LAN request from userspace (ioctl or netlink) is the user's arm,
+ * an unchanged value included (power-and-wake A4). Whichever engine the
+ * driver arms -- the MAC's (its parent device) or the PHY's -- sets that
+ * device's power/wakeup itself, so mark both as user-armed here, where the
+ * request is known to come from the user.
+ */
+void ethtool_wol_mark_user(struct net_device *dev)
+{
+	if (dev->dev.parent && device_can_wakeup(dev->dev.parent))
+		device_wakeup_mark_user(dev->dev.parent);
+	if (dev->phydev && device_can_wakeup(&dev->phydev->mdio.dev))
+		device_wakeup_mark_user(&dev->phydev->mdio.dev);
+}
 
 const struct ethtool_phy_ops *ethtool_phy_ops;
 

@@ -17,6 +17,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
 
 /* Runtime PM autosuspend timeout: */
 #define RNG_AUTOSUSPEND_TIMEOUT		100
@@ -30,13 +31,32 @@
 
 #define RNG_DATA			0x08
 
+/*
+ * MT8195 and MT8186: the entropy source starts only with VON_EN set in CONF;
+ * with RNG_EN alone, RNG_READY never sets (the sequence of the MT8186 TF-A
+ * TRNG service, plat/mediatek/drivers/rng/mt8186).
+ *
+ * MT8183 runs without VON_EN, but a word then takes up to ~60 us, at the edge
+ * of TIMEOUT_POLL; with VON_EN it is ready in 16-49 us. It takes the MT8195
+ * path, which also gives it the sleeping 1 ms wait.
+ */
+#define RNG_CONF			0x0c
+#define RNG_CONF_VON_EN			BIT(5)
+#define VON_USEC_POLL			10
+#define VON_TIMEOUT_POLL		1000
+
 #define to_mtk_rng(p)	container_of(p, struct mtk_rng, rng)
+
+struct mtk_rng_data {
+	bool von_en;
+};
 
 struct mtk_rng {
 	void __iomem *base;
 	struct clk *clk;
 	struct hwrng rng;
 	struct device *dev;
+	bool von_en;
 };
 
 static int mtk_rng_init(struct hwrng *rng)
@@ -48,6 +68,11 @@ static int mtk_rng_init(struct hwrng *rng)
 	err = clk_prepare_enable(priv->clk);
 	if (err)
 		return err;
+
+	if (priv->von_en) {
+		val = readl(priv->base + RNG_CONF);
+		writel(val | RNG_CONF_VON_EN, priv->base + RNG_CONF);
+	}
 
 	val = readl(priv->base + RNG_CTRL);
 	val |= RNG_EN;
@@ -65,6 +90,11 @@ static void mtk_rng_cleanup(struct hwrng *rng)
 	val &= ~RNG_EN;
 	writel(val, priv->base + RNG_CTRL);
 
+	if (priv->von_en) {
+		val = readl(priv->base + RNG_CONF);
+		writel(val & ~RNG_CONF_VON_EN, priv->base + RNG_CONF);
+	}
+
 	clk_disable_unprepare(priv->clk);
 }
 
@@ -74,7 +104,13 @@ static bool mtk_rng_wait_ready(struct hwrng *rng, bool wait)
 	int ready;
 
 	ready = readl(priv->base + RNG_CTRL) & RNG_READY;
-	if (!ready && wait)
+	if (!ready && wait && priv->von_en)
+		/* a word takes longer than TIMEOUT_POLL here; the TF-A
+		 * service allows 1 ms. The hwrng read path may sleep. */
+		readl_poll_timeout(priv->base + RNG_CTRL, ready,
+				   ready & RNG_READY, VON_USEC_POLL,
+				   VON_TIMEOUT_POLL);
+	else if (!ready && wait)
 		readl_poll_timeout_atomic(priv->base + RNG_CTRL, ready,
 					  ready & RNG_READY, USEC_POLL,
 					  TIMEOUT_POLL);
@@ -105,6 +141,7 @@ static int mtk_rng_read(struct hwrng *rng, void *buf, size_t max, bool wait)
 
 static int mtk_rng_probe(struct platform_device *pdev)
 {
+	const struct mtk_rng_data *data;
 	int ret;
 	struct mtk_rng *priv;
 
@@ -113,6 +150,8 @@ static int mtk_rng_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	priv->dev = &pdev->dev;
+	data = device_get_match_data(&pdev->dev);
+	priv->von_en = data && data->von_en;
 	priv->rng.name = pdev->name;
 #ifndef CONFIG_PM
 	priv->rng.init = mtk_rng_init;
@@ -180,7 +219,13 @@ static const struct dev_pm_ops mtk_rng_pm_ops = {
 #define MTK_RNG_PM_OPS NULL
 #endif	/* CONFIG_PM */
 
+static const struct mtk_rng_data mt8195_rng_data = {
+	.von_en = true,
+};
+
 static const struct of_device_id mtk_rng_match[] = {
+	{ .compatible = "mediatek,mt8183-rng", .data = &mt8195_rng_data },
+	{ .compatible = "mediatek,mt8195-rng", .data = &mt8195_rng_data },
 	{ .compatible = "mediatek,mt7986-rng" },
 	{ .compatible = "mediatek,mt7623-rng" },
 	{},

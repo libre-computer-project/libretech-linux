@@ -25,6 +25,7 @@
 #include <linux/ethtool_netlink.h>
 #include <linux/phy.h>
 #include <linux/phy_led_triggers.h>
+#include <linux/pm_wakekey.h>
 #include <linux/sfp.h>
 #include <linux/workqueue.h>
 #include <linux/mdio.h>
@@ -1393,12 +1394,16 @@ static irqreturn_t phy_interrupt(int irq, void *phy_dat)
 		if (netdev) {
 			struct device *parent = netdev->dev.parent;
 
-			if (netdev->ethtool->wol_enabled)
+			if (netdev->ethtool->wol_enabled) {
+				pr_debug("%s: wol_enabled\n", __func__);
 				pm_system_wakeup();
-			else if (device_may_wakeup(&netdev->dev))
+			} else if (device_may_wakeup(&netdev->dev)) {
+				pr_debug("%s: may_wakeup\n", __func__);
 				pm_wakeup_dev_event(&netdev->dev, 0, true);
-			else if (parent && device_may_wakeup(parent))
+			} else if (parent && device_may_wakeup(parent)) {
+				pr_debug("%s: parent may_wakeup\n", __func__);
 				pm_wakeup_dev_event(parent, 0, true);
+			}
 		}
 
 		phydev->irq_rerun = 1;
@@ -1604,8 +1609,10 @@ static enum phy_state_work _phy_state_machine(struct phy_device *phydev)
 static void _phy_state_machine_post_work(struct phy_device *phydev,
 					 enum phy_state_work state_work)
 {
-	if (state_work == PHY_STATE_WORK_SUSPEND)
+	if (state_work == PHY_STATE_WORK_SUSPEND) {
+		pr_debug("%s: state_work %d\n", __func__, state_work);
 		phy_suspend(phydev);
+	}
 }
 
 /**
@@ -1621,6 +1628,19 @@ void phy_state_machine(struct work_struct *work)
 
 	mutex_lock(&phydev->lock);
 	state_work = _phy_state_machine(phydev);
+	/*
+	 * A HALTED PHY was suspended by phy_stop(), the one place that halts
+	 * it, synchronously. A queued run that finds it HALTED has nothing to
+	 * suspend, and its suspend would run after this unlock: a phy_start()
+	 * in that gap resumes the PHY and sets PHY_UP, and the late
+	 * phy_suspend() then suspends a running PHY. That happens on resume
+	 * when the MAC resumes the PHY early (phylink_prepare_resume) and the
+	 * PHY's link interrupt queues this work before phy_start(): a WoL arm
+	 * is put back and its pad isolation cuts the MAC off the link until
+	 * the interface is taken down and up. PHY_ERROR still suspends here.
+	 */
+	if (state_work == PHY_STATE_WORK_SUSPEND && phydev->state == PHY_HALTED)
+		state_work = PHY_STATE_WORK_NONE;
 	mutex_unlock(&phydev->lock);
 
 	_phy_state_machine_post_work(phydev, state_work);
@@ -2003,6 +2023,10 @@ int phy_ethtool_set_wol(struct phy_device *phydev, struct ethtool_wolinfo *wol)
 		mutex_lock(&phydev->lock);
 		ret = phydev->drv->set_wol(phydev, wol);
 		mutex_unlock(&phydev->lock);
+
+		/* Firmware holding the arm while running follows it (WoL P2) */
+		if (!ret)
+			pm_wakekey_note("wol_wake", wol->wolopts ? "on" : "off");
 
 		return ret;
 	}

@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2026 Libre Computer
+ *
+ * AML-A311D-CM on an RPi CM-IO carrier, open firmware chain: what the
+ * CM4-IO and CM5-IO open-chain leaves share beyond their carrier dtsi.
+ */
+
+/ {
+	reserved-memory {
+		linux,cma {
+			/*
+			 * A cap of 896 MiB, as the bare module's: U-Boot sizes and
+			 * places the pool (meson_fixup_cma_size()), a static range
+			 * at the top of the largest free run below 1 GiB, of
+			 * min(this value, 7/32 of detected RAM, that run), so 7/32
+			 * governs on every RAM variant.
+			 */
+			size = <0x0 0x38000000>;
+		};
+	};
+};
+
+/* The camera's ISP, as on the AML-A311D-CC; the SM1 has none. */
+&isp {
+	status = "okay";
+};

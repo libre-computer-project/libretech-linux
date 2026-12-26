@@ -8,6 +8,7 @@
 #define _MESON_AXG_FIFO_H
 
 struct clk;
+struct device;
 struct platform_device;
 struct reg_field;
 struct regmap;
@@ -19,6 +20,8 @@ struct snd_soc_dai;
 struct snd_soc_dai_driver;
 
 struct snd_soc_pcm_runtime;
+
+struct meson_resample;
 
 #define AXG_FIFO_CH_MAX			128
 #define AXG_FIFO_FORMATS		(SNDRV_PCM_FMTBIT_S8 |		\
@@ -64,12 +67,25 @@ struct axg_fifo {
 	struct regmap_field *field_threshold;
 	unsigned int depth;
 	int irq;
+	/* capture only: the resampler on the FIFO's input, if any */
+	struct meson_resample *rsamp;
+	unsigned int rsamp_src;
+	bool rsamp_on;
+	/* the FIFO register bit that takes the resampler's output */
+	unsigned int rsamp_sel_reg;
+	unsigned int rsamp_sel_mask;
+	/* capture only: the buffer is synced for the CPU up to this byte */
+	unsigned int sync_pos;
+	/* playback only: the SC's DRAM hold is taken (lc-dram-hold) */
+	bool dram_held;
 };
 
 struct axg_fifo_match_data {
 	const struct snd_soc_component_driver *component_drv;
 	struct snd_soc_dai_driver *dai_drv;
 	struct reg_field field_threshold;
+	/* optional, run before the component is registered */
+	int (*init)(struct device *dev, struct axg_fifo *fifo);
 };
 
 int axg_fifo_pcm_open(struct snd_soc_component *component,
@@ -84,11 +100,15 @@ int g12a_fifo_pcm_hw_params(struct snd_soc_component *component,
 			    struct snd_pcm_hw_params *params);
 int axg_fifo_pcm_hw_free(struct snd_soc_component *component,
 			 struct snd_pcm_substream *ss);
+int axg_fifo_pcm_playback_prepare(struct snd_soc_component *component,
+				  struct snd_pcm_substream *ss);
 snd_pcm_uframes_t axg_fifo_pcm_pointer(struct snd_soc_component *component,
 				       struct snd_pcm_substream *ss);
 int axg_fifo_pcm_trigger(struct snd_soc_component *component,
 			 struct snd_pcm_substream *ss, int cmd);
 
+int axg_fifo_pcm_capture_prepare(struct snd_soc_component *component,
+				 struct snd_pcm_substream *ss);
 int axg_fifo_pcm_new(struct snd_soc_pcm_runtime *rtd, unsigned int type);
 int axg_fifo_probe(struct platform_device *pdev);
 

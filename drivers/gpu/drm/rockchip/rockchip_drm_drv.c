@@ -19,6 +19,7 @@
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_encoder.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_of.h>
@@ -96,6 +97,9 @@ void rockchip_drm_dma_init_device(struct drm_device *drm_dev,
 		private->iommu_dev = ERR_PTR(-ENODEV);
 	else if (!private->iommu_dev)
 		private->iommu_dev = dev;
+
+	if (!IS_ERR(private->iommu_dev))
+		drm_dev_set_dma_dev(drm_dev, private->iommu_dev);
 }
 
 static int rockchip_drm_init_iommu(struct drm_device *drm_dev)
@@ -138,6 +142,37 @@ static void rockchip_iommu_cleanup(struct drm_device *drm_dev)
 	iommu_domain_free(private->domain);
 }
 
+/*
+ * A writeback connector rides a CRTC that already drives a display, so its
+ * (virtual) encoder and that display's encoder are clones; without each in
+ * the other's possible_clones, drm_atomic_check_valid_clones() refuses the
+ * commit. Run after component_bind_all(): the VOPs, which create the
+ * writeback encoders, bind before the HDMI/DP encoders exist.
+ *
+ * An encoder with possible_clones 0 is exempt from that check, so it stays
+ * unrestricted (all encoders); one with a list gains the writeback encoders.
+ */
+static void rockchip_drm_set_wb_clones(struct drm_device *drm)
+{
+	struct drm_encoder *enc;
+	u32 all = 0, wb = 0;
+
+	drm_for_each_encoder(enc, drm) {
+		all |= drm_encoder_mask(enc);
+		if (enc->encoder_type == DRM_MODE_ENCODER_VIRTUAL)
+			wb |= drm_encoder_mask(enc);
+	}
+	if (!wb)
+		return;
+
+	drm_for_each_encoder(enc, drm) {
+		if (enc->encoder_type == DRM_MODE_ENCODER_VIRTUAL || !enc->possible_clones)
+			enc->possible_clones = all;
+		else
+			enc->possible_clones |= drm_encoder_mask(enc) | wb;
+	}
+}
+
 static int rockchip_drm_bind(struct device *dev)
 {
 	struct drm_device *drm_dev;
@@ -177,6 +212,8 @@ static int rockchip_drm_bind(struct device *dev)
 	ret = component_bind_all(dev, drm_dev);
 	if (ret)
 		goto err_free;
+
+	rockchip_drm_set_wb_clones(drm_dev);
 
 	ret = rockchip_drm_init_iommu(drm_dev);
 	if (ret)
@@ -541,6 +578,7 @@ static int __init rockchip_drm_init(void)
 	ADD_ROCKCHIP_SUB_DRIVER(inno_hdmi_driver, CONFIG_ROCKCHIP_INNO_HDMI);
 	ADD_ROCKCHIP_SUB_DRIVER(rk3066_hdmi_driver,
 				CONFIG_ROCKCHIP_RK3066_HDMI);
+	ADD_ROCKCHIP_SUB_DRIVER(rockchip_tve_driver, CONFIG_ROCKCHIP_TVE);
 
 	ret = platform_register_drivers(rockchip_sub_drivers,
 					num_rockchip_sub_drivers);

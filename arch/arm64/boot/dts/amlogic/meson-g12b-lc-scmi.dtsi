@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2026 Libre Computer
+ *
+ * G12B open-chain leaves: the open SC's SCMI package (meson-g12-lc-scmi.dtsi;
+ * the SM1 SC built for two clusters, -DSCP_G12A_G12B=ON) and the devices it
+ * drives.  Never included by a -vendor leaf.
+ *
+ * The SC owns both clusters' clocks and rails: cpu@0/@1 (A53) name its clock 0
+ * and perf domain 0, cpu@100..@103 (A73) clock 1 and perf domain 1, and
+ * scmi-cpufreq scales them.  The SoC and board files give the CPUs clkc
+ * clocks, OPP tables (meson-g12b-a311d.dtsi) and cpu-supply for the vendor SC;
+ * those (and clock-latency) go here, so no direct driver touches what the SC drives.  VDDCPU_A
+ * (PWM_A) and VDDCPU_B (AO channel D), their PWMs and regulators, stay
+ * described and are "reserved": operational, controlled by the firmware
+ *
+ *
+ */
+
+#include "meson-g12-lc-scmi.dtsi"
+
+&cpu0 {
+	clocks = <&scmi_clk 0>;
+	power-domains = <&scmi_perf 0>;
+	power-domain-names = "perf";
+	/delete-property/ operating-points-v2;
+	/delete-property/ cpu-supply;
+	/delete-property/ clock-latency;
+};
+
+&cpu1 {
+	clocks = <&scmi_clk 0>;
+	power-domains = <&scmi_perf 0>;
+	power-domain-names = "perf";
+	/delete-property/ operating-points-v2;
+	/delete-property/ cpu-supply;
+	/delete-property/ clock-latency;
+};
+
+&cpu100 {
+	clocks = <&scmi_clk 1>;
+	power-domains = <&scmi_perf 1>;
+	power-domain-names = "perf";
+	/delete-property/ operating-points-v2;
+	/delete-property/ cpu-supply;
+	/delete-property/ clock-latency;
+};
+
+&cpu101 {
+	clocks = <&scmi_clk 1>;
+	power-domains = <&scmi_perf 1>;
+	power-domain-names = "perf";
+	/delete-property/ operating-points-v2;
+	/delete-property/ cpu-supply;
+	/delete-property/ clock-latency;
+};
+
+&cpu102 {
+	clocks = <&scmi_clk 1>;
+	power-domains = <&scmi_perf 1>;
+	power-domain-names = "perf";
+	/delete-property/ operating-points-v2;
+	/delete-property/ cpu-supply;
+	/delete-property/ clock-latency;
+};
+
+&cpu103 {
+	clocks = <&scmi_clk 1>;
+	power-domains = <&scmi_perf 1>;
+	power-domain-names = "perf";
+	/delete-property/ operating-points-v2;
+	/delete-property/ cpu-supply;
+	/delete-property/ clock-latency;
+};
+
+&vddcpu_a {
+	status = "reserved";
+};
+
+&vddcpu_b {
+	status = "reserved";
+};
+
+&pwm_ab {
+	status = "reserved";
+};
+
+/* channel D is the system controller's; an overlay may enable channel C */
+&pwm_AO_cd {
+	status = "reserved";
+	amlogic,reserved-channels = <1>;
+};

@@ -730,20 +730,14 @@ static void rkisp1_dummy_buf_destroy(struct rkisp1_capture *cap)
 		       cap->buf.dummy.dma_addr, DMA_ATTR_NO_KERNEL_MAPPING);
 }
 
-static void rkisp1_set_next_buf(struct rkisp1_capture *cap)
+/* Write the address of a buffer, or of the dummy buffer, for the next frame. */
+static void rkisp1_write_buf_addr(struct rkisp1_capture *cap,
+				  const struct rkisp1_buffer *buf)
 {
 	u8 shift = rkisp1_has_feature(cap->rkisp1, DMA_34BIT) ? 2 : 0;
 
-	cap->buf.curr = cap->buf.next;
-	cap->buf.next = NULL;
-
-	if (!list_empty(&cap->buf.queue)) {
-		dma_addr_t *buff_addr;
-
-		cap->buf.next = list_first_entry(&cap->buf.queue, struct rkisp1_buffer, queue);
-		list_del(&cap->buf.next->queue);
-
-		buff_addr = cap->buf.next->buff_addr;
+	if (buf) {
+		const dma_addr_t *buff_addr = buf->buff_addr;
 
 		rkisp1_write(cap->rkisp1, cap->config->mi.y_base_ad_init,
 			     buff_addr[RKISP1_PLANE_Y] >> shift);
@@ -786,6 +780,38 @@ static void rkisp1_set_next_buf(struct rkisp1_capture *cap)
 	rkisp1_write(cap->rkisp1, cap->config->mi.cr_offs_cnt_init, 0);
 }
 
+static void rkisp1_set_next_buf(struct rkisp1_capture *cap)
+{
+	cap->buf.curr = cap->buf.next;
+	cap->buf.next = list_first_entry_or_null(&cap->buf.queue,
+						 struct rkisp1_buffer, queue);
+	if (cap->buf.next)
+		list_del(&cap->buf.next->queue);
+
+	rkisp1_write_buf_addr(cap, cap->buf.next);
+}
+
+/*
+ * Load the shadow registers of the memory interface now. This loads the ones of
+ * both paths, so if the other path is streaming, give it back the buffer it
+ * already had for the coming frame. Only for the memory input, between frames.
+ */
+static void rkisp1_cap_update_shadow(struct rkisp1_capture *cap)
+{
+	struct rkisp1_device *rkisp1 = cap->rkisp1;
+	struct rkisp1_capture *other = &rkisp1->capture_devs[cap->id ^ 1];
+	bool restore = rkisp1_has_feature(rkisp1, SELF_PATH) &&
+		       other->is_streaming;
+
+	if (restore)
+		rkisp1_write_buf_addr(other, other->buf.curr);
+
+	rkisp1_write(rkisp1, RKISP1_CIF_MI_INIT, RKISP1_CIF_MI_INIT_SOFT_UPD);
+
+	if (restore)
+		rkisp1_write_buf_addr(other, other->buf.next);
+}
+
 /*
  * This function is called when a frame end comes. The next frame
  * is processing and we should set up buffer for next-next frame,
@@ -818,6 +844,7 @@ irqreturn_t rkisp1_capture_isr(int irq, void *ctx)
 	struct rkisp1_device *rkisp1 = dev_get_drvdata(dev);
 	unsigned int dev_count = rkisp1_path_count(rkisp1);
 	unsigned int i;
+	u32 done = 0;
 	u32 status;
 
 	if (!rkisp1->irqs_enabled)
@@ -836,6 +863,7 @@ irqreturn_t rkisp1_capture_isr(int irq, void *ctx)
 			continue;
 		if (!cap->is_stopping) {
 			rkisp1_handle_buffer(cap);
+			done |= RKISP1_DMARX_PENDING_CAP(i);
 			continue;
 		}
 		/*
@@ -854,6 +882,12 @@ irqreturn_t rkisp1_capture_isr(int irq, void *ctx)
 		cap->is_streaming = false;
 		wake_up(&cap->done);
 	}
+
+	/* This may start the next frame, so it comes last. */
+	if (status & RKISP1_CIF_MI_DMA_READY)
+		done |= RKISP1_DMARX_PENDING_READ;
+	if (done)
+		rkisp1_dmarx_frame_done(rkisp1, done);
 
 	return IRQ_HANDLED;
 }
@@ -1030,6 +1064,10 @@ static void rkisp1_cap_stream_enable(struct rkisp1_capture *cap)
 		rkisp1_write(rkisp1, RKISP1_CIF_MI_INIT, reg);
 
 		rkisp1_set_next_buf(cap);
+	} else if (rkisp1->resuming || rkisp1_dmarx_is_source(rkisp1)) {
+		/* No frame is being processed. */
+		rkisp1_cap_update_shadow(cap);
+		rkisp1_set_next_buf(cap);
 	}
 	spin_unlock_irq(&cap->buf.lock);
 	cap->is_streaming = true;
@@ -1038,6 +1076,17 @@ static void rkisp1_cap_stream_enable(struct rkisp1_capture *cap)
 static void rkisp1_cap_stream_disable(struct rkisp1_capture *cap)
 {
 	int ret;
+
+	/*
+	 * The memory input is paused here, and may never send the frames that
+	 * the interrupt handler needs to stop the stream.
+	 */
+	if (rkisp1_dmarx_is_source(cap->rkisp1)) {
+		cap->ops->stop(cap);
+		cap->is_streaming = false;
+		rkisp1_cap_update_shadow(cap);
+		return;
+	}
 
 	/* Stream should stop in interrupt. If it doesn't, stop it by force. */
 	cap->is_stopping = true;
@@ -1063,6 +1112,10 @@ static void rkisp1_pipeline_stream_disable(struct rkisp1_capture *cap)
 	__must_hold(&cap->rkisp1->stream_lock)
 {
 	struct rkisp1_device *rkisp1 = cap->rkisp1;
+	bool dmarx = rkisp1_dmarx_is_source(rkisp1);
+
+	if (dmarx)
+		rkisp1_dmarx_pause(rkisp1);
 
 	rkisp1_cap_stream_disable(cap);
 
@@ -1075,6 +1128,9 @@ static void rkisp1_pipeline_stream_disable(struct rkisp1_capture *cap)
 
 	v4l2_subdev_call(&rkisp1->resizer_devs[cap->id].sd, video, s_stream,
 			 false);
+
+	if (dmarx)
+		rkisp1_dmarx_resume(rkisp1);
 }
 
 /*
@@ -1087,7 +1143,11 @@ static int rkisp1_pipeline_stream_enable(struct rkisp1_capture *cap)
 	__must_hold(&cap->rkisp1->stream_lock)
 {
 	struct rkisp1_device *rkisp1 = cap->rkisp1;
+	bool dmarx = rkisp1_dmarx_is_source(rkisp1);
 	int ret;
+
+	if (dmarx)
+		rkisp1_dmarx_pause(rkisp1);
 
 	rkisp1_cap_stream_enable(cap);
 
@@ -1101,11 +1161,15 @@ static int rkisp1_pipeline_stream_enable(struct rkisp1_capture *cap)
 	 * enabled, skip them.
 	 */
 	if (rkisp1->pipe.start_count > 1)
-		return 0;
+		goto done;
 
 	ret = v4l2_subdev_call(&rkisp1->isp.sd, video, s_stream, true);
 	if (ret)
 		goto err_disable_rsz;
+
+done:
+	if (dmarx)
+		rkisp1_dmarx_resume(rkisp1);
 
 	return 0;
 
@@ -1114,8 +1178,122 @@ err_disable_rsz:
 			 false);
 err_disable_cap:
 	rkisp1_cap_stream_disable(cap);
+	if (dmarx)
+		rkisp1_dmarx_resume(rkisp1);
 
 	return ret;
+}
+
+/* Put the buffers the hardware had back to where they came from. */
+static void rkisp1_cap_requeue_buffers(struct rkisp1_capture *cap)
+{
+	spin_lock_irq(&cap->buf.lock);
+	if (cap->buf.next)
+		list_add(&cap->buf.next->queue, &cap->buf.queue);
+	if (cap->buf.curr)
+		list_add(&cap->buf.curr->queue, &cap->buf.queue);
+	cap->buf.next = NULL;
+	cap->buf.curr = NULL;
+	spin_unlock_irq(&cap->buf.lock);
+}
+
+/*
+ * Stop the pipeline for system sleep, but keep the buffers and the state of the
+ * queues. rkisp1_capture_devs_resume() goes on from there.
+ */
+void rkisp1_capture_devs_suspend(struct rkisp1_device *rkisp1)
+{
+	unsigned int count = rkisp1_path_count(rkisp1);
+	bool streaming = false;
+	unsigned int i;
+
+	mutex_lock(&rkisp1->stream_lock);
+
+	for (i = 0; i < count; i++) {
+		struct rkisp1_capture *cap = &rkisp1->capture_devs[i];
+
+		cap->suspended = cap->is_streaming;
+		streaming |= cap->suspended;
+	}
+
+	if (!streaming)
+		goto unlock;
+
+	if (rkisp1_dmarx_is_source(rkisp1))
+		rkisp1_dmarx_pause(rkisp1);
+
+	for (i = 0; i < count; i++) {
+		struct rkisp1_capture *cap = &rkisp1->capture_devs[i];
+
+		if (!cap->suspended)
+			continue;
+
+		rkisp1_cap_stream_disable(cap);
+		rkisp1_cap_requeue_buffers(cap);
+	}
+
+	v4l2_subdev_call(&rkisp1->isp.sd, video, s_stream, false);
+
+	for (i = 0; i < count; i++)
+		if (rkisp1->capture_devs[i].suspended)
+			v4l2_subdev_call(&rkisp1->resizer_devs[i].sd, video,
+					 s_stream, false);
+
+unlock:
+	mutex_unlock(&rkisp1->stream_lock);
+}
+
+/* The hardware may have lost all its registers, so configure everything. */
+void rkisp1_capture_devs_resume(struct rkisp1_device *rkisp1)
+{
+	unsigned int count = rkisp1_path_count(rkisp1);
+	bool streaming = false;
+	unsigned int i;
+	int ret;
+
+	mutex_lock(&rkisp1->stream_lock);
+
+	rkisp1->resuming = true;
+
+	/*
+	 * The resizers come first: they load their shadow registers at once
+	 * only as long as no capture device is streaming.
+	 */
+	for (i = 0; i < count; i++) {
+		if (!rkisp1->capture_devs[i].suspended)
+			continue;
+
+		streaming = true;
+		v4l2_subdev_call(&rkisp1->resizer_devs[i].sd, video, s_stream,
+				 true);
+	}
+
+	if (!streaming)
+		goto unlock;
+
+	for (i = 0; i < count; i++)
+		if (rkisp1->capture_devs[i].suspended)
+			rkisp1_cap_stream_enable(&rkisp1->capture_devs[i]);
+
+	ret = v4l2_subdev_call(&rkisp1->isp.sd, video, s_stream, true);
+	if (ret)
+		dev_err(rkisp1->dev, "restart after system sleep failed %d\n",
+			ret);
+
+	for (i = 0; i < count; i++) {
+		struct rkisp1_capture *cap = &rkisp1->capture_devs[i];
+
+		if (cap->suspended && ret)
+			vb2_queue_error(&cap->vnode.buf_queue);
+		cap->suspended = false;
+	}
+
+	if (rkisp1_dmarx_is_source(rkisp1))
+		rkisp1_dmarx_resume(rkisp1);
+
+unlock:
+	rkisp1->resuming = false;
+	mutex_unlock(&rkisp1->stream_lock);
 }
 
 static void rkisp1_vb2_stop_streaming(struct vb2_queue *queue)

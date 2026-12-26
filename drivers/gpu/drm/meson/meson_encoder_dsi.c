@@ -21,6 +21,7 @@
 #include "meson_registers.h"
 #include "meson_venc.h"
 #include "meson_vclk.h"
+#include "meson_viu.h"
 
 struct meson_encoder_dsi {
 	struct drm_encoder encoder;
@@ -40,6 +41,33 @@ static int meson_encoder_dsi_attach(struct drm_bridge *bridge,
 
 	return drm_bridge_attach(encoder, encoder_dsi->next_bridge,
 				 &encoder_dsi->bridge, flags);
+}
+
+/*
+ * The VPP blends in YUV: the OSD planes' RGB->YUV709 (limited) matrices stay
+ * on, and the video planes are YUV already.  The DSI encoder takes RGB, so
+ * the post-blend matrix converts the blended picture back, as the vendor
+ * does for an LCD output on G12A and later (amvecm amcsc_pip.c: POST2_MTX,
+ * MATRIX_YUV709_RGB; coefficients from set_hdr2_v0.c).  Switching the OSD
+ * matrices off instead, as this encoder used to, blended in RGB and showed
+ * every YUV video plane as YCbCr read as RGB.
+ */
+static void meson_encoder_dsi_post_matrix(struct meson_drm *priv, bool on)
+{
+	if (on) {
+		writel_relaxed(0x04ac0000, priv->io_base + _REG(VPP_POST2_MATRIX_COEF00_01));
+		writel_relaxed(0x073104ac, priv->io_base + _REG(VPP_POST2_MATRIX_COEF02_10));
+		writel_relaxed(0x1f251ddd, priv->io_base + _REG(VPP_POST2_MATRIX_COEF11_12));
+		writel_relaxed(0x04ac0879, priv->io_base + _REG(VPP_POST2_MATRIX_COEF20_21));
+		writel_relaxed(0x00000000, priv->io_base + _REG(VPP_POST2_MATRIX_COEF22));
+		writel_relaxed(0x00000000, priv->io_base + _REG(VPP_POST2_MATRIX_OFFSET0_1));
+		writel_relaxed(0x00000000, priv->io_base + _REG(VPP_POST2_MATRIX_OFFSET2));
+		/* pre-offsets -64, -512, -512 (10-bit): limited-range Y and centred CbCr */
+		writel_relaxed(0x07c00600, priv->io_base + _REG(VPP_POST2_MATRIX_PRE_OFFSET0_1));
+		writel_relaxed(0x00000600, priv->io_base + _REG(VPP_POST2_MATRIX_PRE_OFFSET2));
+	}
+	writel_bits_relaxed(BIT(0), on ? BIT(0) : 0,
+			    priv->io_base + _REG(VPP_POST2_MATRIX_EN_CTRL));
 }
 
 static void meson_encoder_dsi_atomic_enable(struct drm_bridge *bridge,
@@ -66,7 +94,6 @@ static void meson_encoder_dsi_atomic_enable(struct drm_bridge *bridge,
 	/* ENCL clock setup is handled by CCF */
 
 	meson_venc_mipi_dsi_mode_set(priv, &crtc_state->adjusted_mode);
-	meson_encl_load_gamma(priv);
 
 	writel_relaxed(0, priv->io_base + _REG(ENCL_VIDEO_EN));
 
@@ -74,9 +101,16 @@ static void meson_encoder_dsi_atomic_enable(struct drm_bridge *bridge,
 			    priv->io_base + _REG(ENCL_VIDEO_MODE_ADV));
 	writel_relaxed(0, priv->io_base + _REG(ENCL_TST_EN));
 
-	writel_bits_relaxed(BIT(0), 0, priv->io_base + _REG(VPP_WRAP_OSD1_MATRIX_EN_CTRL));
+	meson_encoder_dsi_post_matrix(priv, true);
 
 	writel_relaxed(1, priv->io_base + _REG(ENCL_VIDEO_EN));
+
+	/*
+	 * The user's CTM acts on RGB from here (the post matrix above) and the
+	 * gamma RAM takes writes only while this encoder runs: have the next
+	 * vsync write both again.
+	 */
+	meson_viu_reapply_color_mgmt(priv);
 }
 
 static void meson_encoder_dsi_atomic_disable(struct drm_bridge *bridge,
@@ -88,7 +122,10 @@ static void meson_encoder_dsi_atomic_disable(struct drm_bridge *bridge,
 
 	writel_relaxed(0, priv->io_base + _REG(ENCL_VIDEO_EN));
 
-	writel_bits_relaxed(BIT(0), BIT(0), priv->io_base + _REG(VPP_WRAP_OSD1_MATRIX_EN_CTRL));
+	meson_encoder_dsi_post_matrix(priv, false);
+
+	/* The next output takes YCbCr: the CTM has to be converted again */
+	meson_viu_reapply_color_mgmt(priv);
 }
 
 static const struct drm_bridge_funcs meson_encoder_dsi_bridge_funcs = {
@@ -100,10 +137,35 @@ static const struct drm_bridge_funcs meson_encoder_dsi_bridge_funcs = {
 	.atomic_reset = drm_atomic_helper_bridge_reset,
 };
 
+/*
+ * True when the VPU's DSI output has a host with a device under it whose
+ * bridge has not registered yet.  The VPU waits for it in its own probe:
+ * finding it missing in meson_encoder_dsi_probe() instead unbinds HDMI
+ * and every other component, and binds them all again on each retry.
+ */
+bool meson_encoder_dsi_pending(struct device_node *vpu)
+{
+	struct device_node *remote, *sink;
+	bool pending = false;
+
+	remote = of_graph_get_remote_node(vpu, 2, 0);
+	if (!remote)
+		return false;
+
+	sink = of_graph_get_remote_node(remote, 1, 0);
+	if (sink) {
+		pending = !of_drm_find_bridge(remote);
+		of_node_put(sink);
+	}
+	of_node_put(remote);
+
+	return pending;
+}
+
 int meson_encoder_dsi_probe(struct meson_drm *priv)
 {
 	struct meson_encoder_dsi *meson_encoder_dsi;
-	struct device_node *remote;
+	struct device_node *remote, *sink;
 	int ret;
 
 	meson_encoder_dsi = devm_drm_bridge_alloc(priv->dev,
@@ -119,6 +181,20 @@ int meson_encoder_dsi_probe(struct meson_drm *priv)
 		dev_err(priv->dev, "DSI transceiver device is disabled");
 		return 0;
 	}
+
+	/*
+	 * A DSI host with no device on its output port (a connector with
+	 * nothing plugged in) never registers its bridge, and waiting for it
+	 * would hold back every other encoder, HDMI included.  Leave the DSI
+	 * encoder out instead.
+	 */
+	sink = of_graph_get_remote_node(remote, 1, 0);
+	if (!sink) {
+		dev_info(priv->dev, "no device on the DSI output: DSI encoder not used\n");
+		of_node_put(remote);
+		return 0;
+	}
+	of_node_put(sink);
 
 	meson_encoder_dsi->next_bridge = of_drm_find_bridge(remote);
 	if (!meson_encoder_dsi->next_bridge)
