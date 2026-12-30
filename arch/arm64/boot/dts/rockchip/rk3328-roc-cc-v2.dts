@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Libre Computer ROC-RK3328-CC V2 (Renegade V2)
+ *
+ * The V2 design is not final. This tree is the V1 board plus a 128 Mbit
+ * SPI NOR on SPI0 (mux variant m2, the pinctrl default in rk3328.dtsi),
+ * selected by the controller's own SPI_CSN0 (GPIO3_B0), as the V2.0C
+ * prototype wires it. The V2.1 prototype selects the flash through
+ * GPIO2_A3 instead (it would need cs-gpios) and has VCCIO4 at 1.8 V where
+ * V2.0C has 3.3 V. There is no V2-specific board C code.
+ *
+ * The IO domains are the V1 board's. VCCIO6, the NOR's bank, is wired to
+ * VCC_IO (3.3 V) on every V2 drawing; V2.1's sheet-2 table printing 1.8 V
+ * is wrong, and a vcc_18 supply here would put that bank into 1.8 V mode.
+ */
+
+/dts-v1/;
+
+#include "rk3328-roc-cc.dts"
+
+/ {
+	model = "Libre Computer ROC-RK3328-CC V2";
+	compatible = "libretech,roc-rk3328-cc-v2",
+		     "libretech,roc-rk3328-cc", "rockchip,rk3328";
+};
+
+&spi0 {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <50000000>;
+	};
+};

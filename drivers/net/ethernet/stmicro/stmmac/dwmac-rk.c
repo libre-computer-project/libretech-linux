@@ -46,6 +46,10 @@ struct rk_gmac_ops {
 	void (*integrated_phy_powerdown)(struct rk_priv_data *bsp_priv);
 	bool php_grf_required;
 	bool regs_valid;
+	/* receive defaults (plat_stmmacenet_data's); 0 keeps the core's */
+	u32 rx_riwt_usec;
+	u32 sw_irq_defer;
+	unsigned long sw_irq_flush_ns;
 	u32 regs[];
 };
 
@@ -89,6 +93,10 @@ struct rk_priv_data {
 
 	struct regmap *grf;
 	struct regmap *php_grf;
+
+	bool phy_wol;		/* the PHY, not the MAC's PMT, does WoL */
+	bool suspend_hold;	/* phy-supply held on for this suspend */
+	bool kept_up;		/* this suspend skipped the power down */
 };
 
 static int rk_set_reg_speed(struct rk_priv_data *bsp_priv,
@@ -624,6 +632,18 @@ static const struct rk_gmac_ops rk3328_ops = {
 	.set_speed = rk3328_set_speed,
 	.integrated_phy_powerup = rk3328_integrated_phy_powerup,
 	.integrated_phy_powerdown = rk_gmac_integrated_ephy_powerdown,
+	/*
+	 * Interrupt 50 us after a received packet instead of the core's
+	 * about 250, and hold the interrupt off for 100 us while packets
+	 * keep coming, as on the RK3399.  Measured on the RK3328 at 1 Gbit/s
+	 * (RGMII, RTL8211E), in two runs: round trip 1542 to 1360 us and
+	 * 1622 to 1375 us, receive CPU at line rate 29.7-30.1% to 24.2-24.5%,
+	 * 1.2 to 2 points more at 100 and 400 Mbit/s.  ethtool -C and the
+	 * sysfs napi_defer_hard_irqs / gro_flush_timeout still override.
+	 */
+	.rx_riwt_usec = 50,
+	.sw_irq_defer = 1,
+	.sw_irq_flush_ns = 100 * NSEC_PER_USEC,
 };
 
 #define RK3366_GRF_SOC_CON6	0x0418
@@ -825,6 +845,17 @@ static const struct rk_gmac_ops rk3399_ops = {
 	.set_to_rgmii = rk3399_set_to_rgmii,
 	.set_to_rmii = rk3399_set_to_rmii,
 	.set_speed = rk3399_set_speed,
+	/*
+	 * Interrupt 50 us after a received packet instead of the core's
+	 * about 205, and hold the interrupt off for 100 us while packets
+	 * keep coming.  Measured on the RK3399 at 1 Gbit/s, in two runs:
+	 * round trip 1549 to 1204 us, receive CPU at line rate 18.3-19.5%
+	 * to 16.1-16.4%, send CPU up to 1.6 points more.  ethtool -C and
+	 * the sysfs napi_defer_hard_irqs / gro_flush_timeout still override.
+	 */
+	.rx_riwt_usec = 50,
+	.sw_irq_defer = 1,
+	.sw_irq_flush_ns = 100 * NSEC_PER_USEC,
 };
 
 #define RK3528_VO_GRF_GMAC_CON		0x0018
@@ -1405,6 +1436,11 @@ static int rk_gmac_clk_init(struct plat_stmmacenet_data *plat)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to get clocks\n");
 
+	/* The RX watchdog counts aclk_mac cycles, not those of stmmaceth
+	 * (the MAC clock here); NULL if the DT has none.
+	 */
+	plat->riwt_clk = bsp_priv->clks[RK_ACLK_MAC].clk;
+
 	if (bsp_priv->clock_input) {
 		dev_info(dev, "clock input from PHY\n");
 	} else if (phy_iface == PHY_INTERFACE_MODE_RMII) {
@@ -1434,8 +1470,11 @@ static int gmac_clk_enable(struct rk_priv_data *bsp_priv, bool enable)
 				return ret;
 
 			ret = clk_prepare_enable(bsp_priv->clk_phy);
-			if (ret)
+			if (ret) {
+				clk_bulk_disable_unprepare(bsp_priv->num_clks,
+							   bsp_priv->clks);
 				return ret;
+			}
 
 			if (bsp_priv->ops && bsp_priv->ops->set_clock_selection)
 				bsp_priv->ops->set_clock_selection(bsp_priv,
@@ -1616,18 +1655,9 @@ static int rk_gmac_check_ops(struct rk_priv_data *bsp_priv)
 	return 0;
 }
 
-static int rk_gmac_powerup(struct rk_priv_data *bsp_priv)
+static void rk_gmac_set_iface(struct rk_priv_data *bsp_priv)
 {
 	struct device *dev = bsp_priv->dev;
-	int ret;
-
-	ret = rk_gmac_check_ops(bsp_priv);
-	if (ret)
-		return ret;
-
-	ret = gmac_clk_enable(bsp_priv, true);
-	if (ret)
-		return ret;
 
 	/*rmii or rgmii*/
 	switch (bsp_priv->phy_iface) {
@@ -1655,6 +1685,22 @@ static int rk_gmac_powerup(struct rk_priv_data *bsp_priv)
 	default:
 		dev_err(dev, "NO interface defined!\n");
 	}
+}
+
+static int rk_gmac_powerup(struct rk_priv_data *bsp_priv)
+{
+	struct device *dev = bsp_priv->dev;
+	int ret;
+
+	ret = rk_gmac_check_ops(bsp_priv);
+	if (ret)
+		return ret;
+
+	ret = gmac_clk_enable(bsp_priv, true);
+	if (ret)
+		return ret;
+
+	rk_gmac_set_iface(bsp_priv);
 
 	ret = phy_power_on(bsp_priv, true);
 	if (ret) {
@@ -1705,13 +1751,58 @@ static int rk_set_clk_tx_rate(void *bsp_priv_, struct clk *clk_tx_i,
 	return -EINVAL;
 }
 
+/* Whether this suspend's wake-on-LAN needs the PHY up. With the MAC's PMT
+ * that is the MAC's power/wakeup, as upstream. With the PHY as the engine it
+ * is the PHY's own arm, the wolopts its driver stored, vetoed only by the
+ * PHY's power/wakeup, the file of the device that owns the engine and the
+ * one the PHY driver itself reads: the MAC's file neither keeps the PHY up
+ * with nothing armed nor cuts it under an armed PMEB.
+ */
+static bool rk_gmac_wol_keeps_phy(struct device *dev,
+				  struct rk_priv_data *bsp_priv)
+{
+	struct net_device *ndev = dev_get_drvdata(dev);
+	struct ethtool_wolinfo wol = { .cmd = ETHTOOL_GWOL };
+	struct phy_device *phydev;
+
+	if (!bsp_priv->phy_wol)
+		return device_may_wakeup(dev);
+
+	phydev = ndev ? ndev->phydev : NULL;
+	if (!phydev || !device_may_wakeup(&phydev->mdio.dev))
+		return false;
+	phy_ethtool_get_wol(phydev, &wol);
+	return wol.wolopts != 0;
+}
+
+static bool rk_gmac_phy_wol_armed(struct device *dev, void *bsp_priv)
+{
+	return rk_gmac_wol_keeps_phy(dev, bsp_priv);
+}
+
 static int rk_gmac_suspend(struct device *dev, void *bsp_priv_)
 {
 	struct rk_priv_data *bsp_priv = bsp_priv_;
 
 	/* Keep the PHY up if we use Wake-on-Lan. */
-	if (!device_may_wakeup(dev))
+	bsp_priv->kept_up = rk_gmac_wol_keeps_phy(dev, bsp_priv);
+	if (!bsp_priv->kept_up) {
 		rk_gmac_powerdown(bsp_priv);
+		return 0;
+	}
+
+	/* A PHY armed to wake also needs its supply through a sleep whose
+	 * suspend state would turn it off: hold it for this suspend only.
+	 */
+	if (bsp_priv->phy_wol) {
+		int ret = regulator_suspend_hold(bsp_priv->regulator);
+
+		if (ret)
+			dev_warn(dev, "wake-on-LAN: phy-supply not held in suspend: %pe\n",
+				 ERR_PTR(ret));
+		else
+			bsp_priv->suspend_hold = true;
+	}
 
 	return 0;
 }
@@ -1720,9 +1811,19 @@ static int rk_gmac_resume(struct device *dev, void *bsp_priv_)
 {
 	struct rk_priv_data *bsp_priv = bsp_priv_;
 
-	/* The PHY was up for Wake-on-Lan. */
-	if (!device_may_wakeup(dev))
+	if (bsp_priv->suspend_hold) {
+		regulator_suspend_release(bsp_priv->regulator);
+		bsp_priv->suspend_hold = false;
+	}
+
+	/* The PHY was up for Wake-on-Lan. The GRF's interface mode and delays
+	 * do not survive a suspend that powers the logic down, so set them
+	 * again.
+	 */
+	if (!bsp_priv->kept_up)
 		rk_gmac_powerup(bsp_priv);
+	else
+		rk_gmac_set_iface(bsp_priv);
 
 	return 0;
 }
@@ -1751,20 +1852,35 @@ static int rk_gmac_probe(struct platform_device *pdev)
 	/* If the stmmac is not already selected as gmac4,
 	 * then make sure we fallback to gmac.
 	 */
-	if (!plat_dat->has_gmac4) {
-		plat_dat->has_gmac = true;
+	if (plat_dat->core_type != DWMAC_CORE_GMAC4) {
+		plat_dat->core_type = DWMAC_CORE_GMAC;
 		plat_dat->rx_fifo_size = 4096;
 		plat_dat->tx_fifo_size = 2048;
 	}
+
+	/* A PHY node marked wakeup-source has its own wake line (e.g. the
+	 * RTL8211E's PMEB on a PMU GPIO), which wakes from a suspend that
+	 * stops the MAC's clocks; let the PHY own WoL there. Without it the
+	 * MAC's PMT stays in charge, as upstream.
+	 */
+	if (plat_dat->phy_node &&
+	    of_property_read_bool(plat_dat->phy_node, "wakeup-source"))
+		plat_dat->flags |= STMMAC_FLAG_USE_PHY_WOL;
 
 	plat_dat->get_interfaces = rk_get_interfaces;
 	plat_dat->set_clk_tx_rate = rk_set_clk_tx_rate;
 	plat_dat->suspend = rk_gmac_suspend;
 	plat_dat->resume = rk_gmac_resume;
+	plat_dat->phy_wol_armed = rk_gmac_phy_wol_armed;
+	plat_dat->rx_riwt_usec = data->rx_riwt_usec;
+	plat_dat->sw_irq_defer = data->sw_irq_defer;
+	plat_dat->sw_irq_flush_ns = data->sw_irq_flush_ns;
 
 	plat_dat->bsp_priv = rk_gmac_setup(pdev, plat_dat, data);
 	if (IS_ERR(plat_dat->bsp_priv))
 		return PTR_ERR(plat_dat->bsp_priv);
+	((struct rk_priv_data *)plat_dat->bsp_priv)->phy_wol =
+		!!(plat_dat->flags & STMMAC_FLAG_USE_PHY_WOL);
 
 	ret = rk_gmac_clk_init(plat_dat);
 	if (ret)
@@ -1797,6 +1913,8 @@ static void rk_gmac_remove(struct platform_device *pdev)
 
 	if (priv->plat->phy_node && bsp_priv->integrated_phy)
 		clk_put(bsp_priv->clk_phy);
+
+	reset_control_put(bsp_priv->phy_reset);
 }
 
 static const struct of_device_id rk_gmac_dwmac_match[] = {

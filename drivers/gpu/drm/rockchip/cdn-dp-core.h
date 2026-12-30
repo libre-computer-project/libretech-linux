@@ -56,6 +56,7 @@ struct cdn_firmware_header {
 struct cdn_dp_port {
 	struct cdn_dp_device *dp;
 	struct notifier_block event_nb;
+	struct notifier_block phy_hpd_nb;
 	struct extcon_dev *extcon;
 	struct phy *phy;
 	u8 lanes;
@@ -74,8 +75,17 @@ struct cdn_dp_device {
 
 	struct mutex lock;
 	bool connected;
+	bool audio_plugged;
 	bool active;
 	bool suspended;
+	bool video_wanted;	/* between the bridge's atomic enable and disable */
+	/*
+	 * audio_info holds the open stream's parameters (format AFMT_UNUSED
+	 * when none is open), kept while the block is off so that each
+	 * enable programs them again; audio_on says the block holds them now.
+	 */
+	bool audio_on;
+	bool audio_muted;
 
 	const struct firmware *fw;	/* cdn dp firmware */
 	unsigned int fw_version;	/* cdn fw version */
@@ -101,5 +111,7 @@ struct cdn_dp_device {
 	int active_port;
 
 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
+	/* the last EDID read while the block was enabled; kept while the sink stays connected */
+	const struct drm_edid *drm_edid;
 };
 #endif  /* _CDN_DP_CORE_H */

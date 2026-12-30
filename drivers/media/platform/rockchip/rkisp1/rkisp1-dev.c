@@ -10,6 +10,7 @@
 
 #include <linux/build_bug.h>
 #include <linux/clk.h>
+#include <linux/devfreq.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
@@ -18,6 +19,7 @@
 #include <linux/platform_device.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <media/v4l2-fwnode.h>
 #include <media/v4l2-mc.h>
@@ -352,11 +354,78 @@ static int __maybe_unused rkisp1_runtime_resume(struct device *dev)
 	return 0;
 }
 
+/*
+ * The pipeline has to stop before the sensor is suspended, and can start again
+ * only after the sensor has been resumed. Nothing orders the two devices, so do
+ * it in the phases that come before the first and after the last device.
+ */
+static int __maybe_unused rkisp1_pm_prepare(struct device *dev)
+{
+	rkisp1_capture_devs_suspend(dev_get_drvdata(dev));
+
+	return 0;
+}
+
+static void __maybe_unused rkisp1_pm_complete(struct device *dev)
+{
+	rkisp1_capture_devs_resume(dev_get_drvdata(dev));
+}
+
 static const struct dev_pm_ops rkisp1_pm_ops = {
+#ifdef CONFIG_PM_SLEEP
+	.prepare = rkisp1_pm_prepare,
+	.complete = rkisp1_pm_complete,
+#endif
 	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
 				pm_runtime_force_resume)
 	SET_RUNTIME_PM_OPS(rkisp1_runtime_suspend, rkisp1_runtime_resume, NULL)
 };
+
+/*
+ * The ISP waits for slow DRAM without loading the bus much: on RK3399 with
+ * DRAM at 200 MHz, a stream that is held back by the memory still leaves the
+ * bus about 80 % idle, too little load for the DRAM governor to raise the
+ * rate. A sensor can't wait, so ask the devfreq named by "rockchip,dmc-devfreq"
+ * for a minimum rate while a capture device streams. The devfreq is looked up
+ * at the start of a stream, as its driver may probe after this one.
+ */
+void rkisp1_ddr_floor_get(struct rkisp1_device *rkisp1)
+{
+	struct devfreq *df;
+
+	lockdep_assert_held(&rkisp1->stream_lock);
+
+	if (rkisp1->ddr_users++ || !rkisp1->info->ddr_floor_khz)
+		return;
+
+	if (!rkisp1->ddr_dev) {
+		df = devfreq_get_devfreq_by_phandle(rkisp1->dev,
+						    "rockchip,dmc-devfreq", 0);
+		if (IS_ERR(df))
+			return;
+
+		if (dev_pm_qos_add_request(df->dev.parent, &rkisp1->ddr_floor,
+					   DEV_PM_QOS_MIN_FREQUENCY,
+					   PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE) < 0)
+			return;
+
+		rkisp1->ddr_dev = get_device(df->dev.parent);
+	}
+
+	dev_pm_qos_update_request(&rkisp1->ddr_floor,
+				  rkisp1->info->ddr_floor_khz);
+}
+
+void rkisp1_ddr_floor_put(struct rkisp1_device *rkisp1)
+{
+	lockdep_assert_held(&rkisp1->stream_lock);
+
+	if (--rkisp1->ddr_users || !rkisp1->ddr_dev)
+		return;
+
+	dev_pm_qos_update_request(&rkisp1->ddr_floor,
+				  PM_QOS_MIN_FREQUENCY_DEFAULT_VALUE);
+}
 
 /* ----------------------------------------------------------------------------
  * Core
@@ -375,6 +444,15 @@ static int rkisp1_create_links(struct rkisp1_device *rkisp1)
 					    &rkisp1->isp.sd.entity,
 					    RKISP1_ISP_PAD_SINK_VIDEO,
 					    MEDIA_LNK_FL_ENABLED);
+		if (ret)
+			return ret;
+	}
+
+	if (rkisp1_has_feature(rkisp1, DMA_READ)) {
+		/* Link the memory input to the ISP, sensors come first. */
+		ret = media_create_pad_link(&rkisp1->dmarx.vnode.vdev.entity, 0,
+					    &rkisp1->isp.sd.entity,
+					    RKISP1_ISP_PAD_SINK_VIDEO, 0);
 		if (ret)
 			return ret;
 	}
@@ -422,6 +500,8 @@ static void rkisp1_entities_unregister(struct rkisp1_device *rkisp1)
 {
 	if (rkisp1_has_feature(rkisp1, MIPI_CSI2))
 		rkisp1_csi_unregister(rkisp1);
+	if (rkisp1_has_feature(rkisp1, DMA_READ))
+		rkisp1_dmarx_unregister(rkisp1);
 	rkisp1_params_unregister(rkisp1);
 	rkisp1_stats_unregister(rkisp1);
 	rkisp1_capture_devs_unregister(rkisp1);
@@ -455,6 +535,12 @@ static int rkisp1_entities_register(struct rkisp1_device *rkisp1)
 
 	if (rkisp1_has_feature(rkisp1, MIPI_CSI2)) {
 		ret = rkisp1_csi_register(rkisp1);
+		if (ret)
+			goto error;
+	}
+
+	if (rkisp1_has_feature(rkisp1, DMA_READ)) {
+		ret = rkisp1_dmarx_register(rkisp1);
 		if (ret)
 			goto error;
 	}
@@ -524,9 +610,11 @@ static const struct rkisp1_info rk3399_isp_info = {
 	.features = RKISP1_FEATURE_MIPI_CSI2
 		  | RKISP1_FEATURE_SELF_PATH
 		  | RKISP1_FEATURE_DUAL_CROP
-		  | RKISP1_FEATURE_BLS,
+		  | RKISP1_FEATURE_BLS
+		  | RKISP1_FEATURE_DMA_READ,
 	.max_width = 4416,
 	.max_height = 3312,
+	.ddr_floor_khz = 400000,
 };
 
 static const struct rkisp1_isr_data imx8mp_isp_isrs[] = {
@@ -811,6 +899,11 @@ static void rkisp1_remove(struct platform_device *pdev)
 	media_device_cleanup(&rkisp1->media_dev);
 
 	pm_runtime_disable(&pdev->dev);
+
+	if (rkisp1->ddr_dev) {
+		dev_pm_qos_remove_request(&rkisp1->ddr_floor);
+		put_device(rkisp1->ddr_dev);
+	}
 }
 
 static struct platform_driver rkisp1_drv = {

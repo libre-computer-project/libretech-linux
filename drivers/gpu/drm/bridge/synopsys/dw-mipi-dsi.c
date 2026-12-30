@@ -11,6 +11,7 @@
 #include <linux/clk.h>
 #include <linux/component.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/export.h>
 #include <linux/iopoll.h>
 #include <linux/math64.h>
@@ -200,6 +201,7 @@
 #define DSI_PHY_TX_TRIGGERS		0xac
 
 #define DSI_PHY_STATUS			0xb0
+#define PHY_STOP_STATE_LANE0		BIT(4)	/* data lane 0 in Stop state (LP-11) */
 #define PHY_STOP_STATE_CLK_LANE		BIT(2)
 #define PHY_LOCK			BIT(0)
 
@@ -251,6 +253,7 @@ struct dw_mipi_dsi {
 	struct clk *pclk;
 
 	unsigned int lane_mbps; /* per lane */
+	unsigned int lp_tail_us; /* longest a command is on the wire once its FIFOs are empty */
 	u32 channel;
 	u32 lanes;
 	u32 format;
@@ -498,6 +501,30 @@ static int dw_mipi_dsi_read(struct dw_mipi_dsi *dsi,
 	return ret;
 }
 
+/*
+ * The FIFOs are empty when the packet handler has taken the last word, not
+ * when the panel has it: in low power a short command is on the wire for some
+ * tens of us more.  The core reset that changes the mode cuts it off.  The
+ * last command before video mode is a panel's "display on", so cutting it
+ * leaves the panel black.
+ *
+ * This wait belongs to the transfer, not to the mode change: the encoder may
+ * be sending pixels by then, and the host must be in video mode soon after.
+ */
+static void dw_mipi_dsi_wait_command_sent(struct dw_mipi_dsi *dsi)
+{
+	u32 val;
+
+	if (dsi_read(dsi, DSI_MODE_CFG) != ENABLE_CMD_MODE)
+		return;
+
+	usleep_range(dsi->lp_tail_us, dsi->lp_tail_us + 20);
+	if (readl_poll_timeout(dsi->base + DSI_PHY_STATUS, val,
+			       val & PHY_STOP_STATE_LANE0, 10,
+			       PHY_STATUS_TIMEOUT_US))
+		DRM_DEBUG_DRIVER("data lane 0 not idle after a command\n");
+}
+
 static ssize_t dw_mipi_dsi_host_transfer(struct mipi_dsi_host *host,
 					 const struct mipi_dsi_msg *msg)
 {
@@ -532,6 +559,10 @@ static ssize_t dw_mipi_dsi_host_transfer(struct mipi_dsi_host *host,
 	} else {
 		nb_bytes = packet.size;
 	}
+
+	dw_mipi_dsi_wait_command_sent(dsi);
+	if (dsi->slave)
+		dw_mipi_dsi_wait_command_sent(dsi->slave);
 
 	return nb_bytes;
 }
@@ -679,6 +710,14 @@ static void dw_mipi_dsi_init(struct dw_mipi_dsi *dsi)
 	 *     (lane_mbps >> 3) / X > esc_clk_division
 	 */
 	esc_clk_division = (dsi->lane_mbps >> 3) / esc_rate + 1;
+
+	/*
+	 * Low-power data takes two escape clocks a bit.  What can be left when
+	 * the FIFOs are empty: the escape entry, a header, the last payload
+	 * word and its checksum, taken as 12 bytes in all.
+	 */
+	dsi->lp_tail_us = DIV_ROUND_UP(12 * BITS_PER_BYTE * 2 * esc_clk_division,
+				       dsi->lane_mbps >> 3);
 
 	dsi_write(dsi, DSI_PWR_UP, RESET);
 

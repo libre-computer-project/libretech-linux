@@ -22,8 +22,12 @@ struct axg_tdm_formatter {
 	struct clk *sclk_sel;
 	struct clk *lrclk_sel;
 	struct reset_control *reset;
+	bool armed;
 	bool enabled;
 	struct regmap *map;
+	void __iomem *regs;
+	/* The enable register's value with the enable set, read at arm */
+	u32 enable_val;
 };
 
 int axg_tdm_formatter_set_channel_masks(struct regmap *map,
@@ -77,14 +81,20 @@ int axg_tdm_formatter_set_channel_masks(struct regmap *map,
 }
 EXPORT_SYMBOL_GPL(axg_tdm_formatter_set_channel_masks);
 
-static int axg_tdm_formatter_enable(struct axg_tdm_formatter *formatter)
+/*
+ * Everything a start needs short of the enable itself: reset, clock phase,
+ * stream parameters and the formatter's clock gates. Done at prepare, it
+ * leaves the trigger only the enable bits to write, so formatters started
+ * by different streams of one linked group start close together.
+ */
+static int axg_tdm_formatter_arm(struct axg_tdm_formatter *formatter)
 {
 	struct axg_tdm_stream *ts = formatter->stream;
+	unsigned int val;
 	bool invert;
 	int ret;
 
-	/* Do nothing if the formatter is already enabled */
-	if (formatter->enabled)
+	if (formatter->armed || formatter->enabled)
 		return 0;
 
 	/*
@@ -102,6 +112,21 @@ static int axg_tdm_formatter_enable(struct axg_tdm_formatter *formatter)
 	 * devices. Using this reset before each start solves the issue.
 	 */
 	ret = reset_control_reset(formatter->reset);
+	if (ret)
+		return ret;
+
+	/*
+	 * Reparent the bit and sample clocks to the TDM interface, or to the
+	 * interface whose clocks it shares. At each arm, as the share is set
+	 * at prepare and a formatter may stay attached from a previous stream.
+	 */
+	ret = clk_set_parent(formatter->sclk_sel,
+			     axg_tdm_iface_clk_src(ts->iface)->sclk);
+	if (ret)
+		return ret;
+
+	ret = clk_set_parent(formatter->lrclk_sel,
+			     axg_tdm_iface_clk_src(ts->iface)->lrclk);
 	if (ret)
 		return ret;
 
@@ -133,23 +158,86 @@ static int axg_tdm_formatter_enable(struct axg_tdm_formatter *formatter)
 		return ret;
 	}
 
-	/* Finally, actually enable the formatter */
-	formatter->drv->ops->enable(formatter->map);
+	/*
+	 * Reset the lane and slot state now, with the clocks running, so the
+	 * enable is one register write: a formatter starts on the first frame
+	 * edge after it, and enables that take longer let an edge fall
+	 * between the formatters of one start.
+	 */
+	if (formatter->drv->ops->reset)
+		formatter->drv->ops->reset(formatter->map);
+
+	/*
+	 * Read the enable register now, so the fire is a write alone. A
+	 * read-modify-write through regmap takes about a microsecond, and a
+	 * frame edge falls between two of them in about 1 start in 20.
+	 */
+	ret = regmap_read(formatter->map, formatter->drv->ops->enable_reg, &val);
+	if (ret) {
+		clk_disable_unprepare(formatter->lrclk);
+		clk_disable_unprepare(formatter->sclk);
+		return ret;
+	}
+	formatter->enable_val = val | formatter->drv->ops->enable_mask;
+
+	formatter->armed = true;
+
+	return 0;
+}
+
+/*
+ * Write the enable of an armed formatter: one posted write of the value read
+ * at arm, never sleeps. Nothing else writes the register between the arm and
+ * the fire: both run under the stream lock.
+ */
+static void axg_tdm_formatter_fire(struct axg_tdm_formatter *formatter)
+{
+	writel_relaxed(formatter->enable_val,
+		       formatter->regs + formatter->drv->ops->enable_reg);
+	formatter->armed = false;
 	formatter->enabled = true;
+}
+
+static int axg_tdm_formatter_enable(struct axg_tdm_formatter *formatter)
+{
+	int ret;
+
+	/* Do nothing if the formatter is already enabled */
+	if (formatter->enabled)
+		return 0;
+
+	/* A start without a prepare (resume, pause release) arms here */
+	ret = axg_tdm_formatter_arm(formatter);
+	if (ret)
+		return ret;
+
+	/* Finally, actually enable the formatter */
+	axg_tdm_formatter_fire(formatter);
 
 	return 0;
 }
 
 static void axg_tdm_formatter_disable(struct axg_tdm_formatter *formatter)
 {
-	/* Do nothing if the formatter is already disabled */
-	if (!formatter->enabled)
+	/* Do nothing if the formatter is neither armed nor enabled */
+	if (!formatter->enabled && !formatter->armed)
 		return;
 
 	formatter->drv->ops->disable(formatter->map);
 	clk_disable_unprepare(formatter->lrclk);
 	clk_disable_unprepare(formatter->sclk);
+	formatter->armed = false;
 	formatter->enabled = false;
+
+	/*
+	 * A capture FIFO stops before the formatter does, so the formatter is
+	 * left holding up to 7 samples nobody took. The FIFO also starts
+	 * first, and takes them before the reset in axg_tdm_formatter_arm():
+	 * the capture then starts with the end of the previous one, and an odd
+	 * number of samples shifts every channel that follows. Drop them now.
+	 */
+	if (formatter->drv->reset_on_stop && reset_control_reset(formatter->reset))
+		pr_err("failed to reset formatter\n");
 }
 
 static int axg_tdm_formatter_attach(struct axg_tdm_formatter *formatter)
@@ -159,13 +247,18 @@ static int axg_tdm_formatter_attach(struct axg_tdm_formatter *formatter)
 
 	mutex_lock(&ts->lock);
 
-	/* Catch up if the stream is already running when we attach */
-	if (ts->ready) {
+	/*
+	 * Catch up if the stream is already running when we attach, or arm
+	 * if it is prepared: DAPM attaches the formatters after the DAI's
+	 * prepare has run.
+	 */
+	if (ts->ready)
 		ret = axg_tdm_formatter_enable(formatter);
-		if (ret) {
-			pr_err("failed to enable formatter\n");
-			goto out;
-		}
+	else if (ts->prepared)
+		ret = axg_tdm_formatter_arm(formatter);
+	if (ret) {
+		pr_err("failed to enable formatter\n");
+		goto out;
 	}
 
 	list_add_tail(&formatter->list, &ts->formatter_list);
@@ -203,16 +296,6 @@ static int axg_tdm_formatter_power_up(struct axg_tdm_formatter *formatter,
 	ret = clk_prepare_enable(formatter->pclk);
 	if (ret)
 		return ret;
-
-	/* Reparent the bit clock to the TDM interface */
-	ret = clk_set_parent(formatter->sclk_sel, ts->iface->sclk);
-	if (ret)
-		goto disable_pclk;
-
-	/* Reparent the sample clock to the TDM interface */
-	ret = clk_set_parent(formatter->lrclk_sel, ts->iface->lrclk);
-	if (ret)
-		goto disable_pclk;
 
 	formatter->stream = ts;
 	ret = axg_tdm_formatter_attach(formatter);
@@ -282,6 +365,7 @@ int axg_tdm_formatter_probe(struct platform_device *pdev)
 	if (IS_ERR(regs))
 		return PTR_ERR(regs);
 
+	formatter->regs = regs;
 	formatter->map = devm_regmap_init_mmio(dev, regs, drv->regmap_cfg);
 	if (IS_ERR(formatter->map)) {
 		dev_err(dev, "failed to init regmap: %ld\n",
@@ -325,28 +409,78 @@ int axg_tdm_formatter_probe(struct platform_device *pdev)
 }
 EXPORT_SYMBOL_GPL(axg_tdm_formatter_probe);
 
-int axg_tdm_stream_start(struct axg_tdm_stream *ts)
+int axg_tdm_stream_prepare(struct axg_tdm_stream *ts)
 {
 	struct axg_tdm_formatter *formatter;
 	int ret = 0;
 
 	mutex_lock(&ts->lock);
-	ts->ready = true;
+	ts->prepared = true;
 
-	/* Start all the formatters attached to the stream */
+	/* Arm the formatters already attached; later ones arm on attach */
 	list_for_each_entry(formatter, &ts->formatter_list, list) {
-		ret = axg_tdm_formatter_enable(formatter);
+		ret = axg_tdm_formatter_arm(formatter);
 		if (ret) {
-			pr_err("failed to start tdm stream\n");
-			goto out;
+			pr_err("failed to prepare tdm stream\n");
+			break;
 		}
 	}
 
-out:
 	mutex_unlock(&ts->lock);
 	return ret;
 }
+EXPORT_SYMBOL_GPL(axg_tdm_stream_prepare);
+
+int axg_tdm_stream_start(struct axg_tdm_stream *ts)
+{
+	/* Its formatters start together, as a group of one stream */
+	return axg_tdm_streams_start(&ts, 1);
+}
 EXPORT_SYMBOL_GPL(axg_tdm_stream_start);
+
+/*
+ * Start several streams together. Arm whatever is not armed yet, then write
+ * every enable with interrupts off: the enables land within a few
+ * microseconds, inside one frame, so the streams start on the same frame
+ * when they share a frame clock.
+ */
+int axg_tdm_streams_start(struct axg_tdm_stream **ts, unsigned int n)
+{
+	struct axg_tdm_formatter *formatter;
+	unsigned long flags;
+	unsigned int i;
+	int ret = 0;
+
+	if (WARN_ON(n > AXG_TDM_GROUP_MAX))
+		return -EINVAL;
+
+	for (i = 0; i < n; i++) {
+		mutex_lock_nested(&ts[i]->lock, i);
+		ts[i]->ready = true;
+
+		list_for_each_entry(formatter, &ts[i]->formatter_list, list) {
+			int err = axg_tdm_formatter_arm(formatter);
+
+			if (err) {
+				pr_err("failed to start tdm stream\n");
+				ret = err;
+			}
+		}
+	}
+
+	local_irq_save(flags);
+	for (i = 0; i < n; i++)
+		list_for_each_entry(formatter, &ts[i]->formatter_list, list)
+			if (formatter->armed)
+				axg_tdm_formatter_fire(formatter);
+	local_irq_restore(flags);
+
+	while (i--)
+		mutex_unlock(&ts[i]->lock);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(axg_tdm_streams_start);
 
 void axg_tdm_stream_stop(struct axg_tdm_stream *ts)
 {
@@ -354,6 +488,7 @@ void axg_tdm_stream_stop(struct axg_tdm_stream *ts)
 
 	mutex_lock(&ts->lock);
 	ts->ready = false;
+	ts->prepared = false;
 
 	/* Stop all the formatters attached to the stream */
 	list_for_each_entry(formatter, &ts->formatter_list, list) {
@@ -371,6 +506,7 @@ struct axg_tdm_stream *axg_tdm_stream_alloc(struct axg_tdm_iface *iface)
 	ts = kzalloc(sizeof(*ts), GFP_KERNEL);
 	if (ts) {
 		INIT_LIST_HEAD(&ts->formatter_list);
+		INIT_LIST_HEAD(&ts->group_node);
 		mutex_init(&ts->lock);
 		ts->iface = iface;
 	}

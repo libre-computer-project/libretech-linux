@@ -181,7 +181,9 @@ static void led_remove_brightness_hw_changed(struct led_classdev *led_cdev)
 void led_classdev_suspend(struct led_classdev *led_cdev)
 {
 	led_cdev->flags |= LED_SUSPENDED;
-	led_set_brightness_nopm(led_cdev, 0);
+	/* "suspend-state" = "on": lit through suspend, e.g. a board's suspend indicator */
+	led_set_brightness_nopm(led_cdev, led_cdev->flags & LED_ON_AT_SUSPEND ?
+				led_cdev->max_brightness : 0);
 	flush_work(&led_cdev->set_brightness_work);
 }
 EXPORT_SYMBOL_GPL(led_classdev_suspend);
@@ -508,6 +510,10 @@ int led_classdev_register_ext(struct device *parent,
 						    "retain-state-shutdown"))
 				led_cdev->flags |= LED_RETAIN_AT_SHUTDOWN;
 
+			if (fwnode_property_match_string(init_data->fwnode,
+							 "suspend-state", "on") == 0)
+				led_cdev->flags |= LED_ON_AT_SUSPEND;
+
 			fwnode_property_read_u32(init_data->fwnode,
 				"max-brightness",
 				&led_cdev->max_brightness);
@@ -560,11 +566,6 @@ int led_classdev_register_ext(struct device *parent,
 #ifdef CONFIG_LEDS_BRIGHTNESS_HW_CHANGED
 	led_cdev->brightness_hw_changed = -1;
 #endif
-	/* add to the list of leds */
-	down_write(&leds_list_lock);
-	list_add_tail(&led_cdev->node, &leds_list);
-	up_write(&leds_list_lock);
-
 	if (!led_cdev->max_brightness)
 		led_cdev->max_brightness = LED_FULL;
 
@@ -573,6 +574,11 @@ int led_classdev_register_ext(struct device *parent,
 	led_cdev->wq = leds_wq;
 
 	led_init_core(led_cdev);
+
+	/* add to the list of leds */
+	down_write(&leds_list_lock);
+	list_add_tail(&led_cdev->node, &leds_list);
+	up_write(&leds_list_lock);
 
 #ifdef CONFIG_LEDS_TRIGGERS
 	led_trigger_set_default(led_cdev);

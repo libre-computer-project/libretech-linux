@@ -225,6 +225,7 @@ int regulator_list_voltage(struct regulator *regulator, unsigned selector);
 int regulator_is_supported_voltage(struct regulator *regulator,
 				   int min_uV, int max_uV);
 unsigned int regulator_get_linear_step(struct regulator *regulator);
+unsigned int regulator_get_off_on_delay(struct regulator *regulator);
 int regulator_set_voltage(struct regulator *regulator, int min_uV, int max_uV);
 int regulator_set_voltage_time(struct regulator *regulator,
 			       int old_uV, int new_uV);
@@ -272,6 +273,8 @@ int regulator_suspend_disable(struct regulator_dev *rdev,
 			      suspend_state_t state);
 int regulator_set_suspend_voltage(struct regulator *regulator, int min_uV,
 				  int max_uV, suspend_state_t state);
+int regulator_suspend_hold(struct regulator *regulator);
+void regulator_suspend_release(struct regulator *regulator);
 
 /* driver data - core doesn't touch */
 void *regulator_get_drvdata(struct regulator *regulator);
@@ -520,6 +523,11 @@ static inline unsigned int regulator_get_linear_step(struct regulator *regulator
 	return 0;
 }
 
+static inline unsigned int regulator_get_off_on_delay(struct regulator *regulator)
+{
+	return 0;
+}
+
 static inline int regulator_set_current_limit(struct regulator *regulator,
 					     int min_uA, int max_uA)
 {
@@ -640,6 +648,15 @@ static inline int regulator_set_suspend_voltage(struct regulator *regulator,
 						suspend_state_t state)
 {
 	return -EINVAL;
+}
+
+static inline int regulator_suspend_hold(struct regulator *regulator)
+{
+	return 0;
+}
+
+static inline void regulator_suspend_release(struct regulator *regulator)
+{
 }
 
 static inline void *regulator_get_drvdata(struct regulator *regulator)

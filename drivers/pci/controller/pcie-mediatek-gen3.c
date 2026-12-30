@@ -9,6 +9,7 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/iopoll.h>
 #include <linux/irq.h>
@@ -26,8 +27,10 @@
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/suspend.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
+#include <linux/seq_file.h>
 
 #include "../pci.h"
 
@@ -105,8 +108,17 @@
 #define PCIE_RESOURCE_CTRL_REG		0xd2c
 #define PCIE_RSRC_SYS_CLK_RDY_TIME_MASK	GENMASK(7, 0)
 
+#define PCIE_LTR_MSG_RECEIVED_REG	0x14c
+#define PCIE_LTR_MSG_RECEIVED		BIT(0)
+#define PCIE_ISTATUS_LOCAL_REG		0x184
+
 #define PCIE_ICMD_PM_REG		0x198
 #define PCIE_TURN_OFF_LINK		BIT(4)
+#define PCIE_CLKREQ_CLOCK_CTRL		BIT(8)
+
+#define PCIE_ISTATUS_PM_REG		0x19c
+#define PCIE_L1PM_SM_MASK		GENMASK(10, 8)
+#define PCIE_LTR_VALUE_REG		0x1a4
 
 #define PCIE_MISC_CTRL_REG		0x348
 #define PCIE_DISABLE_DVFSRC_VLT_REQ	BIT(1)
@@ -221,6 +233,7 @@ struct mtk_gen3_pcie {
 	DECLARE_BITMAP(msi_irq_in_use, PCIE_MSI_IRQS_NUM);
 
 	const struct mtk_gen3_pcie_pdata *soc;
+	struct dentry *debugfs_dir;
 };
 
 /* LTSSM state in PCIE_LTSSM_STATUS_REG bit[28:24] */
@@ -851,13 +864,13 @@ static int mtk_pcie_setup_irq(struct mtk_gen3_pcie *pcie)
 	struct platform_device *pdev = to_platform_device(dev);
 	int err;
 
-	err = mtk_pcie_init_irq_domains(pcie);
-	if (err)
-		return err;
-
 	pcie->irq = platform_get_irq(pdev, 0);
 	if (pcie->irq < 0)
 		return pcie->irq;
+
+	err = mtk_pcie_init_irq_domains(pcie);
+	if (err)
+		return err;
 
 	irq_set_chained_handler_and_data(pcie->irq, mtk_pcie_irq_handler, pcie);
 
@@ -1180,6 +1193,38 @@ err_setup:
 	return err;
 }
 
+static int mtk_pcie_pm_state_show(struct seq_file *s, void *unused)
+{
+	struct mtk_gen3_pcie *pcie = s->private;
+	u32 icmd_pm, istatus_pm, istatus_local, ltr_rx, ltr_val, ltssm;
+	u32 ltssm_idx;
+
+	icmd_pm = readl_relaxed(pcie->base + PCIE_ICMD_PM_REG);
+	istatus_pm = readl_relaxed(pcie->base + PCIE_ISTATUS_PM_REG);
+	istatus_local = readl_relaxed(pcie->base + PCIE_ISTATUS_LOCAL_REG);
+	ltr_rx = readl_relaxed(pcie->base + PCIE_LTR_MSG_RECEIVED_REG);
+	ltr_val = readl_relaxed(pcie->base + PCIE_LTR_VALUE_REG);
+	ltssm = readl_relaxed(pcie->base + PCIE_LTSSM_STATUS_REG);
+	ltssm_idx = FIELD_GET(PCIE_LTSSM_STATE_MASK, ltssm);
+
+	seq_printf(s, "ltssm: 0x%08x (%s)\n", ltssm,
+		   ltssm_idx < ARRAY_SIZE(ltssm_str) ? ltssm_str[ltssm_idx] : "unknown");
+	seq_printf(s, "icmd_pm: 0x%08x (clkreq_ctrl=%lu turn_off_link=%lu)\n",
+		   icmd_pm,
+		   FIELD_GET(PCIE_CLKREQ_CLOCK_CTRL, icmd_pm),
+		   FIELD_GET(PCIE_TURN_OFF_LINK, icmd_pm));
+	seq_printf(s, "istatus_pm: 0x%08x (l1pm_sm=%lu)\n",
+		   istatus_pm,
+		   FIELD_GET(PCIE_L1PM_SM_MASK, istatus_pm));
+	seq_printf(s, "istatus_local: 0x%08x\n", istatus_local);
+	seq_printf(s, "ltr_msg_received: %lu\n",
+		   FIELD_GET(PCIE_LTR_MSG_RECEIVED, ltr_rx));
+	seq_printf(s, "ltr_value: 0x%08x\n", ltr_val);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(mtk_pcie_pm_state);
+
 static int mtk_pcie_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1211,6 +1256,10 @@ static int mtk_pcie_probe(struct platform_device *pdev)
 		return err;
 	}
 
+	pcie->debugfs_dir = debugfs_create_dir(dev_name(dev), NULL);
+	debugfs_create_file("pm_state", 0444, pcie->debugfs_dir, pcie,
+			    &mtk_pcie_pm_state_fops);
+
 	return 0;
 }
 
@@ -1218,6 +1267,8 @@ static void mtk_pcie_remove(struct platform_device *pdev)
 {
 	struct mtk_gen3_pcie *pcie = platform_get_drvdata(pdev);
 	struct pci_host_bridge *host = pci_host_bridge_from_priv(pcie);
+
+	debugfs_remove_recursive(pcie->debugfs_dir);
 
 	pci_lock_rescan_remove();
 	pci_stop_root_bus(host->bus);
@@ -1285,6 +1336,16 @@ static int mtk_pcie_suspend_noirq(struct device *dev)
 	int err;
 	u32 val;
 
+	/*
+	 * In suspend-to-idle the bridge stays in D0, and the PM core does not
+	 * restore its configuration space, so keep its power and clocks; the
+	 * wakeup path keeps its power domain on as well.
+	 */
+	if (pm_suspend_default_s2idle()) {
+		device_set_wakeup_path(dev);
+		return 0;
+	}
+
 	/* Trigger link to L2 state */
 	err = mtk_pcie_turn_off_link(pcie);
 	if (err) {
@@ -1311,6 +1372,9 @@ static int mtk_pcie_resume_noirq(struct device *dev)
 {
 	struct mtk_gen3_pcie *pcie = dev_get_drvdata(dev);
 	int err;
+
+	if (pm_suspend_default_s2idle())
+		return 0;
 
 	err = pcie->soc->power_up(pcie);
 	if (err)

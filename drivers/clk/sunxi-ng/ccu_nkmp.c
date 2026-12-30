@@ -155,6 +155,17 @@ static int ccu_nkmp_determine_rate(struct clk_hw *hw,
 	req->rate = ccu_nkmp_find_best(req->best_parent_rate, req->rate,
 				       &_nkmp);
 
+	/*
+	 * find_best is deterministic, and searching for the rate it returned
+	 * stops at the same factors, so set_rate may reuse them.
+	 */
+	nkmp->cache_parent = req->best_parent_rate;
+	nkmp->cache_rate = req->rate;
+	nkmp->cache_n = _nkmp.n;
+	nkmp->cache_k = _nkmp.k;
+	nkmp->cache_m = _nkmp.m;
+	nkmp->cache_p = _nkmp.p;
+
 	if (nkmp->common.features & CCU_FEATURE_FIXED_POSTDIV)
 		req->rate = req->rate / nkmp->fixed_post_div;
 
@@ -168,7 +179,8 @@ static int ccu_nkmp_set_rate(struct clk_hw *hw, unsigned long rate,
 	u32 n_mask = 0, k_mask = 0, m_mask = 0, p_mask = 0;
 	struct _ccu_nkmp _nkmp;
 	unsigned long flags;
-	u32 reg;
+	bool mp_changed;
+	u32 reg, old, val;
 
 	if (nkmp->common.features & CCU_FEATURE_FIXED_POSTDIV)
 		rate = rate * nkmp->fixed_post_div;
@@ -182,7 +194,15 @@ static int ccu_nkmp_set_rate(struct clk_hw *hw, unsigned long rate,
 	_nkmp.min_p = 1;
 	_nkmp.max_p = nkmp->p.max ?: 1 << ((1 << nkmp->p.width) - 1);
 
-	ccu_nkmp_find_best(parent_rate, rate, &_nkmp);
+	if (nkmp->cache_n && parent_rate == nkmp->cache_parent &&
+	    rate == nkmp->cache_rate) {
+		_nkmp.n = nkmp->cache_n;
+		_nkmp.k = nkmp->cache_k;
+		_nkmp.m = nkmp->cache_m;
+		_nkmp.p = nkmp->cache_p;
+	} else {
+		ccu_nkmp_find_best(parent_rate, rate, &_nkmp);
+	}
 
 	/*
 	 * If width is 0, GENMASK() macro may not generate expected mask (0)
@@ -203,21 +223,33 @@ static int ccu_nkmp_set_rate(struct clk_hw *hw, unsigned long rate,
 		p_mask = GENMASK(nkmp->p.width + nkmp->p.shift - 1,
 				 nkmp->p.shift);
 
+	val = ((_nkmp.n - nkmp->n.offset) << nkmp->n.shift) & n_mask;
+	val |= ((_nkmp.k - nkmp->k.offset) << nkmp->k.shift) & k_mask;
+	val |= ((_nkmp.m - nkmp->m.offset) << nkmp->m.shift) & m_mask;
+	val |= (ilog2(_nkmp.p) << nkmp->p.shift) & p_mask;
+
+	if (READ_ONCE(nkmp->common.cpu_mux_inline)) {
+		ccu_helper_set_parked(&nkmp->common,
+				      n_mask | k_mask | m_mask | p_mask, val,
+				      m_mask | p_mask, nkmp->enable,
+				      nkmp->lock);
+		return 0;
+	}
+
 	spin_lock_irqsave(nkmp->common.lock, flags);
 
-	reg = readl(nkmp->common.base + nkmp->common.reg);
-	reg &= ~(n_mask | k_mask | m_mask | p_mask);
-
-	reg |= ((_nkmp.n - nkmp->n.offset) << nkmp->n.shift) & n_mask;
-	reg |= ((_nkmp.k - nkmp->k.offset) << nkmp->k.shift) & k_mask;
-	reg |= ((_nkmp.m - nkmp->m.offset) << nkmp->m.shift) & m_mask;
-	reg |= (ilog2(_nkmp.p) << nkmp->p.shift) & p_mask;
+	old = readl(nkmp->common.base + nkmp->common.reg);
+	reg = (old & ~(n_mask | k_mask | m_mask | p_mask)) | val;
 
 	writel(reg, nkmp->common.base + nkmp->common.reg);
 
 	spin_unlock_irqrestore(nkmp->common.lock, flags);
 
-	ccu_helper_wait_for_lock(&nkmp->common, nkmp->lock);
+	mp_changed = (old ^ reg) & (m_mask | p_mask);
+	if (mp_changed)
+		ccu_helper_wait_for_lock(&nkmp->common, nkmp->lock);
+	else
+		ccu_helper_wait_for_nk_lock(&nkmp->common, nkmp->lock);
 
 	return 0;
 }

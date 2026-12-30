@@ -172,6 +172,13 @@ static int smc_chan_setup(struct scmi_chan_info *cinfo, struct device *dev,
 		scmi_info->param_page = SHMEM_PAGE(res.start);
 		scmi_info->param_offset = SHMEM_OFFSET(res.start);
 	}
+
+	scmi_info->func_id = func_id;
+	scmi_info->cap_id = cap_id;
+	scmi_info->cinfo = cinfo;
+	smc_channel_lock_init(scmi_info);
+	cinfo->transport_info = scmi_info;
+
 	/*
 	 * If there is an interrupt named "a2p", then the service and
 	 * completion of a message is signaled by an interrupt rather than by
@@ -183,17 +190,13 @@ static int smc_chan_setup(struct scmi_chan_info *cinfo, struct device *dev,
 				  IRQF_NO_SUSPEND, dev_name(dev), scmi_info);
 		if (ret) {
 			dev_err(dev, "failed to setup SCMI smc irq\n");
+			cinfo->transport_info = NULL;
+			scmi_info->cinfo = NULL;
 			return ret;
 		}
 	} else {
 		cinfo->no_completion_irq = true;
 	}
-
-	scmi_info->func_id = func_id;
-	scmi_info->cap_id = cap_id;
-	scmi_info->cinfo = cinfo;
-	smc_channel_lock_init(scmi_info);
-	cinfo->transport_info = scmi_info;
 
 	return 0;
 }
@@ -305,7 +308,33 @@ MODULE_DEVICE_TABLE(of, scmi_of_match);
 
 DEFINE_SCMI_TRANSPORT_DRIVER(scmi_smc, scmi_smc_driver, scmi_smc_desc,
 			     scmi_of_match, core);
-module_platform_driver(scmi_smc_driver);
+
+/*
+ * An "arm,scmi-smc" node that also carries mailboxes is the mailbox
+ * transport's when that is built (mailbox.c scmi_smc_mbox_driver): it keeps
+ * the platform's notifications. Decline it here so the driver core moves on.
+ */
+static int scmi_smc_probe_checked(struct platform_device *pdev)
+{
+	if (IS_ENABLED(CONFIG_ARM_SCMI_TRANSPORT_MAILBOX) &&
+	    of_device_is_compatible(pdev->dev.of_node, "arm,scmi-smc") &&
+	    of_property_present(pdev->dev.of_node, "mboxes"))
+		return -ENODEV;
+	return scmi_smc_probe(pdev);
+}
+
+static int __init scmi_smc_init(void)
+{
+	scmi_smc_driver.probe = scmi_smc_probe_checked;
+	return platform_driver_register(&scmi_smc_driver);
+}
+module_init(scmi_smc_init);
+
+static void __exit scmi_smc_exit(void)
+{
+	platform_driver_unregister(&scmi_smc_driver);
+}
+module_exit(scmi_smc_exit);
 
 MODULE_AUTHOR("Peng Fan <peng.fan@nxp.com>");
 MODULE_AUTHOR("Nikunj Kela <quic_nkela@quicinc.com>");

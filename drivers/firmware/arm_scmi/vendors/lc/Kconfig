@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menu "ARM SCMI Libre Computer Vendor Protocols"
+
+config LC_SCMI_TYPEC
+	tristate "Libre Computer SCMI Type-C (UCSI) protocol"
+	depends on ARM_SCMI_PROTOCOL || (COMPILE_TEST && OF)
+	help
+	  This enables the Libre Computer SCMI vendor protocol 0x80
+	  ("lc-typec"), which carries a UCSI register file between Linux
+	  and an SCMI server that owns a USB Type-C power port, such as
+	  the RK3399 Cortex-M0 firmware on ROC-RK3399-PC. The UCSI client
+	  is UCSI_SCMI.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called lc-typec.
+
+config LC_SCMI_WAKE_CFG
+	tristate "Libre Computer SCMI wake-configuration protocol"
+	depends on ARM_SCMI_PROTOCOL || (COMPILE_TEST && OF)
+	default ARM_SCMI_PROTOCOL if ARCH_MESON || ARCH_SUNXI || ARCH_ROCKCHIP
+	help
+	  This enables the Libre Computer SCMI vendor protocol 0x81
+	  ("lc-wake-cfg") served by the Amlogic open SCs, by crust on the
+	  Allwinner H5 and by the RK3328's BL31: on GXL, the H5 and the RK3328
+	  the IR remote wake list the firmware matches while the board sleeps
+	  (meson-ir, sunxi-cir and gpio-ir-recv set it from rc-core's wakeup
+	  filter, /sys/class/rc/rcN/wakeup_filter), on GXL
+	  the HDMI-CEC wake; on G12A/SM1 the Ethernet wake from power-off,
+	  confirmed at each power-off when phylib armed a PHY.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called lc-wake-cfg.
+
+config LC_SCMI_HEARTBEAT
+	bool "Libre Computer SCMI AP heartbeat protocol"
+	depends on ARM_SCMI_PROTOCOL=y || (COMPILE_TEST && OF)
+	help
+	  This enables the Libre Computer SCMI vendor protocol 0x83
+	  ("lc-heartbeat") served by the Amlogic G12A/SM1/G12B open SC when
+	  it is built with its AP heartbeat rule (scp-firmware
+	  SCP_G12A_AP_HEARTBEAT). The driver advances a heartbeat word the
+	  SC reports; once the SC has seen it change, a kernel that stops
+	  advancing it for the SC's grace period is reset through the AO
+	  watchdog, even when no EE watchdog runs. It pauses across system
+	  sleep and releases the SC on halt, power-off and kexec. An SC
+	  that does not list the protocol is never beaten.
+
+	  Built in only: the kexec test reads kexec_in_progress.
+
+config LC_SCMI_DRAM_HOLD
+	bool "Libre Computer SCMI DRAM hold protocol"
+	depends on ARM_SCMI_PROTOCOL=y || (COMPILE_TEST && OF)
+	help
+	  This enables the Libre Computer SCMI vendor protocol 0x86
+	  ("lc-dram-hold") served by the Amlogic G12 open SC when it is
+	  built with SCP_G12A_REFRESH_GOV_MR4_HOLD. Drivers whose DMA
+	  cannot survive a DRAM stop (the Meson audio playback FIFOs) hold
+	  the SC's refresh governor off its MR4 reads and refresh parks
+	  while that DMA may run. Where the SC does not list the protocol,
+	  holding does nothing.
+
+config LC_SCMI_VRTC
+	bool "Libre Computer SCMI vRTC kept-time protocol"
+	depends on ARM_SCMI_PROTOCOL=y
+	default y if ARCH_MESON && ARM_SCMI_PROTOCOL=y
+	help
+	  This enables the Libre Computer SCMI vendor protocol 0x84
+	  ("lc-vrtc") served by the Amlogic GXL and G12A/SM1/G12B open SCs.
+	  The SC reports where the vRTC's kept time is, a record the SC
+	  itself keeps and writes, so a warm reset leaves the vRTC's time
+	  standing and the vRTC never maps a window the SC did not open. The
+	  driver needs a server that answers version 1.1 with its keep bit
+	  (attribute bit 0); an SC that does not list the protocol, or keeps
+	  no record, leaves the vRTC (RTC_DRV_MESON_VRTC) with no kept time
+	  at all.
+
+	  Built in only: the location is known once, at boot.
+
+config LC_SCMI_VRTC_KUNIT_TEST
+	bool "KUnit tests for the Libre Computer SCMI vRTC protocol" if !KUNIT_ALL_TESTS
+	depends on LC_SCMI_VRTC
+	depends on KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Tests of the probe's retry of a transient SC error. They need no
+	  SC: each try is a function returning a scripted result.
+
+	  If unsure, say N.
+
+config LC_SCMI_PUBMON
+	bool "Libre Computer SCMI PUB telemetry protocol"
+	depends on ARM_SCMI_PROTOCOL=y || (COMPILE_TEST && OF)
+	default y if ARCH_MESON && ARM_SCMI_PROTOCOL=y
+	help
+	  This enables the Libre Computer SCMI vendor protocol 0x82
+	  ("lc-pubmon") served by the Amlogic GXL open SC when it is built
+	  with its DDR PHY (PUB) sampler (scp-firmware SCP_GXL_LC_PUBMON).
+	  The SC answers whether the sampler runs and where its block is, and
+	  the PUB monitor (MESON_GXL_DDR_PUB_MON) reads the block only on that
+	  answer; otherwise it runs its own sampler.
+
+	  Built in only: the answer is taken once, at boot.
+
+config LC_SCMI_POWER_EVENT
+	tristate "Libre Computer SCMI power-event protocol"
+	depends on ARM_SCMI_PROTOCOL || (COMPILE_TEST && OF)
+	default ARM_SCMI_PROTOCOL if ARCH_SUNXI || ARCH_MESON || ARCH_ROCKCHIP
+	help
+	  This enables the Libre Computer SCMI vendor protocol 0x85
+	  ("lc-power-event") served by crust on the Allwinner H5, by the
+	  open SC on the Amlogic G12A, SM1 and G12B and by the RK3328's BL31:
+	  what woke the board from a firmware sleep, shown in
+	  /sys/power/wake_reason.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called lc-power-event.
+
+endmenu

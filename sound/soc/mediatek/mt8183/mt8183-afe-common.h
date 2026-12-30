@@ -79,6 +79,9 @@ struct mt8183_afe_private {
 
 	int pm_runtime_bypass_reg_ctl;
 
+	/* the parent syscon regmap's own max_register, put back on unbind */
+	unsigned int syscon_max_register;
+
 	/* dai */
 	void *dai_priv[MT8183_DAI_NUM];
 

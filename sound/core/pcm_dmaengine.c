@@ -24,6 +24,7 @@ struct dmaengine_pcm_runtime_data {
 	dma_cookie_t cookie;
 
 	unsigned int pos;
+	bool suspend_paused;	/* SUSPEND paused the transfer: no STOP will end it */
 };
 
 static inline struct dmaengine_pcm_runtime_data *substream_to_prtd(
@@ -194,20 +195,34 @@ int snd_dmaengine_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
+		/*
+		 * A stream prepared again after a suspend, instead of resumed,
+		 * gets no STOP: the core stops only a running stream. The
+		 * paused transfer then still holds the channel, and a
+		 * controller may never start the new one behind it.
+		 */
+		if (prtd->suspend_paused) {
+			dmaengine_terminate_async(prtd->dma_chan);
+			prtd->suspend_paused = false;
+		}
 		ret = dmaengine_pcm_prepare_and_submit(substream);
 		if (ret)
 			return ret;
 		dma_async_issue_pending(prtd->dma_chan);
 		break;
 	case SNDRV_PCM_TRIGGER_RESUME:
+		prtd->suspend_paused = false;
+		fallthrough;
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		dmaengine_resume(prtd->dma_chan);
 		break;
 	case SNDRV_PCM_TRIGGER_SUSPEND:
-		if (runtime->info & SNDRV_PCM_INFO_PAUSE)
+		if (runtime->info & SNDRV_PCM_INFO_PAUSE) {
 			dmaengine_pause(prtd->dma_chan);
-		else
+			prtd->suspend_paused = true;
+		} else {
 			dmaengine_terminate_async(prtd->dma_chan);
+		}
 		break;
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		dmaengine_pause(prtd->dma_chan);
@@ -352,7 +367,8 @@ static void __snd_dmaengine_pcm_close(struct snd_pcm_substream *substream,
 	enum dma_status status;
 
 	status = dmaengine_tx_status(prtd->dma_chan, prtd->cookie, &state);
-	if (status == DMA_PAUSED)
+	/* not every controller reports DMA_PAUSED */
+	if (status == DMA_PAUSED || prtd->suspend_paused)
 		dmaengine_terminate_async(prtd->dma_chan);
 
 	dmaengine_synchronize(prtd->dma_chan);

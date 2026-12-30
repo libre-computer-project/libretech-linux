@@ -1638,6 +1638,34 @@ out:
 #define GFP_IMAGE	(GFP_KERNEL | __GFP_NOWARN)
 
 /**
+ * image_memory_spare - Keep the reserve of the zones free of image pages.
+ * @mask: GFP flags the image pages are allocated with.
+ *
+ * The OOM killer is off while the image memory is preallocated, but kernel
+ * threads still run, writeback among them.  If the image takes everything down
+ * to the min watermark, an allocation of theirs fails where it otherwise would
+ * not, and a filesystem may drop the write it was for.  So reclaim as soon as
+ * the zones are down to the high watermark.
+ *
+ * Return value: %false if there is nothing left to take.
+ */
+static bool image_memory_spare(gfp_t mask)
+{
+	enum zone_type highest = gfp_zone(mask);
+	struct zone *zone;
+
+	do {
+		for_each_populated_zone(zone)
+			if (zone_idx(zone) <= highest &&
+			    zone_watermark_ok(zone, 0, high_wmark_pages(zone),
+					      highest, 0))
+				return true;
+	} while (shrink_all_memory(SWAP_CLUSTER_MAX));
+
+	return false;
+}
+
+/**
  * preallocate_image_pages - Allocate a number of pages for hibernation image.
  * @nr_pages: Number of page frames to allocate.
  * @mask: GFP flags to use for the allocation.
@@ -1650,6 +1678,9 @@ static unsigned long preallocate_image_pages(unsigned long nr_pages, gfp_t mask)
 
 	while (nr_pages > 0) {
 		struct page *page;
+
+		if (!image_memory_spare(mask))
+			break;
 
 		page = alloc_image_page(mask);
 		if (!page)
@@ -2798,9 +2829,10 @@ next:
 			return error;
 
 		error = memory_bm_create(&zero_bm, GFP_ATOMIC, PG_ANY);
-		if (error)
+		if (error) {
+			memory_bm_free(&copy_bm, PG_UNSAFE_CLEAR);
 			return error;
-
+		}
 		nr_zero_pages = 0;
 
 		hibernate_restore_protection_begin();
@@ -2856,6 +2888,17 @@ int snapshot_write_finalize(struct snapshot_handle *handle)
 {
 	int error;
 
+	/*
+	 * Call snapshot_write_next() to drain any trailing zero pages,
+	 * but make sure we're in the data page region first.
+	 * This function can return PAGE_SIZE if the kernel was expecting
+	 * another copy page. Return -ENODATA in that situation.
+	 */
+	if (handle->cur > nr_meta_pages + 1) {
+		error = snapshot_write_next(handle);
+		if (error)
+			return error > 0 ? -ENODATA : error;
+	}
 	copy_last_highmem_page();
 	error = hibernate_restore_protect_page(handle->buffer);
 	/* Do that only if we have loaded the image entirely */

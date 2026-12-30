@@ -7,6 +7,8 @@
  */
 
 #include <linux/list.h>
+#include <linux/pagemap.h>
+#include <linux/shmem_fs.h>
 
 #include <drm/drm_device.h>
 #include <drm/drm_gem_shmem_helper.h>
@@ -26,13 +28,34 @@ panfrost_gem_shrinker_count(struct shrinker *shrinker, struct shrink_control *sc
 		return 0;
 
 	list_for_each_entry(shmem, &pfdev->shrinker_list, madv_list) {
-		if (drm_gem_shmem_is_purgeable(shmem))
-			count += shmem->base.size >> PAGE_SHIFT;
+		if (panfrost_gem_is_purgeable(shmem))
+			count += panfrost_gem_purgeable_pages(shmem);
 	}
 
 	mutex_unlock(&pfdev->shrinker_lock);
 
 	return count;
+}
+
+/*
+ * A heap BO's counterpart of drm_gem_shmem_purge_locked(), which cannot take
+ * one: it requires shmem->sgt, and a heap keeps its chunks in bo->sgts[]. The
+ * mappings are already torn down, so the GPU VA is gone and userspace must
+ * recreate the heap (MADVISE WILLNEED reports it not retained).
+ */
+static void panfrost_gem_heap_purge_locked(struct panfrost_gem_object *bo)
+{
+	struct drm_gem_shmem_object *shmem = &bo->base;
+	struct drm_gem_object *obj = &shmem->base;
+
+	dma_resv_assert_held(obj->resv);
+
+	panfrost_gem_heap_free_sgts(bo);
+	drm_gem_shmem_put_pages_locked(shmem);
+	shmem->madv = -1;
+
+	shmem_truncate_range(file_inode(obj->filp), 0, (loff_t)-1);
+	invalidate_mapping_pages(file_inode(obj->filp)->i_mapping, 0, (loff_t)-1);
 }
 
 static bool panfrost_gem_purge(struct drm_gem_object *obj)
@@ -51,7 +74,10 @@ static bool panfrost_gem_purge(struct drm_gem_object *obj)
 		goto unlock_mappings;
 
 	panfrost_gem_teardown_mappings_locked(bo);
-	drm_gem_shmem_purge_locked(&bo->base);
+	if (bo->is_heap)
+		panfrost_gem_heap_purge_locked(bo);
+	else
+		drm_gem_shmem_purge_locked(&bo->base);
 	ret = true;
 
 	dma_resv_unlock(shmem->base.resv);
@@ -72,11 +98,16 @@ panfrost_gem_shrinker_scan(struct shrinker *shrinker, struct shrink_control *sc)
 		return SHRINK_STOP;
 
 	list_for_each_entry_safe(shmem, tmp, &pfdev->shrinker_list, madv_list) {
+		unsigned long pages;
+
 		if (freed >= sc->nr_to_scan)
 			break;
-		if (drm_gem_shmem_is_purgeable(shmem) &&
-		    panfrost_gem_purge(&shmem->base)) {
-			freed += shmem->base.size >> PAGE_SHIFT;
+		if (!panfrost_gem_is_purgeable(shmem))
+			continue;
+		/* Read before the purge, which zeroes a heap's resident size. */
+		pages = panfrost_gem_purgeable_pages(shmem);
+		if (panfrost_gem_purge(&shmem->base)) {
+			freed += pages;
 			list_del_init(&shmem->madv_list);
 		}
 	}

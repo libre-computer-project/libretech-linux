@@ -412,7 +412,7 @@ properties:
 
       - description: Libre Computer Board ALL-H3-CC H2+
         items:
-          - const: libretech,all-h3-cc-h2-plus
+          - const: libretech,all-h3-cc-h2p
           - const: allwinner,sun8i-h2-plus
 
       - description: Libre Computer Board ALL-H3-CC H3

@@ -1453,6 +1453,7 @@ enum {
 
 struct rt5682s_priv {
 	struct snd_soc_component *component;
+	struct device *dev;
 	struct rt5682s_platform_data pdata;
 	struct gpio_desc *ldo1_en;
 	struct regmap *regmap;

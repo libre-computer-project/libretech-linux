@@ -345,6 +345,7 @@ static int aspeed_vuart_handle_irq(struct uart_port *port)
 	lsr = serial_port_in(port, UART_LSR);
 
 	if (lsr & (UART_LSR_DR | UART_LSR_BI)) {
+		serial8250_rx_wake_request(port);
 		space = tty_buffer_space_avail(&port->state->port);
 
 		if (!space) {

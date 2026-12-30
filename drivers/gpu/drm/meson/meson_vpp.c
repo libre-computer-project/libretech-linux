@@ -6,6 +6,7 @@
  * Copyright (C) 2014 Endless Mobile
  */
 
+#include <linux/bits.h>
 #include <linux/export.h>
 
 #include "meson_drv.h"
@@ -33,9 +34,23 @@
  * - HDR conversion
  */
 
+/*
+ * VPU_VIU_VENC_MUX_CTRL: [3:0] the VIU1/VIU2 encoder select (this function).
+ * Before G12A, [7:4] and [11:8] select which encoder output feeds VDIN (the GXL
+ * writeback's tap, meson_writeback.c); keep them so a modeset does not cut a
+ * capture's input. From G12A on VDIN's source is VPU_VIU_VDIN_IF_MUX_CTRL, and
+ * the register is written whole, as before.
+ */
+#define VENC_MUX_VDIN_TAP_PRE_G12A	GENMASK(11, 4)
+
 void meson_vpp_setup_mux(struct meson_drm *priv, unsigned int mux)
 {
-	writel(mux, priv->io_base + _REG(VPU_VIU_VENC_MUX_CTRL));
+	u32 keep = 0;
+
+	if (!meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A))
+		keep = readl(priv->io_base + _REG(VPU_VIU_VENC_MUX_CTRL)) &
+		       VENC_MUX_VDIN_TAP_PRE_G12A;
+	writel(keep | mux, priv->io_base + _REG(VPU_VIU_VENC_MUX_CTRL));
 }
 
 static unsigned int vpp_filter_coefs_4point_bspline[] = {
@@ -88,6 +103,40 @@ static void meson_vpp_write_vd_scaling_filter_coefs(struct meson_drm *priv,
 				priv->io_base + _REG(VPP_SCALE_COEF));
 }
 
+/* VD2's own scaler (G12A+, meson_overlay2.c): the table VD1's is loaded with */
+static void meson_vpp_write_vd2_scaling_filter_coefs(struct meson_drm *priv,
+						     const unsigned int *coefs,
+						     bool is_horizontal)
+{
+	int i;
+
+	writel_relaxed(is_horizontal ? VPP_SCALE_HORIZONTAL_COEF : 0,
+			priv->io_base + _REG(VD2_SCALE_COEF_IDX));
+	for (i = 0; i < 33; i++)
+		writel_relaxed(coefs[i],
+				priv->io_base + _REG(VD2_SCALE_COEF));
+}
+
+/*
+ * The OSD2 plane has its own dedicated polyphase scaler on G12A+
+ * (register block at 0x3d00, see meson_plane2.c), distinct from the
+ * OSD1 scaler above. Its coefficient RAM is a separate table that
+ * must be loaded the same way, or the OSD2 scaler runs with whatever
+ * garbage is left in the coefficient RAM at reset.
+ */
+static void meson_vpp_write_osd2_scaling_filter_coefs(struct meson_drm *priv,
+						      const unsigned int *coefs,
+						      bool is_horizontal)
+{
+	int i;
+
+	writel_relaxed(is_horizontal ? VPP_SCALE_HORIZONTAL_COEF : 0,
+			priv->io_base + _REG(OSD2_SCALE_COEF_IDX));
+	for (i = 0; i < 33; i++)
+		writel_relaxed(coefs[i],
+				priv->io_base + _REG(OSD2_SCALE_COEF));
+}
+
 void meson_vpp_init(struct meson_drm *priv)
 {
 	/* set dummy data default YUV black */
@@ -110,8 +159,8 @@ void meson_vpp_init(struct meson_drm *priv)
 		writel_relaxed(VPP_OFIFO_SIZE_DEFAULT,
 			       priv->io_base + _REG(VPP_OFIFO_SIZE));
 	else
-		writel_bits_relaxed(VPP_OFIFO_SIZE_MASK, 0x77f,
-				    priv->io_base + _REG(VPP_OFIFO_SIZE));
+		writel_relaxed(VPP_OFIFO_SIZE_DEFAULT,
+			       priv->io_base + _REG(VPP_OFIFO_SIZE));
 	writel_relaxed(VPP_POSTBLEND_HOLD_LINES(4) | VPP_PREBLEND_HOLD_LINES(4),
 		       priv->io_base + _REG(VPP_HOLD_LINES));
 
@@ -162,4 +211,20 @@ void meson_vpp_init(struct meson_drm *priv)
 						false);
 	meson_vpp_write_vd_scaling_filter_coefs(priv, vpp_filter_coefs_bicubic,
 						true);
+
+	/*
+	 * G12A+ has a dedicated OSD2 scaler (see meson_plane2.c); load its
+	 * coefficient RAM with the same filter used for the OSD1 scaler.
+	 * Older SoCs have no OSD2 scaler hardware, so skip this.
+	 */
+	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A)) {
+		meson_vpp_write_vd2_scaling_filter_coefs(priv,
+					vpp_filter_coefs_bicubic, false);
+		meson_vpp_write_vd2_scaling_filter_coefs(priv,
+					vpp_filter_coefs_bicubic, true);
+		meson_vpp_write_osd2_scaling_filter_coefs(priv,
+					vpp_filter_coefs_4point_bspline, false);
+		meson_vpp_write_osd2_scaling_filter_coefs(priv,
+					vpp_filter_coefs_4point_bspline, true);
+	}
 }

@@ -1,0 +1,17 @@
+config VIDEO_MEDIATEK_FD
+	tristate "Mediatek face detection processing function"
+	depends on ARCH_MEDIATEK
+	select VIDEOBUF2_DMA_CONTIG
+	select VIDEOBUF2_CORE
+	select VIDEOBUF2_V4L2
+	select VIDEOBUF2_MEMOPS
+	select MEDIA_CONTROLLER
+
+	default n
+	help
+		Support the Face Detection (FD) feature in the Mediatek
+		mt8183 SoC.
+
+		The driver exposes three V4L2 nodes on one media device:
+		the image, the parameters buffer and the result metadata.
+		It does not use the SCP.

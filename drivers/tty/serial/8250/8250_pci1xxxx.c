@@ -540,8 +540,10 @@ static int pci1xxxx_handle_irq(struct uart_port *port)
 
 	spin_lock_irqsave(&port->lock, flags);
 
-	if (status & UART_BST_STAT_LSR_RX_MASK)
+	if (status & UART_BST_STAT_LSR_RX_MASK) {
+		serial8250_rx_wake_request(port);
 		pci1xxxx_rx_burst(port, status);
+	}
 
 	if (status & UART_BST_STAT_LSR_THRE)
 		pci1xxxx_tx_burst(port, status);

@@ -768,8 +768,24 @@ static void assemble_hw_rps(struct rkvdec_ctx *ctx,
 	u32 *hw_rps = priv_tbl->rps;
 	u32 i, j;
 	u16 *p = (u16 *)hw_rps;
+	u16 invalid_pic_num = 0x8000;
 
 	memset(hw_rps, 0, sizeof(priv_tbl->rps));
+
+	/*
+	 * Pick a pic_num not used by any active DPB entry (0x8000 is outside
+	 * the valid range for log2_max_frame_num_minus4 <= 11; the scan also
+	 * covers log2_max_frame_num_minus4 == 12).
+	 */
+	for (i = 0; i < ARRAY_SIZE(dec_params->dpb); ) {
+		if ((dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE) &&
+		    (u16)builder->refs[i].frame_num == invalid_pic_num) {
+			invalid_pic_num++;
+			i = 0;
+			continue;
+		}
+		i++;
+	}
 
 	/*
 	 * Assign an invalid pic_num if DPB entry at that position is inactive.
@@ -778,8 +794,10 @@ static void assemble_hw_rps(struct rkvdec_ctx *ctx,
 	 * corruption.
 	 */
 	for (i = 0; i < ARRAY_SIZE(dec_params->dpb); i++) {
-		if (!(dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE))
+		if (!(dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE)) {
+			p[i] = invalid_pic_num;
 			continue;
+		}
 
 		p[i] = builder->refs[i].frame_num;
 	}
@@ -933,7 +951,7 @@ static void config_registers(struct rkvdec_ctx *ctx,
 	writel_relaxed(rlc_addr, rkvdec->regs + RKVDEC_REG_RLCWRITE_BASE);
 
 	rlc_len = vb2_get_plane_payload(&src_buf->vb2_buf, 0);
-	reg = RKVDEC_STRM_LEN(rlc_len);
+	reg = RKVDEC_STRM_LEN(rkvdec_stream_len(&src_buf->vb2_buf, 0, rlc_len));
 	writel_relaxed(reg, rkvdec->regs + RKVDEC_REG_STRM_LEN);
 
 	/* config cabac table */
@@ -1028,11 +1046,11 @@ static int rkvdec_h264_adjust_fmt(struct rkvdec_ctx *ctx,
 }
 
 static enum rkvdec_image_fmt rkvdec_h264_get_image_fmt(struct rkvdec_ctx *ctx,
-						       struct v4l2_ctrl *ctrl)
+						       u32 id, union v4l2_ctrl_ptr p)
 {
-	const struct v4l2_ctrl_h264_sps *sps = ctrl->p_new.p_h264_sps;
+	const struct v4l2_ctrl_h264_sps *sps = p.p_h264_sps;
 
-	if (ctrl->id != V4L2_CID_STATELESS_H264_SPS)
+	if (id != V4L2_CID_STATELESS_H264_SPS)
 		return RKVDEC_IMG_FMT_ANY;
 
 	if (sps->bit_depth_luma_minus8 == 0) {
@@ -1183,8 +1201,7 @@ static int rkvdec_h264_run(struct rkvdec_ctx *ctx)
 
 	writel(0, rkvdec->regs + RKVDEC_REG_STRMD_ERR_EN);
 	writel(0, rkvdec->regs + RKVDEC_REG_H264_ERR_E);
-	writel(1, rkvdec->regs + RKVDEC_REG_PREF_LUMA_CACHE_COMMAND);
-	writel(1, rkvdec->regs + RKVDEC_REG_PREF_CHR_CACHE_COMMAND);
+	rkvdec_config_cache(rkvdec);
 
 	/* Start decoding! */
 	writel(RKVDEC_INTERRUPT_DEC_E | RKVDEC_CONFIG_DEC_CLK_GATE_E |
@@ -1194,10 +1211,60 @@ static int rkvdec_h264_run(struct rkvdec_ctx *ctx)
 	return 0;
 }
 
+/*
+ * 4:2:2 is decoded right in frame and in field pictures, but not in frame
+ * pictures that switch between the two by macroblock pair (MBAFF): the
+ * hardware ends such a picture as done, and it is wrong.
+ */
+static bool rkvdec_h264_is_mbaff_422(const struct v4l2_ctrl_h264_sps *sps)
+{
+	return sps->chroma_format_idc == 2 &&
+	       sps->flags & V4L2_H264_SPS_FLAG_MB_ADAPTIVE_FRAME_FIELD;
+}
+
+/*
+ * In such a sequence (only High 4:4:4 Predictive has it) a block of QP' 0 has
+ * no transform. The hardware ignores the flag and transforms it: the picture is
+ * ended as done, and is wrong. The sequence does not tell if it has such blocks.
+ */
+static bool rkvdec_h264_is_lossless(const struct v4l2_ctrl_h264_sps *sps)
+{
+	return sps->flags & V4L2_H264_SPS_FLAG_QPPRIME_Y_ZERO_TRANSFORM_BYPASS;
+}
+
+/*
+ * The hardware takes the macroblocks in raster order and has no field for a
+ * slice group map: it would decode such a picture wrong without an error.
+ * So it does with redundant_pic_cnt_present_flag, though that has a field, and
+ * even if no slice is redundant.
+ */
+static int rkvdec_h264_validate_pps(const struct v4l2_ctrl_h264_pps *pps)
+{
+	if (pps->num_slice_groups_minus1 ||
+	    pps->flags & V4L2_H264_PPS_FLAG_REDUNDANT_PIC_CNT_PRESENT)
+		return -EINVAL;
+
+	return 0;
+}
+
 static int rkvdec_h264_try_ctrl(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
-	if (ctrl->id == V4L2_CID_STATELESS_H264_SPS)
+	if (ctrl->id == V4L2_CID_STATELESS_H264_SPS) {
+		/*
+		 * The CAPTURE format has a chroma plane, and for 4:0:0
+		 * config_registers() puts the motion vectors there, right
+		 * behind the luma.
+		 */
+		if (!ctrl->p_new.p_h264_sps->chroma_format_idc)
+			return -EINVAL;
+		if (rkvdec_h264_is_mbaff_422(ctrl->p_new.p_h264_sps))
+			return -EINVAL;
+		if (rkvdec_h264_is_lossless(ctrl->p_new.p_h264_sps))
+			return -EINVAL;
 		return rkvdec_h264_validate_sps(ctx, ctrl->p_new.p_h264_sps);
+	}
+	if (ctrl->id == V4L2_CID_STATELESS_H264_PPS)
+		return rkvdec_h264_validate_pps(ctrl->p_new.p_h264_pps);
 
 	return 0;
 }

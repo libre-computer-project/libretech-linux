@@ -17,6 +17,75 @@
 
 #include "rockchip_drm_drv.h"
 #include "rockchip_drm_gem.h"
+#include "rockchip_vop_wb.h"
+
+/*
+ * Map a buffer that is not a GEM object (a writeback capture node's) for the
+ * display: into its IOMMU domain, the way a GEM object is, or, with no IOMMU,
+ * as the one contiguous run the display can address. @min_size is what the
+ * display will write; the whole table is mapped.
+ */
+int rockchip_drm_iova_map(struct drm_device *drm, struct sg_table *sgt,
+			  size_t min_size, struct rockchip_drm_iova *iova)
+{
+	struct rockchip_drm_private *private = drm->dev_private;
+	struct scatterlist *s;
+	size_t len = 0;
+	ssize_t ret;
+	int i;
+
+	memset(iova, 0, sizeof(*iova));
+
+	if (!private->domain) {
+		if (drm_prime_get_contiguous_size(sgt) < min_size)
+			return -EINVAL;
+		iova->addr = sg_dma_address(sgt->sgl);
+		return 0;
+	}
+
+	for_each_sgtable_sg(sgt, s, i)
+		len += s->length;
+	if (len < min_size)
+		return -EINVAL;
+
+	mutex_lock(&private->mm_lock);
+	ret = drm_mm_insert_node_generic(&private->mm, &iova->mm, PAGE_ALIGN(len),
+					 PAGE_SIZE, 0, 0);
+	mutex_unlock(&private->mm_lock);
+	if (ret)
+		return ret;
+
+	ret = iommu_map_sgtable(private->domain, iova->mm.start, sgt,
+				IOMMU_READ | IOMMU_WRITE);
+	if (ret < (ssize_t)len) {
+		if (ret > 0)
+			iommu_unmap(private->domain, iova->mm.start, ret);
+		mutex_lock(&private->mm_lock);
+		drm_mm_remove_node(&iova->mm);
+		mutex_unlock(&private->mm_lock);
+		return -ENOMEM;
+	}
+
+	iova->addr = iova->mm.start;
+	iova->size = ret;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(rockchip_drm_iova_map);
+
+void rockchip_drm_iova_unmap(struct drm_device *drm, struct rockchip_drm_iova *iova)
+{
+	struct rockchip_drm_private *private = drm->dev_private;
+
+	if (!iova->size)
+		return;	/* no IOMMU: nothing was mapped */
+
+	iommu_unmap(private->domain, iova->addr, iova->size);
+	mutex_lock(&private->mm_lock);
+	drm_mm_remove_node(&iova->mm);
+	mutex_unlock(&private->mm_lock);
+	iova->size = 0;
+}
+EXPORT_SYMBOL_GPL(rockchip_drm_iova_unmap);
 
 static int rockchip_gem_iommu_map(struct rockchip_gem_object *rk_obj)
 {
@@ -284,6 +353,7 @@ static struct rockchip_gem_object *
 {
 	struct rockchip_gem_object *rk_obj;
 	struct drm_gem_object *obj;
+	int ret;
 
 	size = round_up(size, PAGE_SIZE);
 
@@ -295,7 +365,12 @@ static struct rockchip_gem_object *
 
 	obj->funcs = &rockchip_gem_object_funcs;
 
-	drm_gem_object_init(drm, obj, size);
+	ret = drm_gem_object_init(drm, obj, size);
+	if (ret) {
+		DRM_ERROR("failed to initialize gem object: %d\n", ret);
+		kfree(rk_obj);
+		return ERR_PTR(ret);
+	}
 
 	return rk_obj;
 }
@@ -332,7 +407,7 @@ void rockchip_gem_free_object(struct drm_gem_object *obj)
 	struct rockchip_drm_private *private = drm->dev_private;
 	struct rockchip_gem_object *rk_obj = to_rockchip_obj(obj);
 
-	if (obj->import_attach) {
+	if (drm_gem_is_imported(obj)) {
 		if (private->domain) {
 			rockchip_gem_iommu_unmap(rk_obj);
 		} else {
@@ -409,7 +484,14 @@ int rockchip_gem_dumb_create(struct drm_file *file_priv,
 	 * align to 64 bytes since Mali requires it.
 	 */
 	args->pitch = ALIGN(min_pitch, 64);
-	args->size = args->pitch * args->height;
+	/*
+	 * Room for whole 16-row macroblocks: the VEPU2 H.264 encoder reads a
+	 * framebuffer imported as its input to the macroblock row's end (it
+	 * fetches the overfill rows past a 1080-line picture), so a buffer of
+	 * exactly the picture's rows faults its IOMMU. A 1920x1080 XRGB8888
+	 * buffer grows by 60 KiB.
+	 */
+	args->size = args->pitch * ALIGN(args->height, 16);
 
 	rk_obj = rockchip_gem_create_with_handle(file_priv, dev, args->size,
 						 &args->handle);

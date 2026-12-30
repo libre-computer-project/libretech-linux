@@ -5,9 +5,7 @@
  * Copyright (C) 2015 Amlogic, Inc. All rights reserved.
  */
 
-#include <linux/bitfield.h>
 #include <linux/export.h>
-#include <linux/iopoll.h>
 
 #include <drm/drm_modes.h>
 
@@ -816,9 +814,91 @@ static union meson_hdmi_venc_mode meson_hdmi_encp_mode_2160p30 = {
 	},
 };
 
+/*
+ * CEA 4096x2160 (VIC 98-102), the vendor BSP's G12A/SM1 HDMI TX encoder tables
+ * (hdmitx20/hw/enc_cfg_hw.c tvregs_4k2k_smpte, _smpte_25hz, _smpte_30hz; the
+ * 50/60 Hz tables equal the 25/30 Hz ones at twice the clock, as VIC 96/97 reuse
+ * 2160p25/30 here). The 25/30 Hz tables have the non-VIC (DMT) layout, with that
+ * path's dvi_settings.
+ */
+static union meson_hdmi_venc_mode meson_hdmi_encp_mode_4096p24 = {
+	.encp = {
+		.dvi_settings = 0x1,
+		.video_mode = 0x4040,
+		.video_mode_adv = 0x8,
+		.video_filt_ctrl = 0x1000,
+		.video_filt_ctrl_present = true,
+		.yfp1_htime = 140,
+		.yfp2_htime = 140+3840+256,
+		.max_pxcnt = 4096+1404-1,
+		.hspuls_begin = 2156+1920,
+		.hspuls_end = 44,
+		.hspuls_switch = 44,
+		.vspuls_begin = 140,
+		.vspuls_end = 2059+1920,
+		.vspuls_bline = 0,
+		.vspuls_eline = 4,
+		.havon_begin = 148,
+		.havon_end = 3987+256,
+		.vavon_bline = 89,
+		.vavon_eline = 2248,
+		.hso_begin = 44,
+		.hso_end = 2156+1920+256,
+		.vso_begin = 2100+1920+256,
+		.vso_end = 2164+1920+256,
+		.vso_bline = 51,
+		.vso_eline = 53,
+		.vso_eline_present = true,
+		.max_lncnt = 2249,
+	},
+};
+
+static union meson_hdmi_venc_mode meson_hdmi_encp_mode_4096p25 = {
+	.encp = {
+		.dvi_settings = 0x21,
+		.video_mode = 0x4040,
+		.video_mode_adv = 0x18,
+		.max_pxcnt = 0x149f,		/* htotal 5280 */
+		.havon_begin = 0xd8,
+		.havon_end = 0x10d7,		/* 4096 active */
+		.vavon_bline = 0x52,
+		.vavon_eline = 0x8c1,		/* 2160 active */
+		.hso_begin = 0x0,
+		.hso_end = 0x58,
+		.vso_begin = 0x1e,
+		.vso_end = 0x32,
+		.vso_bline = 0x0,
+		.vso_eline = 0xa,
+		.vso_eline_present = true,
+		.max_lncnt = 0x8c9,		/* vtotal 2250 */
+	},
+};
+
+static union meson_hdmi_venc_mode meson_hdmi_encp_mode_4096p30 = {
+	.encp = {
+		.dvi_settings = 0x21,
+		.video_mode = 0x4040,
+		.video_mode_adv = 0x18,
+		.max_pxcnt = 0x112f,		/* htotal 4400 */
+		.havon_begin = 0xd8,
+		.havon_end = 0x10d7,
+		.vavon_bline = 0x52,
+		.vavon_eline = 0x8c1,
+		.hso_begin = 0x0,
+		.hso_end = 0x58,
+		.vso_begin = 0x1e,
+		.vso_end = 0x32,
+		.vso_bline = 0x0,
+		.vso_eline = 0xa,
+		.vso_eline_present = true,
+		.max_lncnt = 0x8c9,
+	},
+};
+
 static struct meson_hdmi_venc_vic_mode {
 	unsigned int vic;
 	union meson_hdmi_venc_mode *mode;
+	bool wide;	/* 4096-wide: only where measured, see meson_venc_hdmi_supported_vic() */
 } meson_hdmi_venc_vic_modes[] = {
 	{ 6, &meson_hdmi_enci_mode_480i },
 	{ 7, &meson_hdmi_enci_mode_480i },
@@ -837,11 +917,47 @@ static struct meson_hdmi_venc_vic_mode {
 	{ 34, &meson_hdmi_encp_mode_1080p30 },
 	{ 31, &meson_hdmi_encp_mode_1080p50 },
 	{ 16, &meson_hdmi_encp_mode_1080p60 },
+	/*
+	 * High-refresh 1080p. Each refresh rate has an ASPECT-RATIO TWIN PAIR of
+	 * VICs with BYTE-IDENTICAL timings, differing only in
+	 * picture_aspect_ratio: 63 (16:9) / 78 (64:27) for 1080p120, and
+	 * 64 (16:9) / 77 (64:27) for 1080p100. BOTH members of each pair must be
+	 * listed here, because drm_match_cea_mode() scans VICs ASCENDING and
+	 * returns the FIRST timing match, and it only adds
+	 * DRM_MODE_MATCH_ASPECT_RATIO when the mode carries a non-zero
+	 * picture_aspect_ratio. A mode with aspect NONE (the common case) or 16:9
+	 * therefore resolves to the LOWER VIC of its pair -- 63 for 120 Hz, 64 for
+	 * 100 Hz -- while only an explicit 64:27 mode reaches 78 / 77. Listing just
+	 * one member leaves the other resolvable-but-unsupported:
+	 * meson_venc_hdmi_supported_vic() returns false, meson_encoder_hdmi
+	 * mode_valid returns MODE_BAD, and the atomic commit fails with -EINVAL.
+	 *
+	 * Spatially both pairs reuse the existing native structs: 63/78 share
+	 * 1080p60's 2200x1125 (max_pxcnt 2199, max_lncnt 1124) and 64/77 share
+	 * 1080p50's 2640x1125 (max_pxcnt 2639, max_lncnt 1124). Only the pixel
+	 * clock differs (297 MHz = 2x 148.5 MHz), and that is derived from
+	 * mode->clock in meson_encoder_hdmi_mode_valid / meson_vclk_setup, NOT
+	 * from the timing struct. None of the four is in
+	 * meson_venc_hdmi_venc_repeat() (they run native at 297 MHz, no pixel
+	 * doubling). 297 MHz pixel = 2970 MHz PHY, the S905X ceiling (same load as
+	 * 4K60-420, which already works) and still HDMI-1.4b char rate
+	 * (297 < 340 MHz, no SCDC). 8-bit only: 10-bit would need 3712 MHz PHY and
+	 * is walled to 8-bit by the deep-color gate.
+	 */
+	{ 63, &meson_hdmi_encp_mode_1080p60 }, /* 1080p120 16:9  */
+	{ 78, &meson_hdmi_encp_mode_1080p60 }, /* 1080p120 64:27 */
+	{ 64, &meson_hdmi_encp_mode_1080p50 }, /* 1080p100 16:9  */
+	{ 77, &meson_hdmi_encp_mode_1080p50 }, /* 1080p100 64:27 */
 	{ 93, &meson_hdmi_encp_mode_2160p24 },
 	{ 94, &meson_hdmi_encp_mode_2160p25 },
 	{ 95, &meson_hdmi_encp_mode_2160p30 },
 	{ 96, &meson_hdmi_encp_mode_2160p25 },
 	{ 97, &meson_hdmi_encp_mode_2160p30 },
+	{ 98, &meson_hdmi_encp_mode_4096p24, true },
+	{ 99, &meson_hdmi_encp_mode_4096p25, true },
+	{ 100, &meson_hdmi_encp_mode_4096p30, true },
+	{ 101, &meson_hdmi_encp_mode_4096p25, true },
+	{ 102, &meson_hdmi_encp_mode_4096p30, true },
 	{ 0, NULL}, /* sentinel */
 };
 
@@ -861,30 +977,49 @@ static unsigned long modulo(unsigned long a, unsigned long b)
 		return a;
 }
 
+/*
+ * Non-VIC modes. Where priv->venc_max_total is set (SoCs whose ENCP counters
+ * were measured), the bound is the encoder's own: ENCP_VIDEO_MAX_PXCNT and
+ * _MAX_LNCNT are 13-bit, so htotal and vtotal at most 8192 -- an 8200-pixel
+ * line reads back 0x0007 and the timing collapses. Elsewhere 4096 active.
+ */
 enum drm_mode_status
-meson_venc_hdmi_supported_mode(const struct drm_display_mode *mode)
+meson_venc_hdmi_supported_mode(struct meson_drm *priv,
+			       const struct drm_display_mode *mode)
 {
 	if (mode->flags & ~(DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NHSYNC |
 			    DRM_MODE_FLAG_PVSYNC | DRM_MODE_FLAG_NVSYNC))
 		return MODE_BAD;
 
-	if (mode->hdisplay < 400 || mode->hdisplay > 1920)
+	if (mode->hdisplay < 320 || mode->vdisplay < 320)
+		return mode->hdisplay < 320 ? MODE_BAD_HVALUE : MODE_BAD_VVALUE;
+
+	if (priv->venc_max_total) {
+		if (mode->htotal > priv->venc_max_total)
+			return MODE_BAD_HVALUE;
+		if (mode->vtotal > priv->venc_max_total)
+			return MODE_BAD_VVALUE;
+		return MODE_OK;
+	}
+
+	if (mode->hdisplay > 4096)
 		return MODE_BAD_HVALUE;
 
-	if (mode->vdisplay < 480 || mode->vdisplay > 1920)
+	if (mode->vdisplay > 4096)
 		return MODE_BAD_VVALUE;
 
 	return MODE_OK;
 }
 EXPORT_SYMBOL_GPL(meson_venc_hdmi_supported_mode);
 
-bool meson_venc_hdmi_supported_vic(int vic)
+/* The 4096-wide VICs only where they were measured (priv->venc_max_total) */
+bool meson_venc_hdmi_supported_vic(struct meson_drm *priv, int vic)
 {
 	struct meson_hdmi_venc_vic_mode *vmode = meson_hdmi_venc_vic_modes;
 
 	while (vmode->vic && vmode->mode) {
 		if (vmode->vic == vic)
-			return true;
+			return !vmode->wide || priv->venc_max_total;
 		vmode++;
 	}
 
@@ -949,7 +1084,7 @@ EXPORT_SYMBOL_GPL(meson_venc_hdmi_venc_repeat);
 
 void meson_venc_hdmi_mode_set(struct meson_drm *priv, int vic,
 			      unsigned int ycrcb_map,
-			      bool yuv420_mode,
+			      bool yuv420_mode, bool yuv422_mode,
 			      const struct drm_display_mode *mode)
 {
 	union meson_hdmi_venc_mode *vmode = NULL;
@@ -989,7 +1124,7 @@ void meson_venc_hdmi_mode_set(struct meson_drm *priv, int vic,
 		venc_hdmi_latency = 1;
 	}
 
-	if (meson_venc_hdmi_supported_vic(vic)) {
+	if (meson_venc_hdmi_supported_vic(priv, vic)) {
 		vmode = meson_venc_hdmi_get_vic_vmode(vic);
 		if (!vmode) {
 			dev_err(priv->dev, "%s: Fatal Error, unsupported mode "
@@ -1537,9 +1672,19 @@ void meson_venc_hdmi_mode_set(struct meson_drm *priv, int vic,
 
 	/*
 	 * Write rate to the async FIFO between VENC and HDMI.
-	 * One write every 2 wr_clk.
+	 * One write every 2 wr_clk -- de-doubles the venc-repeat (480/576/720p)
+	 * pixel doubling so 1x pixels reach the HDMI-TX.
+	 *
+	 * DC-001: but NOT for YUV422 output. 4:2:2 already carries two pixels in
+	 * one Cb/Y0/Cr/Y1 sample (half the per-pixel data rate), which itself
+	 * cancels the venc-repeat doubling; applying WR_RATE(2) on top over-halves
+	 * the stream and mis-aligns the Y/C samples -- on the bench (720p60 422,
+	 * 8- AND 10-bit) low-luma colors corrupt (red->green, blue->magenta) while
+	 * white/green survive. 1080p60 422 (no venc_repeat) was always correct.
+	 * Skipping WR_RATE(2) for 422 restores correct color. 4:2:0 keeps it (its
+	 * pixel clock is halved separately and it still needs the de-double).
 	 */
-	if (venc_repeat || yuv420_mode)
+	if ((venc_repeat || yuv420_mode) && !yuv422_mode)
 		reg |= VPU_HDMI_WR_RATE(2);
 
 	/*
@@ -1558,73 +1703,6 @@ void meson_venc_hdmi_mode_set(struct meson_drm *priv, int vic,
 	priv->venc.current_mode = MESON_VENC_MODE_HDMI;
 }
 EXPORT_SYMBOL_GPL(meson_venc_hdmi_mode_set);
-
-static unsigned short meson_encl_gamma_table[256] = {
-	0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60,
-	64, 68, 72, 76, 80, 84, 88, 92, 96, 100, 104, 108, 112, 116, 120, 124,
-	128, 132, 136, 140, 144, 148, 152, 156, 160, 164, 168, 172, 176, 180, 184, 188,
-	192, 196, 200, 204, 208, 212, 216, 220, 224, 228, 232, 236, 240, 244, 248, 252,
-	256, 260, 264, 268, 272, 276, 280, 284, 288, 292, 296, 300, 304, 308, 312, 316,
-	320, 324, 328, 332, 336, 340, 344, 348, 352, 356, 360, 364, 368, 372, 376, 380,
-	384, 388, 392, 396, 400, 404, 408, 412, 416, 420, 424, 428, 432, 436, 440, 444,
-	448, 452, 456, 460, 464, 468, 472, 476, 480, 484, 488, 492, 496, 500, 504, 508,
-	512, 516, 520, 524, 528, 532, 536, 540, 544, 548, 552, 556, 560, 564, 568, 572,
-	576, 580, 584, 588, 592, 596, 600, 604, 608, 612, 616, 620, 624, 628, 632, 636,
-	640, 644, 648, 652, 656, 660, 664, 668, 672, 676, 680, 684, 688, 692, 696, 700,
-	704, 708, 712, 716, 720, 724, 728, 732, 736, 740, 744, 748, 752, 756, 760, 764,
-	768, 772, 776, 780, 784, 788, 792, 796, 800, 804, 808, 812, 816, 820, 824, 828,
-	832, 836, 840, 844, 848, 852, 856, 860, 864, 868, 872, 876, 880, 884, 888, 892,
-	896, 900, 904, 908, 912, 916, 920, 924, 928, 932, 936, 940, 944, 948, 952, 956,
-	960, 964, 968, 972, 976, 980, 984, 988, 992, 996, 1000, 1004, 1008, 1012, 1016, 1020,
-};
-
-static void meson_encl_set_gamma_table(struct meson_drm *priv, u16 *data,
-				       u32 rgb_mask)
-{
-	int i, ret;
-	u32 reg;
-
-	writel_bits_relaxed(L_GAMMA_CNTL_PORT_EN, 0,
-			    priv->io_base + _REG(L_GAMMA_CNTL_PORT));
-
-	ret = readl_relaxed_poll_timeout(priv->io_base + _REG(L_GAMMA_CNTL_PORT),
-					 reg, reg & L_GAMMA_CNTL_PORT_ADR_RDY, 10, 10000);
-	if (ret)
-		pr_warn("%s: GAMMA ADR_RDY timeout\n", __func__);
-
-	writel_relaxed(L_GAMMA_ADDR_PORT_AUTO_INC | rgb_mask |
-		       FIELD_PREP(L_GAMMA_ADDR_PORT_ADDR, 0),
-		       priv->io_base + _REG(L_GAMMA_ADDR_PORT));
-
-	for (i = 0; i < 256; i++) {
-		ret = readl_relaxed_poll_timeout(priv->io_base + _REG(L_GAMMA_CNTL_PORT),
-						 reg, reg & L_GAMMA_CNTL_PORT_WR_RDY,
-						 10, 10000);
-		if (ret)
-			pr_warn_once("%s: GAMMA WR_RDY timeout\n", __func__);
-
-		writel_relaxed(data[i], priv->io_base + _REG(L_GAMMA_DATA_PORT));
-	}
-
-	ret = readl_relaxed_poll_timeout(priv->io_base + _REG(L_GAMMA_CNTL_PORT),
-					 reg, reg & L_GAMMA_CNTL_PORT_ADR_RDY, 10, 10000);
-	if (ret)
-		pr_warn("%s: GAMMA ADR_RDY timeout\n", __func__);
-
-	writel_relaxed(L_GAMMA_ADDR_PORT_AUTO_INC | rgb_mask |
-		       FIELD_PREP(L_GAMMA_ADDR_PORT_ADDR, 0x23),
-		       priv->io_base + _REG(L_GAMMA_ADDR_PORT));
-}
-
-void meson_encl_load_gamma(struct meson_drm *priv)
-{
-	meson_encl_set_gamma_table(priv, meson_encl_gamma_table, L_GAMMA_ADDR_PORT_SEL_R);
-	meson_encl_set_gamma_table(priv, meson_encl_gamma_table, L_GAMMA_ADDR_PORT_SEL_G);
-	meson_encl_set_gamma_table(priv, meson_encl_gamma_table, L_GAMMA_ADDR_PORT_SEL_B);
-
-	writel_bits_relaxed(L_GAMMA_CNTL_PORT_EN, L_GAMMA_CNTL_PORT_EN,
-			    priv->io_base + _REG(L_GAMMA_CNTL_PORT));
-}
 
 void meson_venc_mipi_dsi_mode_set(struct meson_drm *priv,
 				  const struct drm_display_mode *mode)

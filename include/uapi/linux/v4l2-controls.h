@@ -228,6 +228,26 @@ enum v4l2_colorfx {
  */
 #define V4L2_CID_USER_RKISP1_BASE		(V4L2_CID_USER_BASE + 0x1220)
 
+/*
+ * The base for the Arm Mali-C55 ISP driver controls.
+ * We reserve 16 controls for this driver
+ */
+#define V4L2_CID_USER_MALI_C55_BASE		(V4L2_CID_USER_BASE + 0x1230)
+
+/*
+ * Bases for driver controls this kernel adds beyond upstream. They start at
+ * 0x1f00, far above the range upstream hands out next (it counts up from
+ * 0x1000 in steps of 0x10), so a base upstream assigns never lands on one of
+ * ours and none of ours lands on an upstream driver's. 16 controls each.
+ * 0x1fd0 is the MediaTek AIE base, in <linux/mtk_aie_v4l2_controls.h>.
+ */
+#define V4L2_CID_USER_MESON_VDEC_BASE		(V4L2_CID_USER_BASE + 0x1f00)
+#define V4L2_CID_USER_MESON_VENC_BASE		(V4L2_CID_USER_BASE + 0x1f10)
+#define V4L2_CID_USER_MESON_GE2D_BASE		(V4L2_CID_USER_BASE + 0x1f20)
+#define V4L2_CID_USER_WAVE420L_BASE		(V4L2_CID_USER_BASE + 0x1f30)
+#define V4L2_CID_USER_MTK_MDP_BASE		(V4L2_CID_USER_BASE + 0x1f40)
+#define V4L2_CID_USER_MESON_WB_BASE		(V4L2_CID_USER_BASE + 0x1f50)
+
 /* MPEG-class control IDs */
 /* The MPEG controls are applicable to all codec controls
  * and the 'MPEG' part of the define is historical */
@@ -1201,6 +1221,7 @@ enum v4l2_jpeg_chroma_subsampling {
 	V4L2_JPEG_CHROMA_SUBSAMPLING_411	= 3,
 	V4L2_JPEG_CHROMA_SUBSAMPLING_410	= 4,
 	V4L2_JPEG_CHROMA_SUBSAMPLING_GRAY	= 5,
+	V4L2_JPEG_CHROMA_SUBSAMPLING_440	= 6,
 };
 #define V4L2_CID_JPEG_RESTART_INTERVAL		(V4L2_CID_JPEG_CLASS_BASE + 2)
 #define V4L2_CID_JPEG_COMPRESSION_QUALITY	(V4L2_CID_JPEG_CLASS_BASE + 3)
@@ -1568,6 +1589,7 @@ struct v4l2_h264_reference {
 
 #define V4L2_H264_SLICE_FLAG_DIRECT_SPATIAL_MV_PRED		0x01
 #define V4L2_H264_SLICE_FLAG_SP_FOR_SWITCH			0x02
+#define V4L2_H264_SLICE_FLAG_NUM_REF_IDX_ACTIVE_OVERRIDE	0x04
 
 #define V4L2_CID_STATELESS_H264_SLICE_PARAMS	(V4L2_CID_CODEC_STATELESS_BASE + 6)
 /**
@@ -1705,6 +1727,38 @@ struct v4l2_ctrl_h264_decode_params {
 
 	__u32 reserved;
 	__u32 flags;
+};
+
+#define V4L2_H264_ENCODE_FLAG_IDR_PIC				0x01
+#define V4L2_H264_ENCODE_FLAG_FIELD_PIC				0x02
+#define V4L2_H264_ENCODE_FLAG_BOTTOM_FIELD			0x04
+#define V4L2_H264_ENCODE_FLAG_DIRECT_SPATIAL_MV_PRED		0x08
+#define V4L2_H264_ENCODE_FLAG_NUM_REF_IDX_ACTIVE_OVERRIDE	0x10
+#define V4L2_H264_ENCODE_FLAG_NO_OUTPUT_OF_PRIOR_PICS		0x20
+#define V4L2_H264_ENCODE_FLAG_LONG_TERM_REFERENCE		0x40
+
+#define V4L2_CID_STATELESS_H264_ENCODE_PARAMS	(V4L2_CID_CODEC_STATELESS_BASE + 8)
+struct v4l2_ctrl_h264_encode_params {
+	__u8 nal_ref_idc;
+	__u8 slice_type;
+	__u8 pic_parameter_set_id;
+	__u8 colour_plane_id;
+	__u16 frame_num;
+	__u16 idr_pic_id;
+	__u16 pic_order_cnt_lsb;
+	__u8 reserved0[2];
+	__s32 delta_pic_order_cnt_bottom;
+	__s32 delta_pic_order_cnt0;
+	__s32 delta_pic_order_cnt1;
+	__u8 num_ref_idx_l0_active_minus1;
+	__u8 num_ref_idx_l1_active_minus1;
+	__u8 cabac_init_idc;
+	__s8 slice_qp_delta;
+	__u8 disable_deblocking_filter_idc;
+	__s8 slice_alpha_c0_offset_div2;
+	__s8 slice_beta_offset_div2;
+	__u8 reserved1[6];
+	__u32 flags; /* V4L2_H264_ENCODE_FLAG_ */
 };
 
 /* Stateless FWHT control, used by the vicodec driver */
@@ -2024,6 +2078,19 @@ struct v4l2_ctrl_mpeg2_sequence {
 #define V4L2_MPEG2_PIC_FLAG_ALT_SCAN			0x0020
 #define V4L2_MPEG2_PIC_FLAG_REPEAT_FIRST		0x0040
 #define V4L2_MPEG2_PIC_FLAG_PROGRESSIVE			0x0080
+/*
+ * MPEG-1, Libre Computer's kernel, on a node that lists V4L2_PIX_FMT_MPEG1_SLICE:
+ * MPEG1 marks an MPEG-1 picture on either OUTPUT format (on MPEG1_SLICE every
+ * picture is MPEG-1), and FULL_PEL_* are its picture header's
+ * full_pel_forward_vector and full_pel_backward_vector. An MPEG-1 picture has
+ * one f_code per direction, carried in both f_code[i][0] and f_code[i][1]; it
+ * has no picture coding extension, so picture_structure is
+ * V4L2_MPEG2_PIC_FRAME, intra_dc_precision 0 and FRAME_PRED_DCT set. High
+ * bits, so that a future upstream MPEG-2 flag cannot collide.
+ */
+#define V4L2_MPEG2_PIC_FLAG_MPEG1			0x20000000
+#define V4L2_MPEG2_PIC_FLAG_FULL_PEL_FORWARD		0x40000000
+#define V4L2_MPEG2_PIC_FLAG_FULL_PEL_BACKWARD		0x80000000
 
 #define V4L2_CID_STATELESS_MPEG2_PICTURE (V4L2_CID_CODEC_STATELESS_BASE+221)
 /**
@@ -2083,6 +2150,136 @@ struct v4l2_ctrl_mpeg2_quantisation {
 	__u8	non_intra_quantiser_matrix[64];
 	__u8	chroma_intra_quantiser_matrix[64];
 	__u8	chroma_non_intra_quantiser_matrix[64];
+};
+
+/*
+ * Stateless MPEG-4 Part 2 (Simple and Advanced Simple) controls.
+ *
+ * Not an upstream interface: Libre Computer's kernel only. The
+ * control and type numbers sit far from upstream's ranges so a future
+ * upstream codec cannot collide with them. Frame-based: one OUTPUT buffer
+ * holds one VOP's macroblock data, which may be preceded by the VOP header
+ * (from its vop_start_code) or by the part of a byte the header ends in;
+ * vop_header_size_bits says where the macroblocks start. Field names
+ * follow ISO/IEC 14496-2 and VA-API's VAPictureParameterBufferMPEG4.
+ */
+
+#define V4L2_MPEG4_SEQ_FLAG_SHORT_VIDEO_HEADER		0x0001
+#define V4L2_MPEG4_SEQ_FLAG_INTERLACED			0x0002
+#define V4L2_MPEG4_SEQ_FLAG_OBMC_DISABLE		0x0004
+#define V4L2_MPEG4_SEQ_FLAG_QUANT_TYPE			0x0008
+#define V4L2_MPEG4_SEQ_FLAG_QUARTER_SAMPLE		0x0010
+#define V4L2_MPEG4_SEQ_FLAG_RESYNC_MARKER_DISABLE	0x0020
+#define V4L2_MPEG4_SEQ_FLAG_DATA_PARTITIONED		0x0040
+#define V4L2_MPEG4_SEQ_FLAG_REVERSIBLE_VLC		0x0080
+
+#define V4L2_MPEG4_SPRITE_NONE				0
+#define V4L2_MPEG4_SPRITE_STATIC			1
+#define V4L2_MPEG4_SPRITE_GMC				2
+
+#define V4L2_CID_STATELESS_MPEG4_SEQUENCE (V4L2_CID_CODEC_STATELESS_BASE + 950)
+/**
+ * struct v4l2_ctrl_mpeg4_sequence - MPEG-4 Part 2 video object layer (VOL)
+ *
+ * @video_object_layer_width: VOL width in pixels.
+ * @video_object_layer_height: VOL height in pixels.
+ * @vop_time_increment_resolution: VOL.
+ * @video_object_layer_verid: VOL (1 or 2).
+ * @quant_precision: VOL; 5 unless not_8_bit.
+ * @sprite_enable: see V4L2_MPEG4_SPRITE_{}.
+ * @no_of_sprite_warping_points: VOL, 0 to 3.
+ * @sprite_warping_accuracy: VOL.
+ * @reserved: padding, must be zero.
+ * @flags: see V4L2_MPEG4_SEQ_FLAG_{}.
+ */
+struct v4l2_ctrl_mpeg4_sequence {
+	__u16	video_object_layer_width;
+	__u16	video_object_layer_height;
+	__u16	vop_time_increment_resolution;
+	__u8	video_object_layer_verid;
+	__u8	quant_precision;
+	__u8	sprite_enable;
+	__u8	no_of_sprite_warping_points;
+	__u8	sprite_warping_accuracy;
+	__u8	reserved;
+	__u32	flags;
+};
+
+#define V4L2_MPEG4_VOP_CODING_TYPE_I			0
+#define V4L2_MPEG4_VOP_CODING_TYPE_P			1
+#define V4L2_MPEG4_VOP_CODING_TYPE_B			2
+#define V4L2_MPEG4_VOP_CODING_TYPE_S			3
+
+#define V4L2_MPEG4_PIC_FLAG_ROUNDING_TYPE		0x0001
+#define V4L2_MPEG4_PIC_FLAG_TOP_FIELD_FIRST		0x0002
+#define V4L2_MPEG4_PIC_FLAG_ALTERNATE_VERTICAL_SCAN	0x0004
+
+#define V4L2_CID_STATELESS_MPEG4_PICTURE (V4L2_CID_CODEC_STATELESS_BASE + 951)
+/**
+ * struct v4l2_ctrl_mpeg4_picture - MPEG-4 Part 2 video object plane (VOP)
+ *
+ * @forward_ref_ts: timestamp of the CAPTURE buffer holding the forward
+ * reference (struct v4l2_buffer timestamp, v4l2_timeval_to_ns()).
+ * @backward_ref_ts: the same for the backward reference (B-VOPs).
+ * @flags: see V4L2_MPEG4_PIC_FLAG_{}.
+ * @vop_header_size_bits: bits from the start of the buffer to the first
+ * macroblock of the VOP. With the whole header in the buffer this is the
+ * header's length; with the buffer starting at the byte the header ends in
+ * (VA-API's slice data and macroblock_offset) it is 0 to 7.
+ * @trb: B-VOP direct mode temporal distance from the past reference.
+ * @trd: B-VOP direct mode temporal distance between the references.
+ * @sprite_trajectory_du: S-VOP warping point x displacements (GMC).
+ * @sprite_trajectory_dv: S-VOP warping point y displacements (GMC).
+ * @num_macroblocks_in_gob: short video header.
+ * @num_gobs_in_vop: short video header.
+ * @vop_coding_type: see V4L2_MPEG4_VOP_CODING_TYPE_{}.
+ * @vop_quant: VOP quantiser, 1 to 2^quant_precision - 1.
+ * @vop_fcode_forward: VOP, 1 to 7.
+ * @vop_fcode_backward: VOP, 1 to 7.
+ * @intra_dc_vlc_thr: VOP, 0 to 7.
+ * @backward_ref_vop_coding_type: coding type of the backward reference
+ * VOP, see V4L2_MPEG4_VOP_CODING_TYPE_{} (B-VOP direct mode depends on it).
+ * @reserved: padding, must be zero.
+ */
+struct v4l2_ctrl_mpeg4_picture {
+	__u64	forward_ref_ts;
+	__u64	backward_ref_ts;
+	__u32	flags;
+	__u32	vop_header_size_bits;
+	__u16	trb;
+	__u16	trd;
+	__s16	sprite_trajectory_du[3];
+	__s16	sprite_trajectory_dv[3];
+	__u16	num_macroblocks_in_gob;
+	__u8	num_gobs_in_vop;
+	__u8	vop_coding_type;
+	__u8	vop_quant;
+	__u8	vop_fcode_forward;
+	__u8	vop_fcode_backward;
+	__u8	intra_dc_vlc_thr;
+	__u8	backward_ref_vop_coding_type;
+	__u8	reserved[7];
+};
+
+#define V4L2_MPEG4_QUANT_FLAG_LOAD_INTRA		0x0001
+#define V4L2_MPEG4_QUANT_FLAG_LOAD_NON_INTRA		0x0002
+
+#define V4L2_CID_STATELESS_MPEG4_QUANTISATION (V4L2_CID_CODEC_STATELESS_BASE + 952)
+/**
+ * struct v4l2_ctrl_mpeg4_quantisation - MPEG-4 Part 2 quantisation matrices
+ *
+ * Used when the VOL's quant_type is set (MPEG quantisation).
+ *
+ * @intra_quantiser_matrix: intra matrix, zigzag scanning order.
+ * @non_intra_quantiser_matrix: non-intra matrix, zigzag scanning order.
+ * @flags: see V4L2_MPEG4_QUANT_FLAG_{}.
+ * @reserved: padding, must be zero.
+ */
+struct v4l2_ctrl_mpeg4_quantisation {
+	__u8	intra_quantiser_matrix[64];
+	__u8	non_intra_quantiser_matrix[64];
+	__u32	flags;
+	__u8	reserved[4];
 };
 
 #define V4L2_CID_STATELESS_HEVC_SPS		(V4L2_CID_CODEC_STATELESS_BASE + 400)

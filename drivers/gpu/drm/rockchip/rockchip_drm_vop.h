@@ -77,6 +77,8 @@ struct vop_afbc {
 	struct vop_reg rotate_270;
 	struct vop_reg rotate_90;
 	struct vop_reg rstn;
+	/* the widest source line the decoder decodes; 0: no limit known */
+	unsigned int max_width;
 };
 
 struct vop_modeset {
@@ -139,6 +141,8 @@ struct vop_intr {
 	struct vop_reg enable;
 	struct vop_reg clear;
 	struct vop_reg status;
+	/* optional: status before the enable mask, for the underrun flags */
+	struct vop_reg raw_status;
 };
 
 struct vop_scl_extension {
@@ -178,6 +182,14 @@ struct vop_yuv2yuv_phy {
 	struct vop_reg y2r_coefficients[NUM_YUV2YUV_COEFFICIENTS];
 };
 
+/* vop_win_phy.csc_mode: the matrix and range of a window's YUV input */
+enum vop_csc_mode {
+	VOP_CSC_BT601L = 0,
+	VOP_CSC_BT709L = 1,
+	VOP_CSC_BT601F = 2,
+	VOP_CSC_BT2020L = 3,
+};
+
 struct vop_win_phy {
 	const struct vop_scl_regs *scl;
 	const uint32_t *data_formats;
@@ -199,6 +211,8 @@ struct vop_win_phy {
 	struct vop_reg uv_vir;
 	struct vop_reg y_mir_en;
 	struct vop_reg x_mir_en;
+	/* optional: YUV to RGB matrix, enum vop_csc_mode */
+	struct vop_reg csc_mode;
 
 	struct vop_reg dst_alpha_ctl;
 	struct vop_reg src_alpha_ctl;
@@ -207,6 +221,46 @@ struct vop_win_phy {
 	struct vop_reg alpha_en;
 	struct vop_reg channel;
 };
+
+/*
+ * Writeback: captures the blended output at the display resolution into
+ * memory. There is no stride or height field: rows are written back to
+ * back, and the frame is the mode's height.
+ */
+struct vop_wb {
+	struct vop_reg enable;
+	struct vop_reg format;
+	struct vop_reg rgb2yuv_en;
+	struct vop_reg rgb2yuv_mode;
+	struct vop_reg xpsd_bil_en;
+	struct vop_reg ythrow_en;
+	struct vop_reg width;
+	struct vop_reg xpsd_bil_factor;
+	struct vop_reg yrgb_mst;
+	struct vop_reg cbr_mst;
+	/* INTR_CLEAR1 / INTR_RAW_STATUS1, which carry the writeback bits */
+	struct vop_reg intr_clear;
+	struct vop_reg intr_raw;
+	unsigned int max_width;
+};
+
+/* WB_CTRL0 wb_fmt */
+#define VOP_WB_FMT_ARGB8888		0
+#define VOP_WB_FMT_RGB888		1
+#define VOP_WB_FMT_RGB565		2
+/*
+ * 4:2:0 semi-planar, Cb first (NV12), with rgb2yuv_en: BT.601 limited range,
+ * each chroma pair the average of a horizontal pixel pair on the even row
+ */
+#define VOP_WB_FMT_YUV420SP		4
+
+/* INTR_*1 */
+#define VOP_WB_YRGB_FIFO_FULL		BIT(12)
+#define VOP_WB_UV_FIFO_FULL		BIT(13)
+#define VOP_WB_DMA_FINISH		BIT(14)
+#define VOP_WB_INTR_MASK		(VOP_WB_YRGB_FIFO_FULL | \
+					 VOP_WB_UV_FIFO_FULL | \
+					 VOP_WB_DMA_FINISH)
 
 struct vop_win_yuv2yuv_data {
 	uint32_t base;
@@ -228,14 +282,22 @@ struct vop_data {
 	const struct vop_modeset *modeset;
 	const struct vop_output *output;
 	const struct vop_afbc *afbc;
+	/* optional: a writeback block */
+	const struct vop_wb *wb;
 	const struct vop_win_yuv2yuv_data *win_yuv2yuv;
 	const struct vop_win_data *win;
 	unsigned int win_size;
 	unsigned int lut_size;
 	struct vop_rect max_output;
+	/* DDR rate floor while the CRTC is on, if the VOP names a DDR devfreq */
+	unsigned int ddr_floor_khz;
+	/* BL31 times DDR switches into this VOP's blanking */
+	bool ddr_switch_sync;
 
 #define VOP_FEATURE_OUTPUT_RGB10	BIT(0)
 #define VOP_FEATURE_INTERNAL_RGB	BIT(1)
+/* dclk divides fixed PLLs only (RK3399 VOP_LIT): a mode it cannot reach within 0.1% is refused */
+#define VOP_FEATURE_FIXED_DCLK		BIT(2)
 	u64 feature;
 };
 
@@ -247,6 +309,21 @@ struct vop_data {
 
 #define INTR_MASK			(DSP_HOLD_VALID_INTR | FS_INTR | \
 					 LINE_FLAG_INTR | BUS_ERROR_INTR)
+
+/*
+ * FIFO underrun flags. Never enabled as interrupts (an underrunning VOP
+ * raises them many times a frame); read from the raw status once a frame.
+ */
+#define WIN0_EMPTY_INTR			(1 << 4)
+#define WIN1_EMPTY_INTR			(1 << 5)
+#define WIN2_EMPTY_INTR			(1 << 6)
+#define WIN3_EMPTY_INTR			(1 << 7)
+#define HWC_EMPTY_INTR			(1 << 8)
+#define POST_BUF_EMPTY_INTR		(1 << 9)
+#define VOP_UNDERRUN_NUM		6
+#define UNDERRUN_INTR_MASK		(WIN0_EMPTY_INTR | WIN1_EMPTY_INTR | \
+					 WIN2_EMPTY_INTR | WIN3_EMPTY_INTR | \
+					 HWC_EMPTY_INTR | POST_BUF_EMPTY_INTR)
 
 #define DSP_HOLD_VALID_INTR_EN(x)	((x) << 4)
 #define FS_INTR_EN(x)			((x) << 5)

@@ -58,6 +58,7 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
 	struct panfrost_device *pfdev = dev_get_drvdata(dev);
 	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
 	unsigned long irqflags;
+	bool empty;
 
 	status->current_frequency = clk_get_rate(pfdev->clock);
 
@@ -70,21 +71,63 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
 
 	status->busy_time = ktime_to_ns(pfdevfreq->busy_time);
 
-	panfrost_devfreq_reset(pfdevfreq);
+	/*
+	 * A poll often falls between the last job and the suspend. It says
+	 * nothing about the load, so keep the clock for the next burst: report
+	 * a load between the governor's two thresholds. Do so only once in a
+	 * row, for a GPU that stays idle without suspending.
+	 */
+	empty = !pfdevfreq->busy_time;
+	if (empty && !pfdevfreq->last_empty)
+		status->busy_time = status->total_time / 100 *
+			(pfdevfreq->gov_data.upthreshold -
+			 pfdevfreq->gov_data.downdifferential / 2);
+	pfdevfreq->last_empty = empty;
+
+	if (!pfdevfreq->early_check)
+		panfrost_devfreq_reset(pfdevfreq);
 
 	spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);
 
 	dev_dbg(pfdev->dev, "busy %lu total %lu %lu %% freq %lu MHz\n",
 		status->busy_time, status->total_time,
-		status->busy_time / (status->total_time / 100),
+		status->busy_time * 100 / MAX(status->total_time, 1),
 		status->current_frequency / 1000 / 1000);
 
 	return 0;
 }
 
+/*
+ * Polling starts over at every resume, so a heavy first frame would run at the
+ * old clock for a whole polling interval. If the GPU is still busy a short
+ * time after it woke up, check the load now. The next poll still counts from
+ * the resume: the short rest of its interval alone could look idle and drop
+ * the clock just before the second frame.
+ */
+static void panfrost_devfreq_wake_work(struct work_struct *work)
+{
+	struct panfrost_devfreq *pfdevfreq =
+		container_of(work, struct panfrost_devfreq, wake_work.work);
+	unsigned long irqflags;
+	bool busy;
+
+	spin_lock_irqsave(&pfdevfreq->lock, irqflags);
+	busy = pfdevfreq->busy_count > 0;
+	spin_unlock_irqrestore(&pfdevfreq->lock, irqflags);
+
+	if (!busy)
+		return;
+
+	mutex_lock(&pfdevfreq->devfreq->lock);
+	pfdevfreq->early_check = true;
+	update_devfreq(pfdevfreq->devfreq);
+	pfdevfreq->early_check = false;
+	mutex_unlock(&pfdevfreq->devfreq->lock);
+}
+
 static struct devfreq_dev_profile panfrost_devfreq_profile = {
 	.timer = DEVFREQ_TIMER_DELAYED,
-	.polling_ms = 50, /* ~3 frames */
+	.polling_ms = PANFROST_POLLING_MS,
 	.target = panfrost_devfreq_target,
 	.get_dev_status = panfrost_devfreq_get_dev_status,
 };
@@ -203,6 +246,8 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 	pfdevfreq->gov_data.upthreshold = 45;
 	pfdevfreq->gov_data.downdifferential = 5;
 
+	INIT_DELAYED_WORK(&pfdevfreq->wake_work, panfrost_devfreq_wake_work);
+
 	devfreq = devm_devfreq_add_device(dev, &panfrost_devfreq_profile,
 					  DEVFREQ_GOV_SIMPLE_ONDEMAND,
 					  &pfdevfreq->gov_data);
@@ -211,6 +256,18 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 		return PTR_ERR(devfreq);
 	}
 	pfdevfreq->devfreq = devfreq;
+
+	/*
+	 * Follow OPP enable/disable/adjust-voltage events. The MediaTek SVS
+	 * driver pins the GPU to its vboot OPP by disabling every other OPP and
+	 * then reads the buck back; without this notifier devfreq keeps running
+	 * the OPP it picked at probe and SVS fails with -EPERM whenever that OPP
+	 * is not the vboot one. It also makes SVS's per-OPP voltage updates take
+	 * effect without waiting for the next frequency change.
+	 */
+	ret = devm_devfreq_register_opp_notifier(dev, devfreq);
+	if (ret)
+		DRM_DEV_INFO(dev, "Couldn't register OPP notifier: %d\n", ret);
 
 	cooling = devfreq_cooling_em_register(devfreq, NULL);
 	if (IS_ERR(cooling))
@@ -224,6 +281,9 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 void panfrost_devfreq_fini(struct panfrost_device *pfdev)
 {
 	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+
+	if (pfdevfreq->devfreq)
+		cancel_delayed_work_sync(&pfdevfreq->wake_work);
 
 	if (pfdevfreq->cooling) {
 		devfreq_cooling_unregister(pfdevfreq->cooling);
@@ -239,8 +299,12 @@ void panfrost_devfreq_resume(struct panfrost_device *pfdev)
 		return;
 
 	panfrost_devfreq_reset(pfdevfreq);
+	pfdevfreq->last_empty = false;
 
 	devfreq_resume_device(pfdevfreq->devfreq);
+
+	schedule_delayed_work(&pfdevfreq->wake_work,
+			      msecs_to_jiffies(PANFROST_WAKE_CHECK_MS));
 }
 
 void panfrost_devfreq_suspend(struct panfrost_device *pfdev)
@@ -250,6 +314,7 @@ void panfrost_devfreq_suspend(struct panfrost_device *pfdev)
 	if (!pfdevfreq->devfreq)
 		return;
 
+	cancel_delayed_work_sync(&pfdevfreq->wake_work);
 	devfreq_suspend_device(pfdevfreq->devfreq);
 }
 

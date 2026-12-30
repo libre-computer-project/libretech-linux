@@ -435,6 +435,24 @@ See also the examples in :ref:`control`.
       - n/a
       - A struct :c:type:`v4l2_ctrl_mpeg2_picture`, containing MPEG-2
 	picture parameters for stateless video decoders.
+    * - ``V4L2_CTRL_TYPE_MPEG4_SEQUENCE``
+      - n/a
+      - n/a
+      - n/a
+      - A struct :c:type:`v4l2_ctrl_mpeg4_sequence`, containing MPEG-4 Part 2
+	video object layer parameters for stateless video decoders.
+    * - ``V4L2_CTRL_TYPE_MPEG4_PICTURE``
+      - n/a
+      - n/a
+      - n/a
+      - A struct :c:type:`v4l2_ctrl_mpeg4_picture`, containing MPEG-4 Part 2
+	video object plane parameters for stateless video decoders.
+    * - ``V4L2_CTRL_TYPE_MPEG4_QUANTISATION``
+      - n/a
+      - n/a
+      - n/a
+      - A struct :c:type:`v4l2_ctrl_mpeg4_quantisation`, containing MPEG-4
+	Part 2 quantisation matrices for stateless video decoders.
     * - ``V4L2_CTRL_TYPE_AREA``
       - n/a
       - n/a

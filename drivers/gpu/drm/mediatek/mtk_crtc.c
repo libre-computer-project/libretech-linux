@@ -3,6 +3,7 @@
  * Copyright (c) 2015 MediaTek Inc.
  */
 
+#include <linux/arm-smccc.h>
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/mailbox_controller.h>
@@ -11,19 +12,25 @@
 #include <linux/soc/mediatek/mtk-cmdq.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/soc/mediatek/mtk-mutex.h>
+#include <linux/soc/mediatek/mtk_sip_svc.h>
 
 #include <asm/barrier.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
 
 #include "mtk_crtc.h"
 #include "mtk_ddp_comp.h"
+#include "mtk_disp_drv.h"
 #include "mtk_drm_drv.h"
 #include "mtk_gem.h"
 #include "mtk_plane.h"
+
+/* MTK_SIP_KERNEL_DISP_CONTROL sub-command: display master clears secure mode */
+#define MTK_DISP_ATF_CMD_CONFIG_DISP_CONFIG	0
 
 /*
  * struct mtk_crtc - MediaTek specific crtc structure.
@@ -55,22 +62,41 @@ struct mtk_crtc {
 	struct cmdq_pkt			cmdq_handle;
 	u32				cmdq_event;
 	u32				cmdq_vblank_cnt;
+	/*
+	 * Set when a config packet completed (ddp_cmdq_cb with sta >= 0),
+	 * cleared when one is armed. cmdq_vblank_cnt also reaches 0 when
+	 * mtk_crtc_ddp_irq gives up after three vblanks, so only this says
+	 * the packet ran.
+	 */
+	bool				cmdq_done;
 	wait_queue_head_t		cb_blocking_queue;
 #endif
 
 	struct device			*mmsys_dev;
+	struct mtk_drm_private		*mmsys_priv;
 	struct device			*dma_dev;
 	struct mtk_mutex		*mutex;
 	unsigned int			ddp_comp_nr;
-	struct mtk_ddp_comp		**ddp_comp;
 	unsigned int			num_conn_routes;
 	const struct mtk_drm_route	*conn_routes;
+
+	/*
+	 * Writeback tap (WDMA) fanned out from wb_src (the last blender) for
+	 * one frame per job; run from the vblank IRQ by mtk_crtc_wb_vblank().
+	 */
+	struct mtk_ddp_comp		*wb_comp;
+	unsigned int			wb_src;
+	bool				wb_running;
+	bool				wb_discard;
+	unsigned int			wb_vblanks;
 
 	/* lock for display hardware access */
 	struct mutex			hw_lock;
 	bool				config_updating;
 	/* lock for config_updating to cmd buffer */
 	spinlock_t			config_lock;
+
+	struct mtk_ddp_comp		*ddp_comp[];
 };
 
 struct mtk_crtc_state {
@@ -143,6 +169,10 @@ static void mtk_crtc_destroy(struct drm_crtc *crtc)
 		struct mtk_ddp_comp *comp;
 
 		comp = mtk_crtc->ddp_comp[i];
+		/* The connector route slot is empty until the first enable */
+		if (!comp)
+			continue;
+
 		mtk_ddp_comp_unregister_vblank_cb(comp);
 	}
 
@@ -153,10 +183,10 @@ static void mtk_crtc_reset(struct drm_crtc *crtc)
 {
 	struct mtk_crtc_state *state;
 
-	if (crtc->state)
+	if (crtc->state) {
 		__drm_atomic_helper_crtc_destroy_state(crtc->state);
-
-	kfree(to_mtk_crtc_state(crtc->state));
+		kfree(to_mtk_crtc_state(crtc->state));
+	}
 	crtc->state = NULL;
 
 	state = kzalloc(sizeof(*state), GFP_KERNEL);
@@ -287,8 +317,12 @@ static void ddp_cmdq_cb(struct mbox_client *cl, void *mssg)
 	pm_runtime_mark_last_busy(cmdq_cl->chan->mbox->dev);
 	pm_runtime_put_autosuspend(cmdq_cl->chan->mbox->dev);
 
-	if (data->sta < 0)
+	if (data->sta < 0) {
+		dev_warn_ratelimited(mtk_crtc->base.dev->dev,
+				     "crtc %d: CMDQ config packet failed (%d)\n",
+				     drm_crtc_index(&mtk_crtc->base), data->sta);
 		return;
+	}
 
 	state = to_mtk_crtc_state(mtk_crtc->base.state);
 
@@ -331,8 +365,25 @@ ddp_cmdq_cb_out:
 
 	spin_unlock_irqrestore(&mtk_crtc->config_lock, flags);
 
+	WRITE_ONCE(mtk_crtc->cmdq_done, true);
 	mtk_crtc->cmdq_vblank_cnt = 0;
 	wake_up(&mtk_crtc->cb_blocking_queue);
+}
+
+/*
+ * After waiting for a layer-off packet: say so when it is not known to have
+ * run. cmdq_vblank_cnt == 0 alone does not mean it ran (see cmdq_done), so the
+ * caller may go on to free a buffer the OVL is still reading.
+ */
+static void mtk_crtc_check_cmdq_done(struct mtk_crtc *mtk_crtc, long waited,
+				     const char *what, int plane)
+{
+	if (READ_ONCE(mtk_crtc->cmdq_done))
+		return;
+	dev_warn_ratelimited(mtk_crtc->base.dev->dev,
+			     "crtc %d: %s (plane %d) returned without the CMDQ packet running (%s)\n",
+			     drm_crtc_index(&mtk_crtc->base), what, plane,
+			     waited ? "count zeroed by vblank timeout" : "500 ms wait timed out");
 }
 #endif
 
@@ -616,6 +667,7 @@ static void mtk_crtc_update_config(struct mtk_crtc *mtk_crtc, bool needs_vblank)
 		 * so it's timeout after 3 vblank interrupt.
 		 * If it fail to execute in next 3 vblank, timeout happen.
 		 */
+		WRITE_ONCE(mtk_crtc->cmdq_done, false);
 		mtk_crtc->cmdq_vblank_cnt = 3;
 
 		spin_lock_irqsave(&mtk_crtc->config_lock, flags);
@@ -640,11 +692,71 @@ update_config_out:
 	mutex_unlock(&mtk_crtc->hw_lock);
 }
 
+/* Vblanks a writeback run may span before it is failed */
+#define MTK_CRTC_WB_MAX_VBLANKS	3
+
+static void mtk_crtc_wb_stop(struct mtk_crtc *mtk_crtc, int status)
+{
+	struct mtk_ddp_comp *wb = mtk_crtc->wb_comp;
+
+	/* Cut the fan-out before the engine stops, so OVL never stalls */
+	mtk_mmsys_ddp_disconnect(mtk_crtc->mmsys_dev, mtk_crtc->wb_src, wb->id);
+	mtk_mutex_remove_comp(mtk_crtc->mutex, wb->id);
+	mtk_wdma_wb_finish(wb->dev, status);
+	mtk_crtc->wb_running = false;
+}
+
+/*
+ * Called at every vblank (OVL frame done). Arms a queued writeback job for
+ * the next frame, or ends the running one. The engine is enabled and in the
+ * mutex before the MOUT bit routes OVL into it, and the MOUT bit is cleared
+ * first on the way out.
+ *
+ * The first frame after arming is discarded: by the time this IRQ sets the
+ * MOUT bit, OVL is already pushing the next frame ahead of RDMA's FIFO, so
+ * WDMA joins it mid-stream and that capture is shifted (measured on MT8183:
+ * 8 of 10 jobs off from x=1870 on row 0). The engine keeps running and the
+ * frame after that, which starts with the route live, is the one kept.
+ */
+static void mtk_crtc_wb_vblank(struct mtk_crtc *mtk_crtc)
+{
+	struct mtk_ddp_comp *wb = mtk_crtc->wb_comp;
+
+	if (!wb)
+		return;
+
+	if (!mtk_crtc->wb_running) {
+		if (!mtk_wdma_wb_arm(wb->dev, &mtk_crtc->base))
+			return;
+		mtk_mutex_add_comp(mtk_crtc->mutex, wb->id);
+		mtk_mmsys_ddp_connect(mtk_crtc->mmsys_dev, mtk_crtc->wb_src,
+				      wb->id);
+		mtk_crtc->wb_running = true;
+		mtk_crtc->wb_discard = true;
+		mtk_crtc->wb_vblanks = 0;
+		return;
+	}
+
+	if (mtk_wdma_wb_frame_done(wb->dev)) {
+		if (mtk_crtc->wb_discard) {
+			mtk_wdma_wb_clear_done(wb->dev);
+			mtk_crtc->wb_discard = false;
+			mtk_crtc->wb_vblanks = 0;
+			return;
+		}
+		mtk_crtc_wb_stop(mtk_crtc, 0);
+	}
+	else if (++mtk_crtc->wb_vblanks >= MTK_CRTC_WB_MAX_VBLANKS)
+		mtk_crtc_wb_stop(mtk_crtc, -ETIMEDOUT);
+}
+
 static void mtk_crtc_ddp_irq(void *data)
 {
 	struct drm_crtc *crtc = data;
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_drm_private *priv = crtc->dev->dev_private;
+
+	mtk_crtc_wb_vblank(mtk_crtc);
 
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	if (!priv->data->shadow_register && !mtk_crtc->cmdq_client.chan)
@@ -688,17 +800,11 @@ static void mtk_crtc_update_output(struct drm_crtc *crtc,
 	struct mtk_drm_private *priv;
 	unsigned int encoder_mask = crtc_state->encoder_mask;
 
-	if (!crtc_state->connectors_changed)
-		return;
-
 	if (!mtk_crtc->num_conn_routes)
 		return;
 
-	priv = ((struct mtk_drm_private *)crtc->dev->dev_private)->all_drm_private[crtc_index];
+	priv = mtk_crtc->mmsys_priv;
 	dev = priv->dev;
-
-	dev_dbg(dev, "connector change:%d, encoder mask:0x%x for crtc:%d\n",
-		crtc_state->connectors_changed, encoder_mask, crtc_index);
 
 	for (i = 0; i < mtk_crtc->num_conn_routes; i++) {
 		unsigned int comp_id = mtk_crtc->conn_routes[i].route_ddp;
@@ -726,11 +832,73 @@ int mtk_crtc_plane_check(struct drm_crtc *crtc, struct drm_plane *plane,
 	return 0;
 }
 
+static bool mtk_plane_state_afbc_needs_split(const struct drm_plane_state *s)
+{
+	if (!s->fb || !s->visible)
+		return false;
+	return mtk_plane_afbc_needs_split(s->fb->modifier,
+					  (s->src.x1 >> 16) % AFBC_DATA_BLOCK_WIDTH,
+					  drm_rect_width(&s->dst));
+}
+
+/*
+ * An AFBC plane wider than the OVL decodes is shown on its own layer plus the
+ * next one (mtk_ovl_layer_config). Called after the plane state is clipped:
+ * refuse a split the hardware cannot take -- no next layer on the same OVL, the
+ * next plane in use, a rotated or reflected layer, or a right part still too
+ * wide -- and refuse a plane on a layer the previous plane's split borrows, so
+ * the client falls back to a linear buffer for that configuration.
+ */
+int mtk_crtc_plane_afbc_split_check(struct drm_crtc *crtc, struct drm_plane *plane,
+				    struct drm_plane_state *new_state)
+{
+	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	unsigned int idx = plane - mtk_crtc->planes;
+	struct drm_plane_state *other;
+	struct mtk_ddp_comp *comp;
+	unsigned int local_layer;
+
+	comp = mtk_ddp_comp_for_plane(crtc, plane, &local_layer);
+	if (!comp || !mtk_ddp_comp_is_afbc_supported(comp))
+		return 0;
+
+	if (mtk_plane_state_afbc_needs_split(new_state)) {
+		unsigned int x = (new_state->src.x1 >> 16) % AFBC_DATA_BLOCK_WIDTH;
+		unsigned int w = drm_rect_width(&new_state->dst);
+		unsigned int lw = (x + w / 2) / AFBC_DATA_BLOCK_WIDTH *
+				  AFBC_DATA_BLOCK_WIDTH - x;
+
+		if (new_state->rotation != DRM_MODE_ROTATE_0 ||
+		    local_layer + 1 >= mtk_ddp_comp_layer_nr(comp) ||
+		    ALIGN(w - lw, AFBC_DATA_BLOCK_WIDTH) > MTK_OVL_AFBC_MAX_WIDTH)
+			return -EINVAL;
+
+		other = drm_atomic_get_plane_state(new_state->state,
+						   &mtk_crtc->planes[idx + 1]);
+		if (IS_ERR(other))
+			return PTR_ERR(other);
+		if (other->fb)
+			return -EINVAL;
+	}
+
+	if (local_layer) {
+		other = drm_atomic_get_plane_state(new_state->state,
+						   &mtk_crtc->planes[idx - 1]);
+		if (IS_ERR(other))
+			return PTR_ERR(other);
+		if (other->crtc == crtc && mtk_plane_state_afbc_needs_split(other))
+			return -EINVAL;
+	}
+
+	return 0;
+}
+
 void mtk_crtc_plane_disable(struct drm_crtc *crtc, struct drm_plane *plane)
 {
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_plane_state *plane_state = to_mtk_plane_state(plane->state);
+	long waited;
 	int i;
 
 	/* no need to wait for disabling the plane by CPU */
@@ -753,9 +921,10 @@ void mtk_crtc_plane_disable(struct drm_crtc *crtc, struct drm_plane *plane)
 	mtk_crtc_update_config(mtk_crtc, false);
 
 	/* wait for planes to be disabled by CMDQ */
-	wait_event_timeout(mtk_crtc->cb_blocking_queue,
-			   mtk_crtc->cmdq_vblank_cnt == 0,
-			   msecs_to_jiffies(500));
+	waited = wait_event_timeout(mtk_crtc->cb_blocking_queue,
+				    mtk_crtc->cmdq_vblank_cnt == 0,
+				    msecs_to_jiffies(500));
+	mtk_crtc_check_cmdq_done(mtk_crtc, waited, "plane disable", plane->index);
 #endif
 }
 
@@ -775,9 +944,26 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
+	struct mtk_drm_private *priv = crtc->dev->dev_private;
+	struct arm_smccc_res res;
 	int ret;
 
 	DRM_DEBUG_DRIVER("%s %d\n", __func__, crtc->base.id);
+
+	/*
+	 * On some SoCs (MT8189) the display registers come out of reset in
+	 * secure mode, and their DMA cannot go through the normal-world
+	 * IOMMU until TF-A clears it.
+	 */
+	if (priv->data->default_sec_mode) {
+		arm_smccc_smc(MTK_SIP_KERNEL_DISP_CONTROL, MTK_DISP_ATF_CMD_CONFIG_DISP_CONFIG,
+			      0, 0, 0, 0, 0, 0, &res);
+		if (res.a0) {
+			DRM_DEV_ERROR(comp->dev, "Failed to clear display secure mode: %ld\n",
+				      res.a0);
+			return;
+		}
+	}
 
 	ret = mtk_ddp_comp_power_on(comp);
 	if (ret < 0) {
@@ -822,19 +1008,38 @@ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
 	mtk_crtc_update_config(mtk_crtc, false);
 #if IS_REACHABLE(CONFIG_MTK_CMDQ)
 	/* Wait for planes to be disabled by cmdq */
-	if (mtk_crtc->cmdq_client.chan)
-		wait_event_timeout(mtk_crtc->cb_blocking_queue,
-				   mtk_crtc->cmdq_vblank_cnt == 0,
-				   msecs_to_jiffies(500));
+	if (mtk_crtc->cmdq_client.chan) {
+		long waited = wait_event_timeout(mtk_crtc->cb_blocking_queue,
+						 mtk_crtc->cmdq_vblank_cnt == 0,
+						 msecs_to_jiffies(500));
+
+		mtk_crtc_check_cmdq_done(mtk_crtc, waited, "crtc disable", -1);
+	} else
 #endif
-	/* Wait for planes to be disabled */
-	drm_crtc_wait_one_vblank(crtc);
+		/* Wait for planes to be disabled */
+		drm_crtc_wait_one_vblank(crtc);
 
 	drm_crtc_vblank_off(crtc);
+	if (mtk_crtc->wb_comp) {
+		if (mtk_crtc->wb_running)
+			mtk_crtc_wb_stop(mtk_crtc, -ECANCELED);
+		mtk_wdma_wb_cancel(mtk_crtc->wb_comp->dev, crtc);
+	}
 	mtk_crtc_ddp_hw_fini(mtk_crtc);
 	mtk_ddp_comp_power_off(comp);
 
 	mtk_crtc->enabled = false;
+}
+
+static int mtk_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_state *state)
+{
+	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	struct drm_property_blob *gamma_lut = crtc_state->gamma_lut;
+
+	if (gamma_lut && drm_color_lut_size(gamma_lut) != crtc->gamma_size)
+		return -EINVAL;
+
+	return 0;
 }
 
 static void mtk_crtc_atomic_begin(struct drm_crtc *crtc,
@@ -865,12 +1070,23 @@ static void mtk_crtc_atomic_flush(struct drm_crtc *crtc,
 				  struct drm_atomic_state *state)
 {
 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+	bool ctm_done = false;
 	int i;
 
 	if (crtc->state->color_mgmt_changed)
 		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
-			mtk_ddp_gamma_set(mtk_crtc->ddp_comp[i], crtc->state);
-			mtk_ddp_ctm_set(mtk_crtc->ddp_comp[i], crtc->state);
+			struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+
+			mtk_ddp_gamma_set(comp, crtc->state);
+			/*
+			 * A path can run more than one colour-correction block
+			 * (MT8189: CCORR0 then CCORR2). Apply the CTM once, in
+			 * the first one; the others keep their reset matrix.
+			 */
+			if (!ctm_done && comp->funcs && comp->funcs->ctm_set) {
+				mtk_ddp_ctm_set(comp, crtc->state);
+				ctm_done = true;
+			}
 		}
 	mtk_crtc_update_config(mtk_crtc, !!mtk_crtc->event);
 }
@@ -890,6 +1106,7 @@ static const struct drm_crtc_helper_funcs mtk_crtc_helper_funcs = {
 	.mode_fixup	= mtk_crtc_mode_fixup,
 	.mode_set_nofb	= mtk_crtc_mode_set_nofb,
 	.mode_valid	= mtk_crtc_mode_valid,
+	.atomic_check	= mtk_crtc_atomic_check,
 	.atomic_begin	= mtk_crtc_atomic_begin,
 	.atomic_flush	= mtk_crtc_atomic_flush,
 	.atomic_enable	= mtk_crtc_atomic_enable,
@@ -1042,18 +1259,15 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 		}
 	}
 
-	mtk_crtc = devm_kzalloc(dev, sizeof(*mtk_crtc), GFP_KERNEL);
+	mtk_crtc = devm_kzalloc(dev,
+				struct_size(mtk_crtc, ddp_comp, path_len + (conn_routes ? 1 : 0)),
+				GFP_KERNEL);
 	if (!mtk_crtc)
 		return -ENOMEM;
 
-	mtk_crtc->mmsys_dev = priv->mmsys_dev;
 	mtk_crtc->ddp_comp_nr = path_len;
-	mtk_crtc->ddp_comp = devm_kcalloc(dev,
-					  mtk_crtc->ddp_comp_nr + (conn_routes ? 1 : 0),
-					  sizeof(*mtk_crtc->ddp_comp),
-					  GFP_KERNEL);
-	if (!mtk_crtc->ddp_comp)
-		return -ENOMEM;
+	mtk_crtc->mmsys_dev = priv->mmsys_dev;
+	mtk_crtc->mmsys_priv = priv;
 
 	mtk_crtc->mutex = mtk_mutex_get(priv->mutex_dev);
 	if (IS_ERR(mtk_crtc->mutex)) {
@@ -1083,6 +1297,25 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 
 		mtk_ddp_comp_register_vblank_cb(comp, mtk_crtc_ddp_irq,
 						&mtk_crtc->base);
+	}
+
+	/*
+	 * The writeback tap, when this mmsys has one bound: on the main path
+	 * from wb_src, and on the ext path from wb_src_ext where the SoC can
+	 * route it there (wb_on_ext). A board without a main path (MT8183
+	 * MED-MT83-ACE, DPI only) still gets writeback on its ext CRTC.
+	 */
+	if (priv->data->wb_len &&
+	    (path == priv->data->main_path ||
+	     (path == priv->data->ext_path && priv->data->wb_on_ext))) {
+		unsigned int wb_id = priv->data->wb_path[0];
+
+		if (priv->comp_node[wb_id] && priv->ddp_comp[wb_id].dev) {
+			mtk_crtc->wb_comp = &priv->ddp_comp[wb_id];
+			mtk_crtc->wb_src = path == priv->data->main_path ?
+					   priv->data->wb_src :
+					   priv->data->wb_src_ext;
+		}
 	}
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++)

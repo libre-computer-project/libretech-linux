@@ -4,8 +4,12 @@
  * Author: Jacob Chen <jacob-chen@iotwrt.com>
  */
 
+#include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
+#include <linux/fcntl.h>
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
+#include <linux/slab.h>
 
 #include <media/v4l2-common.h>
 #include <media/v4l2-device.h>
@@ -17,22 +21,47 @@
 #include "rga-hw.h"
 #include "rga.h"
 
+/*
+ * The RGA MMU entries for the first @size bytes of a plane. The engine
+ * touches only those; an imported buffer may be larger (a video decoder's
+ * frame carries its motion vectors after the planes), and its remaining
+ * pages are not mapped.
+ */
 static ssize_t fill_descriptors(struct rga_dma_desc *desc, size_t max_desc,
-				struct sg_table *sgt)
+				struct sg_table *sgt, size_t size)
 {
 	struct sg_dma_page_iter iter;
 	struct rga_dma_desc *tmp = desc;
-	size_t n_desc = 0;
+	size_t n_desc = 0, pages = DIV_ROUND_UP(size, PAGE_SIZE);
 	dma_addr_t addr;
 
+	if (pages > max_desc)
+		return -EINVAL;
+
 	for_each_sgtable_dma_page(sgt, &iter, 0) {
-		if (n_desc > max_desc)
-			return -EINVAL;
+		if (n_desc == pages)
+			break;
 		addr = sg_page_iter_dma_address(&iter);
 		tmp->addr = lower_32_bits(addr);
 		tmp++;
 		n_desc++;
 	}
+
+	/* A buffer smaller than the plane. */
+	if (n_desc < pages)
+		return -EINVAL;
+
+	return n_desc;
+}
+
+/* The MMU entries a buffer of the frame's format needs, plane by plane. */
+static size_t rga_frame_descriptors(const struct rga_frame *f)
+{
+	size_t n_desc = 0;
+	int i;
+
+	for (i = 0; i < f->pix.num_planes; i++)
+		n_desc += DIV_ROUND_UP(f->pix.plane_fmt[i].sizeimage, PAGE_SIZE);
 
 	return n_desc;
 }
@@ -71,6 +100,36 @@ rga_queue_setup(struct vb2_queue *vq,
 	return 0;
 }
 
+/*
+ * A buffer surface's pin:
+ *  the RGA MMU table the engine walks and the planes' memory it
+ * maps, one dma-buf reference per plane (exported by the get_dmabuf memop for
+ * MMAP, the imported one for DMABUF), so a job a dead engine leaks keeps
+ * both after vb2 takes the buffer back.
+ */
+struct rga_buf_pin {
+	struct device *dev;		/* the table's, referenced */
+	struct rga_dma_desc *desc;
+	dma_addr_t desc_pa;
+	size_t desc_size;
+	struct dma_buf *dbuf[VIDEO_MAX_PLANES];
+};
+
+/* Process context (the core's work, or buf_init's unwind) */
+static void rga_buf_unpin(void *data)
+{
+	struct rga_buf_pin *pin = data;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(pin->dbuf); i++)
+		if (pin->dbuf[i])
+			dma_buf_put(pin->dbuf[i]);
+	if (pin->desc)
+		dma_free_coherent(pin->dev, pin->desc_size, pin->desc, pin->desc_pa);
+	put_device(pin->dev);
+	kfree(pin);
+}
+
 static int rga_buf_init(struct vb2_buffer *vb)
 {
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
@@ -78,18 +137,54 @@ static int rga_buf_init(struct vb2_buffer *vb)
 	struct rga_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 	struct rockchip_rga *rga = ctx->rga;
 	struct rga_frame *f = rga_get_frame(ctx, vb->vb2_queue->type);
+	struct rga_buf_pin *pin;
 	size_t n_desc = 0;
+	unsigned int i;
 
-	n_desc = DIV_ROUND_UP(f->size, PAGE_SIZE);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+
+	n_desc = rga_frame_descriptors(f);
+
+	pin = kzalloc(sizeof(*pin), GFP_KERNEL);
+	if (!pin)
+		return -ENOMEM;
+	pin->dev = get_device(rga->dev);
 
 	rbuf->n_desc = n_desc;
-	rbuf->dma_desc = dma_alloc_coherent(rga->dev,
-					    rbuf->n_desc * sizeof(*rbuf->dma_desc),
-					    &rbuf->dma_desc_pa, GFP_KERNEL);
-	if (!rbuf->dma_desc)
-		return -ENOMEM;
+	pin->desc_size = rbuf->n_desc * sizeof(*rbuf->dma_desc);
+	pin->desc = dma_alloc_coherent(rga->dev, pin->desc_size, &pin->desc_pa,
+				       GFP_KERNEL);
+	if (!pin->desc)
+		goto fail;
+	rbuf->dma_desc = pin->desc;
+	rbuf->dma_desc_pa = pin->desc_pa;
+
+	for (i = 0; i < vb->num_planes; i++) {
+		if (vb->memory == VB2_MEMORY_DMABUF) {
+			pin->dbuf[i] = vb->planes[i].dbuf;
+			get_dma_buf(pin->dbuf[i]);
+		} else {
+			pin->dbuf[i] = vb->vb2_queue->mem_ops->get_dmabuf(vb,
+						vb->planes[i].mem_priv, O_RDWR);
+			if (!pin->dbuf[i])
+				goto fail;
+		}
+	}
+
+	/* the buffer's surface for the core: the engine reaches it through its MMU table */
+	rbuf->surf = twod_surface_create(rga->eng, rbuf->dma_desc_pa,
+					 vb2_plane_size(vb, 0), rga_buf_unpin, pin,
+					 GFP_KERNEL);
+	if (!rbuf->surf)
+		goto fail;
 
 	return 0;
+
+fail:
+	rbuf->dma_desc = NULL;
+	rga_buf_unpin(pin);
+	return -ENOMEM;
 }
 
 static int get_plane_offset(struct rga_frame *f, int plane)
@@ -97,9 +192,9 @@ static int get_plane_offset(struct rga_frame *f, int plane)
 	if (plane == 0)
 		return 0;
 	if (plane == 1)
-		return f->width * f->height;
+		return f->stride * f->height;
 	if (plane == 2)
-		return f->width * f->height + (f->width * f->height / f->fmt->uv_factor);
+		return f->stride * f->height + (f->stride * f->height / f->fmt->uv_factor);
 
 	return -EINVAL;
 }
@@ -114,7 +209,17 @@ static int rga_buf_prepare(struct vb2_buffer *vb)
 	size_t curr_desc = 0;
 	int i;
 	const struct v4l2_format_info *info;
-	unsigned int offsets[VIDEO_MAX_PLANES];
+	/*
+	 * Zeroed, not left to the stack. The loops below fill one entry per
+	 * plane the buffer carries and then one per component beyond that, so a
+	 * packed-YUV layout -- one memory plane, two components: NV12, NV21,
+	 * NV16 -- never assigns offsets[2], and rbuf->offset.v_off was whatever
+	 * the stack held. That value goes to RGA_DST_CR_BASE_ADDR in
+	 * rga_cmd_set_dst_info(), an index into the buffer's MMU table the block
+	 * translates and, for a destination, writes: an uninitialised address in
+	 * a table the engine was never given the length of (rga-mmu.h).
+	 */
+	unsigned int offsets[VIDEO_MAX_PLANES] = { };
 
 	if (IS_ERR(f))
 		return PTR_ERR(f);
@@ -132,7 +237,8 @@ static int rga_buf_prepare(struct vb2_buffer *vb)
 		/* Create local MMU table for RGA */
 		n_desc = fill_descriptors(&rbuf->dma_desc[curr_desc],
 					  rbuf->n_desc - curr_desc,
-					  vb2_dma_sg_plane_desc(vb, i));
+					  vb2_dma_sg_plane_desc(vb, i),
+					  f->pix.plane_fmt[i].sizeimage);
 		if (n_desc < 0) {
 			v4l2_err(&ctx->rga->v4l2_dev,
 				 "Failed to map video buffer to RGA\n");
@@ -166,11 +272,15 @@ static void rga_buf_cleanup(struct vb2_buffer *vb)
 {
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
 	struct rga_vb_buffer *rbuf = vb_to_rga(vbuf);
-	struct rga_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
-	struct rockchip_rga *rga = ctx->rga;
 
-	dma_free_coherent(rga->dev, rbuf->n_desc * sizeof(*rbuf->dma_desc),
-			  rbuf->dma_desc, rbuf->dma_desc_pa);
+	/*
+	 * The buffer is back, but after a failed reset a job the dead engine
+	 * may still run can hold the surface: its pin frees the MMU table and
+	 * drops the planes' memory when the surface's last reference goes.
+	 */
+	twod_surface_put(rbuf->surf);
+	rbuf->surf = NULL;
+	rbuf->dma_desc = NULL;
 }
 
 static void rga_buf_return_buffers(struct vb2_queue *q,
@@ -202,6 +312,8 @@ static int rga_buf_start_streaming(struct vb2_queue *q, unsigned int count)
 		return ret;
 	}
 
+	rga_ctx_start(ctx);
+
 	if (V4L2_TYPE_IS_OUTPUT(q->type))
 		ctx->osequence = 0;
 	else
@@ -215,6 +327,8 @@ static void rga_buf_stop_streaming(struct vb2_queue *q)
 	struct rga_ctx *ctx = vb2_get_drv_priv(q);
 	struct rockchip_rga *rga = ctx->rga;
 
+	/* the buffers its jobs on the engine carry come back first */
+	rga_ctx_drain(ctx);
 	rga_buf_return_buffers(q, VB2_BUF_STATE_ERROR);
 	pm_runtime_put(rga->dev);
 }

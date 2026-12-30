@@ -970,6 +970,36 @@ out:
 }
 EXPORT_SYMBOL_GPL(irq_create_fwspec_mapping);
 
+/**
+ * irq_find_fwspec_mapping() - Find the Linux IRQ a fwspec is already mapped to
+ * @fwspec: interrupt specifier, as passed to irq_create_fwspec_mapping()
+ *
+ * Unlike irq_create_fwspec_mapping() this never creates a mapping, so a
+ * caller can look up the mapping a consumer left behind and dispose of it.
+ *
+ * Return: the Linux IRQ number, or 0 if @fwspec is not mapped.
+ */
+unsigned int irq_find_fwspec_mapping(struct irq_fwspec *fwspec)
+{
+	struct irq_domain *domain;
+	irq_hw_number_t hwirq;
+	unsigned int type = IRQ_TYPE_NONE;
+
+	if (fwspec->fwnode) {
+		domain = irq_find_matching_fwspec(fwspec, DOMAIN_BUS_WIRED);
+		if (!domain)
+			domain = irq_find_matching_fwspec(fwspec, DOMAIN_BUS_ANY);
+	} else {
+		domain = irq_default_domain;
+	}
+
+	if (!domain || irq_domain_translate(domain, fwspec, &hwirq, &type))
+		return 0;
+
+	return irq_find_mapping(domain, hwirq);
+}
+EXPORT_SYMBOL_GPL(irq_find_fwspec_mapping);
+
 unsigned int irq_create_of_mapping(struct of_phandle_args *irq_data)
 {
 	struct irq_fwspec fwspec;
@@ -1621,7 +1651,7 @@ static int irq_domain_alloc_irqs_locked(struct irq_domain *domain, int irq_base,
 	for (i = 0; i < nr_irqs; i++) {
 		ret = irq_domain_trim_hierarchy(virq + i);
 		if (ret)
-			goto out_free_irq_data;
+			goto out_free_irqs;
 	}
 
 	for (i = 0; i < nr_irqs; i++)
@@ -1629,6 +1659,8 @@ static int irq_domain_alloc_irqs_locked(struct irq_domain *domain, int irq_base,
 
 	return virq;
 
+out_free_irqs:
+	irq_domain_free_irqs_hierarchy(domain, virq, nr_irqs);
 out_free_irq_data:
 	irq_domain_free_irq_data(virq, nr_irqs);
 out_free_desc:

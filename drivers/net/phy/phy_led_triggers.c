@@ -153,5 +153,9 @@ void phy_led_triggers_unregister(struct phy_device *phy)
 		kfree(phy->led_link_trigger);
 		phy->led_link_trigger = NULL;
 	}
+
+	/* The interface can outlive the triggers, and report its link down */
+	phy->phy_num_led_triggers = 0;
+	phy->last_triggered = NULL;
 }
 EXPORT_SYMBOL_GPL(phy_led_triggers_unregister);

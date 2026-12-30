@@ -30,6 +30,17 @@ properties:
     description: Reference to the GPIO connected to the pwdn pin. Active high.
     maxItems: 1
 
+  libretech,manual-black-level:
+    type: boolean
+    description:
+      Replace the sensor's own black-level calibration, which estimates the
+      black level once per stream and lets the image's black move from one
+      stream to the next at high gain, with a fixed manual level per sensor
+      mode, analogue gain and colour channel, and raise the black-level
+      target to a pedestal that keeps a covered sensor's noise clear of 0.
+      The image processor's black-level offset must then match that
+      pedestal. Without the property the sensor keeps its defaults.
+
   port:
     $ref: /schemas/graph.yaml#/$defs/port-base
     additionalProperties: false

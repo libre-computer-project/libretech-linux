@@ -16,6 +16,8 @@ config VIDEO_MEDIATEK_VCODEC
 	# our dependencies, to avoid missing symbols during link.
 	depends on VIDEO_MEDIATEK_VPU || !VIDEO_MEDIATEK_VPU
 	depends on MTK_SCP || !MTK_SCP
+	# linear capture converts through MDP3 (mtk_vcodec_dec_linear.c)
+	depends on VIDEO_MEDIATEK_MDP3 || !VIDEO_MEDIATEK_MDP3
 	depends on MTK_SMI || (COMPILE_TEST && MTK_SMI=n)
 	select VIDEOBUF2_DMA_CONTIG
 	select V4L2_MEM2MEM_DEV
@@ -23,6 +25,7 @@ config VIDEO_MEDIATEK_VCODEC
 	select VIDEO_MEDIATEK_VCODEC_SCP if MTK_SCP
 	select V4L2_H264
 	select V4L2_VP9
+	select V4L2_AV1
 	select MEDIA_CONTROLLER
 	help
 	  Mediatek video codec driver provides HW capability to

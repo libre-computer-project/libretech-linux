@@ -7,6 +7,7 @@
 
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
@@ -14,6 +15,7 @@
 
 #include "ccu_common.h"
 #include "ccu_gate.h"
+#include "ccu_mux.h"
 #include "ccu_reset.h"
 
 struct sunxi_ccu {
@@ -22,7 +24,7 @@ struct sunxi_ccu {
 	struct ccu_reset		reset;
 };
 
-void ccu_helper_wait_for_lock(struct ccu_common *common, u32 lock)
+static void ccu_wait_for_lock(struct ccu_common *common, u32 lock)
 {
 	void __iomem *addr;
 	u32 reg;
@@ -35,9 +37,108 @@ void ccu_helper_wait_for_lock(struct ccu_common *common, u32 lock)
 	else
 		addr = common->base + common->reg;
 
-	WARN_ON(readl_relaxed_poll_timeout(addr, reg, reg & lock, 100, 70000));
+	/*
+	 * Poll without sleeping: a CPU PLL locks while the CPU runs from the
+	 * 24 MHz oscillator, where a 100 us sleep and its wake-up cost more
+	 * than the lock itself.
+	 */
+	WARN_ON(readl_relaxed_poll_timeout_atomic(addr, reg, reg & lock, 1, 70000));
+}
+
+/*
+ * Called by the rate setters after they write new factors. A PLL with a
+ * ccu_pll_nb is gated, ungated and waited for again by that notifier's
+ * POST_RATE_CHANGE, which follows every set_rate, so a wait here would
+ * only be thrown away by the gate; for a CPU PLL it is spent with the CPU
+ * parked on the 24 MHz oscillator.
+ */
+void ccu_helper_wait_for_lock(struct ccu_common *common, u32 lock)
+{
+	if (common->features & CCU_FEATURE_PLL_NOTIFIER)
+		return;
+
+	ccu_wait_for_lock(common, lock);
 }
 EXPORT_SYMBOL_NS_GPL(ccu_helper_wait_for_lock, "SUNXI_CCU");
+
+static bool pll_nk_skip_relock = true;
+module_param(pll_nk_skip_relock, bool, 0644);
+MODULE_PARM_DESC(pll_nk_skip_relock,
+		 "A notifier PLL whose set_rate changed only N and K waits for its own lock and skips the notifier's gate-cycle relock");
+
+/*
+ * Called by a rate setter that changed only N and K. For a PLL with a
+ * ccu_pll_nb the setter waits for the lock itself and marks the PLL
+ * locked, and the notifier's POST_RATE_CHANGE then skips its gate cycle
+ * and second wait. A change of M or P keeps the gate cycle.
+ */
+void ccu_helper_wait_for_nk_lock(struct ccu_common *common, u32 lock)
+{
+	if (!(common->features & CCU_FEATURE_PLL_NOTIFIER) ||
+	    !READ_ONCE(pll_nk_skip_relock)) {
+		ccu_helper_wait_for_lock(common, lock);
+		return;
+	}
+
+	ccu_wait_for_lock(common, lock);
+	WRITE_ONCE(common->pll_locked, true);
+}
+EXPORT_SYMBOL_NS_GPL(ccu_helper_wait_for_nk_lock, "SUNXI_CCU");
+
+static bool cpu_pll_irqoff = true;
+module_param(cpu_pll_irqoff, bool, 0644);
+MODULE_PARM_DESC(cpu_pll_irqoff,
+		 "Change a CPU PLL with interrupts off while the CPU is parked on the oscillator, where the clock driver supports it");
+
+/*
+ * Write new factors to a CPU PLL while its CPU mux is on the bypass parent.
+ *
+ * The notifiers park the CPU in PRE_RATE_CHANGE and return it in
+ * POST_RATE_CHANGE, in process context. An interrupt in between is served
+ * at 24 MHz, and softirq work it raises runs before the rate change can
+ * finish: network receive and transmit then keep the CPU parked for tens of
+ * milliseconds. With interrupts off the CPU is parked only until the lock.
+ *
+ * A change under relock_mask (M or P) also gates and ungates the PLL, as
+ * ccu_pll_notifier_cb() does.
+ */
+void ccu_helper_set_parked(struct ccu_common *common, u32 mask, u32 val,
+			   u32 relock_mask, u32 enable, u32 lock)
+{
+	struct ccu_mux_nb *mux = common->cpu_mux;
+	void __iomem *mux_reg = mux->common->base + mux->common->reg;
+	void __iomem *pll_reg = common->base + common->reg;
+	u32 mux_mask = GENMASK(mux->cm->width + mux->cm->shift - 1,
+			       mux->cm->shift);
+	u32 parent, old, reg;
+	unsigned long flags;
+
+	/* the PLL and the mux share the CCU's lock */
+	spin_lock_irqsave(common->lock, flags);
+
+	parent = readl(mux_reg);
+	writel((parent & ~mux_mask) | (mux->bypass_index << mux->cm->shift),
+	       mux_reg);
+	udelay(mux->delay_us);
+
+	old = readl(pll_reg);
+	reg = (old & ~mask) | val;
+	writel(reg, pll_reg);
+	if ((old ^ reg) & relock_mask) {
+		writel(reg & ~enable, pll_reg);
+		writel(reg | enable, pll_reg);
+	}
+	ccu_wait_for_lock(common, lock);
+
+	writel(parent, mux_reg);
+	udelay(mux->delay_us);
+
+	spin_unlock_irqrestore(common->lock, flags);
+
+	/* POST_RATE_CHANGE has nothing left to relock */
+	WRITE_ONCE(common->pll_locked, true);
+}
+EXPORT_SYMBOL_NS_GPL(ccu_helper_set_parked, "SUNXI_CCU");
 
 bool ccu_is_better_rate(struct ccu_common *common,
 			unsigned long target_rate,
@@ -85,8 +186,22 @@ static int ccu_pll_notifier_cb(struct notifier_block *nb,
 	struct ccu_pll_nb *pll = to_ccu_pll_nb(nb);
 	int ret = 0;
 
+	/* a stale mark from a change that never reached POST must not count */
+	if (event == PRE_RATE_CHANGE) {
+		WRITE_ONCE(pll->common->pll_locked, false);
+		/* this notifier runs before the mux's, which reads the latch */
+		WRITE_ONCE(pll->common->cpu_mux_inline,
+			   pll->common->cpu_mux && READ_ONCE(cpu_pll_irqoff));
+	}
+
 	if (event != POST_RATE_CHANGE)
 		goto out;
+
+	/* set_rate waited for the lock itself */
+	if (READ_ONCE(pll->common->pll_locked)) {
+		WRITE_ONCE(pll->common->pll_locked, false);
+		goto out;
+	}
 
 	ccu_gate_helper_disable(pll->common, pll->enable);
 
@@ -94,7 +209,7 @@ static int ccu_pll_notifier_cb(struct notifier_block *nb,
 	if (ret)
 		goto out;
 
-	ccu_helper_wait_for_lock(pll->common, pll->lock);
+	ccu_wait_for_lock(pll->common, pll->lock);
 
 out:
 	return notifier_from_errno(ret);
@@ -102,10 +217,15 @@ out:
 
 int ccu_pll_notifier_register(struct ccu_pll_nb *pll_nb)
 {
+	int ret;
+
 	pll_nb->clk_nb.notifier_call = ccu_pll_notifier_cb;
 
-	return clk_notifier_register(pll_nb->common->hw.clk,
-				     &pll_nb->clk_nb);
+	ret = clk_notifier_register(pll_nb->common->hw.clk, &pll_nb->clk_nb);
+	if (!ret)
+		pll_nb->common->features |= CCU_FEATURE_PLL_NOTIFIER;
+
+	return ret;
 }
 EXPORT_SYMBOL_NS_GPL(ccu_pll_notifier_register, "SUNXI_CCU");
 
@@ -114,7 +234,7 @@ static int sunxi_ccu_probe(struct sunxi_ccu *ccu, struct device *dev,
 			   const struct sunxi_ccu_desc *desc)
 {
 	struct ccu_reset *reset;
-	int i, ret;
+	int i, j, ret;
 
 	ccu->desc = desc;
 
@@ -130,8 +250,8 @@ static int sunxi_ccu_probe(struct sunxi_ccu *ccu, struct device *dev,
 		cclk->lock = &ccu->lock;
 	}
 
-	for (i = 0; i < desc->hw_clks->num ; i++) {
-		struct clk_hw *hw = desc->hw_clks->hws[i];
+	for (j = 0; j < desc->hw_clks->num ; j++) {
+		struct clk_hw *hw = desc->hw_clks->hws[j];
 		const char *name;
 
 		if (!hw)
@@ -143,7 +263,7 @@ static int sunxi_ccu_probe(struct sunxi_ccu *ccu, struct device *dev,
 		else
 			ret = of_clk_hw_register(node, hw);
 		if (ret) {
-			pr_err("Couldn't register clock %d - %s\n", i, name);
+			pr_err("Couldn't register clock %d - %s\n", j, name);
 			goto err_clk_unreg;
 		}
 	}
@@ -186,8 +306,8 @@ static int sunxi_ccu_probe(struct sunxi_ccu *ccu, struct device *dev,
 err_del_provider:
 	of_clk_del_provider(node);
 err_clk_unreg:
-	while (--i >= 0) {
-		struct clk_hw *hw = desc->hw_clks->hws[i];
+	while (--j >= 0) {
+		struct clk_hw *hw = desc->hw_clks->hws[j];
 
 		if (!hw)
 			continue;

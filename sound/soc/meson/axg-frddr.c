@@ -26,6 +26,7 @@
 #define CTRL0_SEL3_EN_SHIFT		11
 #define CTRL1_FRDDR_FORCE_FINISH	BIT(12)
 #define CTRL2_SEL1_SHIFT		0
+#define CTRL2_SEL1_AED_SHIFT		3
 #define CTRL2_SEL1_EN_SHIFT		4
 #define CTRL2_SEL2_SHIFT		8
 #define CTRL2_SEL2_EN_SHIFT		12
@@ -162,6 +163,7 @@ static const struct snd_soc_component_driver axg_frddr_component_drv = {
 	.close			= axg_fifo_pcm_close,
 	.hw_params		= axg_fifo_pcm_hw_params,
 	.hw_free		= axg_fifo_pcm_hw_free,
+	.prepare		= axg_fifo_pcm_playback_prepare,
 	.pointer		= axg_fifo_pcm_pointer,
 	.trigger		= axg_fifo_pcm_trigger,
 	.legacy_dai_naming	= 1,
@@ -290,6 +292,7 @@ static const struct snd_soc_component_driver g12a_frddr_component_drv = {
 	.close			= axg_fifo_pcm_close,
 	.hw_params		= g12a_fifo_pcm_hw_params,
 	.hw_free		= axg_fifo_pcm_hw_free,
+	.prepare		= axg_fifo_pcm_playback_prepare,
 	.pointer		= axg_fifo_pcm_pointer,
 	.trigger		= axg_fifo_pcm_trigger,
 	.legacy_dai_naming	= 1,
@@ -352,7 +355,14 @@ static const struct snd_soc_dapm_widget sm1_frddr_dapm_widgets[] = {
 	SND_SOC_DAPM_AIF_OUT("OUT 7", NULL, 0, SND_SOC_NOPM, 0, 0),
 };
 
+/* Send the first output through the audio effect block */
+static const struct snd_kcontrol_new sm1_frddr_controls[] = {
+	SOC_SINGLE("AED Switch", FIFO_CTRL2, CTRL2_SEL1_AED_SHIFT, 1, 0),
+};
+
 static const struct snd_soc_component_driver sm1_frddr_component_drv = {
+	.controls		= sm1_frddr_controls,
+	.num_controls		= ARRAY_SIZE(sm1_frddr_controls),
 	.dapm_widgets		= sm1_frddr_dapm_widgets,
 	.num_dapm_widgets	= ARRAY_SIZE(sm1_frddr_dapm_widgets),
 	.dapm_routes		= g12a_frddr_dapm_routes,
@@ -361,6 +371,7 @@ static const struct snd_soc_component_driver sm1_frddr_component_drv = {
 	.close			= axg_fifo_pcm_close,
 	.hw_params		= g12a_fifo_pcm_hw_params,
 	.hw_free		= axg_fifo_pcm_hw_free,
+	.prepare		= axg_fifo_pcm_playback_prepare,
 	.pointer		= axg_fifo_pcm_pointer,
 	.trigger		= axg_fifo_pcm_trigger,
 	.legacy_dai_naming	= 1,

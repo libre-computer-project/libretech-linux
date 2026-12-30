@@ -15,6 +15,21 @@
 #include "mtk-soc-card.h"
 #include "mtk-soundcard-driver.h"
 
+static int dsp = -1;
+module_param(dsp, int, 0444);
+MODULE_PARM_DESC(dsp, "Use the audio DSP the DT names: -1 = when the SoC check allows it (default), 0 = never, 1 = always");
+
+/* 1 use the DSP, 0 do not, or a negative error (-EPROBE_DEFER). */
+static int mtk_soundcard_use_dsp(struct device *dev,
+				 const struct mtk_soundcard_pdata *pdata)
+{
+	if (!pdata->sof_priv || dsp == 0)
+		return 0;
+	if (dsp == 1 || !pdata->dsp_usable)
+		return 1;
+	return pdata->dsp_usable(dev);
+}
+
 static int set_card_codec_info(struct snd_soc_card *card,
 			       struct device_node *sub_node,
 			       struct snd_soc_dai_link *dai_link)
@@ -130,6 +145,11 @@ void clean_card_reference(struct snd_soc_card *card)
 		snd_soc_of_put_dai_link_codecs(dai_link);
 }
 EXPORT_SYMBOL_GPL(clean_card_reference);
+
+static void mtk_soundcard_put_card_reference(void *data)
+{
+	clean_card_reference(data);
+}
 
 int mtk_soundcard_startup(struct snd_pcm_substream *substream,
 			  enum mtk_pcm_constraint_type ctype)
@@ -267,8 +287,14 @@ int mtk_soundcard_common_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, -EINVAL,
 				     "Property mediatek,platform missing or invalid\n");
 
-	/* Check if this SoC has an Audio DSP */
-	if (pdata->sof_priv)
+	/* Check if this SoC has an Audio DSP, and whether it may be used here */
+	ret = mtk_soundcard_use_dsp(&pdev->dev, pdata);
+	if (ret < 0) {
+		of_node_put(platform_node);
+		return dev_err_probe(&pdev->dev, ret,
+				     "Cannot tell whether the audio DSP may be used\n");
+	}
+	if (ret)
 		adsp_node = of_parse_phandle(pdev->dev.of_node, "mediatek,adsp", 0);
 	else
 		adsp_node = NULL;
@@ -289,6 +315,7 @@ int mtk_soundcard_common_probe(struct platform_device *pdev)
 		soc_card_data->sof_priv = pdata->sof_priv;
 		card->probe = mtk_sof_card_probe;
 		card->late_probe = mtk_sof_card_late_probe;
+		card->remove = mtk_sof_card_remove;
 		if (!card->topology_shortname_created) {
 			snprintf(card->topology_shortname, 32, "sof-%s", card->name);
 			card->topology_shortname_created = true;
@@ -303,7 +330,14 @@ int mtk_soundcard_common_probe(struct platform_device *pdev)
 	 * is not NULL, and set to either ADSP (adsp_node) or AFE (platform_node).
 	 */
 	for_each_card_prelinks(card, i, dai_link) {
-		if (adsp_node && !strncmp(dai_link->name, "AFE_SOF", strlen("AFE_SOF")))
+		/*
+		 * An AFE_SOF back end connects the AFE to a DSP stream; with no
+		 * DSP in use, its CPU DAI (SOF_DL1 ...) belongs to a component
+		 * the card must not bind, so drop the link.
+		 */
+		if (!adsp_node && !strncmp(dai_link->name, "AFE_SOF", strlen("AFE_SOF")))
+			dai_link->ignore = 1;
+		else if (adsp_node && !strncmp(dai_link->name, "AFE_SOF", strlen("AFE_SOF")))
 			dai_link->platforms->of_node = adsp_node;
 		else if (!dai_link->platforms->name && !dai_link->platforms->of_node)
 			dai_link->platforms->of_node = platform_node;
@@ -331,8 +365,24 @@ int mtk_soundcard_common_probe(struct platform_device *pdev)
 
 	ret = devm_snd_soc_register_card(&pdev->dev, card);
 
-	if (!needs_legacy_probe)
-		clean_card_reference(card);
+	/*
+	 * The card is bound again from this same dai_link array whenever a
+	 * component it uses comes back: when one was still missing at
+	 * registration, and every time one is unbound and bound again later
+	 * (snd_soc_del_component_unlocked() unbinds the card, and
+	 * snd_soc_add_component() rebinds it once the component returns).
+	 * The codec references parsed from the devicetree must therefore be
+	 * kept until this device is unbound: dropping them leaves both name
+	 * and of_node unset and the rebind fails the dai link sanity check.
+	 */
+	if (!needs_legacy_probe) {
+		if (ret)
+			clean_card_reference(card);
+		else
+			ret = devm_add_action_or_reset(&pdev->dev,
+						       mtk_soundcard_put_card_reference,
+						       card);
+	}
 
 	if (ret) {
 		dev_err_probe(&pdev->dev, ret, "Cannot register card\n");

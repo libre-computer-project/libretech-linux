@@ -8,11 +8,14 @@
  */
 
 #include <linux/debugfs.h>
+#include <linux/devfreq.h>
 #include <linux/kernel.h>
 #include <linux/io.h>
 #include <linux/init.h>
+#include <linux/ktime.h>
 #include <linux/slab.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/string.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -28,6 +31,18 @@
 #include <linux/reset.h>
 
 #include "dmaengine.h"
+
+/*
+ * Bound on the DEVFREQ_PRECHANGE drain (below): how long a memory-clock
+ * change may wait for every channel thread to run its current request to
+ * DMAEND before the change is vetoed instead. A 1 MiB memcpy request drains
+ * in single-digit milliseconds; a cyclic transfer never drains and is vetoed
+ * at once. Writable at runtime so a test can force the veto path.
+ */
+static unsigned int quiesce_timeout_us = 20000;
+module_param(quiesce_timeout_us, uint, 0644);
+MODULE_PARM_DESC(quiesce_timeout_us,
+		 "max wait for the channel threads to stop before a memory-clock change is vetoed (us)");
 #define PL330_MAX_CHAN		8
 #define PL330_MAX_IRQS		32
 #define PL330_MAX_PERI		32
@@ -502,8 +517,29 @@ struct pl330_dmac {
 	struct dma_pl330_chan *peripherals; /* keep at end */
 	int quirks;
 
+	struct dentry		*dbgfs;
 	struct reset_control	*rstc;
 	struct reset_control	*rstc_ocp;
+
+	/*
+	 * Quiescence for a memory-clock change. While @quiesced is set (under
+	 * @lock) _trigger() issues no DMAGO, so every channel thread runs the
+	 * request it is on to DMAEND and then stays STOPPED with the next one
+	 * hooked; the DEVFREQ_POSTCHANGE handler clears the flag and
+	 * re-triggers. Registered against the memory controller's devfreq
+	 * named by the optional "rockchip,dmc-devfreq" phandle.
+	 */
+	bool			quiesced;
+	struct devfreq		*dmc_devfreq;
+	struct notifier_block	dmc_nb;
+	struct {
+		unsigned long	changes;	/* PRECHANGE with old != new */
+		unsigned long	drained;	/* ...that waited on a busy thread */
+		unsigned long	suspended;	/* ...with the DMAC clock-gated */
+		unsigned long	vetoed;
+		unsigned int	max_wait_us;
+		unsigned int	max_busy;
+	} qstats;
 };
 
 static struct pl330_of_quirks {
@@ -536,6 +572,15 @@ struct dma_pl330_desc {
 
 	int bytes_requested;
 	bool last;
+
+	/*
+	 * Non-zero: a cyclic transfer run as ONE program that loops over the
+	 * whole buffer in microcode and raises the event after every period of
+	 * this many bytes, so it never stops between periods (see
+	 * _setup_cyclic_loop()). periods_due counts events not yet reported.
+	 */
+	unsigned int cyclic_period;
+	atomic_t periods_due;
 
 	/* The channel which currently holds this desc */
 	struct dma_pl330_chan *pchan;
@@ -1031,6 +1076,14 @@ static bool _trigger(struct pl330_thread *thrd)
 	if (idx == thrd->req_running)
 		return true;
 
+	/*
+	 * A memory-clock change is draining the DMAC: leave the request
+	 * hooked and the thread STOPPED. pl330_dmc_notifier() re-triggers on
+	 * DEVFREQ_POSTCHANGE.
+	 */
+	if (thrd->dmac->quiesced)
+		return true;
+
 	desc = req->desc;
 
 	ns = desc->rqcfg.nonsecure ? 1 : 0;
@@ -1408,6 +1461,83 @@ static inline int _setup_xfer(struct pl330_dmac *pl330,
 }
 
 /*
+ * A cyclic transfer as one program that never ends:
+ *
+ *	lfe:	DMAMOV SAR / DAR		(buffer start, FIFO)
+ *		DMALP0 periods
+ *	lp0:	  { DMALP1 n; bursts; DMALPEND1 } per <= 256 bursts of a period
+ *		  DMASEV ev			(period elapsed)
+ *		DMALPEND0 lp0
+ *		DMALPFE lfe
+ *
+ * The thread runs until it is killed, so no period boundary waits for the
+ * CPU to take the event and start the next request: a peripheral FIFO that
+ * empties faster than an interrupt can be served (I2S at 192 kHz with
+ * 32-bit samples holds 42-83 us; a CPU waking from a deep idle state takes
+ * longer) no longer underruns there.
+ * Needs the period to be whole bursts, at most 256 periods, and every
+ * backward jump within 255 bytes; returns -E2BIG otherwise.
+ */
+static int _setup_cyclic_loop(struct pl330_dmac *pl330, unsigned int dry_run,
+			      u8 buf[], struct pl330_thread *thrd,
+			      const struct _xfer_spec *pxs)
+{
+	struct pl330_xfer *x = &pxs->desc->px;
+	unsigned int period = pxs->desc->cyclic_period;
+	unsigned int periods = x->bytes / period;
+	unsigned long bursts = BYTE_TO_BURST(period, pxs->ccr);
+	struct _arg_LPEND lpend = { .cond = ALWAYS };
+	int off = 0, lfe, lp0, lp1;
+
+	if (!bursts || BURST_TO_BYTE(bursts, pxs->ccr) != period ||
+	    periods < 1 || periods > 256 || periods * period != x->bytes)
+		return -E2BIG;
+
+	lfe = off;
+	off += _emit_MOV(dry_run, &buf[off], SAR, x->src_addr);
+	off += _emit_MOV(dry_run, &buf[off], DAR, x->dst_addr);
+	off += _emit_LP(dry_run, &buf[off], 0, periods);
+	lp0 = off;
+
+	while (bursts) {
+		unsigned long c = min(bursts, 256UL);
+
+		if (c > 1)
+			off += _emit_LP(dry_run, &buf[off], 1, c);
+		lp1 = off;
+		off += _bursts(pl330, dry_run, &buf[off], pxs, 1);
+		if (c > 1) {
+			lpend.forever = false;
+			lpend.loop = 1;
+			if (off - lp1 > 255)
+				return -E2BIG;
+			lpend.bjump = off - lp1;
+			off += _emit_LPEND(dry_run, &buf[off], &lpend);
+		}
+		bursts -= c;
+	}
+
+	off += _emit_SEV(dry_run, &buf[off], thrd->ev);
+
+	lpend.forever = false;
+	lpend.loop = 0;
+	if (off - lp0 > 255)
+		return -E2BIG;
+	lpend.bjump = off - lp0;
+	off += _emit_LPEND(dry_run, &buf[off], &lpend);
+
+	/* DMALPFE: no counter, but the encoding needs lc = 1 */
+	lpend.forever = true;
+	lpend.loop = 1;
+	if (off - lfe > 255)
+		return -E2BIG;
+	lpend.bjump = off - lfe;
+	off += _emit_LPEND(dry_run, &buf[off], &lpend);
+
+	return off;
+}
+
+/*
  * A req is a sequence of one or more xfer units.
  * Returns the number of bytes taken to setup the MC for the req.
  */
@@ -1417,12 +1547,22 @@ static int _setup_req(struct pl330_dmac *pl330, unsigned dry_run,
 {
 	struct _pl330_req *req = &thrd->req[index];
 	u8 *buf = req->mc_cpu;
-	int off = 0;
+	int off = 0, ret;
 
 	PL330_DBGMC_START(req->mc_bus);
 
 	/* DMAMOV CCR, ccr */
 	off += _emit_MOV(dry_run, &buf[off], CCR, pxs->ccr);
+
+	if (pxs->desc->cyclic_period) {
+		ret = _setup_cyclic_loop(pl330, dry_run, &buf[off], thrd, pxs);
+		if (ret < 0)
+			return ret;
+		off += ret;
+		/* never reached: the loop above has no exit */
+		off += _emit_END(dry_run, &buf[off]);
+		return off;
+	}
 
 	off += _setup_xfer(pl330, dry_run, &buf[off], pxs);
 
@@ -1533,6 +1673,8 @@ static int pl330_submit_req(struct pl330_thread *thrd,
 
 	/* First dry run to check if req is acceptable */
 	ret = _setup_req(pl330, 1, thrd, idx, &xs);
+	if (ret < 0)
+		goto xfer_exit;
 
 	if (ret > pl330->mcbufsz / 2) {
 		dev_info(pl330->ddma.dev, "%s:%d Try increasing mcbufsz (%i/%i)\n",
@@ -1701,8 +1843,18 @@ static int pl330_update(struct pl330_dmac *pl330)
 			if (active == -1) /* Aborted */
 				continue;
 
-			/* Detach the req */
+			/*
+			 * A looping cyclic program raised its period event and
+			 * is still running: report the period, leave the req.
+			 */
 			descdone = thrd->req[active].desc;
+			if (descdone && descdone->cyclic_period) {
+				atomic_inc(&descdone->periods_due);
+				tasklet_schedule(&descdone->pchan->task);
+				continue;
+			}
+
+			/* Detach the req */
 			thrd->req[active].desc = NULL;
 
 			thrd->req_running = -1;
@@ -2075,6 +2227,26 @@ static void pl330_tasklet(struct tasklet_struct *t)
 
 	spin_lock_irqsave(&pch->lock, flags);
 
+	/*
+	 * A looping cyclic program keeps running: only report the periods it
+	 * signalled. Its desc stays BUSY and on work_list until terminate.
+	 */
+	if (pch->cyclic) {
+		list_for_each_entry(desc, &pch->work_list, node) {
+			struct dmaengine_desc_callback cb;
+			int n;
+
+			if (!desc->cyclic_period || desc->status != BUSY)
+				continue;
+			n = atomic_xchg(&desc->periods_due, 0);
+			dmaengine_desc_get_callback(&desc->txd, &cb);
+			spin_unlock_irqrestore(&pch->lock, flags);
+			while (n-- > 0 && dmaengine_desc_callback_valid(&cb))
+				dmaengine_desc_callback_invoke(&cb, NULL);
+			return;
+		}
+	}
+
 	/* Pick up ripe tomatoes */
 	list_for_each_entry_safe(desc, _dt, &pch->work_list, node)
 		if (desc->status == DONE) {
@@ -2119,7 +2291,14 @@ static void pl330_tasklet(struct tasklet_struct *t)
 			}
 		} else {
 			desc->status = FREE;
+			/*
+			 * desc_pool is the controller's, shared by every channel,
+			 * and pluck_desc() takes it under pool_lock: pch->lock
+			 * alone lets another channel's prep corrupt the list.
+			 */
+			spin_lock(&pch->dmac->pool_lock);
 			list_move_tail(&desc->node, &pch->dmac->desc_pool);
+			spin_unlock(&pch->dmac->pool_lock);
 		}
 
 		dma_descriptor_unmap(&desc->txd);
@@ -2309,9 +2488,11 @@ static int pl330_terminate_all(struct dma_chan *chan)
 		dma_cookie_complete(&desc->txd);
 	}
 
+	spin_lock(&pl330->pool_lock);
 	list_splice_tail_init(&pch->submitted_list, &pl330->desc_pool);
 	list_splice_tail_init(&pch->work_list, &pl330->desc_pool);
 	list_splice_tail_init(&pch->completed_list, &pl330->desc_pool);
+	spin_unlock(&pl330->pool_lock);
 	spin_unlock_irqrestore(&pch->lock, flags);
 	pm_runtime_mark_last_busy(pl330->ddma.dev);
 	if (power_down)
@@ -2367,8 +2548,11 @@ static void pl330_free_chan_resources(struct dma_chan *chan)
 	pl330_release_channel(pch->thread);
 	pch->thread = NULL;
 
-	if (pch->cyclic)
+	if (pch->cyclic) {
+		spin_lock(&pl330->pool_lock);
 		list_splice_tail_init(&pch->work_list, &pch->dmac->desc_pool);
+		spin_unlock(&pl330->pool_lock);
+	}
 
 	spin_unlock_irqrestore(&pl330->lock, flags);
 	pm_runtime_mark_last_busy(pch->dmac->ddma.dev);
@@ -2617,6 +2801,8 @@ static struct dma_pl330_desc *pl330_get_desc(struct dma_pl330_chan *pch)
 	/* Initialize the descriptor */
 	desc->pchan = pch;
 	desc->txd.cookie = 0;
+	desc->cyclic_period = 0;
+	atomic_set(&desc->periods_due, 0);
 	async_tx_ack(&desc->txd);
 
 	desc->peri = peri_id ? pch->chan.chan_id : 0;
@@ -2705,6 +2891,60 @@ static struct dma_async_tx_descriptor *pl330_prep_dma_cyclic(
 
 	if (!pl330_prep_slave_fifo(pch, direction))
 		return NULL;
+
+	/*
+	 * Prefer one descriptor for the whole buffer, run as a program that
+	 * loops forever and signals each period (_setup_cyclic_loop()). If
+	 * the buffer does not fit that program, fall back to one request per
+	 * period, restarted from the interrupt.
+	 */
+	desc = pl330_get_desc(pch);
+	if (!desc) {
+		dev_err(pch->dmac->ddma.dev, "%s:%d Unable to fetch desc\n",
+			__func__, __LINE__);
+		return NULL;
+	}
+	if (direction == DMA_MEM_TO_DEV) {
+		desc->rqcfg.src_inc = 1;
+		desc->rqcfg.dst_inc = 0;
+		src = dma_addr;
+		dst = pch->fifo_dma;
+	} else {
+		desc->rqcfg.src_inc = 0;
+		desc->rqcfg.dst_inc = 1;
+		src = pch->fifo_dma;
+		dst = dma_addr;
+	}
+	desc->rqtype = direction;
+	desc->rqcfg.brst_size = pch->burst_sz;
+	desc->rqcfg.brst_len = pch->burst_len;
+	desc->bytes_requested = len;
+	desc->cyclic_period = period_len;
+	fill_px(&desc->px, dst, src, len);
+	{
+		struct _xfer_spec xs = {
+			.ccr = _prepare_ccr(&desc->rqcfg),
+			.desc = desc,
+		};
+		int sz = _setup_cyclic_loop(pl330, 1,
+					    pch->thread->req[0].mc_cpu,
+					    pch->thread, &xs);
+
+		/* + DMAMOV CCR and DMAEND, as _setup_req() adds them */
+		if (sz > 0 && sz + 6 + 1 <= pl330->mcbufsz / 2) {
+			pch->cyclic = true;
+			return &desc->txd;
+		}
+	}
+	desc->cyclic_period = 0;
+	{
+		unsigned long iflags;
+
+		spin_lock_irqsave(&pl330->pool_lock, iflags);
+		list_move_tail(&desc->node, &pl330->desc_pool);
+		spin_unlock_irqrestore(&pl330->pool_lock, iflags);
+	}
+	desc = NULL;
 
 	for (i = 0; i < len / period_len; i++) {
 		desc = pl330_get_desc(pch);
@@ -2912,6 +3152,207 @@ static irqreturn_t pl330_irq_handler(int irq, void *data)
 		return IRQ_NONE;
 }
 
+/*
+ * Memory-clock change (devfreq transition on the memory controller named by
+ * "rockchip,dmc-devfreq"). The DMAC is an AXI master that fetches its own
+ * microcode and moves data in bursts straight to and from DRAM; a burst that
+ * meets the controller mid-retrain hangs the bus (measured on RK3399: a memcpy
+ * in flight during a DDR switch wedges the SoC, 2 of 2). PL330 has no pause --
+ * pl330_pause() is a DMAKILL -- so the only safe point is between requests:
+ *
+ *   PRECHANGE  set @quiesced so _trigger() issues no DMAGO, then wait, bounded
+ *              by quiesce_timeout_us, for every channel thread to reach
+ *              STOPPED (its request ran to DMAEND). A cyclic transfer never
+ *              stops, and a thread parked in WFP on a peripheral request would
+ *              burst the moment the peripheral asks, so neither counts as
+ *              quiescent: the change is VETOED (NOTIFY_BAD) and the memory
+ *              controller stays at its current rate. A clock-gated DMAC has
+ *              nothing running; the flag alone holds whatever starts next.
+ *   POSTCHANGE clear the flag and re-trigger every thread that hooked a
+ *              request meanwhile. Sent for a vetoed change too (with
+ *              old == new), so the flag never outlives a transition.
+ *
+ * Runs in the devfreq caller's process context, before the clock driver's
+ * stop_machine(), so it may sleep.
+ */
+static unsigned int pl330_busy_threads(struct pl330_dmac *pl330,
+				       unsigned int *cyclic)
+{
+	unsigned long flags;
+	unsigned int i, busy = 0;
+
+	*cyclic = 0;
+	spin_lock_irqsave(&pl330->lock, flags);
+	for (i = 0; i < pl330->pcfg.num_chan; i++) {
+		struct pl330_thread *thrd = &pl330->channels[i];
+
+		if (thrd->free)
+			continue;
+		if (_state(thrd) != PL330_STATE_STOPPED)
+			busy++;
+	}
+	for (i = 0; i < pl330->num_peripherals; i++) {
+		struct dma_pl330_chan *pch = &pl330->peripherals[i];
+
+		if (pch->thread && pch->cyclic && pch->active)
+			(*cyclic)++;
+	}
+	spin_unlock_irqrestore(&pl330->lock, flags);
+
+	return busy;
+}
+
+static int pl330_dmc_notifier(struct notifier_block *nb, unsigned long action,
+			      void *data)
+{
+	struct pl330_dmac *pl330 = container_of(nb, struct pl330_dmac, dmc_nb);
+	struct devfreq_freqs *freqs = data;
+	struct device *dev = pl330->ddma.dev;
+	unsigned int busy, busy0, cyclic, wait_us;
+	unsigned long flags;
+	ktime_t start;
+	int rpm, i;
+
+	switch (action) {
+	case DEVFREQ_PRECHANGE:
+		if (freqs->old == freqs->new)
+			return NOTIFY_DONE;
+
+		spin_lock_irqsave(&pl330->lock, flags);
+		pl330->quiesced = true;
+		spin_unlock_irqrestore(&pl330->lock, flags);
+		pl330->qstats.changes++;
+
+		/*
+		 * Runtime-suspended means clock-gated: no thread is running and
+		 * the registers must not be read. A channel that becomes active
+		 * from here on resumes the clock but is held by the flag before
+		 * its first DMAGO. (< 0 = runtime PM disabled: powered, drain.)
+		 */
+		rpm = pm_runtime_get_if_in_use(dev);
+		if (rpm == 0) {
+			pl330->qstats.suspended++;
+			dev_dbg(dev, "quiesce %lu -> %lu Hz: clock-gated, nothing to drain\n",
+				freqs->old, freqs->new);
+			return NOTIFY_OK;
+		}
+
+		start = ktime_get();
+		busy0 = busy = pl330_busy_threads(pl330, &cyclic);
+		while (busy && !cyclic) {
+			if (ktime_us_delta(ktime_get(), start) >= quiesce_timeout_us)
+				break;
+			usleep_range(20, 40);
+			busy = pl330_busy_threads(pl330, &cyclic);
+		}
+		wait_us = ktime_us_delta(ktime_get(), start);
+		if (rpm > 0)
+			pm_runtime_put_autosuspend(dev);
+
+		if (busy) {
+			pl330->qstats.vetoed++;
+			dev_warn_ratelimited(dev, "quiesce %lu -> %lu Hz VETOED: %u of %u threads still busy%s after %u us (bound %u us)\n",
+					     freqs->old, freqs->new, busy,
+					     pl330->pcfg.num_chan,
+					     cyclic ? ", cyclic transfer active" : "",
+					     wait_us, quiesce_timeout_us);
+			/* the POSTCHANGE for the refused change clears the flag */
+			return NOTIFY_BAD;
+		}
+
+		if (busy0)
+			pl330->qstats.drained++;
+		if (wait_us > pl330->qstats.max_wait_us)
+			pl330->qstats.max_wait_us = wait_us;
+		if (busy0 > pl330->qstats.max_busy)
+			pl330->qstats.max_busy = busy0;
+		dev_dbg(dev, "quiesced %lu -> %lu Hz: %u threads busy, drained in %u us\n",
+			freqs->old, freqs->new, busy0, wait_us);
+		return NOTIFY_OK;
+
+	case DEVFREQ_POSTCHANGE:
+		rpm = pm_runtime_get_if_in_use(dev);
+		spin_lock_irqsave(&pl330->lock, flags);
+		if (!pl330->quiesced) {
+			spin_unlock_irqrestore(&pl330->lock, flags);
+			if (rpm > 0)
+				pm_runtime_put_autosuspend(dev);
+			return NOTIFY_DONE;
+		}
+		pl330->quiesced = false;
+		/* clock-gated: nothing hooked a request while held */
+		if (rpm != 0)
+			for (i = 0; i < pl330->pcfg.num_chan; i++)
+				if (!pl330->channels[i].free)
+					pl330_start_thread(&pl330->channels[i]);
+		spin_unlock_irqrestore(&pl330->lock, flags);
+		if (rpm > 0)
+			pm_runtime_put_autosuspend(dev);
+		return NOTIFY_OK;
+	}
+
+	return NOTIFY_DONE;
+}
+
+/*
+ * Resolve "rockchip,dmc-devfreq" at the top of probe, so a memory controller
+ * whose devfreq has not registered yet defers this DMAC (and its clients)
+ * instead of leaving it undrained; the notifier itself is registered at the
+ * end of probe, once the threads exist.
+ */
+static int pl330_dmc_devfreq_lookup(struct pl330_dmac *pl330)
+{
+	struct device *dev = pl330->ddma.dev;
+	struct devfreq *df;
+
+	if (!of_property_present(dev->of_node, "rockchip,dmc-devfreq"))
+		return 0;
+	if (!IS_ENABLED(CONFIG_PM_DEVFREQ)) {
+		dev_warn(dev, "rockchip,dmc-devfreq ignored: CONFIG_PM_DEVFREQ is off, no memory-clock changes to drain for\n");
+		return 0;
+	}
+
+	df = devfreq_get_devfreq_by_phandle(dev, "rockchip,dmc-devfreq", 0);
+	if (IS_ERR(df)) {
+		if (PTR_ERR(df) == -ENODEV)
+			return dev_err_probe(dev, -EPROBE_DEFER,
+					     "memory controller devfreq not registered yet\n");
+		return PTR_ERR(df);
+	}
+	pl330->dmc_devfreq = df;
+	return 0;
+}
+
+static int pl330_dmc_notifier_register(struct pl330_dmac *pl330)
+{
+	struct devfreq *df = pl330->dmc_devfreq;
+	int ret;
+
+	if (!df)
+		return 0;
+
+	pl330->dmc_nb.notifier_call = pl330_dmc_notifier;
+	ret = devfreq_register_notifier(df, &pl330->dmc_nb,
+					DEVFREQ_TRANSITION_NOTIFIER);
+	if (ret) {
+		pl330->dmc_devfreq = NULL;
+		return ret;
+	}
+	dev_info(pl330->ddma.dev,
+		 "draining for memory-clock changes of %s (bound %u us)\n",
+		 dev_name(df->dev.parent), quiesce_timeout_us);
+	return 0;
+}
+
+static void pl330_dmc_notifier_unregister(struct pl330_dmac *pl330)
+{
+	if (!pl330->dmc_devfreq || !pl330->dmc_nb.notifier_call)
+		return;
+	devfreq_unregister_notifier(pl330->dmc_devfreq, &pl330->dmc_nb,
+				    DEVFREQ_TRANSITION_NOTIFIER);
+	pl330->dmc_devfreq = NULL;
+}
+
 #define PL330_DMA_BUSWIDTHS \
 	BIT(DMA_SLAVE_BUSWIDTH_UNDEFINED) | \
 	BIT(DMA_SLAVE_BUSWIDTH_1_BYTE) | \
@@ -2951,6 +3392,13 @@ static int pl330_debugfs_show(struct seq_file *s, void *data)
 			seq_printf(s, "%d\n", found);
 	}
 
+	if (pl330->dmc_devfreq)
+		seq_printf(s, "memory-clock quiesce: changes %lu drained %lu suspended %lu vetoed %lu max_wait_us %u max_busy %u bound_us %u\n",
+			   pl330->qstats.changes, pl330->qstats.drained,
+			   pl330->qstats.suspended, pl330->qstats.vetoed,
+			   pl330->qstats.max_wait_us, pl330->qstats.max_busy,
+			   quiesce_timeout_us);
+
 	return 0;
 }
 
@@ -2958,12 +3406,22 @@ DEFINE_SHOW_ATTRIBUTE(pl330_debugfs);
 
 static inline void init_pl330_debugfs(struct pl330_dmac *pl330)
 {
-	debugfs_create_file(dev_name(pl330->ddma.dev),
-			    S_IFREG | 0444, NULL, pl330,
-			    &pl330_debugfs_fops);
+	pl330->dbgfs = debugfs_create_file(dev_name(pl330->ddma.dev),
+					   S_IFREG | 0444, NULL, pl330,
+					   &pl330_debugfs_fops);
+}
+
+static inline void deinit_pl330_debugfs(struct pl330_dmac *pl330)
+{
+	debugfs_remove(pl330->dbgfs);
+	pl330->dbgfs = NULL;
 }
 #else
 static inline void init_pl330_debugfs(struct pl330_dmac *pl330)
+{
+}
+
+static inline void deinit_pl330_debugfs(struct pl330_dmac *pl330)
 {
 }
 #endif
@@ -3032,6 +3490,10 @@ pl330_probe(struct amba_device *adev, const struct amba_id *id)
 	for (i = 0; i < ARRAY_SIZE(of_quirks); i++)
 		if (of_property_read_bool(np, of_quirks[i].quirk))
 			pl330->quirks |= of_quirks[i].id;
+
+	ret = pl330_dmc_devfreq_lookup(pl330);
+	if (ret)
+		return ret;
 
 	res = &adev->res;
 	pl330->base = devm_ioremap_resource(&adev->dev, res);
@@ -3173,6 +3635,11 @@ pl330_probe(struct amba_device *adev, const struct amba_id *id)
 		pcfg->data_buf_dep, pcfg->data_bus_width / 8, pcfg->num_chan,
 		pcfg->num_peri, pcfg->num_events);
 
+	ret = pl330_dmc_notifier_register(pl330);
+	if (ret)
+		dev_warn(&adev->dev, "not draining for memory-clock changes: %d\n",
+			 ret);
+
 	pm_runtime_irq_safe(&adev->dev);
 	pm_runtime_use_autosuspend(&adev->dev);
 	pm_runtime_set_autosuspend_delay(&adev->dev, PL330_AUTOSUSPEND_DELAY);
@@ -3211,7 +3678,11 @@ static void pl330_remove(struct amba_device *adev)
 	struct dma_pl330_chan *pch, *_p;
 	int i, irq;
 
+	deinit_pl330_debugfs(pl330);
+
 	pm_runtime_get_noresume(pl330->ddma.dev);
+
+	pl330_dmc_notifier_unregister(pl330);
 
 	if (adev->dev.of_node)
 		of_dma_controller_free(adev->dev.of_node);

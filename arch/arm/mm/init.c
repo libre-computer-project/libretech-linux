@@ -32,6 +32,7 @@
 #include <asm/sections.h>
 #include <asm/setup.h>
 #include <asm/set_memory.h>
+#include <asm/suspend.h>
 #include <asm/system_info.h>
 #include <asm/tlb.h>
 #include <asm/fixmap.h>
@@ -422,6 +423,21 @@ void mark_rodata_ro(void)
 	stop_machine(__mark_rodata_ro, NULL, NULL);
 	arm_debug_checkwx();
 }
+
+#ifdef CONFIG_HIBERNATION
+/*
+ * The hibernation restore copies every saved page back to where it was,
+ * kernel text and rodata included, so their sections must be writable
+ * for the copy. The copy puts back the image's own page tables, which
+ * carry the protection again. Runs on the one CPU left, IRQs off.
+ */
+void hibernate_kernmem_rw(void)
+{
+	set_section_perms(ro_perms, ARRAY_SIZE(ro_perms), false,
+			  current->active_mm);
+	set_section_perms(ro_perms, ARRAY_SIZE(ro_perms), false, &init_mm);
+}
+#endif
 
 #else
 static inline void fix_kernmem_perms(void) { }

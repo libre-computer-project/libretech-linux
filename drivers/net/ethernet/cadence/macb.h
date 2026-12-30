@@ -1228,6 +1228,8 @@ struct macb_config {
 	unsigned int		max_tx_length;
 	int	jumbo_max_len;
 	const struct macb_usrio_config *usrio;
+	/* Leave software IRQ coalescing off (napi_defer_hard_irqs 0) */
+	bool			no_sw_irq_coalesce;
 };
 
 struct tsu_incr {
@@ -1327,6 +1329,7 @@ struct macb {
 
 	u32			caps;
 	unsigned int		dma_burst_length;
+	bool			no_sw_irq_coalesce;
 
 	phy_interface_t		phy_interface;
 
@@ -1347,7 +1350,7 @@ struct macb {
 
 	struct macb_ptp_info	*ptp_info;	/* macb-ptp interface */
 
-	struct phy		*sgmii_phy;	/* for ZynqMP SGMII mode */
+	struct phy		*phy;
 
 #ifdef MACB_EXT_DESC
 	uint8_t hw_dma_cap;
@@ -1458,7 +1461,6 @@ struct macb_platform_data {
  * @start_time_mask:  Bitmask representing the start time for the queue
  * @on_time_bytes:    "on" time nsec expressed in bytes
  * @off_time_bytes:   "off" time nsec expressed in bytes
- * @queue_id:         Identifier for the queue
  *
  * This structure holds the configuration parameters for an ENST queue,
  * used to control time-based transmission scheduling in the MACB driver.
@@ -1467,7 +1469,6 @@ struct macb_queue_enst_config {
 	u32 start_time_mask;
 	u32 on_time_bytes;
 	u32 off_time_bytes;
-	u8 queue_id;
 };
 
 #endif /* _MACB_H */

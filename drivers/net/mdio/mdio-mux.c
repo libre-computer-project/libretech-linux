@@ -6,6 +6,7 @@
 #include <linux/device.h>
 #include <linux/mdio-mux.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_mdio.h>
 #include <linux/phy.h>
 #include <linux/platform_device.h>
@@ -15,7 +16,11 @@
 struct mdio_mux_child_bus;
 
 struct mdio_mux_parent_bus {
+	/* Protects mii_bus, taken before the parent bus' mdio_lock */
+	struct mutex lock;
 	struct mii_bus *mii_bus;
+	/* The parent bus' node, NULL when the bus was handed to mdio_mux_init() */
+	struct device_node *np;
 	int current_child;
 	int parent_id;
 	void *switch_data;
@@ -33,24 +38,71 @@ struct mdio_mux_child_bus {
 };
 
 /*
+ * Lock the parent bus for one access. Its driver can be unbound while the mux
+ * stays: the bus is then unregistered and its private data gone, and a driver
+ * bound again registers a new bus on the same node. So never use a bus that is
+ * no longer registered, and look for its successor instead.
+ *
+ * bus->state cannot tell, as it also reads MDIOBUS_UNREGISTERED while the bus
+ * is being registered.
+ */
+static struct mii_bus *mdio_mux_lock_parent(struct mdio_mux_parent_bus *pb)
+{
+	struct mii_bus *bus;
+
+	mutex_lock(&pb->lock);
+
+	mutex_lock_nested(&pb->mii_bus->mdio_lock, MDIO_MUTEX_MUX);
+	if (device_is_registered(&pb->mii_bus->dev))
+		return pb->mii_bus;
+	mutex_unlock(&pb->mii_bus->mdio_lock);
+
+	bus = of_mdio_find_bus(pb->np);
+	if (!bus)
+		goto err_unlock;
+
+	put_device(&pb->mii_bus->dev);
+	pb->mii_bus = bus;
+
+	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_MUX);
+	if (device_is_registered(&bus->dev))
+		return bus;
+	mutex_unlock(&bus->mdio_lock);
+
+err_unlock:
+	mutex_unlock(&pb->lock);
+	return NULL;
+}
+
+static void mdio_mux_unlock_parent(struct mdio_mux_parent_bus *pb)
+{
+	mutex_unlock(&pb->mii_bus->mdio_lock);
+	mutex_unlock(&pb->lock);
+}
+
+/*
  * The parent bus' lock is used to order access to the switch_fn.
  */
 static int mdio_mux_read(struct mii_bus *bus, int phy_id, int regnum)
 {
 	struct mdio_mux_child_bus *cb = bus->priv;
 	struct mdio_mux_parent_bus *pb = cb->parent;
+	struct mii_bus *parent;
 	int r;
 
-	mutex_lock_nested(&pb->mii_bus->mdio_lock, MDIO_MUTEX_MUX);
+	parent = mdio_mux_lock_parent(pb);
+	if (!parent)
+		return -ENODEV;
+
 	r = pb->switch_fn(pb->current_child, cb->bus_number, pb->switch_data);
 	if (r)
 		goto out;
 
 	pb->current_child = cb->bus_number;
 
-	r = pb->mii_bus->read(pb->mii_bus, phy_id, regnum);
+	r = parent->read(parent, phy_id, regnum);
 out:
-	mutex_unlock(&pb->mii_bus->mdio_lock);
+	mdio_mux_unlock_parent(pb);
 
 	return r;
 }
@@ -60,18 +112,22 @@ static int mdio_mux_read_c45(struct mii_bus *bus, int phy_id, int dev_addr,
 {
 	struct mdio_mux_child_bus *cb = bus->priv;
 	struct mdio_mux_parent_bus *pb = cb->parent;
+	struct mii_bus *parent;
 	int r;
 
-	mutex_lock_nested(&pb->mii_bus->mdio_lock, MDIO_MUTEX_MUX);
+	parent = mdio_mux_lock_parent(pb);
+	if (!parent)
+		return -ENODEV;
+
 	r = pb->switch_fn(pb->current_child, cb->bus_number, pb->switch_data);
 	if (r)
 		goto out;
 
 	pb->current_child = cb->bus_number;
 
-	r = pb->mii_bus->read_c45(pb->mii_bus, phy_id, dev_addr, regnum);
+	r = parent->read_c45(parent, phy_id, dev_addr, regnum);
 out:
-	mutex_unlock(&pb->mii_bus->mdio_lock);
+	mdio_mux_unlock_parent(pb);
 
 	return r;
 }
@@ -84,19 +140,22 @@ static int mdio_mux_write(struct mii_bus *bus, int phy_id,
 {
 	struct mdio_mux_child_bus *cb = bus->priv;
 	struct mdio_mux_parent_bus *pb = cb->parent;
-
+	struct mii_bus *parent;
 	int r;
 
-	mutex_lock_nested(&pb->mii_bus->mdio_lock, MDIO_MUTEX_MUX);
+	parent = mdio_mux_lock_parent(pb);
+	if (!parent)
+		return -ENODEV;
+
 	r = pb->switch_fn(pb->current_child, cb->bus_number, pb->switch_data);
 	if (r)
 		goto out;
 
 	pb->current_child = cb->bus_number;
 
-	r = pb->mii_bus->write(pb->mii_bus, phy_id, regnum, val);
+	r = parent->write(parent, phy_id, regnum, val);
 out:
-	mutex_unlock(&pb->mii_bus->mdio_lock);
+	mdio_mux_unlock_parent(pb);
 
 	return r;
 }
@@ -106,19 +165,22 @@ static int mdio_mux_write_c45(struct mii_bus *bus, int phy_id, int dev_addr,
 {
 	struct mdio_mux_child_bus *cb = bus->priv;
 	struct mdio_mux_parent_bus *pb = cb->parent;
-
+	struct mii_bus *parent;
 	int r;
 
-	mutex_lock_nested(&pb->mii_bus->mdio_lock, MDIO_MUTEX_MUX);
+	parent = mdio_mux_lock_parent(pb);
+	if (!parent)
+		return -ENODEV;
+
 	r = pb->switch_fn(pb->current_child, cb->bus_number, pb->switch_data);
 	if (r)
 		goto out;
 
 	pb->current_child = cb->bus_number;
 
-	r = pb->mii_bus->write_c45(pb->mii_bus, phy_id, dev_addr, regnum, val);
+	r = parent->write_c45(parent, phy_id, dev_addr, regnum, val);
 out:
-	mutex_unlock(&pb->mii_bus->mdio_lock);
+	mdio_mux_unlock_parent(pb);
 
 	return r;
 }
@@ -182,6 +244,8 @@ int mdio_mux_init(struct device *dev,
 	pb->current_child = -1;
 	pb->parent_id = parent_count++;
 	pb->mii_bus = parent_bus;
+	pb->np = parent_bus_node;
+	mutex_init(&pb->lock);
 
 	ret_val = -ENODEV;
 	for_each_available_child_of_node(mux_node, child_bus_node) {
@@ -262,6 +326,7 @@ void mdio_mux_uninit(void *mux_handle)
 
 	mdio_mux_uninit_children(pb);
 	put_device(&pb->mii_bus->dev);
+	of_node_put(pb->np);
 }
 EXPORT_SYMBOL_GPL(mdio_mux_uninit);
 

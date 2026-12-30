@@ -1526,13 +1526,15 @@ static int genpd_prepare(struct device *dev)
  * @dev: Device to suspend.
  * @suspend_noirq: Generic suspend_noirq callback.
  * @resume_noirq: Generic resume_noirq callback.
+ * @may_wakeup: The device may be left on to wake up the system.
  *
  * Stop the device and remove power from the domain if all devices in it have
  * been stopped.
  */
 static int genpd_finish_suspend(struct device *dev,
 				int (*suspend_noirq)(struct device *dev),
-				int (*resume_noirq)(struct device *dev))
+				int (*resume_noirq)(struct device *dev),
+				bool may_wakeup)
 {
 	struct generic_pm_domain *genpd;
 	int ret = 0;
@@ -1545,7 +1547,8 @@ static int genpd_finish_suspend(struct device *dev,
 	if (ret)
 		return ret;
 
-	if (device_awake_path(dev) && genpd_is_active_wakeup(genpd))
+	if (may_wakeup && device_awake_path(dev) &&
+	    genpd_is_active_wakeup(genpd))
 		return 0;
 
 	if (genpd->dev_ops.stop && genpd->dev_ops.start &&
@@ -1559,6 +1562,7 @@ static int genpd_finish_suspend(struct device *dev,
 
 	genpd_lock(genpd);
 	genpd->suspended_count++;
+	dev_gpd_data(dev)->sync_suspended = true;
 	genpd_sync_power_off(genpd, true, 0);
 	genpd_unlock(genpd);
 
@@ -1578,7 +1582,7 @@ static int genpd_suspend_noirq(struct device *dev)
 
 	return genpd_finish_suspend(dev,
 				    pm_generic_suspend_noirq,
-				    pm_generic_resume_noirq);
+				    pm_generic_resume_noirq, true);
 }
 
 /**
@@ -1600,12 +1604,14 @@ static int genpd_finish_resume(struct device *dev,
 	if (IS_ERR(genpd))
 		return -EINVAL;
 
-	if (device_awake_path(dev) && genpd_is_active_wakeup(genpd))
+	/* genpd_finish_suspend() has left the device and its domain on. */
+	if (!dev_gpd_data(dev)->sync_suspended)
 		return resume_noirq(dev);
 
 	genpd_lock(genpd);
 	genpd_sync_power_on(genpd, true, 0);
 	genpd->suspended_count--;
+	dev_gpd_data(dev)->sync_suspended = false;
 	genpd_unlock(genpd);
 
 	if (genpd->dev_ops.stop && genpd->dev_ops.start &&
@@ -1644,9 +1650,14 @@ static int genpd_freeze_noirq(struct device *dev)
 {
 	dev_dbg(dev, "%s()\n", __func__);
 
+	/*
+	 * Nothing wakes up the system from here, and the image must not record
+	 * the domain as on: the boot kernel may leave it off, and then
+	 * genpd_restore_noirq() has to power it on.
+	 */
 	return genpd_finish_suspend(dev,
 				    pm_generic_freeze_noirq,
-				    pm_generic_thaw_noirq);
+				    pm_generic_thaw_noirq, false);
 }
 
 /**
@@ -1677,7 +1688,7 @@ static int genpd_poweroff_noirq(struct device *dev)
 
 	return genpd_finish_suspend(dev,
 				    pm_generic_poweroff_noirq,
-				    pm_generic_restore_noirq);
+				    pm_generic_restore_noirq, true);
 }
 
 /**
@@ -2339,13 +2350,19 @@ free:
 
 static void genpd_free_data(struct generic_pm_domain *genpd)
 {
+	/* Pending device link removals still reference genpd->dev. */
+	device_link_wait_removal();
+
 	put_device(&genpd->dev);
 	if (genpd->device_id != -ENXIO)
 		ida_free(&genpd_ida, genpd->device_id);
 	if (genpd_is_cpu_domain(genpd))
 		free_cpumask_var(genpd->cpus);
-	if (genpd->free_states)
+	if (genpd->free_states) {
 		genpd->free_states(genpd->states, genpd->state_count);
+		genpd->states = NULL;
+		genpd->state_count = 0;
+	}
 	kfree(genpd->gd);
 }
 
@@ -3074,6 +3091,7 @@ static const struct bus_type genpd_bus_type = {
 static void genpd_dev_pm_detach(struct device *dev, bool power_off)
 {
 	struct generic_pm_domain *pd;
+	bool is_virt_dev;
 	unsigned int i;
 	int ret = 0;
 
@@ -3082,6 +3100,13 @@ static void genpd_dev_pm_detach(struct device *dev, bool power_off)
 		return;
 
 	dev_dbg(dev, "removing from PM domain %s\n", pd->name);
+
+	/* Check if the device was created by genpd at attach. */
+	is_virt_dev = dev->bus == &genpd_bus_type;
+
+	/* Disable runtime PM if we enabled it at attach. */
+	if (is_virt_dev)
+		pm_runtime_disable(dev);
 
 	/* Drop the default performance state */
 	if (dev_gpd_data(dev)->default_pstate) {
@@ -3108,7 +3133,7 @@ static void genpd_dev_pm_detach(struct device *dev, bool power_off)
 	genpd_queue_power_off_work(pd);
 
 	/* Unregister the device if it was created by genpd. */
-	if (dev->bus == &genpd_bus_type)
+	if (is_virt_dev)
 		device_unregister(dev);
 }
 

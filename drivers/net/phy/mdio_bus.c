@@ -23,6 +23,7 @@
 #include <linux/of_device.h>
 #include <linux/of_mdio.h>
 #include <linux/phy.h>
+#include <linux/property.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -102,6 +103,61 @@ int mdiobus_unregister_device(struct mdio_device *mdiodev)
 	return 0;
 }
 EXPORT_SYMBOL(mdiobus_unregister_device);
+
+/**
+ * mdio_device_reset_fwnode - reset a device that is not registered yet
+ * @bus: MDIO bus the device is on
+ * @addr: its address
+ * @fwnode: its firmware node, which may name a reset line
+ *
+ * Removing a PHY leaves its reset asserted, and a PHY in reset does not answer
+ * when its ID is read on the next registration.
+ *
+ * Return: 1 if the device was reset, 0 if it has no reset line, or a negative
+ * error code.
+ */
+int mdio_device_reset_fwnode(struct mii_bus *bus, int addr,
+			     struct fwnode_handle *fwnode)
+{
+	struct mdio_device *mdiodev;
+	int ret;
+
+	mdiodev = mdio_device_create(bus, addr);
+	if (IS_ERR(mdiodev))
+		return PTR_ERR(mdiodev);
+
+	device_set_node(&mdiodev->dev, fwnode_handle_get(fwnode));
+
+	device_property_read_u32(&mdiodev->dev, "reset-assert-us",
+				 &mdiodev->reset_assert_delay);
+	device_property_read_u32(&mdiodev->dev, "reset-deassert-us",
+				 &mdiodev->reset_deassert_delay);
+
+	ret = mdiobus_register_gpiod(mdiodev);
+	if (ret)
+		goto out;
+
+	ret = mdiobus_register_reset(mdiodev);
+	if (ret)
+		goto out_gpiod;
+
+	if (mdiodev->reset_gpio || mdiodev->reset_ctrl) {
+		mdio_device_reset(mdiodev, 1);
+		mdio_device_reset(mdiodev, 0);
+		ret = 1;
+	}
+
+	reset_control_put(mdiodev->reset_ctrl);
+out_gpiod:
+	gpiod_put(mdiodev->reset_gpio);
+out:
+	device_set_node(&mdiodev->dev, NULL);
+	fwnode_handle_put(fwnode);
+	mdio_device_free(mdiodev);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mdio_device_reset_fwnode);
 
 static struct mdio_device *mdiobus_find_device(struct mii_bus *bus, int addr)
 {

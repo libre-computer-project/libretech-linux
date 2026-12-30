@@ -1458,6 +1458,11 @@ static int ep_config_from_table(struct musb *musb)
 	int			offset;
 	struct musb_hw_ep	*hw_ep = musb->endpoints;
 
+	if (musb->fifo_bulk && musb->config->fifo_cfg_bulk) {
+		cfg = musb->config->fifo_cfg_bulk;
+		n = musb->config->fifo_cfg_bulk_size;
+		goto done;
+	}
 	if (musb->config->fifo_cfg) {
 		cfg = musb->config->fifo_cfg;
 		n = musb->config->fifo_cfg_size;
@@ -1964,10 +1969,105 @@ static ssize_t srp_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_WO(srp);
 
+/*
+ * Program the "bulk" map or the default one, with musb->lock held, no gadget
+ * driver running and no host session. A map that does not fit is undone.
+ */
+int musb_fifo_map_set(struct musb *musb, bool bulk)
+{
+	bool was = musb->fifo_bulk;
+	int status;
+
+	if (bulk == was)
+		return 0;
+	musb->fifo_bulk = bulk;
+	status = ep_config_from_table(musb);
+	if (status) {
+		/* the map did not fit: the one that did, back */
+		musb->fifo_bulk = was;
+		ep_config_from_table(musb);
+	}
+	if (musb->port_mode != MUSB_HOST)
+		musb_g_ep_limits(musb);
+	return status;
+}
+
+/*
+ * gadget_fifo_map: which FIFO map the controller runs, "default" (the glue's
+ * fifo_cfg) or "bulk" (its fifo_cfg_bulk, for a gadget whose functions use
+ * bulk endpoints only: e.g. a 1 KiB isochronous FIFO as two double-buffered
+ * 512 B halves). A write re-programs the FIFOs at once, so it is accepted
+ * only with no gadget driver bound and no host session; a glue with no second
+ * map refuses "bulk". Writing either pins that map.
+ *
+ * "auto", the default where the glue sets fifo_cfg_bulk_auto: the default
+ * map, and the "bulk" map while a gadget driver whose endpoints are all bulk
+ * is bound. Reading prints the map in use, after "auto: " in that mode.
+ */
+static bool musb_fifo_map_auto(struct musb *musb)
+{
+	return musb->config->fifo_cfg_bulk && musb->config->fifo_cfg_bulk_auto &&
+	       !musb->fifo_pinned;
+}
+
+static ssize_t gadget_fifo_map_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct musb *musb = dev_to_musb(dev);
+
+	return sysfs_emit(buf, "%s%s\n", musb_fifo_map_auto(musb) ? "auto: " : "",
+			  musb->fifo_bulk ? "bulk" : "default");
+}
+
+static ssize_t gadget_fifo_map_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t n)
+{
+	struct musb *musb = dev_to_musb(dev);
+	unsigned long flags;
+	bool bulk, pin = true;
+	int status;
+
+	if (sysfs_streq(buf, "bulk")) {
+		bulk = true;
+	} else if (sysfs_streq(buf, "default")) {
+		bulk = false;
+	} else if (sysfs_streq(buf, "auto")) {
+		/* the default map until an all-bulk gadget binds */
+		bulk = false;
+		pin = false;
+	} else {
+		return -EINVAL;
+	}
+	if (bulk && !musb->config->fifo_cfg_bulk)
+		return -EOPNOTSUPP;
+	if (!pin && !(musb->config->fifo_cfg_bulk && musb->config->fifo_cfg_bulk_auto))
+		return -EOPNOTSUPP;
+	if (!musb->dyn_fifo)
+		return -EOPNOTSUPP;
+
+	pm_runtime_get_sync(dev);
+	spin_lock_irqsave(&musb->lock, flags);
+	if (musb->gadget_driver || is_host_active(musb)) {
+		status = -EBUSY;
+	} else {
+		status = musb_fifo_map_set(musb, bulk);
+		if (!status)
+			musb->fifo_pinned = pin;
+	}
+	spin_unlock_irqrestore(&musb->lock, flags);
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
+
+	return status ? status : n;
+}
+static DEVICE_ATTR_RW(gadget_fifo_map);
+
 static struct attribute *musb_attrs[] = {
 	&dev_attr_mode.attr,
 	&dev_attr_vbus.attr,
 	&dev_attr_srp.attr,
+	&dev_attr_gadget_fifo_map.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(musb);
@@ -2634,9 +2734,6 @@ static void musb_remove(struct platform_device *pdev)
 	 */
 	musb_exit_debugfs(musb);
 
-	cancel_delayed_work_sync(&musb->irq_work);
-	cancel_delayed_work_sync(&musb->finish_resume_work);
-	cancel_delayed_work_sync(&musb->deassert_reset_work);
 	pm_runtime_get_sync(musb->controller);
 	musb_host_cleanup(musb);
 	musb_gadget_cleanup(musb);
@@ -2646,6 +2743,18 @@ static void musb_remove(struct platform_device *pdev)
 	musb_disable_interrupts(musb);
 	musb_writeb(musb->mregs, MUSB_DEVCTL, 0);
 	spin_unlock_irqrestore(&musb->lock, flags);
+
+	/*
+	 * musb_stage0_irq() arms irq_work (and finish_resume_work on
+	 * remote wakeup) from interrupt context, so the works can only be
+	 * cancelled for good once interrupts are masked and any in-flight
+	 * handler has completed.
+	 */
+	synchronize_irq(musb->nIrq);
+	cancel_delayed_work_sync(&musb->irq_work);
+	cancel_delayed_work_sync(&musb->finish_resume_work);
+	cancel_delayed_work_sync(&musb->deassert_reset_work);
+
 	musb_platform_exit(musb);
 
 	pm_runtime_dont_use_autosuspend(musb->controller);
@@ -2669,7 +2778,8 @@ static void musb_save_context(struct musb *musb)
 
 	musb->context.frame = musb_readw(musb_base, MUSB_FRAME);
 	musb->context.testmode = musb_readb(musb_base, MUSB_TESTMODE);
-	musb->context.busctl = musb_readb(musb_base, MUSB_ULPI_BUSCONTROL);
+	if (!(musb->ops->quirks & MUSB_NO_ULPI_BUSCTL))
+		musb->context.busctl = musb_readb(musb_base, MUSB_ULPI_BUSCONTROL);
 	musb->context.power = musb_readb(musb_base, MUSB_POWER);
 	musb->context.intrusbe = musb_readb(musb_base, MUSB_INTRUSBE);
 	musb->context.index = musb_readb(musb_base, MUSB_INDEX);
@@ -2735,7 +2845,8 @@ static void musb_restore_context(struct musb *musb)
 
 	musb_writew(musb_base, MUSB_FRAME, musb->context.frame);
 	musb_writeb(musb_base, MUSB_TESTMODE, musb->context.testmode);
-	musb_writeb(musb_base, MUSB_ULPI_BUSCONTROL, musb->context.busctl);
+	if (!(musb->ops->quirks & MUSB_NO_ULPI_BUSCTL))
+		musb_writeb(musb_base, MUSB_ULPI_BUSCONTROL, musb->context.busctl);
 
 	/* Don't affect SUSPENDM/RESUME bits in POWER reg */
 	power = musb_readb(musb_base, MUSB_POWER);
@@ -2829,17 +2940,25 @@ static int musb_suspend(struct device *dev)
 
 	spin_lock_irqsave(&musb->lock, flags);
 
+	musb_save_context(musb);
+
 	if (is_peripheral_active(musb)) {
-		/* FIXME force disconnect unless we know USB will wake
-		 * the system up quickly enough to respond ...
+		/*
+		 * We can't answer a host with the interrupts off, so disable
+		 * the D+ pullup. musb_restore_context() puts back the state
+		 * saved above. Where the PHY is powered off during suspend
+		 * (AM335x, for one), D+ drops anyway; where it stays powered,
+		 * as on sunxi, the host would see a device that can't answer.
 		 */
+		u8 power = musb_readb(musb->mregs, MUSB_POWER);
+
+		musb_writeb(musb->mregs, MUSB_POWER,
+			    power & ~MUSB_POWER_SOFTCONN);
 	} else if (is_host_active(musb)) {
 		/* we know all the children are suspended; sometimes
 		 * they will even be wakeup-enabled.
 		 */
 	}
-
-	musb_save_context(musb);
 
 	spin_unlock_irqrestore(&musb->lock, flags);
 	return 0;

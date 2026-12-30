@@ -225,6 +225,11 @@ void panfrost_core_dump(struct panfrost_job *job)
 
 		iter.hdr->bomap.iova = mapping->mmnode.start << PAGE_SHIFT;
 
+		/* The CPU caches may hold older data than the GPU wrote */
+		if (bo->no_snoop)
+			panfrost_gem_cpu_cache_sync(bo->base.sgt, 0,
+						    bo->base.base.size, true);
+
 		vaddr = map.vaddr;
 		memcpy(iter.data, vaddr, bo->base.base.size);
 

@@ -642,7 +642,9 @@ static int rkisp1_rsz_s_stream(struct v4l2_subdev *sd, int enable)
 		return 0;
 	}
 
-	if (has_self_path && other->is_streaming)
+	/* With a memory input, no frame is being processed at this point. */
+	if (has_self_path && other->is_streaming &&
+	    !rkisp1_dmarx_is_source(rkisp1))
 		when = RKISP1_SHADOW_REGS_ASYNC;
 
 	sd_state = v4l2_subdev_lock_and_get_active_state(sd);

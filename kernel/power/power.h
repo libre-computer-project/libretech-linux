@@ -226,6 +226,26 @@ static inline int suspend_devices_and_enter(suspend_state_t state)
 }
 #endif /* !CONFIG_SUSPEND */
 
+#ifdef CONFIG_SUSPEND
+/* kernel/power/wakereason.c */
+void pm_wake_reason_begin(void);
+void pm_wake_reason_end(void);
+ssize_t pm_wake_reason_show(char *buf);
+#endif
+
+#ifdef CONFIG_PM_WAKE_DEPTH
+/* kernel/power/wakedepth.c */
+suspend_state_t pm_wake_depth_decide(suspend_state_t state);
+void pm_wake_depth_finish(void);
+#else
+static inline suspend_state_t pm_wake_depth_decide(suspend_state_t state)
+{
+	return state;
+}
+
+static inline void pm_wake_depth_finish(void) {}
+#endif
+
 #ifdef CONFIG_PM_TEST_SUSPEND
 /* kernel/power/suspend_test.c */
 extern void suspend_test_start(void);

@@ -1471,6 +1471,219 @@ FWHT Flags
 
     \normalsize
 
+.. _v4l2-codec-stateless-mpeg4:
+
+The MPEG-4 Part 2 controls below are in Libre Computer's kernel only; they
+are not an upstream interface. Their control numbers
+(``V4L2_CID_CODEC_STATELESS_BASE`` + 950 to 952) and types (0xf00 to 0xf02) sit
+far from upstream's ranges so that a future upstream codec cannot collide with
+them. Field names follow ISO/IEC 14496-2 and VA-API's MPEG-4 buffers.
+
+``V4L2_CID_STATELESS_MPEG4_SEQUENCE (struct)``
+    Specifies the video object layer (VOL) parameters, as extracted from the
+    bitstream, for the associated MPEG-4 Part 2 VOP data.
+
+.. c:type:: v4l2_ctrl_mpeg4_sequence
+
+.. cssclass:: longtable
+
+.. flat-table:: struct v4l2_ctrl_mpeg4_sequence
+    :header-rows:  0
+    :stub-columns: 0
+    :widths:       1 1 2
+
+    * - __u16
+      - ``video_object_layer_width``
+      - The VOL width in pixels.
+    * - __u16
+      - ``video_object_layer_height``
+      - The VOL height in pixels.
+    * - __u16
+      - ``vop_time_increment_resolution``
+      - The number of time units in one second.
+    * - __u8
+      - ``video_object_layer_verid``
+      - The VOL version, 1 or 2.
+    * - __u8
+      - ``quant_precision``
+      - The number of bits of a quantiser, 3 to 9; 5 unless ``not_8_bit``.
+    * - __u8
+      - ``sprite_enable``
+      - ``V4L2_MPEG4_SPRITE_NONE`` (0), ``V4L2_MPEG4_SPRITE_STATIC`` (1) or
+	``V4L2_MPEG4_SPRITE_GMC`` (2).
+    * - __u8
+      - ``no_of_sprite_warping_points``
+      - The number of sprite warping points, 0 to 3.
+    * - __u8
+      - ``sprite_warping_accuracy``
+      - The sprite warping accuracy, 0 to 3.
+    * - __u8
+      - ``reserved``
+      - Applications and drivers must set this to zero.
+    * - __u32
+      - ``flags``
+      - See :ref:`MPEG-4 Sequence Flags <mpeg4_sequence_flags>`.
+
+.. _mpeg4_sequence_flags:
+
+``MPEG-4 Sequence Flags``
+
+.. cssclass:: longtable
+
+.. flat-table::
+    :header-rows:  0
+    :stub-columns: 0
+    :widths:       1 1 2
+
+    * - ``V4L2_MPEG4_SEQ_FLAG_SHORT_VIDEO_HEADER``
+      - 0x0001
+      - The stream uses the short video header (H.263 baseline syntax).
+    * - ``V4L2_MPEG4_SEQ_FLAG_INTERLACED``
+      - 0x0002
+      - The VOL is interlaced.
+    * - ``V4L2_MPEG4_SEQ_FLAG_OBMC_DISABLE``
+      - 0x0004
+      - Overlapped block motion compensation is disabled.
+    * - ``V4L2_MPEG4_SEQ_FLAG_QUANT_TYPE``
+      - 0x0008
+      - MPEG quantisation (with matrices); clear for H.263 quantisation.
+    * - ``V4L2_MPEG4_SEQ_FLAG_QUARTER_SAMPLE``
+      - 0x0010
+      - Quarter-sample motion compensation.
+    * - ``V4L2_MPEG4_SEQ_FLAG_RESYNC_MARKER_DISABLE``
+      - 0x0020
+      - The stream contains no resync markers.
+    * - ``V4L2_MPEG4_SEQ_FLAG_DATA_PARTITIONED``
+      - 0x0040
+      - Data partitioning is used.
+    * - ``V4L2_MPEG4_SEQ_FLAG_REVERSIBLE_VLC``
+      - 0x0080
+      - Reversible VLC tables are used.
+
+``V4L2_CID_STATELESS_MPEG4_PICTURE (struct)``
+    Specifies the video object plane (VOP) parameters for the associated
+    MPEG-4 Part 2 VOP data.
+
+.. c:type:: v4l2_ctrl_mpeg4_picture
+
+.. cssclass:: longtable
+
+.. flat-table:: struct v4l2_ctrl_mpeg4_picture
+    :header-rows:  0
+    :stub-columns: 0
+    :widths:       1 1 2
+
+    * - __u64
+      - ``forward_ref_ts``
+      - Timestamp of the V4L2 capture buffer to use as the forward reference,
+	used with P-VOPs and B-VOPs. The :c:type:`timeval` in struct
+	:c:type:`v4l2_buffer` is converted to a nanosecond timestamp with
+	:c:func:`v4l2_timeval_to_ns()`.
+    * - __u64
+      - ``backward_ref_ts``
+      - Timestamp of the V4L2 capture buffer to use as the backward
+	reference, used with B-VOPs.
+    * - __u32
+      - ``flags``
+      - See :ref:`MPEG-4 Picture Flags <mpeg4_picture_flags>`.
+    * - __u32
+      - ``vop_header_size_bits``
+      - The bit offset of the first macroblock from the start of the output
+	buffer. With the whole VOP header in the buffer this is the header's
+	length; with the buffer starting at the byte the header ends in (as
+	VA-API delivers the data, with ``macroblock_offset``) it is 0 to 7.
+    * - __u16
+      - ``trb``
+      - B-VOP direct mode: the temporal distance from the past reference.
+    * - __u16
+      - ``trd``
+      - B-VOP direct mode: the temporal distance between the references.
+    * - __s16
+      - ``sprite_trajectory_du[3]``
+      - S-VOP warping point x displacements.
+    * - __s16
+      - ``sprite_trajectory_dv[3]``
+      - S-VOP warping point y displacements.
+    * - __u16
+      - ``num_macroblocks_in_gob``
+      - Short video header: the macroblocks in one group of blocks.
+    * - __u8
+      - ``num_gobs_in_vop``
+      - Short video header: the groups of blocks in the VOP.
+    * - __u8
+      - ``vop_coding_type``
+      - ``V4L2_MPEG4_VOP_CODING_TYPE_I`` (0), ``_P`` (1), ``_B`` (2) or
+	``_S`` (3).
+    * - __u8
+      - ``vop_quant``
+      - The VOP's initial quantiser, 1 to 2^``quant_precision`` - 1.
+    * - __u8
+      - ``vop_fcode_forward``
+      - The forward motion vector range code, 1 to 7.
+    * - __u8
+      - ``vop_fcode_backward``
+      - The backward motion vector range code, 1 to 7.
+    * - __u8
+      - ``intra_dc_vlc_thr``
+      - The intra DC VLC threshold, 0 to 7.
+    * - __u8
+      - ``backward_ref_vop_coding_type``
+      - The coding type of the backward reference VOP, for B-VOP direct mode.
+    * - __u8
+      - ``reserved[7]``
+      - Applications and drivers must set this to zero.
+
+.. _mpeg4_picture_flags:
+
+``MPEG-4 Picture Flags``
+
+.. cssclass:: longtable
+
+.. flat-table::
+    :header-rows:  0
+    :stub-columns: 0
+    :widths:       1 1 2
+
+    * - ``V4L2_MPEG4_PIC_FLAG_ROUNDING_TYPE``
+      - 0x0001
+      - The VOP's ``vop_rounding_type``.
+    * - ``V4L2_MPEG4_PIC_FLAG_TOP_FIELD_FIRST``
+      - 0x0002
+      - Interlaced: the top field is first.
+    * - ``V4L2_MPEG4_PIC_FLAG_ALTERNATE_VERTICAL_SCAN``
+      - 0x0004
+      - Interlaced: the alternate vertical scan is used.
+
+``V4L2_CID_STATELESS_MPEG4_QUANTISATION (struct)``
+    Specifies the quantisation matrices, in zigzag scanning order, for the
+    associated MPEG-4 Part 2 VOP data. Used only when the VOL's
+    ``V4L2_MPEG4_SEQ_FLAG_QUANT_TYPE`` is set. A matrix whose load flag is
+    clear is the default matrix of ISO/IEC 14496-2.
+
+.. c:type:: v4l2_ctrl_mpeg4_quantisation
+
+.. cssclass:: longtable
+
+.. flat-table:: struct v4l2_ctrl_mpeg4_quantisation
+    :header-rows:  0
+    :stub-columns: 0
+    :widths:       1 1 2
+
+    * - __u8
+      - ``intra_quantiser_matrix[64]``
+      - The intra matrix, in zigzag scanning order.
+    * - __u8
+      - ``non_intra_quantiser_matrix[64]``
+      - The non-intra matrix, in zigzag scanning order.
+    * - __u32
+      - ``flags``
+      - ``V4L2_MPEG4_QUANT_FLAG_LOAD_INTRA`` (0x0001): the intra matrix is
+	loaded; ``V4L2_MPEG4_QUANT_FLAG_LOAD_NON_INTRA`` (0x0002): the
+	non-intra matrix is loaded.
+    * - __u8
+      - ``reserved[4]``
+      - Applications and drivers must set this to zero.
+
 .. _v4l2-codec-stateless-vp9:
 
 ``V4L2_CID_STATELESS_VP9_COMPRESSED_HDR (struct)``

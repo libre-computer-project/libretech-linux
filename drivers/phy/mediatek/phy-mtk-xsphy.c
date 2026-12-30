@@ -585,10 +585,9 @@ static int mtk_xsphy_probe(struct platform_device *pdev)
 		port++;
 
 		inst->ref_clk = devm_clk_get(&phy->dev, "ref");
-		if (IS_ERR(inst->ref_clk)) {
-			dev_err(dev, "failed to get ref_clk(id-%d)\n", port);
-			return PTR_ERR(inst->ref_clk);
-		}
+		if (IS_ERR(inst->ref_clk))
+			return dev_err_probe(dev, PTR_ERR(inst->ref_clk),
+					     "failed to get ref_clk(id-%d)\n", port);
 
 		retval = phy_type_syscon_get(inst, child_np);
 		if (retval)

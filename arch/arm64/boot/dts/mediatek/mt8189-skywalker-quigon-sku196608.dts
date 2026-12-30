@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Copyright (C) 2025 Google Inc.
+ */
+/dts-v1/;
+#include "mt8189-skywalker-obiwan.dtsi"
+
+/ {
+	model = "Google Quigon sku196608/196611/196618/196619/196620/196621/196632/196633 unprovisioned board";
+	compatible = "google,obiwan-sku196608", "google,obiwan-sku196611",
+		     "google,obiwan-sku196618", "google,obiwan-sku196619",
+		     "google,obiwan-sku196620", "google,obiwan-sku196621",
+		     "google,obiwan-sku196632", "google,obiwan-sku196633",
+		     "google,obiwan-sku2147483647", "google,obiwan",
+		     "mediatek,mt8189";
+
+	sound {
+		compatible = "mediatek,mt8189-rt5682s";
+		model = "mt8189_1019_rt5682s";
+		mediatek,platform = <&afe>;
+		audio-routing = "Headphone Jack", "HPOL",
+				"Headphone Jack", "HPOR",
+				"IN1P", "Headset Mic",
+				"Ext Spk", "Speaker";
+
+		dai-link-0 {
+			link-name = "I2SOUT1_BE";
+			mediatek,clk-provider = "cpu";
+
+			codec {
+				sound-dai = <&rt1019p>;
+			};
+		};
+
+		dai-link-1 {
+			link-name = "I2SOUT0_BE";
+			mediatek,clk-provider = "cpu";
+
+			codec {
+				sound-dai = <&rt5682s>;
+			};
+		};
+
+		dai-link-2 {
+			link-name = "I2SIN0_BE";
+			mediatek,clk-provider = "cpu";
+
+			codec {
+				sound-dai = <&rt5682s>;
+			};
+		};
+	};
+};
+
+/*
+ * Obiwan ships either an RT5682I or an RT5682S headset codec (selected by
+ * fw_config in ChromeOS). This unit's codec reads device ID 0x6749 at 0x1a,
+ * i.e. the RT5682S.
+ */
+&ap_i2c_aud {
+	rt5682s: audio-codec@1a {
+		compatible = "realtek,rt5682s";
+		reg = <0x1a>;
+		interrupts-extended = <&pio 4 IRQ_TYPE_EDGE_BOTH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&audio_codec_pins>;
+		AVDD-supply = <&mt6359_vio18_ldo_reg>;
+		DBVDD-supply = <&mt6359_vio18_ldo_reg>;
+		LDO1-IN-supply = <&mt6359_vio18_ldo_reg>;
+		MICVDD-supply = <&pp3300_z1>;
+		realtek,jd-src = <1>;
+		#sound-dai-cells = <0>;
+	};
+};

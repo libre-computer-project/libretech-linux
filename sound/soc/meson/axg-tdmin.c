@@ -86,7 +86,7 @@ axg_tdmin_get_tdm_stream(struct snd_soc_dapm_widget *w)
 	return snd_soc_dai_dma_data_get_capture(be);
 }
 
-static void axg_tdmin_enable(struct regmap *map)
+static void axg_tdmin_reset(struct regmap *map)
 {
 	/* Apply both reset */
 	regmap_update_bits(map, TDMIN_CTRL,
@@ -97,10 +97,6 @@ static void axg_tdmin_enable(struct regmap *map)
 			   TDMIN_CTRL_RST_OUT, TDMIN_CTRL_RST_OUT);
 	regmap_update_bits(map, TDMIN_CTRL,
 			   TDMIN_CTRL_RST_IN,  TDMIN_CTRL_RST_IN);
-
-	/* Actually enable tdmin */
-	regmap_update_bits(map, TDMIN_CTRL,
-			   TDMIN_CTRL_ENABLE, TDMIN_CTRL_ENABLE);
 }
 
 static void axg_tdmin_disable(struct regmap *map)
@@ -219,7 +215,9 @@ static const struct snd_soc_component_driver axg_tdmin_component_drv = {
 static const struct axg_tdm_formatter_ops axg_tdmin_ops = {
 	.get_stream	= axg_tdmin_get_tdm_stream,
 	.prepare	= axg_tdmin_prepare,
-	.enable		= axg_tdmin_enable,
+	.reset		= axg_tdmin_reset,
+	.enable_reg	= TDMIN_CTRL,
+	.enable_mask	= TDMIN_CTRL_ENABLE,
 	.disable	= axg_tdmin_disable,
 };
 
@@ -230,6 +228,7 @@ static const struct axg_tdm_formatter_driver axg_tdmin_drv = {
 	.quirks		= &(const struct axg_tdm_formatter_hw) {
 		.skew_offset	= 3,
 	},
+	.reset_on_stop	= true,
 };
 
 static const struct of_device_id axg_tdmin_of_match[] = {

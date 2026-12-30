@@ -786,7 +786,13 @@ static const int rk3368_vop_intrs[] = {
 	LINE_FLAG_INTR,
 	0,
 	BUS_ERROR_INTR,
-	0, 0, 0, 0, 0, 0, 0,
+	WIN0_EMPTY_INTR,
+	WIN1_EMPTY_INTR,
+	WIN2_EMPTY_INTR,
+	WIN3_EMPTY_INTR,
+	HWC_EMPTY_INTR,
+	POST_BUF_EMPTY_INTR,
+	0,
 	DSP_HOLD_VALID_INTR,
 };
 
@@ -890,6 +896,7 @@ static const struct vop_intr rk3366_vop_intr = {
 	.status = VOP_REG_MASK_SYNC(RK3366_INTR_STATUS0, 0xffff, 0),
 	.enable = VOP_REG_MASK_SYNC(RK3366_INTR_EN0, 0xffff, 0),
 	.clear = VOP_REG_MASK_SYNC(RK3366_INTR_CLEAR0, 0xffff, 0),
+	.raw_status = VOP_REG(RK3366_INTR_RAW_STATUS0, 0xffff, 0),
 };
 
 static const struct vop_data rk3366_vop = {
@@ -1042,6 +1049,36 @@ static const struct vop_afbc rk3399_vop_afbc = {
 	.hreg_block_split = VOP_REG(RK3399_AFBCD0_CTRL, 0x1, 21),
 	.hdr_ptr = VOP_REG(RK3399_AFBCD0_HDR_PTR, 0xffffffff, 0),
 	.pic_size = VOP_REG(RK3399_AFBCD0_PIC_SIZE, 0xffffffff, 0),
+	.max_width = 2560,
+};
+
+/*
+ * VOP_BIG writeback. Field layout from Rockchip's 4.4 BSP framebuffer
+ * driver (drivers/video/rockchip/lcdc/rk322x_lcdc.h on rockchip-linux/kernel
+ * develop-4.4), which enables writeback for VOP_RK3399 only:
+ *   WB_CTRL0 wb_en [0], wb_fmt [3:1], wb_rgb2yuv_en [5], wb_rgb2yuv_mode [6],
+ *   wb_xpsd_bil_en [7] (1: the horizontal bilinear scaler on), wb_ythrow_en [8]
+ *   (keep the even rows: half height);
+ *   WB_CTRL1 wb_width [11:0], wb_xpsd_bil_factor [29:16] (src_w << 12 / dst_w);
+ *   INTR_*1 [12] YRGB FIFO full, [13] UV FIFO full, [14] DMA finish.
+ * Verified by hand on VOP_BIG: RGB565 output bit-exact against its source,
+ * through the VOP's IOMMU; wb_fmt 4 with rgb2yuv is NV12 (the BSP's value 8
+ * does not fit the field), luma within 0.6 of BT.601 limited range.
+ */
+static const struct vop_wb rk3399_vop_wb = {
+	.enable = VOP_REG(RK3399_WB_CTRL0, 0x1, 0),
+	.format = VOP_REG(RK3399_WB_CTRL0, 0x7, 1),
+	.rgb2yuv_en = VOP_REG(RK3399_WB_CTRL0, 0x1, 5),
+	.rgb2yuv_mode = VOP_REG(RK3399_WB_CTRL0, 0x1, 6),
+	.xpsd_bil_en = VOP_REG(RK3399_WB_CTRL0, 0x1, 7),
+	.ythrow_en = VOP_REG(RK3399_WB_CTRL0, 0x1, 8),
+	.width = VOP_REG(RK3399_WB_CTRL1, 0xfff, 0),
+	.xpsd_bil_factor = VOP_REG(RK3399_WB_CTRL1, 0x3fff, 16),
+	.yrgb_mst = VOP_REG(RK3399_WB_YRGB_MST, 0xffffffff, 0),
+	.cbr_mst = VOP_REG(RK3399_WB_CBR_MST, 0xffffffff, 0),
+	.intr_clear = VOP_REG_MASK_SYNC(RK3399_INTR_CLEAR1, 0xffff, 0),
+	.intr_raw = VOP_REG(RK3399_INTR_RAW_STATUS1, 0xffff, 0),
+	.max_width = 0xfff,
 };
 
 static const struct vop_data rk3399_vop_big = {
@@ -1052,12 +1089,15 @@ static const struct vop_data rk3399_vop_big = {
 	.modeset = &rk3288_modeset,
 	.output = &rk3399_output,
 	.afbc = &rk3399_vop_afbc,
+	.wb = &rk3399_vop_wb,
 	.misc = &rk3368_misc,
 	.win = rk3399_vop_win_data,
 	.win_size = ARRAY_SIZE(rk3399_vop_win_data),
 	.win_yuv2yuv = rk3399_vop_big_win_yuv2yuv_data,
 	.lut_size = 1024,
 	.max_output = { 4096, 2160 },
+	.ddr_floor_khz = 400000,
+	.ddr_switch_sync = true,
 };
 
 static const struct vop_win_data rk3399_vop_lit_win_data[] = {
@@ -1075,6 +1115,7 @@ static const struct vop_win_yuv2yuv_data rk3399_vop_lit_win_yuv2yuv_data[] = {
 
 static const struct vop_data rk3399_vop_lit = {
 	.version = VOP_VERSION(3, 6),
+	.feature = VOP_FEATURE_FIXED_DCLK,
 	.intr = &rk3366_vop_intr,
 	.common = &rk3399_common,
 	.modeset = &rk3288_modeset,
@@ -1085,6 +1126,7 @@ static const struct vop_data rk3399_vop_lit = {
 	.win_yuv2yuv = rk3399_vop_lit_win_yuv2yuv_data,
 	.lut_size = 256,
 	.max_output = { 2560, 1600 },
+	.ddr_floor_khz = 400000,
 };
 
 static const struct vop_win_data rk3228_vop_win_data[] = {
@@ -1155,14 +1197,41 @@ static const struct vop_intr rk3328_vop_intr = {
 	.status = VOP_REG_MASK_SYNC(RK3328_INTR_STATUS0, 0xffff, 0),
 	.enable = VOP_REG_MASK_SYNC(RK3328_INTR_EN0, 0xffff, 0),
 	.clear = VOP_REG_MASK_SYNC(RK3328_INTR_CLEAR0, 0xffff, 0),
+	.raw_status = VOP_REG(RK3328_INTR_RAW_STATUS0, 0xffff, 0),
+};
+
+/* The rk3399 window layout, plus the matrix select that rk3399 keeps elsewhere. */
+static const struct vop_win_phy rk3328_win_data = {
+	.scl = &rk3288_win_full_scl,
+	.data_formats = formats_win_full_10,
+	.nformats = ARRAY_SIZE(formats_win_full_10),
+	.format_modifiers = format_modifiers_win_full,
+	.enable = VOP_REG(RK3399_WIN0_CTRL0, 0x1, 0),
+	.format = VOP_REG(RK3399_WIN0_CTRL0, 0x7, 1),
+	.fmt_10 = VOP_REG(RK3399_WIN0_CTRL0, 0x1, 4),
+	.csc_mode = VOP_REG(RK3399_WIN0_CTRL0, 0x3, 10),
+	.rb_swap = VOP_REG(RK3399_WIN0_CTRL0, 0x1, 12),
+	.uv_swap = VOP_REG(RK3399_WIN0_CTRL0, 0x1, 15),
+	.x_mir_en = VOP_REG(RK3399_WIN0_CTRL0, 0x1, 21),
+	.y_mir_en = VOP_REG(RK3399_WIN0_CTRL0, 0x1, 22),
+	.act_info = VOP_REG(RK3399_WIN0_ACT_INFO, 0x1fff1fff, 0),
+	.dsp_info = VOP_REG(RK3399_WIN0_DSP_INFO, 0x0fff0fff, 0),
+	.dsp_st = VOP_REG(RK3399_WIN0_DSP_ST, 0x1fff1fff, 0),
+	.yrgb_mst = VOP_REG(RK3399_WIN0_YRGB_MST, 0xffffffff, 0),
+	.uv_mst = VOP_REG(RK3399_WIN0_CBR_MST, 0xffffffff, 0),
+	.yrgb_vir = VOP_REG(RK3399_WIN0_VIR, 0x3fff, 0),
+	.uv_vir = VOP_REG(RK3399_WIN0_VIR, 0x3fff, 16),
+	.src_alpha_ctl = VOP_REG(RK3399_WIN0_SRC_ALPHA_CTRL, 0xff, 0),
+	.dst_alpha_ctl = VOP_REG(RK3399_WIN0_DST_ALPHA_CTRL, 0xff, 0),
+	.channel = VOP_REG(RK3399_WIN0_CTRL2, 0xff, 0),
 };
 
 static const struct vop_win_data rk3328_vop_win_data[] = {
-	{ .base = 0xd0, .phy = &rk3399_win1_data,
+	{ .base = 0xd0, .phy = &rk3328_win_data,
 	  .type = DRM_PLANE_TYPE_PRIMARY },
-	{ .base = 0x1d0, .phy = &rk3399_win1_data,
+	{ .base = 0x1d0, .phy = &rk3328_win_data,
 	  .type = DRM_PLANE_TYPE_OVERLAY },
-	{ .base = 0x2d0, .phy = &rk3399_win1_data,
+	{ .base = 0x2d0, .phy = &rk3328_win_data,
 	  .type = DRM_PLANE_TYPE_CURSOR },
 };
 

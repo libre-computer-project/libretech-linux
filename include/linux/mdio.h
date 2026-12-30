@@ -10,6 +10,7 @@
 #include <linux/bitfield.h>
 #include <linux/mod_devicetable.h>
 
+struct fwnode_handle;
 struct gpio_desc;
 struct mii_bus;
 struct reset_control;
@@ -93,6 +94,8 @@ struct mdio_device *mdio_device_create(struct mii_bus *bus, int addr);
 int mdio_device_register(struct mdio_device *mdiodev);
 void mdio_device_remove(struct mdio_device *mdiodev);
 void mdio_device_reset(struct mdio_device *mdiodev, int value);
+int mdio_device_reset_fwnode(struct mii_bus *bus, int addr,
+			     struct fwnode_handle *fwnode);
 int mdio_driver_register(struct mdio_driver *drv);
 void mdio_driver_unregister(struct mdio_driver *drv);
 

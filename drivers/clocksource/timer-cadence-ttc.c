@@ -248,6 +248,17 @@ static int ttc_rate_change_clocksource_cb(struct notifier_block *nb,
 		u32 psv;
 		unsigned long factor, rate_low, rate_high;
 
+		/*
+		 * Store the clock control register for an abort before anything
+		 * can refuse: the clock framework sends ABORT_RATE_CHANGE to every
+		 * notifier, this one included when it is the one that refused, and
+		 * an abort must then restore the live value, not one left over
+		 * from an earlier change.
+		 */
+		ttccs->scale_clk_ctrl_reg_old =
+			readl_relaxed(ttccs->ttc.base_addr +
+			TTC_CLK_CNTRL_OFFSET);
+
 		if (ndata->new_rate > ndata->old_rate) {
 			factor = DIV_ROUND_CLOSEST(ndata->new_rate,
 					ndata->old_rate);
@@ -267,14 +278,6 @@ static int ttc_rate_change_clocksource_cb(struct notifier_block *nb,
 			return NOTIFY_BAD;
 
 		factor = __ilog2_u32(factor);
-
-		/*
-		 * store timer clock ctrl register so we can restore it in case
-		 * of an abort.
-		 */
-		ttccs->scale_clk_ctrl_reg_old =
-			readl_relaxed(ttccs->ttc.base_addr +
-			TTC_CLK_CNTRL_OFFSET);
 
 		psv = (ttccs->scale_clk_ctrl_reg_old &
 				TTC_CLK_CNTRL_PSV_MASK) >>

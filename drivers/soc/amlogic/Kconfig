@@ -36,4 +36,53 @@ config MESON_MX_SOCINFO
 	  Meson8b and Meson8m2 SoC family information about the type
 	  and version.
 
+config MESON_DMC_PORT_PRIORITY
+	bool "Amlogic Meson G12B DMC port priority"
+	depends on ARCH_MESON || COMPILE_TEST
+	default ARCH_MESON
+	help
+	  Apply the per-port DDR arbitration priorities a board's device tree
+	  lists (amlogic,port-priority) to the G12B memory controller at boot.
+	  Built-in so the priorities are live before any requester driver
+	  submits work; a board whose device tree lists no port is untouched.
+
+config MESON_GXL_DDR_PUB_MON
+	tristate "Amlogic GXL DDR PHY (PUB) VT telemetry monitor"
+	depends on ARCH_MESON || COMPILE_TEST
+	default ARCH_MESON
+	help
+	  Read-only sampler for the GXL DDR PHY voltage/temperature drift
+	  tracking state: per-delay-line-field statistics in debugfs and a
+	  tracepoint on every field change, so a memory fault can be read
+	  against what the PHY was doing.
+
+config MESON_DRAM_EYE
+	tristate "Amlogic G12A/G12B/SM1 DRAM write-DQS eye readout (debugfs)"
+	depends on (ARM64 && ARCH_MESON && HAVE_ARM_SMCCC && DEBUG_FS) || COMPILE_TEST
+	default m if ARCH_MESON
+	help
+	  Reads the trained DRAM write-DQS delays, and runs the quick +-6
+	  step check of them, through our TF-A's DRAM eye SiP call
+	  (AML_SM_DRAM_EYE, BL31 built with AML_DRAM_EYE=1), into
+	  /sys/kernel/debug/meson-dram-eye/. The kernel cannot read the DDR
+	  PHY itself: it is secure. Nothing loads the module on its own; on
+	  a BL31 without the service, loading it fails with -ENODEV.
+
+config MESON_GXL_DDR_PUB_MON_KUNIT_TEST
+	bool "KUnit tests for the GXL DDR PHY (PUB) VT telemetry monitor" if !KUNIT_ALL_TESTS
+	depends on MESON_GXL_DDR_PUB_MON && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests of the SC-mode reader: the seqcount copy of the block
+	  the AO Cortex-M3 publishes (torn/odd/zero seq, lost magic, field
+	  and change-ring unpacking), the rate clamp, block validation, the
+	  reset-ack wait and the read-path liveness gate, against a block in
+	  kernel memory; and of the hibernate restore's re-prove of the SC --
+	  every way into the block while it is outstanding answering -EBUSY,
+	  each refused answer taking the in-kernel sampler without touching
+	  the block, an acknowledged generation keeping SC mode, an
+	  unacknowledged one not, and the post-hibernation notifier doing
+	  nothing when .restore never armed it. Run with
+	  tools/testing/kunit/kunit.py run --kunitconfig=drivers/soc/amlogic --arch=x86_64
+
 endmenu

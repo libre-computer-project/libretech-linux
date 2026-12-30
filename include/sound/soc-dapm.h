@@ -584,6 +584,7 @@ struct snd_soc_dapm_context {
 	enum snd_soc_bias_level bias_level;
 
 	bool idle_bias;				/* Use BIAS_OFF instead of STANDBY when false */
+	bool pm_ref;				/* holds a runtime PM reference on the device */
 
 	struct device *dev;			/* from parent - for debug */ /* REMOVE ME */
 	struct snd_soc_component *component;	/* parent component */

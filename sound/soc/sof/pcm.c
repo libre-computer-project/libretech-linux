@@ -714,6 +714,15 @@ static int sof_pcm_probe(struct snd_soc_component *component)
 pm_error:
 	pm_runtime_put_autosuspend(component->dev);
 
+	/*
+	 * A failed load can leave pipelines set up in the DSP, and the
+	 * component is not removed after a failed probe: suspend the DSP
+	 * now, as sof_pcm_remove() does, so the next load starts on
+	 * freshly booted firmware.
+	 */
+	if (ret < 0)
+		pm_runtime_suspend(component->dev);
+
 	return ret;
 }
 
@@ -721,6 +730,13 @@ static void sof_pcm_remove(struct snd_soc_component *component)
 {
 	/* remove topology */
 	snd_soc_tplg_component_remove(component);
+
+	/*
+	 * The DSP still holds the pipelines the topology set up. Suspend it now
+	 * rather than after the autosuspend delay, so a card that binds again
+	 * at once loads its topology into freshly booted firmware.
+	 */
+	pm_runtime_suspend(component->dev);
 }
 
 static int sof_pcm_ack(struct snd_soc_component *component,

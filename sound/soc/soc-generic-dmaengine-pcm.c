@@ -256,11 +256,22 @@ static int dmaengine_pcm_new(struct snd_soc_component *component,
 			return -EINVAL;
 		}
 
-		snd_pcm_set_managed_buffer(substream,
-				SNDRV_DMA_TYPE_DEV_IRAM,
-				dmaengine_dma_dev(pcm, substream),
-				prealloc_buffer_size,
-				max_buffer_size);
+		if (i == SNDRV_PCM_STREAM_CAPTURE &&
+		    (pcm->flags & SND_DMAENGINE_PCM_FLAG_CACHED_CAPTURE)) {
+			snd_pcm_set_managed_buffer(substream,
+					SNDRV_DMA_TYPE_NONCOHERENT,
+					dmaengine_dma_dev(pcm, substream),
+					prealloc_buffer_size,
+					max_buffer_size);
+			/* dmaengine_pcm_sync_capture() does it */
+			substream->dma_buffer.dev.need_sync = false;
+		} else {
+			snd_pcm_set_managed_buffer(substream,
+					SNDRV_DMA_TYPE_DEV_IRAM,
+					dmaengine_dma_dev(pcm, substream),
+					prealloc_buffer_size,
+					max_buffer_size);
+		}
 
 		if (!dmaengine_pcm_can_report_residue(dev, pcm->chan[i]))
 			pcm->flags |= SND_DMAENGINE_PCM_FLAG_NO_RESIDUE;
@@ -275,16 +286,97 @@ static int dmaengine_pcm_new(struct snd_soc_component *component,
 	return 0;
 }
 
+static bool dmaengine_pcm_cached_capture(struct dmaengine_pcm *pcm,
+					 struct snd_pcm_substream *substream)
+{
+	return substream->stream == SNDRV_PCM_STREAM_CAPTURE &&
+	       (pcm->flags & SND_DMAENGINE_PCM_FLAG_CACHED_CAPTURE);
+}
+
+/*
+ * With FLAG_CACHED_CAPTURE the capture buffer is cached and the DMA does not
+ * snoop. ALSA's explicit sync is left off: it covers the whole buffer each
+ * time, it turns off the status and control mmap, and a program that gets the
+ * position with a plain SYNC_PTR never asks for it and would read old samples.
+ * What the DMA wrote since the last call is made visible to the CPU before the
+ * new position is reported instead.
+ */
+static void dmaengine_pcm_sync_capture(struct dmaengine_pcm *pcm,
+				       struct snd_pcm_substream *substream,
+				       unsigned int pos)
+{
+	struct snd_dma_buffer *dmab = snd_pcm_get_dma_buf(substream);
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	size_t size = runtime->dma_bytes;
+	unsigned int last = pcm->capture_sync_pos;
+	dma_addr_t addr = runtime->dma_addr;
+	struct device *dev = dmab->dev.dev;
+
+	if (pos >= size)
+		pos = 0;
+
+	if (runtime->no_period_wakeup) {
+		/* with no interrupt a whole lap can go by unseen */
+		dma_sync_single_range_for_cpu(dev, addr, 0, size,
+					      DMA_FROM_DEVICE);
+	} else if (pos > last) {
+		dma_sync_single_range_for_cpu(dev, addr, last, pos - last,
+					      DMA_FROM_DEVICE);
+	} else if (pos < last) {
+		dma_sync_single_range_for_cpu(dev, addr, last, size - last,
+					      DMA_FROM_DEVICE);
+		if (pos)
+			dma_sync_single_range_for_cpu(dev, addr, 0, pos,
+						      DMA_FROM_DEVICE);
+	}
+
+	pcm->capture_sync_pos = pos;
+}
+
+static int dmaengine_pcm_prepare(struct snd_soc_component *component,
+				 struct snd_pcm_substream *substream)
+{
+	struct dmaengine_pcm *pcm = soc_component_to_pcm(component);
+	struct snd_dma_buffer *dmab;
+
+	if (!dmaengine_pcm_cached_capture(pcm, substream))
+		return 0;
+
+	/* a buffer allocated at hw_params asked for ALSA's sync again */
+	dmab = snd_pcm_get_dma_buf(substream);
+	dmab->dev.need_sync = false;
+
+	/*
+	 * Hand the buffer to the device, so that lines the CPU left dirty,
+	 * such as the zeroes ALSA fills it with, cannot be evicted on top of
+	 * new samples later.
+	 */
+	dma_sync_single_for_device(dmab->dev.dev, substream->runtime->dma_addr,
+				   substream->runtime->dma_bytes,
+				   DMA_FROM_DEVICE);
+	pcm->capture_sync_pos = 0;
+
+	return 0;
+}
+
 static snd_pcm_uframes_t dmaengine_pcm_pointer(
 	struct snd_soc_component *component,
 	struct snd_pcm_substream *substream)
 {
 	struct dmaengine_pcm *pcm = soc_component_to_pcm(component);
+	snd_pcm_uframes_t pos;
 
 	if (pcm->flags & SND_DMAENGINE_PCM_FLAG_NO_RESIDUE)
-		return snd_dmaengine_pcm_pointer_no_residue(substream);
+		pos = snd_dmaengine_pcm_pointer_no_residue(substream);
 	else
-		return snd_dmaengine_pcm_pointer(substream);
+		pos = snd_dmaengine_pcm_pointer(substream);
+
+	if (dmaengine_pcm_cached_capture(pcm, substream))
+		dmaengine_pcm_sync_capture(pcm, substream,
+					   frames_to_bytes(substream->runtime,
+							   pos));
+
+	return pos;
 }
 
 static int dmaengine_copy(struct snd_soc_component *component,
@@ -330,6 +422,7 @@ static const struct snd_soc_component_driver dmaengine_pcm_component = {
 	.open		= dmaengine_pcm_open,
 	.close		= dmaengine_pcm_close,
 	.hw_params	= dmaengine_pcm_hw_params,
+	.prepare	= dmaengine_pcm_prepare,
 	.trigger	= dmaengine_pcm_trigger,
 	.pointer	= dmaengine_pcm_pointer,
 	.pcm_construct	= dmaengine_pcm_new,
@@ -342,6 +435,7 @@ static const struct snd_soc_component_driver dmaengine_pcm_component_process = {
 	.open		= dmaengine_pcm_open,
 	.close		= dmaengine_pcm_close,
 	.hw_params	= dmaengine_pcm_hw_params,
+	.prepare	= dmaengine_pcm_prepare,
 	.trigger	= dmaengine_pcm_trigger,
 	.pointer	= dmaengine_pcm_pointer,
 	.copy		= dmaengine_copy,

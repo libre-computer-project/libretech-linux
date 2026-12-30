@@ -39,12 +39,17 @@ int of_reserved_mem_device_init_by_name(struct device *dev,
 					const char *name);
 void of_reserved_mem_device_release(struct device *dev);
 
+int devm_of_reserved_mem_device_init(struct device *dev);
+
 struct reserved_mem *of_reserved_mem_lookup(struct device_node *np);
 int of_reserved_mem_region_to_resource(const struct device_node *np,
 				       unsigned int idx, struct resource *res);
 int of_reserved_mem_region_to_resource_byname(const struct device_node *np,
 					      const char *name, struct resource *res);
 int of_reserved_mem_region_count(const struct device_node *np);
+
+void __init of_reserved_mem_warn_bad_dram(phys_addr_t base, phys_addr_t size,
+					  bool from_efi);
 
 #else
 
@@ -65,6 +70,11 @@ static inline int of_reserved_mem_device_init_by_name(struct device *dev,
 }
 
 static inline void of_reserved_mem_device_release(struct device *pdev) { }
+
+static inline int devm_of_reserved_mem_device_init(struct device *dev)
+{
+	return -EOPNOTSUPP;
+}
 
 static inline struct reserved_mem *of_reserved_mem_lookup(struct device_node *np)
 {
@@ -89,6 +99,10 @@ static inline int of_reserved_mem_region_count(const struct device_node *np)
 {
 	return 0;
 }
+
+static inline void of_reserved_mem_warn_bad_dram(phys_addr_t base,
+						 phys_addr_t size,
+						 bool from_efi) { }
 #endif
 
 /**

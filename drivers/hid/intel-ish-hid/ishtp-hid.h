@@ -75,6 +75,7 @@ struct report_list {
 #define	HOSTIF_GET_INPUT_REPORT			4
 #define	HOSTIF_PUBLISH_INPUT_REPORT		5
 #define	HOSTIF_PUBLISH_INPUT_REPORT_LIST	6
+#define	HOSTIF_RAW_REQUEST			7	/* to one sensor, by LUID */
 #define	HOSTIF_DM_COMMAND_BASE			32
 #define	HOSTIF_DM_ENUM_DEVICES			33
 #define	HOSTIF_DM_ADD_DEVICE			34
@@ -140,6 +141,8 @@ struct ishtp_cl_data {
 	struct work_struct work;
 	struct work_struct resume_work;
 	struct ishtp_cl_device *cl_device;
+
+	struct ishtp_ev620 *ev620;
 };
 
 /**
@@ -177,5 +180,12 @@ int ishtp_hid_probe(unsigned int cur_hid_dev,
 void ishtp_hid_remove(struct ishtp_cl_data *client_data);
 int ishtp_hid_link_ready_wait(struct ishtp_cl_data *client_data);
 void ishtp_hid_wakeup(struct hid_device *hid);
+
+/* Egis EV620 vision sensor firmware loading (ishtp-ev620.c) */
+int ishtp_ev620_init(struct ishtp_cl_data *client_data);
+void ishtp_ev620_kick(struct ishtp_cl_data *client_data);
+void ishtp_ev620_stop(struct ishtp_cl_data *client_data);
+void ishtp_ev620_rx(struct ishtp_cl_data *client_data,
+		    const struct hostif_msg *msg, size_t len);
 
 #endif	/* ISHTP_HID__H */

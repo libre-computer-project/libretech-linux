@@ -1,0 +1,19 @@
+What:		/sys/devices/platform/.../<addr>.ir/wakeup_list
+Date:		Nov 2026
+KernelVersion:	6.18
+Contact:	Da Xue <da@libre.computer>
+Description:
+		The frames that wake the system from deep sleep or power off
+		through this receiver, one "code/mask" pair in hex per line;
+		empty when IR does not wake the system. Present only where the
+		always-on firmware takes the list (SCMI lc-wake-cfg).
+
+		At boot it is the list the bootloader set, of up to four
+		entries; /sys/class/rc/rcN/wakeup_protocols, wakeup_filter and
+		wakeup_filter_mask show its first. A write to one of them
+		replaces the whole list with that one filter.
+
+		The device's power/wakeup is "enabled" when the list gains its
+		first entry and "disabled" when it loses its last. Writing
+		"disabled" vetoes IR wake and keeps the list: it is sent empty
+		for each sleep.

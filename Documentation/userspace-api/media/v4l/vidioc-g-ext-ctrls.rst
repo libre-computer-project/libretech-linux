@@ -247,6 +247,18 @@ still cause this situation.
       - ``p_mpeg2_quantisation``
       - A pointer to a struct :c:type:`v4l2_ctrl_mpeg2_quantisation`. Valid if this control is
         of type ``V4L2_CTRL_TYPE_MPEG2_QUANTISATION``.
+    * - struct :c:type:`v4l2_ctrl_mpeg4_sequence` *
+      - ``p_mpeg4_sequence``
+      - A pointer to a struct :c:type:`v4l2_ctrl_mpeg4_sequence`. Valid if this control is
+        of type ``V4L2_CTRL_TYPE_MPEG4_SEQUENCE``.
+    * - struct :c:type:`v4l2_ctrl_mpeg4_picture` *
+      - ``p_mpeg4_picture``
+      - A pointer to a struct :c:type:`v4l2_ctrl_mpeg4_picture`. Valid if this control is
+        of type ``V4L2_CTRL_TYPE_MPEG4_PICTURE``.
+    * - struct :c:type:`v4l2_ctrl_mpeg4_quantisation` *
+      - ``p_mpeg4_quantisation``
+      - A pointer to a struct :c:type:`v4l2_ctrl_mpeg4_quantisation`. Valid if this control is
+        of type ``V4L2_CTRL_TYPE_MPEG4_QUANTISATION``.
     * - struct :c:type:`v4l2_ctrl_vp9_compressed_hdr` *
       - ``p_vp9_compressed_hdr_probs``
       - A pointer to a struct :c:type:`v4l2_ctrl_vp9_compressed_hdr`. Valid if this

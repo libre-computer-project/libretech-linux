@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Libre Computer MED-MT83-ACE (MT8385 / Genio 500, MT8183 die).
+ *
+ * Compatibility wrapper for V0.1: keeps the unsuffixed mt8183-med-mt83-ace.dtb
+ * target producing the V0.1 hardware description with the generic model and
+ * compatible strings so existing scripts and FIT images continue unchanged.
+ * Revision-specific builds use mt8183-med-mt83-ace-v01.dts and
+ * mt8183-med-mt83-ace-v02.dts.
+ */
+
+#include "mt8183-med-mt83-ace-v01.dts"
+
+/ {
+	model = "Libre Computer MED-MT83-ACE";
+	compatible = "libretech,med-mt83-ace", "mediatek,mt8183";
+};

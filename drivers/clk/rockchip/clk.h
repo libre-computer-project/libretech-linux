@@ -158,6 +158,7 @@ struct clk;
 #define RK3328_CLKSEL_CON(x)		((x) * 0x4 + 0x100)
 #define RK3328_CLKGATE_CON(x)		((x) * 0x4 + 0x200)
 #define RK3328_GRFCLKSEL_CON(x)		((x) * 0x4 + 0x100)
+#define RK3328_GLB_RST_ST		0x94
 #define RK3328_GLB_SRST_FST		0x9c
 #define RK3328_GLB_SRST_SND		0x98
 #define RK3328_SOFTRST_CON(x)		((x) * 0x4 + 0x300)

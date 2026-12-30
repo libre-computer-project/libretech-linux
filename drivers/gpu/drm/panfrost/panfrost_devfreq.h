@@ -7,14 +7,38 @@
 #include <linux/devfreq.h>
 #include <linux/spinlock.h>
 #include <linux/ktime.h>
+#include <linux/workqueue.h>
 
 struct devfreq;
 struct thermal_cooling_device;
 
 struct panfrost_device;
 
+/*
+ * Load check interval. Longer than one 60 Hz frame, so that a single frame at
+ * the lowest clock does not look like a full load.
+ */
+#define PANFROST_POLLING_MS 25
+
+/*
+ * Idle time before suspend. Longer than one 60 Hz frame, so that steady drawing
+ * does not suspend. No shorter than the polling interval: polling starts over
+ * at every resume, so if the GPU suspended between frames before the first
+ * poll, the clock would never change.
+ */
+#define PANFROST_AUTOSUSPEND_MS 30
+
+/*
+ * Time from a resume to an extra load check. Longer than a light frame takes at
+ * the lowest clock, so that only a heavy one raises the clock early.
+ */
+#define PANFROST_WAKE_CHECK_MS 12
+
 struct panfrost_devfreq {
 	struct devfreq *devfreq;
+	struct delayed_work wake_work;
+	bool early_check; /* wake_work is reading the load; under devfreq->lock */
+	bool last_empty; /* no job ran in the last polling window */
 	struct thermal_cooling_device *cooling;
 	struct devfreq_simple_ondemand_data gov_data;
 	bool opp_of_table_added;

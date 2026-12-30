@@ -21,6 +21,7 @@ SECTIONS
     COMMON_DISCARDS
     *(.ARM.exidx*)
     *(.ARM.extab*)
+    *(.modinfo)
     *(.note.*)
     *(.rel.*)
     *(.printk_index)
@@ -130,6 +131,15 @@ SECTIONS
 
   . = ALIGN(8);		/* the stack must be 64-bit aligned */
   .stack		: { *(.stack) }
+
+  /*
+   * head.S puts the decompressor's malloc area right above the stack
+   * (sp + MALLOC_SIZE), so the PE/COFF image must cover it: an EFI loader
+   * sizes the allocation from SizeOfImage, and anything it places in those
+   * pages afterwards (the stub's memory map, say) is overwritten while
+   * the kernel decompresses.
+   */
+  . += MALLOC_SIZE;
 
   PROVIDE(__pecoff_data_size = ALIGN(512) - ADDR(.data));
   PROVIDE(__pecoff_end = ALIGN(512));

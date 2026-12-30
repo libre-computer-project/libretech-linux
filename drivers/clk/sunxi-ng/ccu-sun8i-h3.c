@@ -4,10 +4,14 @@
  */
 
 #include <linux/clk-provider.h>
+#include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/seq_file.h>
 
 #include "ccu_common.h"
 #include "ccu_reset.h"
@@ -275,8 +279,12 @@ static SUNXI_CCU_GATE(bus_de_clk,	"bus-de",	"ahb1",
 		      0x064, BIT(12), 0);
 static SUNXI_CCU_GATE(bus_gpu_clk,	"bus-gpu",	"ahb1",
 		      0x064, BIT(20), 0);
+/*
+ * The msgbox carries TF-A's SCPI calls to crust, the AR100 firmware; a board
+ * that runs crust reserves the msgbox node, so no OS driver holds this gate.
+ */
 static SUNXI_CCU_GATE(bus_msgbox_clk,	"bus-msgbox",	"ahb1",
-		      0x064, BIT(21), 0);
+		      0x064, BIT(21), CLK_IS_CRITICAL);
 static SUNXI_CCU_GATE(bus_spinlock_clk,	"bus-spinlock",	"ahb1",
 		      0x064, BIT(22), 0);
 
@@ -1000,7 +1008,7 @@ static const struct ccu_reset_map sun50i_h5_ccu_resets[] = {
 	[RST_BUS_UART2]		=  { 0x2d8, BIT(18) },
 	[RST_BUS_UART3]		=  { 0x2d8, BIT(19) },
 	[RST_BUS_SCR0]		=  { 0x2d8, BIT(20) },
-	[RST_BUS_SCR1]		=  { 0x2d8, BIT(20) },
+	[RST_BUS_SCR1]		=  { 0x2d8, BIT(21) },
 };
 
 static const struct sunxi_ccu_desc sun8i_h3_ccu_desc = {
@@ -1035,7 +1043,40 @@ static struct ccu_mux_nb sun8i_h3_cpu_nb = {
 	.cm		= &cpux_clk.mux,
 	.delay_us	= 1, /* > 8 clock cycles at 24 MHz */
 	.bypass_index	= 1, /* index of 24 MHz oscillator */
+	.pll		= &pll_cpux_clk.common,
 };
+
+#define SUN8I_H3_PS_CTRL_REG		0x300
+#define SUN8I_H3_PS_CTRL_DET_FIN	BIT(7)
+#define SUN8I_H3_PS_CTRL_OSC_SHIFT	4
+#define SUN8I_H3_PS_CTRL_TIME_SHIFT	1
+#define SUN8I_H3_PS_CTRL_MOD_EN		BIT(0)
+#define SUN8I_H3_PS_CNT_REG		0x304
+
+static int sun8i_h3_ps_debugfs_show(struct seq_file *seq, void *v)
+{
+	void __iomem *reg = seq->private;
+	static const char * const names[] = { "SVT", "LVT", "ULVT" };
+	u32 val, cnt;
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		writel(SUN8I_H3_PS_CTRL_DET_FIN, reg + SUN8I_H3_PS_CTRL_REG);
+		writel(((i + 1) << SUN8I_H3_PS_CTRL_OSC_SHIFT) |
+		       (7 << SUN8I_H3_PS_CTRL_TIME_SHIFT) |
+		       SUN8I_H3_PS_CTRL_MOD_EN,
+		       reg + SUN8I_H3_PS_CTRL_REG);
+		ret = readl_poll_timeout(reg + SUN8I_H3_PS_CTRL_REG, val,
+					 val & SUN8I_H3_PS_CTRL_DET_FIN,
+					 50, 10000);
+		cnt = readl(reg + SUN8I_H3_PS_CNT_REG) & 0xffff;
+		writel(SUN8I_H3_PS_CTRL_DET_FIN, reg + SUN8I_H3_PS_CTRL_REG);
+		seq_printf(seq, "%s=%u%s", names[i], ret ? 0 : cnt,
+			   i + 1 < ARRAY_SIZE(names) ? " " : "\n");
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sun8i_h3_ps_debugfs);
 
 static int sun8i_h3_ccu_probe(struct platform_device *pdev)
 {
@@ -1061,12 +1102,22 @@ static int sun8i_h3_ccu_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/* Let set_rate park the CPU itself, with interrupts off */
+	pll_cpux_clk.common.cpu_mux = &sun8i_h3_cpu_nb;
+
 	/* Gate then ungate PLL CPU after any rate changes */
 	ccu_pll_notifier_register(&sun8i_h3_pll_cpu_nb);
 
 	/* Reparent CPU during PLL CPU rate changes */
 	ccu_mux_notifier_register(pll_cpux_clk.common.hw.clk,
 				  &sun8i_h3_cpu_nb);
+
+	if (IS_ENABLED(CONFIG_DEBUG_FS)) {
+		struct dentry *dir = debugfs_create_dir("sun8i-h3-ccu", NULL);
+
+		debugfs_create_file("process_sensor", 0444, dir, reg,
+				    &sun8i_h3_ps_debugfs_fops);
+	}
 
 	return 0;
 }

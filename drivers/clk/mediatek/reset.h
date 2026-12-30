@@ -38,6 +38,8 @@ enum mtk_reset_version {
  * @rst_idx_map:Pointer to an array containing ids if input argument is index.
  *		This array is not necessary if our input argument does not mean index.
  * @rst_idx_map_nr: Quantity of reset index map.
+ * @rst_pulse_us: Minimum time in microseconds a reset is held asserted by the
+ *		  reset (pulse) operation. Zero deasserts it right away.
  */
 struct mtk_clk_rst_desc {
 	enum mtk_reset_version version;
@@ -45,6 +47,7 @@ struct mtk_clk_rst_desc {
 	u32 rst_bank_nr;
 	u16 *rst_idx_map;
 	u32 rst_idx_map_nr;
+	u32 rst_pulse_us;
 };
 
 /**
@@ -60,11 +63,11 @@ struct mtk_clk_rst_data {
 };
 
 /**
- * mtk_register_reset_controller - Register mediatek clock reset controller with device
- * @np: Pointer to device.
+ * mtk_register_reset_controller_with_dev - Register a MediaTek reset controller
+ * @dev: Device used to manage the reset controller resources.
  * @desc: Constant pointer to description of clock reset.
  *
- * Return: 0 on success and errorno otherwise.
+ * Return: 0 on success, negative errno otherwise.
  */
 int mtk_register_reset_controller_with_dev(struct device *dev,
 					   const struct mtk_clk_rst_desc *desc);

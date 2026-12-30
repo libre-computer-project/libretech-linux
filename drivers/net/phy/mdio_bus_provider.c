@@ -299,8 +299,8 @@ int __mdiobus_register(struct mii_bus *bus, struct module *owner)
 		return -EINVAL;
 
 	if (bus->parent && bus->parent->of_node)
-		bus->parent->of_node->fwnode.flags |=
-					FWNODE_FLAG_NEEDS_CHILD_BOUND_ON_ADD;
+		fwnode_set_flag(&bus->parent->of_node->fwnode,
+				FWNODE_FLAG_NEEDS_CHILD_BOUND_ON_ADD);
 
 	WARN(bus->state != MDIOBUS_ALLOCATED &&
 	     bus->state != MDIOBUS_UNREGISTERED,
@@ -419,6 +419,13 @@ void mdiobus_unregister(struct mii_bus *bus)
 		gpiod_set_value_cansleep(bus->reset_gpiod, 1);
 
 	device_del(&bus->dev);
+
+	/* A mux on this bus checks under mdio_lock that it is still registered.
+	 * Wait for an access that did so in time, as the caller frees what the
+	 * accessors use next.
+	 */
+	mutex_lock(&bus->mdio_lock);
+	mutex_unlock(&bus->mdio_lock);
 }
 EXPORT_SYMBOL(mdiobus_unregister);
 

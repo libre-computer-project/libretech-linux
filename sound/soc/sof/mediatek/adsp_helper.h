@@ -16,8 +16,10 @@ struct mtk_adsp_chip_info {
 	phys_addr_t pa_sram;
 	phys_addr_t pa_dram; /* adsp dram physical base */
 	phys_addr_t pa_cfgreg;
+	phys_addr_t pa_dma; /* host DMA pool, memory-region 0 (mt8186) */
 	u32 sramsize;
 	u32 dramsize;
+	u32 dmasize;
 	u32 cfgregsize;
 	void __iomem *va_sram; /* corresponding to pa_sram */
 	void __iomem *va_dram; /* corresponding to pa_dram */

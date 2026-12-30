@@ -9,6 +9,7 @@
 #include <linux/kernel.h>
 #include <linux/err.h>
 #include <linux/init.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
@@ -25,6 +26,7 @@
 #include <linux/perf_event.h>
 
 #include <soc/rockchip/rockchip_grf.h>
+#include <soc/rockchip/rk3328_grf.h>
 #include <soc/rockchip/rk3399_grf.h>
 #include <soc/rockchip/rk3568_grf.h>
 #include <soc/rockchip/rk3588_grf.h>
@@ -124,6 +126,12 @@ static int rockchip_dfi_ddrtype_to_ctrl(struct rockchip_dfi *dfi, u32 *ctrl)
 	u32 ddrmon_ver;
 
 	switch (dfi->ddr_type) {
+	case ROCKCHIP_DDRTYPE_DDR4:
+		*ctrl = FIELD_PREP_WM16(DDRMON_CTRL_DDR4, 1) |
+			FIELD_PREP_WM16(DDRMON_CTRL_LPDDR23, 0) |
+			FIELD_PREP_WM16(DDRMON_CTRL_LPDDR4, 0) |
+			FIELD_PREP_WM16(DDRMON_CTRL_LPDDR5, 0);
+		break;
 	case ROCKCHIP_DDRTYPE_LPDDR2:
 	case ROCKCHIP_DDRTYPE_LPDDR3:
 		*ctrl = FIELD_PREP_WM16(DDRMON_CTRL_LPDDR23, 1) |
@@ -312,7 +320,13 @@ static int rockchip_dfi_get_event(struct devfreq_event_dev *edev,
 		}
 	}
 
-	edata->load_count = access * 4;
+	/*
+	 * One access moves burst_len beats, two per clock: burst_len / 2 busy
+	 * clocks. The old fixed 4 is BL8 (DDR3/LPDDR2/3) and reads an LPDDR4
+	 * (BL16) bus as half as busy as it is -- an RK3399 LPDDR4 board under a
+	 * memory-bound load measured 14-16 % at 200 MHz and never left it.
+	 */
+	edata->load_count = access * (dfi->burst_len ? dfi->burst_len / 2 : 4);
 	edata->total_count = clock_cycles;
 
 	dfi->last_event_count = count;
@@ -683,18 +697,6 @@ static int rockchip_ddr_perf_init(struct rockchip_dfi *dfi)
 
 	hrtimer_setup(&dfi->timer, rockchip_dfi_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 
-	switch (dfi->ddr_type) {
-	case ROCKCHIP_DDRTYPE_LPDDR2:
-	case ROCKCHIP_DDRTYPE_LPDDR3:
-		dfi->burst_len = 8;
-		break;
-	case ROCKCHIP_DDRTYPE_LPDDR4:
-	case ROCKCHIP_DDRTYPE_LPDDR4X:
-	case ROCKCHIP_DDRTYPE_LPDDR5:
-		dfi->burst_len = 16;
-		break;
-	}
-
 	if (!dfi->count_multiplier)
 		dfi->count_multiplier = 1;
 
@@ -807,7 +809,32 @@ static int rk3588_dfi_init(struct rockchip_dfi *dfi)
 	return 0;
 };
 
+/*
+ * The RK3328 keeps the loader's DRAM word (same layout as the RK3399's
+ * PMUGRF_OS_REG2) in GRF_OS_REG2, so its "rockchip,pmu" is the GRF. One
+ * channel; the DDRMON's clock (clk_ddrmon, xin24m) is always on and has no
+ * clock ID.
+ */
+static int rk3328_dfi_init(struct rockchip_dfi *dfi)
+{
+	u32 val;
+
+	regmap_read(dfi->regmap_pmu, RK3328_GRF_OS_REG2, &val);
+	dfi->ddr_type = FIELD_GET(RK3399_PMUGRF_OS_REG2_DDRTYPE, val);
+
+	dfi->channel_mask = BIT(0);
+	dfi->max_channels = 1;
+
+	dfi->buswidth[0] = FIELD_GET(RK3399_PMUGRF_OS_REG2_BW_CH0, val) == 0 ? 4 : 2;
+
+	dfi->ddrmon_stride = 0x0; /* a single channel */
+	dfi->ddrmon_ctrl_single = true;
+
+	return 0;
+};
+
 static const struct of_device_id rockchip_dfi_id_match[] = {
+	{ .compatible = "rockchip,rk3328-dfi", .data = rk3328_dfi_init },
 	{ .compatible = "rockchip,rk3399-dfi", .data = rk3399_dfi_init },
 	{ .compatible = "rockchip,rk3568-dfi", .data = rk3568_dfi_init },
 	{ .compatible = "rockchip,rk3588-dfi", .data = rk3588_dfi_init },
@@ -815,6 +842,40 @@ static const struct of_device_id rockchip_dfi_id_match[] = {
 };
 
 MODULE_DEVICE_TABLE(of, rockchip_dfi_id_match);
+
+static irqreturn_t rockchip_dfi_err_irq(int irq, void *data)
+{
+	struct rockchip_dfi *dfi = data;
+
+	dev_err_ratelimited(dfi->dev,
+			    "DDR/DFI hardware error interrupt (irq %d); disabling\n",
+			    irq);
+	disable_irq_nosync(irq);
+	return IRQ_HANDLED;
+}
+
+static void rockchip_dfi_register_err_irqs(struct platform_device *pdev,
+					   struct rockchip_dfi *dfi)
+{
+	static const char * const err_irqs[] = {
+		"dfi_alert",
+		"awpoison",
+		"arpoison",
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(err_irqs); i++) {
+		int irq = platform_get_irq_byname_optional(pdev, err_irqs[i]);
+
+		if (irq <= 0)
+			continue;
+
+		if (devm_request_irq(&pdev->dev, irq, rockchip_dfi_err_irq, 0,
+				     err_irqs[i], dfi))
+			dev_warn(&pdev->dev, "failed to request %s irq %d\n",
+				 err_irqs[i], irq);
+	}
+}
 
 static int rockchip_dfi_probe(struct platform_device *pdev)
 {
@@ -858,6 +919,23 @@ static int rockchip_dfi_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/*
+	 * Set here, not in the perf PMU setup: the devfreq load below needs it
+	 * too, with or without CONFIG_PERF_EVENTS.
+	 */
+	switch (dfi->ddr_type) {
+	case ROCKCHIP_DDRTYPE_DDR4:
+	case ROCKCHIP_DDRTYPE_LPDDR2:
+	case ROCKCHIP_DDRTYPE_LPDDR3:
+		dfi->burst_len = 8;
+		break;
+	case ROCKCHIP_DDRTYPE_LPDDR4:
+	case ROCKCHIP_DDRTYPE_LPDDR4X:
+	case ROCKCHIP_DDRTYPE_LPDDR5:
+		dfi->burst_len = 16;
+		break;
+	}
+
 	dfi->edev = devm_devfreq_event_add_edev(&pdev->dev, desc);
 	if (IS_ERR(dfi->edev)) {
 		dev_err(&pdev->dev,
@@ -868,6 +946,8 @@ static int rockchip_dfi_probe(struct platform_device *pdev)
 	ret = rockchip_ddr_perf_init(dfi);
 	if (ret)
 		return ret;
+
+	rockchip_dfi_register_err_irqs(pdev, dfi);
 
 	platform_set_drvdata(pdev, dfi);
 

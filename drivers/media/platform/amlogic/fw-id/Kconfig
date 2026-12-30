@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config VIDEO_AMLOGIC_FW_ID
+	tristate
+	select CRYPTO_LIB_SHA256
+	help
+	  Firmware identification (size + SHA256 against a known-versions
+	  table) shared by the Amlogic codec drivers: the meson-vdec staging
+	  driver and the Wave420L encoder. Selected by those drivers.

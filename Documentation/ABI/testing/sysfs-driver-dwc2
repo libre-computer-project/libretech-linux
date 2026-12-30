@@ -1,0 +1,26 @@
+What:		/sys/bus/platform/devices/<dwc2 device>/gadget_fifo_map
+Date:		November 2026
+KernelVersion:	6.18
+Description:
+		The device-mode FIFO map of a DesignWare HS OTG (dwc2)
+		controller, in 32-bit words: the RX FIFO, the non-periodic
+		(EP0) TX FIFO, then one entry per IN endpoint TX FIFO:
+
+		    <rx> <np_tx> <tx1> ... <txN>
+
+		Reading returns the map the next core initialisation will
+		program (the device tree's g-rx-fifo-size, g-np-tx-fifo-size
+		and g-tx-fifo-size until it is written).
+
+		Writing the same form, with exactly N TX entries, replaces it;
+		"default" restores the map from probe. A write is accepted
+		only while no gadget driver is bound (-EBUSY otherwise) and
+		takes effect when the next gadget binds. Each size must lie
+		within the hardware's depth for that FIFO, and the total
+		within the FIFO RAM; anything else is refused with -EINVAL and
+		changes nothing. A core without dynamic FIFO sizing returns
+		-EOPNOTSUPP.
+
+		Lets a gadget whose endpoints need a different split than the
+		device tree's (for example two bulk-IN functions in one
+		configuration) set it before binding.

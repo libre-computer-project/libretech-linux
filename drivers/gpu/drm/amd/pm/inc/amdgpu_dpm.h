@@ -332,6 +332,15 @@ struct config_table_setting
 
 struct amdgpu_pm {
 	struct mutex		mutex;
+	/* Peer VRAM importers. p2p_lock nests outside pm.mutex; never the reverse. */
+	struct mutex		p2p_lock;
+	unsigned int		p2p_holders;
+	bool			p2p_raised;
+	/* L1 is held off through pcie_aspm_l1_hold(), not the bits below. */
+	bool			p2p_aspm_core;
+	/* L1 bits cleared directly when the ASPM core does not own the link. */
+	u16			p2p_aspm_dev;
+	u16			p2p_aspm_up;
 	u32                     current_sclk;
 	u32                     current_mclk;
 	u32                     default_sclk;
@@ -482,12 +491,16 @@ void amdgpu_dpm_set_power_state(struct amdgpu_device *adev,
 enum amd_dpm_forced_level amdgpu_dpm_get_performance_level(struct amdgpu_device *adev);
 int amdgpu_dpm_force_performance_level(struct amdgpu_device *adev,
 				       enum amd_dpm_forced_level level);
+void amdgpu_dpm_p2p_vram_get(struct amdgpu_device *adev);
+void amdgpu_dpm_p2p_vram_put(struct amdgpu_device *adev);
+int amdgpu_dpm_reapply_performance_level(struct amdgpu_device *adev);
 int amdgpu_dpm_get_pp_num_states(struct amdgpu_device *adev,
 				 struct pp_states_info *states);
 int amdgpu_dpm_dispatch_task(struct amdgpu_device *adev,
 			      enum amd_pp_task task_id,
 			      enum amd_pm_state_type *user_state);
-int amdgpu_dpm_get_pp_table(struct amdgpu_device *adev, char **table);
+int amdgpu_dpm_get_pp_table(struct amdgpu_device *adev, char *table,
+			    size_t size);
 int amdgpu_dpm_set_fine_grain_clk_vol(struct amdgpu_device *adev,
 				      uint32_t type,
 				      long *input,
@@ -517,7 +530,8 @@ int amdgpu_dpm_get_power_profile_mode(struct amdgpu_device *adev,
 				      char *buf);
 int amdgpu_dpm_set_power_profile_mode(struct amdgpu_device *adev,
 				      long *input, uint32_t size);
-int amdgpu_dpm_get_gpu_metrics(struct amdgpu_device *adev, void **table);
+ssize_t amdgpu_dpm_get_gpu_metrics(struct amdgpu_device *adev, void *buf,
+				   size_t size);
 ssize_t amdgpu_dpm_get_xcp_metrics(struct amdgpu_device *adev, int xcp_id,
 				   void *table);
 ssize_t amdgpu_dpm_get_temp_metrics(struct amdgpu_device *adev,

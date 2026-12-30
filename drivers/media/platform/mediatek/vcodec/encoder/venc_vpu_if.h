@@ -21,6 +21,10 @@
  * @vsi: driver structure allocated by VPU side and shared to AP side for
  *	 control and info share
  * @id: the id of inter-processor interrupt
+ * @hevc: an HEVC instance on a non-common-interface firmware (MT8195 open
+ *	  SCP): it sends the common INIT with its codec type, and the firmware
+ *	  must ack with the VSI address and venc_abi_version 2
+ * @hevc_caps: the HEVC INIT ack's capability bits (VENC_HEVC_CAP_*)
  * @ctx: context for v4l2 layer integration
  * @dev: device for v4l2 layer integration
  */
@@ -34,6 +38,8 @@ struct venc_vpu_inst {
 	unsigned int inst_addr;
 	void *vsi;
 	int id;
+	int hevc;
+	unsigned int hevc_caps;
 	struct mtk_vcodec_enc_ctx *ctx;
 };
 

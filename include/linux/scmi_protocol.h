@@ -943,13 +943,30 @@ struct scmi_device {
 	const char *name;
 	struct device dev;
 	struct scmi_handle *handle;
+	/* The SCMI instance's BASE discovery, for vendor matching */
+	const struct scmi_revision_info *version;
 };
 
 #define to_scmi_dev(d) container_of_const(d, struct scmi_device, dev)
 
+/**
+ * struct scmi_device_id - SCMI device identifier
+ *
+ * @protocol_id: The SCMI protocol the device is for.
+ * @name: The device name, unique per @protocol_id.
+ * @vendor_id: Optional. When set, the device is created and the driver bound
+ *	       only on an SCMI instance whose firmware reports this vendor
+ *	       identifier in BASE PROTOCOL_ATTRIBUTES discovery. Needed by
+ *	       drivers of vendor protocols (0x80-0xFF), whose ids every vendor
+ *	       allocates independently.
+ * @sub_vendor_id: Optional, used only with @vendor_id: the sub-vendor
+ *		   identifier the firmware must also report.
+ */
 struct scmi_device_id {
 	u8 protocol_id;
 	const char *name;
+	const char *vendor_id;
+	const char *sub_vendor_id;
 };
 
 struct scmi_driver {

@@ -20,6 +20,7 @@
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/thermal.h>
 
 #include "cpufreq-dt.h"
@@ -137,6 +138,35 @@ static void cpufreq_exit(struct cpufreq_policy *policy)
 	clk_put(policy->clk);
 }
 
+/*
+ * A hibernation image holds the frequency and the voltages as they were when it
+ * was taken: in the policy, the OPP table, the clock and the regulator. The
+ * kernel that loads the image leaves the hardware at its own. The restored
+ * kernel then orders its first change by the wrong starting point, and can lower
+ * the supply under a CPU that still runs fast. Have both kernels stop at the
+ * lowest frequency, whatever the limits of each, so that image and hardware
+ * agree. A suspend frequency from the OPP table does the same.
+ */
+static int dt_cpufreq_suspend(struct cpufreq_policy *policy)
+{
+	unsigned int min = policy->min;
+	int ret;
+
+	if (policy->suspend_freq || pm_suspend_in_progress() ||
+	    !pm_sleep_transition_in_progress())
+		return cpufreq_generic_suspend(policy);
+
+	policy->min = policy->cpuinfo.min_freq;
+	ret = __cpufreq_driver_target(policy, policy->cpuinfo.min_freq,
+				      CPUFREQ_RELATION_L);
+	policy->min = min;
+	if (ret)
+		pr_err("cpu%u: not at the lowest frequency for hibernation: %d\n",
+		       policy->cpu, ret);
+
+	return ret;
+}
+
 static struct cpufreq_driver dt_cpufreq_driver = {
 	.flags = CPUFREQ_NEED_INITIAL_FREQ_CHECK |
 		 CPUFREQ_IS_COOLING_DEV,
@@ -150,7 +180,7 @@ static struct cpufreq_driver dt_cpufreq_driver = {
 	.register_em = cpufreq_register_em_with_opp,
 	.name = "cpufreq-dt",
 	.set_boost = cpufreq_boost_set_sw,
-	.suspend = cpufreq_generic_suspend,
+	.suspend = dt_cpufreq_suspend,
 };
 
 static int dt_cpufreq_early_init(struct device *dev, int cpu)

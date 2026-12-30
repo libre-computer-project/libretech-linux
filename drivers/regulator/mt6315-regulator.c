@@ -212,6 +212,37 @@ static const struct of_device_id mt6315_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, mt6315_of_match);
 
+/*
+ * The BUCKs combined into a multi-phase vbuck1 are fixed by efuse. A board
+ * may describe them; otherwise keep the mask derived from the slave ID.
+ */
+static int mt6315_of_vbuck1_modeset_mask(struct device *dev, u32 *mask)
+{
+	u32 bucks[MT6315_VBUCK_MAX - 1];
+	int i, n;
+
+	n = of_property_count_u32_elems(dev->of_node, "mediatek,vbuck1-combined-with");
+	if (n == -EINVAL)
+		return 0;
+	if (n < 1 || n > ARRAY_SIZE(bucks))
+		return dev_err_probe(dev, -EINVAL,
+				     "invalid mediatek,vbuck1-combined-with\n");
+
+	of_property_read_u32_array(dev->of_node, "mediatek,vbuck1-combined-with",
+				   bucks, n);
+
+	*mask = BIT(MT6315_VBUCK1);
+	for (i = 0; i < n; i++) {
+		if (bucks[i] < 2 || bucks[i] > MT6315_VBUCK_MAX)
+			return dev_err_probe(dev, -EINVAL,
+					     "invalid BUCK %u combined with BUCK1\n",
+					     bucks[i]);
+		*mask |= BIT(MT6315_VBUCK1 + bucks[i] - 1);
+	}
+
+	return 0;
+}
+
 static int mt6315_regulator_probe(struct spmi_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -220,7 +251,7 @@ static int mt6315_regulator_probe(struct spmi_device *pdev)
 	struct mt_regulator_init_data *init_data;
 	struct regulator_config config = {};
 	struct regulator_dev *rdev;
-	int i;
+	int i, ret;
 
 	regmap = devm_regmap_init_spmi_ext(pdev, &mt6315_regmap_config);
 	if (IS_ERR(regmap))
@@ -247,6 +278,11 @@ static int mt6315_regulator_probe(struct spmi_device *pdev)
 		init_data->modeset_mask[MT6315_VBUCK1] = BIT(MT6315_VBUCK1);
 		break;
 	}
+
+	ret = mt6315_of_vbuck1_modeset_mask(dev, &init_data->modeset_mask[MT6315_VBUCK1]);
+	if (ret)
+		return ret;
+
 	for (i = MT6315_VBUCK2; i < MT6315_VBUCK_MAX; i++)
 		init_data->modeset_mask[i] = BIT(i);
 

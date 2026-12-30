@@ -8,6 +8,7 @@
 #include <linux/regmap.h>
 #include <sound/soc.h>
 #include <sound/soc-dai.h>
+#include <sound/tlv.h>
 
 #include "axg-tdm-formatter.h"
 
@@ -30,6 +31,7 @@
 #define  TDMOUT_CTRL1_SEL_SHIFT		24
 #define  TDMOUT_CTRL1_GAIN_EN		26
 #define  TDMOUT_CTRL1_WS_INV		BIT(28)
+#define  TDMOUT_CTRL1_AED_SEL		31	/* G12A and SM1 */
 #define TDMOUT_SWAP			0x08
 #define TDMOUT_MASK0			0x0c
 #define TDMOUT_MASK1			0x10
@@ -84,7 +86,7 @@ axg_tdmout_get_tdm_stream(struct snd_soc_dapm_widget *w)
 	return snd_soc_dai_dma_data_get_playback(be);
 }
 
-static void axg_tdmout_enable(struct regmap *map)
+static void axg_tdmout_reset(struct regmap *map)
 {
 	/* Apply both reset */
 	regmap_update_bits(map, TDMOUT_CTRL0,
@@ -95,10 +97,6 @@ static void axg_tdmout_enable(struct regmap *map)
 			   TDMOUT_CTRL0_RST_OUT, TDMOUT_CTRL0_RST_OUT);
 	regmap_update_bits(map, TDMOUT_CTRL0,
 			   TDMOUT_CTRL0_RST_IN,  TDMOUT_CTRL0_RST_IN);
-
-	/* Actually enable tdmout */
-	regmap_update_bits(map, TDMOUT_CTRL0,
-			   TDMOUT_CTRL0_ENABLE, TDMOUT_CTRL0_ENABLE);
 }
 
 static void axg_tdmout_disable(struct regmap *map)
@@ -229,7 +227,9 @@ static const struct snd_soc_component_driver axg_tdmout_component_drv = {
 static const struct axg_tdm_formatter_ops axg_tdmout_ops = {
 	.get_stream	= axg_tdmout_get_tdm_stream,
 	.prepare	= axg_tdmout_prepare,
-	.enable		= axg_tdmout_enable,
+	.reset		= axg_tdmout_reset,
+	.enable_reg	= TDMOUT_CTRL0,
+	.enable_mask	= TDMOUT_CTRL0_ENABLE,
 	.disable	= axg_tdmout_disable,
 };
 
@@ -242,8 +242,28 @@ static const struct axg_tdm_formatter_driver axg_tdmout_drv = {
 	},
 };
 
+static const struct snd_kcontrol_new g12a_tdmout_controls[] = {
+	SOC_DOUBLE("Lane 0 Volume", TDMOUT_GAIN0,  0,  8, 255, 0),
+	SOC_DOUBLE("Lane 1 Volume", TDMOUT_GAIN0, 16, 24, 255, 0),
+	SOC_DOUBLE("Lane 2 Volume", TDMOUT_GAIN1,  0,  8, 255, 0),
+	SOC_DOUBLE("Lane 3 Volume", TDMOUT_GAIN1, 16, 24, 255, 0),
+	SOC_SINGLE("Gain Enable Switch", TDMOUT_CTRL1,
+		   TDMOUT_CTRL1_GAIN_EN, 1, 0),
+	/* take the audio effect block's output instead of the FIFO's */
+	SOC_SINGLE("AED Switch", TDMOUT_CTRL1, TDMOUT_CTRL1_AED_SEL, 1, 0),
+};
+
+static const struct snd_soc_component_driver g12a_tdmout_component_drv = {
+	.controls		= g12a_tdmout_controls,
+	.num_controls		= ARRAY_SIZE(g12a_tdmout_controls),
+	.dapm_widgets		= axg_tdmout_dapm_widgets,
+	.num_dapm_widgets	= ARRAY_SIZE(axg_tdmout_dapm_widgets),
+	.dapm_routes		= axg_tdmout_dapm_routes,
+	.num_dapm_routes	= ARRAY_SIZE(axg_tdmout_dapm_routes),
+};
+
 static const struct axg_tdm_formatter_driver g12a_tdmout_drv = {
-	.component_drv	= &axg_tdmout_component_drv,
+	.component_drv	= &g12a_tdmout_component_drv,
 	.regmap_cfg	= &axg_tdmout_regmap_cfg,
 	.ops		= &axg_tdmout_ops,
 	.quirks		= &(const struct axg_tdm_formatter_hw) {
@@ -251,13 +271,26 @@ static const struct axg_tdm_formatter_driver g12a_tdmout_drv = {
 	},
 };
 
+/*
+ * With the gain enabled, SM1 scales each sample by value / 256: 255 takes
+ * 0x01800000 to 0x017e8000, so the top step is -0.03 dB, not unity, and 0
+ * mutes. Only a disabled gain passes samples unchanged.
+ */
+static const DECLARE_TLV_DB_LINEAR(sm1_tdmout_gain_tlv, TLV_DB_GAIN_MUTE, -3);
+
 static const struct snd_kcontrol_new sm1_tdmout_controls[] = {
-	SOC_DOUBLE("Lane 0 Volume", TDMOUT_GAIN0,  0,  8, 255, 0),
-	SOC_DOUBLE("Lane 1 Volume", TDMOUT_GAIN0, 16, 24, 255, 0),
-	SOC_DOUBLE("Lane 2 Volume", TDMOUT_GAIN1,  0,  8, 255, 0),
-	SOC_DOUBLE("Lane 3 Volume", TDMOUT_GAIN1, 16, 24, 255, 0),
+	SOC_DOUBLE_TLV("Lane 0 Volume", TDMOUT_GAIN0,  0,  8, 255, 0,
+		       sm1_tdmout_gain_tlv),
+	SOC_DOUBLE_TLV("Lane 1 Volume", TDMOUT_GAIN0, 16, 24, 255, 0,
+		       sm1_tdmout_gain_tlv),
+	SOC_DOUBLE_TLV("Lane 2 Volume", TDMOUT_GAIN1,  0,  8, 255, 0,
+		       sm1_tdmout_gain_tlv),
+	SOC_DOUBLE_TLV("Lane 3 Volume", TDMOUT_GAIN1, 16, 24, 255, 0,
+		       sm1_tdmout_gain_tlv),
 	SOC_SINGLE("Gain Enable Switch", TDMOUT_CTRL1,
 		   SM1_TDMOUT_CTRL1_GAIN_EN, 1, 0),
+	/* take the audio effect block's output instead of the FIFO's */
+	SOC_SINGLE("AED Switch", TDMOUT_CTRL1, TDMOUT_CTRL1_AED_SEL, 1, 0),
 };
 
 static const char * const sm1_tdmout_sel_texts[] = {

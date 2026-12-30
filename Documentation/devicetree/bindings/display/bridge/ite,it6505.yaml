@@ -55,6 +55,51 @@ properties:
     maxItems: 1
     description: extcon specifier for the Power Delivery
 
+  switches:
+    type: object
+    description:
+      Type-C mode switches, one per USB-C port the DP output can reach.
+      With two, lanes 0/1 carry DP to port 0 and lanes 2/3 to port 1, so
+      the port that enters DP alternate mode selects the lane pair.
+    additionalProperties: false
+
+    properties:
+      "#address-cells":
+        const: 1
+
+      "#size-cells":
+        const: 0
+
+    patternProperties:
+      "^switch@[01]$":
+        type: object
+        additionalProperties: false
+
+        properties:
+          compatible:
+            const: typec-switch
+
+          reg:
+            maxItems: 1
+
+          mode-switch:
+            type: boolean
+            description: Register this node as a Type-C mode switch.
+
+          port:
+            $ref: /schemas/graph.yaml#/properties/port
+            description: Link to the usb-c-connector this switch serves.
+
+        required:
+          - compatible
+          - reg
+          - mode-switch
+          - port
+
+    required:
+      - "#address-cells"
+      - "#size-cells"
+
   "#sound-dai-cells":
     const: 0
 
@@ -108,8 +153,11 @@ required:
   - pwr18-supply
   - interrupts
   - reset-gpios
-  - extcon
   - ports
+
+oneOf:
+  - required: [extcon]
+  - required: [switches]
 
 unevaluatedProperties: false
 

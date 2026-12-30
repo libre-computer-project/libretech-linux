@@ -13,6 +13,7 @@
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/types.h>
 #include <linux/watchdog.h>
 #include <uapi/linux/psci.h>
@@ -96,6 +97,7 @@ static const struct watchdog_info smcwd_info = {
 };
 
 static const struct watchdog_ops smcwd_ops = {
+	.owner		= THIS_MODULE,
 	.start		= smcwd_start,
 	.stop		= smcwd_stop,
 	.ping		= smcwd_ping,
@@ -103,6 +105,7 @@ static const struct watchdog_ops smcwd_ops = {
 };
 
 static const struct watchdog_ops smcwd_timeleft_ops = {
+	.owner		= THIS_MODULE,
 	.start		= smcwd_start,
 	.stop		= smcwd_stop,
 	.ping		= smcwd_ping,
@@ -170,6 +173,37 @@ static int smcwd_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * Nothing feeds the watchdog during a sleep, and in suspend-to-idle the
+ * firmware does not know there is one: stop it last and start it first.
+ */
+static int smcwd_suspend(struct device *dev)
+{
+	struct watchdog_device *wdd = dev_get_drvdata(dev);
+	int err;
+
+	if (!watchdog_active(wdd) && !watchdog_hw_running(wdd))
+		return 0;
+
+	err = smcwd_stop(wdd);
+	if (err)
+		dev_warn(dev, "still running in suspend: %d\n", err);
+
+	return 0;
+}
+
+static int smcwd_resume(struct device *dev)
+{
+	struct watchdog_device *wdd = dev_get_drvdata(dev);
+
+	if (!watchdog_active(wdd) && !watchdog_hw_running(wdd))
+		return 0;
+
+	return smcwd_start(wdd);
+}
+
+static DEFINE_NOIRQ_DEV_PM_OPS(smcwd_pm_ops, smcwd_suspend, smcwd_resume);
+
 static const struct of_device_id smcwd_dt_ids[] = {
 	{ .compatible = "arm,smc-wdt" },
 	{}
@@ -181,6 +215,7 @@ static struct platform_driver smcwd_driver = {
 	.driver		= {
 		.name		= DRV_NAME,
 		.of_match_table	= smcwd_dt_ids,
+		.pm		= pm_sleep_ptr(&smcwd_pm_ops),
 	},
 };
 

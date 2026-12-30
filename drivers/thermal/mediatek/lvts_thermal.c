@@ -134,6 +134,17 @@ struct lvts_data {
 	int temp_offset;
 	int gt_calib_bit_offset;
 	unsigned int def_calibration;
+	/*
+	 * The boot firmware has already connected, initialised and calibrated
+	 * the controllers and armed the hardware thermal protection; the
+	 * driver only starts monitoring and registers the zones.
+	 */
+	bool fw_initialized;
+	/*
+	 * The measurement registers never set the valid bit (16), although
+	 * the raw value is updated; a raw value of 0 means no reading yet.
+	 */
+	bool msr_no_valid_bit;
 };
 
 struct lvts_sensor {
@@ -309,6 +320,16 @@ static int lvts_get_temp(struct thermal_zone_device *tz, int *temp)
 	 * 16	: Valid temperature
 	 * 15-0	: Raw temperature
 	 */
+	if (lvts_data->msr_no_valid_bit) {
+		value = readl(msr) & 0xFFFF;
+		if (!value)
+			return -EAGAIN;
+
+		*temp = lvts_raw_to_temp(value, lvts_data->temp_factor);
+
+		return 0;
+	}
+
 	rc = readl_poll_timeout(msr, value, value & BIT(16),
 				LVTS_MSR_READ_WAIT_US, LVTS_MSR_READ_TIMEOUT_US);
 
@@ -1254,6 +1275,9 @@ static int lvts_domain_init(struct device *dev, struct lvts_domain *lvts_td,
 
 		lvts_ctrl = &lvts_td->lvts_ctrl[i];
 
+		if (lvts_data->fw_initialized)
+			goto start;
+
 		/*
 		 * Initialization steps:
 		 *
@@ -1295,7 +1319,7 @@ static int lvts_domain_init(struct device *dev, struct lvts_domain *lvts_td,
 			dev_dbg(dev, "Failed to configure controller");
 			return ret;
 		}
-
+start:
 		ret = lvts_ctrl_start(dev, lvts_ctrl);
 		if (ret) {
 			dev_dbg(dev, "Failed to start controller");
@@ -1322,7 +1346,7 @@ static int lvts_probe(struct platform_device *pdev)
 	if (!lvts_data)
 		return -ENODEV;
 
-	lvts_td->clk = devm_clk_get_enabled(dev, NULL);
+	lvts_td->clk = devm_clk_get_optional_enabled(dev, NULL);
 	if (IS_ERR(lvts_td->clk))
 		return dev_err_probe(dev, PTR_ERR(lvts_td->clk), "Failed to retrieve clock\n");
 
@@ -1334,7 +1358,7 @@ static int lvts_probe(struct platform_device *pdev)
 	if (IS_ERR(lvts_td->base))
 		return dev_err_probe(dev, PTR_ERR(lvts_td->base), "Failed to map io resource\n");
 
-	lvts_td->reset = devm_reset_control_get_by_index(dev, 0);
+	lvts_td->reset = devm_reset_control_get_optional_exclusive(dev, NULL);
 	if (IS_ERR(lvts_td->reset))
 		return dev_err_probe(dev, PTR_ERR(lvts_td->reset), "Failed to get reset control\n");
 
@@ -1586,6 +1610,89 @@ static const struct lvts_ctrl_data mt8188_lvts_ap_data_ctrl[] = {
 	}
 };
 
+/*
+ * MT8189 calibration: 32-bit eFuse words, the golden temperature in bits 7:0
+ * of word 0 and each sensor's 24-bit value in the low three bytes of its own
+ * word. The words between the controller groups (5, 10, 15, 20) hold
+ * per-controller values that auto RCK does not use.
+ */
+static const struct lvts_ctrl_data mt8189_lvts_mcu_data_ctrl[] = {
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT8189_MCU_BIG_CPU0,
+			  .cal_offsets = { 0x04, 0x05, 0x06 } },
+			{ .dt_id = MT8189_MCU_BIG_CPU1,
+			  .cal_offsets = { 0x08, 0x09, 0x0a } },
+			{ .dt_id = MT8189_MCU_BIG_CPU2,
+			  .cal_offsets = { 0x0c, 0x0d, 0x0e } },
+			{ .dt_id = MT8189_MCU_BIG_CPU3,
+			  .cal_offsets = { 0x10, 0x11, 0x12 } }
+		},
+		VALID_SENSOR_MAP(1, 1, 1, 1),
+		.offset = 0x0,
+		.mode = LVTS_MSR_FILTERED_MODE,
+	},
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT8189_MCU_LITTLE_CPU0,
+			  .cal_offsets = { 0x18, 0x19, 0x1a } },
+			{ .dt_id = MT8189_MCU_LITTLE_CPU1,
+			  .cal_offsets = { 0x1c, 0x1d, 0x1e } },
+			{ .dt_id = MT8189_MCU_LITTLE_CPU2,
+			  .cal_offsets = { 0x20, 0x21, 0x22 } },
+			{ .dt_id = MT8189_MCU_LITTLE_CPU3,
+			  .cal_offsets = { 0x24, 0x25, 0x26 } }
+		},
+		VALID_SENSOR_MAP(1, 1, 1, 1),
+		.offset = 0x100,
+		.mode = LVTS_MSR_FILTERED_MODE,
+	},
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT8189_MCU_LITTLE_CPU4,
+			  .cal_offsets = { 0x2c, 0x2d, 0x2e } },
+			{ .dt_id = MT8189_MCU_LITTLE_CPU5,
+			  .cal_offsets = { 0x30, 0x31, 0x32 } },
+			{ .dt_id = MT8189_MCU_LITTLE_CPU6,
+			  .cal_offsets = { 0x34, 0x35, 0x36 } },
+			{ .dt_id = MT8189_MCU_LITTLE_CPU7,
+			  .cal_offsets = { 0x38, 0x39, 0x3a } }
+		},
+		VALID_SENSOR_MAP(1, 1, 1, 1),
+		.offset = 0x200,
+		.mode = LVTS_MSR_FILTERED_MODE,
+	}
+};
+
+static const struct lvts_ctrl_data mt8189_lvts_ap_data_ctrl[] = {
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT8189_AP_SOC1,
+			  .cal_offsets = { 0x40, 0x41, 0x42 } },
+			{ .dt_id = MT8189_AP_SOC2,
+			  .cal_offsets = { 0x44, 0x45, 0x46 } },
+			{ .dt_id = MT8189_AP_SOC3,
+			  .cal_offsets = { 0x48, 0x49, 0x4a } },
+			{ .dt_id = MT8189_AP_APU,
+			  .cal_offsets = { 0x4c, 0x4d, 0x4e } }
+		},
+		VALID_SENSOR_MAP(1, 1, 1, 1),
+		.offset = 0x0,
+		.mode = LVTS_MSR_FILTERED_MODE,
+	},
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT8189_AP_GPU0,
+			  .cal_offsets = { 0x54, 0x55, 0x56 } },
+			{ .dt_id = MT8189_AP_GPU1,
+			  .cal_offsets = { 0x58, 0x59, 0x5a } }
+		},
+		VALID_SENSOR_MAP(1, 1, 0, 0),
+		.offset = 0x100,
+		.mode = LVTS_MSR_FILTERED_MODE,
+	}
+};
+
 static const struct lvts_ctrl_data mt8192_lvts_mcu_data_ctrl[] = {
 	{
 		.lvts_sensor = {
@@ -1804,6 +1911,27 @@ static const struct lvts_data mt8188_lvts_ap_data = {
 	.def_calibration = 35000,
 };
 
+static const struct lvts_data mt8189_lvts_mcu_data = {
+	.lvts_ctrl	= mt8189_lvts_mcu_data_ctrl,
+	.num_lvts_ctrl	= ARRAY_SIZE(mt8189_lvts_mcu_data_ctrl),
+	.temp_factor	= LVTS_COEFF_A_MT8195,
+	.temp_offset	= LVTS_COEFF_B_MT8195,
+	.gt_calib_bit_offset = 0,
+	.def_calibration = 35000,
+	.fw_initialized	= true,
+	.msr_no_valid_bit = true,
+};
+
+static const struct lvts_data mt8189_lvts_ap_data = {
+	.lvts_ctrl	= mt8189_lvts_ap_data_ctrl,
+	.num_lvts_ctrl	= ARRAY_SIZE(mt8189_lvts_ap_data_ctrl),
+	.temp_factor	= LVTS_COEFF_A_MT8195,
+	.temp_offset	= LVTS_COEFF_B_MT8195,
+	.gt_calib_bit_offset = 0,
+	.def_calibration = 35000,
+	.fw_initialized	= true,
+};
+
 static const struct lvts_data mt8192_lvts_mcu_data = {
 	.lvts_ctrl	= mt8192_lvts_mcu_data_ctrl,
 	.conn_cmd	= default_conn_cmds,
@@ -1861,6 +1989,8 @@ static const struct of_device_id lvts_of_match[] = {
 	{ .compatible = "mediatek,mt8186-lvts", .data = &mt8186_lvts_data },
 	{ .compatible = "mediatek,mt8188-lvts-mcu", .data = &mt8188_lvts_mcu_data },
 	{ .compatible = "mediatek,mt8188-lvts-ap", .data = &mt8188_lvts_ap_data },
+	{ .compatible = "mediatek,mt8189-lvts-mcu", .data = &mt8189_lvts_mcu_data },
+	{ .compatible = "mediatek,mt8189-lvts-ap", .data = &mt8189_lvts_ap_data },
 	{ .compatible = "mediatek,mt8192-lvts-mcu", .data = &mt8192_lvts_mcu_data },
 	{ .compatible = "mediatek,mt8192-lvts-ap", .data = &mt8192_lvts_ap_data },
 	{ .compatible = "mediatek,mt8195-lvts-mcu", .data = &mt8195_lvts_mcu_data },

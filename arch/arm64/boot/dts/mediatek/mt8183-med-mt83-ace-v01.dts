@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Libre Computer MED-MT83-ACE V0.1 (MT8385 / Genio 500, MT8183 die).
+ *
+ * V0.1-specific board hardware over the shared mt8183-med-mt83-ace.dtsi:
+ *   - GPIO166 (EXT_3V3_ENABLE) gates both header 3.3 V (U1) and M.2 WiFi 3.3 V (U4)
+ *   - GPIO153 (LCM1_EN) gates J6/J7/J8 3.3 V (U5)
+ *   - MSDC1 WiFi SDIO to M.2 Key-E (vmmc = ext_3v3, vqmmc = VIO18)
+ *   - SSUSB AVDD09_SSUSB grounded -> USB 2.0 high-speed only (u3p-dis-msk = 0x1)
+ *   - HDMI audio I2S5_BCK on GPIO12; UART1 2-wire on J3 (GPIO115/121)
+ */
+
+/dts-v1/;
+
+#include "mt8183-med-mt83-ace.dtsi"
+
+/ {
+	model = "Libre Computer MED-MT83-ACE V0.1";
+	compatible = "libretech,med-mt83-ace-v01", "libretech,med-mt83-ace", "mediatek,mt8183";
+
+	/*
+	 * EXT_3V3_ENABLE -- ONE SoC GPIO (GPIO166), TWO loads on V0.1:
+	 * M.2 WiFi 3.3 V (U4) and 40-pin header 3.3 V (U1).
+	 */
+	ext_3v3: regulator-ext-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "ext_3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&pio 166 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+		regulator-boot-on;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ext_3v3_en_pins>;
+	};
+
+	/*
+	 * J6/J7/J8 VCC_3V3. On V0.1, GPIO153 (LCM1_EN, ball L22) enables U5,
+	 * which also feeds the high side of the I2C0 translator U8.
+	 */
+	vcc_lcm: regulator-vcc-lcm {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc-3v3-lcm";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&pio 153 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+		regulator-boot-on;
+		startup-delay-us = <20000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&lcm_en_pins>;
+	};
+};
+
+&mmc1 {
+	vmmc-supply = <&ext_3v3>;
+	vqmmc-supply = <&mt6358_vio18_reg>;
+};
+
+/*
+ * On V0.1, AVDD09_SSUSB (ball K27) is tied to D_GND and VA09 is unpopulated,
+ * so the U3 MAC cannot leave reset. Cap at USB 2.0 high-speed.
+ */
+&ssusb {
+	mediatek,u3p-dis-msk = <0x1>;
+	maximum-speed = "high-speed";
+};
+
+&pio {
+	/* V0.1: I2S5_BCK on GPIO12 (ball P26, alt 7). */
+	aud_i2s5_hdmi_pins: aud-i2s5-hdmi-pins {
+		pins-i2s5 {
+			pinmux = <PINMUX_GPIO12__FUNC_I2S5_BCK>,
+				 <PINMUX_GPIO46__FUNC_I2S5_LRCK>,
+				 <PINMUX_GPIO47__FUNC_I2S5_DO>;
+		};
+	};
+
+	/* V0.1: UART1 2-wire on J3 (GPIO115/121). */
+	uart1_pins: uart1-pins {
+		pins-uart {
+			pinmux = <PINMUX_GPIO115__FUNC_UTXD1>,
+				 <PINMUX_GPIO121__FUNC_URXD1>;
+		};
+	};
+
+	ext_3v3_en_pins: ext-3v3-en-pins {
+		pins-en {
+			pinmux = <PINMUX_GPIO166__FUNC_GPIO166>;
+			output-low;
+		};
+	};
+
+	lcm_en_pins: lcm-en-pins {
+		pins-en {
+			pinmux = <PINMUX_GPIO153__FUNC_GPIO153>;
+			output-low;
+		};
+	};
+};

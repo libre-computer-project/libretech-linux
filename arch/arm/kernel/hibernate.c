@@ -14,6 +14,7 @@
  * Copyright (C) 2006 Rafael J. Wysocki <rjw@sisk.pl>
  */
 
+#include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/suspend.h>
 #include <asm/system_misc.h>
@@ -27,6 +28,15 @@ int pfn_is_nosave(unsigned long pfn)
 {
 	unsigned long nosave_begin_pfn = virt_to_pfn(&__nosave_begin);
 	unsigned long nosave_end_pfn = virt_to_pfn(&__nosave_end - 1);
+
+	/*
+	 * A NOMAP page (the EFI memory map's reserved and runtime regions)
+	 * has a struct page, so the snapshot sees it as PageReserved, but it
+	 * is not in the linear map. ARM has no kernel_page_present() to say
+	 * so, and copying it faults.
+	 */
+	if (!memblock_is_map_memory(__pfn_to_phys(pfn)))
+		return 1;
 
 	return (pfn >= nosave_begin_pfn) && (pfn <= nosave_end_pfn);
 }
@@ -99,6 +109,7 @@ static u64 resume_stack[PAGE_SIZE/2/sizeof(u64)] __nosavedata;
  */
 int swsusp_arch_resume(void)
 {
+	hibernate_kernmem_rw();
 	call_with_stack(arch_restore_image, 0,
 		resume_stack + ARRAY_SIZE(resume_stack));
 	return 0;

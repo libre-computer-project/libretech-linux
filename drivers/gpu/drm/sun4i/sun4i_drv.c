@@ -18,6 +18,7 @@
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_encoder.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_module.h>
@@ -58,6 +59,35 @@ static const struct drm_driver sun4i_drv_driver = {
 	DRM_FBDEV_DMA_DRIVER_OPS,
 };
 
+/*
+ * A writeback connector captures a CRTC that already drives a display, so its
+ * virtual encoder must be a clone of every other encoder (and they of it):
+ * without that, attaching it fails the atomic clone check ("failed valid clone
+ * check"). The encoders come from different components, so this runs once all
+ * of them are bound.
+ */
+static void sun4i_drv_clone_writeback(struct drm_device *drm)
+{
+	struct drm_encoder *encoder;
+	u32 wb_mask = 0, all_mask = 0;
+
+	drm_for_each_encoder(encoder, drm) {
+		all_mask |= drm_encoder_mask(encoder);
+		if (encoder->encoder_type == DRM_MODE_ENCODER_VIRTUAL)
+			wb_mask |= drm_encoder_mask(encoder);
+	}
+	if (!wb_mask)
+		return;
+
+	drm_for_each_encoder(encoder, drm) {
+		encoder->possible_clones |= drm_encoder_mask(encoder);
+		if (encoder->encoder_type == DRM_MODE_ENCODER_VIRTUAL)
+			encoder->possible_clones |= all_mask;
+		else
+			encoder->possible_clones |= wb_mask;
+	}
+}
+
 static int sun4i_drv_bind(struct device *dev)
 {
 	struct drm_device *drm;
@@ -92,6 +122,8 @@ static int sun4i_drv_bind(struct device *dev)
 		dev_err(drm->dev, "Couldn't bind all pipelines components\n");
 		goto cleanup_mode_config;
 	}
+
+	sun4i_drv_clone_writeback(drm);
 
 	/* drm_vblank_init calls kcalloc, which can fail */
 	ret = drm_vblank_init(drm, drm->mode_config.num_crtc);

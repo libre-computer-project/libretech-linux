@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/dma/mediatek,mt6765-cqdma.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek Command-Queue DMA controller
+
+maintainers:
+  - Shun-Chih Yu <shun-chih.yu@mediatek.com>
+
+description: |
+  The MediaTek Command-Queue DMA controller (CQDMA) is a general-purpose
+  memory-to-memory DMA engine. Each physical channel has its own register
+  window and interrupt line; the driver multiplexes its virtual channels
+  onto them.
+
+allOf:
+  - $ref: dma-controller.yaml#
+
+properties:
+  compatible:
+    oneOf:
+      - items:
+          - enum:
+              - mediatek,mt8183-cqdma
+          - const: mediatek,mt6765-cqdma
+      - const: mediatek,mt6765-cqdma
+
+  reg:
+    description: One register window per physical channel
+    minItems: 1
+    maxItems: 8
+
+  interrupts:
+    description: One interrupt line per physical channel
+    minItems: 1
+    maxItems: 8
+
+  clocks:
+    maxItems: 1
+
+  clock-names:
+    const: cqdma
+
+  "#dma-cells":
+    const: 1
+
+  dma-channels:
+    description: Number of physical channels
+    maximum: 8
+
+  dma-requests:
+    description: Number of virtual channels
+    maximum: 32
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/clock/mt8183-clk.h>
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        dma-controller@10212000 {
+            compatible = "mediatek,mt8183-cqdma",
+                         "mediatek,mt6765-cqdma";
+            reg = <0 0x10212000 0 0x80>,
+                  <0 0x10212080 0 0x80>,
+                  <0 0x10212100 0 0x80>;
+            interrupts = <GIC_SPI 115 IRQ_TYPE_LEVEL_LOW>,
+                         <GIC_SPI 116 IRQ_TYPE_LEVEL_LOW>,
+                         <GIC_SPI 117 IRQ_TYPE_LEVEL_LOW>;
+            clocks = <&infracfg CLK_INFRA_CQ_DMA>;
+            clock-names = "cqdma";
+            dma-channels = <3>;
+            dma-requests = <32>;
+            #dma-cells = <1>;
+        };
+    };
+
+...

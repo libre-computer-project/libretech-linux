@@ -47,7 +47,8 @@ int sun8i_ce_hash_init_tfm(struct crypto_ahash *tfm)
 
 	/* FALLBACK */
 	op->fallback_tfm = crypto_alloc_ahash(crypto_ahash_alg_name(tfm), 0,
-					      CRYPTO_ALG_NEED_FALLBACK);
+					      CRYPTO_ALG_NEED_FALLBACK |
+					      CRYPTO_ALG_ASYNC);
 	if (IS_ERR(op->fallback_tfm)) {
 		dev_err(algt->ce->dev, "Fallback driver could no be loaded\n");
 		return PTR_ERR(op->fallback_tfm);
@@ -195,6 +196,44 @@ static int sun8i_ce_hash_digest_fb(struct ahash_request *areq)
 	return crypto_ahash_digest(&rctx->fallback_req);
 }
 
+int sun8i_ce_cbcmac_setkey(struct crypto_ahash *tfm, const u8 *key,
+			   unsigned int keylen)
+{
+	struct sun8i_ce_hash_tfm_ctx *ctx = crypto_ahash_ctx(tfm);
+	int err;
+
+	if (keylen != AES_KEYSIZE_128 && keylen != AES_KEYSIZE_192 &&
+	    keylen != AES_KEYSIZE_256)
+		return -EINVAL;
+
+	memcpy(ctx->key, key, keylen);
+	ctx->keylen = keylen;
+
+	err = crypto_ahash_setkey(ctx->fallback_tfm, key, keylen);
+	if (err)
+		return err;
+
+	return 0;
+}
+
+int sun8i_ce_hmac_sha1_setkey(struct crypto_ahash *tfm, const u8 *key,
+			      unsigned int keylen)
+{
+	struct sun8i_ce_hash_tfm_ctx *ctx = crypto_ahash_ctx(tfm);
+	int i;
+
+	memset(ctx->key, 0, SHA1_BLOCK_SIZE);
+	if (keylen > SHA1_BLOCK_SIZE)
+		sha1(key, keylen, ctx->key);
+	else
+		memcpy(ctx->key, key, keylen);
+	for (i = 0; i < SHA1_BLOCK_SIZE; i++)
+		ctx->ipad[i] = ctx->key[i] ^ 0x36;
+	ctx->keylen = SHA1_BLOCK_SIZE;
+
+	return crypto_ahash_setkey(ctx->fallback_tfm, key, keylen);
+}
+
 static bool sun8i_ce_hash_need_fallback(struct ahash_request *areq)
 {
 	struct crypto_ahash *tfm = crypto_ahash_reqtfm(areq);
@@ -210,8 +249,16 @@ static bool sun8i_ce_hash_need_fallback(struct ahash_request *areq)
 
 		return true;
 	}
-	/* we need to reserve one SG for padding one */
-	if (sg_nents_for_len(areq->src, areq->nbytes) > MAX_SG - 1) {
+	if (algt->ce_algo_id == CE_ID_HASH_CBCMAC_AES &&
+	    (areq->nbytes % AES_BLOCK_SIZE)) {
+		if (IS_ENABLED(CONFIG_CRYPTO_DEV_SUN8I_CE_DEBUG))
+			algt->stat_fb_srclen++;
+
+		return true;
+	}
+	/* we need to reserve one SG for padding (plus one for HMAC ipad) */
+	if (sg_nents_for_len(areq->src, areq->nbytes) >
+	    MAX_SG - (algt->ce_algo_id == CE_ID_HASH_HMAC_SHA1 ? 2 : 1)) {
 		if (IS_ENABLED(CONFIG_CRYPTO_DEV_SUN8I_CE_DEBUG))
 			algt->stat_fb_maxsg++;
 
@@ -316,6 +363,7 @@ static u64 hash_pad(__le32 *buf, unsigned int bufsize, u64 padi, u64 byte_count,
 static int sun8i_ce_hash_prepare(struct ahash_request *areq, struct ce_task *cet)
 {
 	struct crypto_ahash *tfm = crypto_ahash_reqtfm(areq);
+	struct sun8i_ce_hash_tfm_ctx *ctx = crypto_ahash_ctx(tfm);
 	struct ahash_alg *alg = __crypto_ahash_alg(tfm->base.__crt_alg);
 	struct sun8i_ce_hash_reqctx *rctx = ahash_request_ctx_dma(areq);
 	struct sun8i_ce_alg_template *algt;
@@ -323,7 +371,7 @@ static int sun8i_ce_hash_prepare(struct ahash_request *areq, struct ce_task *cet
 	struct scatterlist *sg;
 	int nr_sgs, err;
 	unsigned int len;
-	u32 common;
+	u32 common, sym = 0;
 	u64 byte_count;
 	__le32 *bf;
 	int j, i, todo;
@@ -352,25 +400,73 @@ static int sun8i_ce_hash_prepare(struct ahash_request *areq, struct ce_task *cet
 	cet->t_id = cpu_to_le32(rctx->flow);
 	common = ce->variant->alg_hash[algt->ce_algo_id];
 	common |= CE_COMM_INT;
+	if (algt->ce_algo_id == CE_ID_HASH_CBCMAC_AES) {
+		common |= (AES_BLOCK_SIZE * 8 - 1) << CE_CBCMAC_LEN_SHIFT;
+		sym = CE_OP_CBCMAC;
+		switch (ctx->keylen) {
+		case AES_KEYSIZE_128:
+			sym |= CE_AES_128BITS;
+			break;
+		case AES_KEYSIZE_192:
+			sym |= CE_AES_192BITS;
+			break;
+		case AES_KEYSIZE_256:
+			sym |= CE_AES_256BITS;
+			break;
+		}
+	} else if (algt->ce_algo_id == CE_ID_HASH_HMAC_SHA1) {
+		common |= CE_HMAC_SHA1_LAST;
+	}
 	cet->t_common_ctl = cpu_to_le32(common);
 
-	cet->t_sym_ctl = 0;
+	cet->t_sym_ctl = cpu_to_le32(sym);
 	cet->t_asym_ctl = 0;
+	rctx->addr_key = 0;
+	rctx->addr_ipad = 0;
+	rctx->addr_pad = 0;
+	rctx->pad_len = 0;
+
+	if (algt->ce_algo_id == CE_ID_HASH_CBCMAC_AES ||
+	    algt->ce_algo_id == CE_ID_HASH_HMAC_SHA1) {
+		rctx->addr_key = dma_map_single(ce->dev, ctx->key, ctx->keylen,
+						DMA_TO_DEVICE);
+		if (dma_mapping_error(ce->dev, rctx->addr_key)) {
+			dev_err(ce->dev, "DMA map key\n");
+			return -EINVAL;
+		}
+		cet->t_key = desc_addr_val_le32(ce, rctx->addr_key);
+	}
 
 	rctx->nr_sgs = sg_nents_for_len(areq->src, areq->nbytes);
 	nr_sgs = dma_map_sg(ce->dev, areq->src, rctx->nr_sgs, DMA_TO_DEVICE);
-	if (nr_sgs <= 0 || nr_sgs > MAX_SG) {
+	if (nr_sgs <= 0 ||
+	    nr_sgs > MAX_SG - (algt->ce_algo_id == CE_ID_HASH_HMAC_SHA1 ? 2 : 1)) {
 		dev_err(ce->dev, "Invalid sg number %d\n", nr_sgs);
 		err = -EINVAL;
 		goto err_out;
 	}
 
+	i = 0;
+	if (algt->ce_algo_id == CE_ID_HASH_HMAC_SHA1) {
+		rctx->addr_ipad = dma_map_single(ce->dev, ctx->ipad,
+						 SHA1_BLOCK_SIZE, DMA_TO_DEVICE);
+		if (dma_mapping_error(ce->dev, rctx->addr_ipad)) {
+			dev_err(ce->dev, "DMA map ipad\n");
+			err = -EINVAL;
+			goto err_unmap_src;
+		}
+		cet->t_src[0].addr = desc_addr_val_le32(ce, rctx->addr_ipad);
+		cet->t_src[0].len = cpu_to_le32(SHA1_BLOCK_SIZE / 4);
+		i = 1;
+	}
+
 	len = areq->nbytes;
-	for_each_sg(areq->src, sg, nr_sgs, i) {
+	for_each_sg(areq->src, sg, nr_sgs, j) {
 		cet->t_src[i].addr = desc_addr_val_le32(ce, sg_dma_address(sg));
 		todo = min(len, sg_dma_len(sg));
 		cet->t_src[i].len = cpu_to_le32(todo / 4);
 		len -= todo;
+		i++;
 	}
 	if (len > 0) {
 		dev_err(ce->dev, "remaining len %d\n", len);
@@ -389,6 +485,21 @@ static int sun8i_ce_hash_prepare(struct ahash_request *areq, struct ce_task *cet
 		goto err_unmap_src;
 	}
 
+	if (algt->ce_algo_id == CE_ID_HASH_CBCMAC_AES) {
+		memset(rctx->pad, 0, AES_BLOCK_SIZE);
+		rctx->pad_len = AES_BLOCK_SIZE;
+		rctx->addr_pad = dma_map_single(ce->dev, rctx->pad,
+						rctx->pad_len, DMA_TO_DEVICE);
+		if (dma_mapping_error(ce->dev, rctx->addr_pad)) {
+			dev_err(ce->dev, "DMA error on CBC-MAC IV\n");
+			err = -EINVAL;
+			goto err_unmap_result;
+		}
+		cet->t_iv = desc_addr_val_le32(ce, rctx->addr_pad);
+		cet->t_dlen = cpu_to_le32(areq->nbytes / 4);
+		return 0;
+	}
+
 	byte_count = areq->nbytes;
 	j = 0;
 
@@ -400,6 +511,9 @@ static int sun8i_ce_hash_prepare(struct ahash_request *areq, struct ce_task *cet
 	case CE_ID_HASH_SHA224:
 	case CE_ID_HASH_SHA256:
 		j = hash_pad(bf, 2 * bs, j, byte_count, false, bs);
+		break;
+	case CE_ID_HASH_HMAC_SHA1:
+		j = hash_pad(bf, 2 * bs, j, byte_count + SHA1_BLOCK_SIZE, false, bs);
 		break;
 	case CE_ID_HASH_SHA384:
 	case CE_ID_HASH_SHA512:
@@ -425,7 +539,9 @@ static int sun8i_ce_hash_prepare(struct ahash_request *areq, struct ce_task *cet
 	if (ce->variant->hash_t_dlen_in_bits)
 		cet->t_dlen = cpu_to_le32((areq->nbytes + j * 4) * 8);
 	else
-		cet->t_dlen = cpu_to_le32(areq->nbytes / 4 + j);
+		cet->t_dlen = cpu_to_le32(
+			(algt->ce_algo_id == CE_ID_HASH_HMAC_SHA1 ?
+			 SHA1_BLOCK_SIZE / 4 : 0) + areq->nbytes / 4 + j);
 
 	return 0;
 
@@ -434,9 +550,15 @@ err_unmap_result:
 			 DMA_FROM_DEVICE);
 
 err_unmap_src:
+	if (rctx->addr_ipad)
+		dma_unmap_single(ce->dev, rctx->addr_ipad, SHA1_BLOCK_SIZE,
+				 DMA_TO_DEVICE);
 	dma_unmap_sg(ce->dev, areq->src, rctx->nr_sgs, DMA_TO_DEVICE);
 
 err_out:
+	if (rctx->addr_key)
+		dma_unmap_single(ce->dev, rctx->addr_key, ctx->keylen,
+				 DMA_TO_DEVICE);
 	return err;
 }
 
@@ -448,7 +570,15 @@ static void sun8i_ce_hash_unprepare(struct ahash_request *areq,
 	struct sun8i_ce_hash_tfm_ctx *ctx = crypto_ahash_ctx(tfm);
 	struct sun8i_ce_dev *ce = ctx->ce;
 
-	dma_unmap_single(ce->dev, rctx->addr_pad, rctx->pad_len, DMA_TO_DEVICE);
+	if (rctx->addr_key)
+		dma_unmap_single(ce->dev, rctx->addr_key, ctx->keylen,
+				 DMA_TO_DEVICE);
+	if (rctx->addr_ipad)
+		dma_unmap_single(ce->dev, rctx->addr_ipad, SHA1_BLOCK_SIZE,
+				 DMA_TO_DEVICE);
+	if (rctx->addr_pad)
+		dma_unmap_single(ce->dev, rctx->addr_pad, rctx->pad_len,
+				 DMA_TO_DEVICE);
 	dma_unmap_single(ce->dev, rctx->addr_res, rctx->result_len,
 			 DMA_FROM_DEVICE);
 	dma_unmap_sg(ce->dev, areq->src, rctx->nr_sgs, DMA_TO_DEVICE);

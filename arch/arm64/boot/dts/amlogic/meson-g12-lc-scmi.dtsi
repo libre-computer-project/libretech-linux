@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2026 Libre Computer
+ *
+ * The open SC (SCP-firmware product amlogic/g12a) as an SCMI platform, shared
+ * by the SM1 and G12B open-chain leaves through meson-sm1-lc-scmi.dtsi and
+ * meson-g12b-lc-scmi.dtsi, which route each SoC's CPUs to it.  Never included
+ * by a -vendor leaf: the vendor SC does not answer SCMI.
+ *
+ * Shipped okay.  The SC owns the CPU clocks and rails, so the CPUs reach them
+ * only through this package.  U-Boot (MESON_G12A_LC_SCMI_FIXUP) sets
+ * /firmware/scmi "disabled" when the SC did not answer one SCMI BASE
+ * PROTOCOL_VERSION on this boot; it never enables a direct path.
+ *
+ * One channel: the NS high-priority (OSPM) window 0xFFFE7600, doorbell
+ * mailbox channel 2.  The SC serves no NS low-priority agent.
+ *
+ * Protocol order is @11 @14 @13: arm_scmi creates one device per child
+ * in DT order, and scmi-cpufreq resolves the CPUs' clocks into the SCMI
+ * clock provider, so clock (@14) must precede perf (@13).  Reset (@16) has
+ * no consumer and is not declared.  The vendor protocols @81 and @83-@86
+ * follow them.
+ */
+
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	firmware {
+		scmi: scmi {
+			compatible = "arm,scmi";
+			mboxes = <&mailbox 2>;
+			mbox-names = "tx";
+			shmem = <&cpu_scp_hpri>;
+			arm,max-rx-timeout-ms = <30>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			scmi_power: protocol@11 {
+				reg = <0x11>;
+				#power-domain-cells = <1>;
+			};
+
+			scmi_clk: protocol@14 {
+				reg = <0x14>;
+				#clock-cells = <1>;
+			};
+
+			scmi_perf: protocol@13 {
+				reg = <0x13>;
+				#power-domain-cells = <1>;
+			};
+
+			/*
+			 * Libre Computer vendor protocol (libretech,scmi.yaml):
+			 * lc-wake-cfg, the Ethernet wake from power-off, on this
+			 * one channel.  An SC built without it does not list 0x81
+			 * and the node is skipped.
+			 */
+			protocol@81 {
+				reg = <0x81>;
+			};
+
+			/*
+			 * lc-heartbeat: the AP kernel heartbeat the SC watches.
+			 * Listed only by an SC built with SCP_G12A_AP_HEARTBEAT,
+			 * which is a board's whole opt-in; the SC reports where
+			 * the word is (inside sc-heartbeat-sram@200 below).
+			 */
+			protocol@83 {
+				reg = <0x83>;
+			};
+
+			/*
+			 * lc-vrtc: where the vRTC's kept time is (inside
+			 * vrtc-keep-sram@3f0 below).  An SC that does not list
+			 * 0x84 gives the vRTC no kept time.
+			 */
+			protocol@84 {
+				reg = <0x84>;
+			};
+
+			/*
+			 * lc-power-event: what woke the board.  An SC that does
+			 * not list 0x85 leaves the wake reason to the first
+			 * wakeup interrupt.
+			 */
+			protocol@85 {
+				reg = <0x85>;
+			};
+
+			/*
+			 * lc-dram-hold: drivers whose DMA cannot survive a
+			 * DRAM stop hold the SC's refresh governor off its
+			 * own.  Listed only by an SC built with
+			 * SCP_G12A_REFRESH_GOV_MR4_HOLD.
+			 */
+			protocol@86 {
+				reg = <0x86>;
+			};
+		};
+	};
+
+	soc {
+		/*
+		 * NS SCMI payload SRAM.  Ends at 0xFFFE7800, so the secure
+		 * windows at 0xFFFE7800 / 0xFFFE7A00 stay outside it.
+		 */
+		sram: sram@fffe7000 {
+			compatible = "mmio-sram";
+			reg = <0x0 0xfffe7000 0x0 0x800>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0 0x0 0xfffe7000 0x800>;
+
+			cpu_scp_hpri: scp-shmem@600 {
+				compatible = "arm,scmi-shmem";
+				reg = <0x600 0x200>;
+			};
+
+			/*
+			 * Reserved from the sram pool: the kernel heartbeat word
+			 * and the SC's publish, which the SC reports over
+			 * protocol@83 (lc-heartbeat).
+			 */
+			sc-heartbeat-sram@200 {
+				reg = <0x200 0x20>;
+			};
+
+			/*
+			 * Kept time for the vRTC, which the SC reports over
+			 * protocol@84 (lc-vrtc): four words at the top of the low
+			 * AP->SC half, which no channel uses.  On SM1 this window
+			 * is the only SRAM non-secure software can reach, and these
+			 * 16 bytes keep their contents across a reset and a
+			 * poweroff on the open chain.
+			 *   Reserved
+			 * from the sram pool.
+			 */
+			vrtc-keep-sram@3f0 {
+				reg = <0x3f0 0x10>;
+			};
+
+			/*
+			 * Power-on at attach: the SC's start record, which its
+			 * poweroff writes before the chip reset, and the SPL's
+			 * boot mark, which tells a reset from a power-up.  Four
+			 * words just below the kept time; they keep their contents
+			 * across a reset and not a power cut.  Reserved from the
+			 * sram pool.
+			 */
+			poa-start-sram@3e0 {
+				reg = <0x3e0 0x10>;
+			};
+		};
+
+		/*
+		 * HP 210 and LP 209 are the vendor SM1 tree's; SEC 208 is the
+		 * AXG-class value and uncited on SM1.  Only HP is ever used.
+		 */
+		mailbox: mailbox@ff63c404 {
+			compatible = "amlogic,meson-gxbb-mhu";
+			reg = <0x0 0xff63c404 0x0 0x4c>;
+			interrupts = <GIC_SPI 208 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 209 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 210 IRQ_TYPE_EDGE_RISING>;
+			#mbox-cells = <1>;
+		};
+	};
+};

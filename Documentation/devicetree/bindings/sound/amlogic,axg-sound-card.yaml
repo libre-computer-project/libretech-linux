@@ -33,6 +33,13 @@ properties:
       Base PLL clocks of audio susbsytem, used to configure base clock
       frequencies for different audio use-cases.
 
+  amlogic,ignore-suspend-widgets:
+    $ref: /schemas/types.yaml#/definitions/non-unique-string-array
+    description:
+      Names of card widgets (from audio-widgets) to keep powered through
+      system suspend, for a path that must keep running while the system
+      sleeps and that ends at such a widget.
+
 patternProperties:
   "^dai-link-[0-9]+$":
     type: object
@@ -42,6 +49,13 @@ patternProperties:
       There should be at least one (and probably more) subnode of this type
 
     properties:
+      amlogic,ignore-suspend:
+        type: boolean
+        description:
+          Keep the link running through system suspend, for example the
+          path feeding a voice activity detector that wakes the system.
+          On a TDM link this covers its loopback as well.
+
       dai-format:
         $ref: /schemas/types.yaml#/definitions/string
         enum: [ i2s, left-j, dsp_a ]

@@ -263,6 +263,8 @@ static int v4l2_jpeg_decode_subsampling(u8 nf, u8 h_v)
 		return V4L2_JPEG_CHROMA_SUBSAMPLING_420;
 	case 0x41:
 		return V4L2_JPEG_CHROMA_SUBSAMPLING_411;
+	case 0x12:
+		return V4L2_JPEG_CHROMA_SUBSAMPLING_440;
 	default:
 		return -EINVAL;
 	}

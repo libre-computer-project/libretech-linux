@@ -78,6 +78,18 @@ config DRM_SUN8I_MIXER
 	  graphics mixture and feed graphics to TCON, If M is
 	  selected the module will be called sun8i-mixer.
 
+config DRM_SUN8I_WRITEBACK_V4L2
+	tristate "Allwinner DE2 display writeback as a V4L2 capture device"
+	depends on DRM_SUN8I_MIXER && VIDEO_DEV
+	select VIDEOBUF2_DMA_CONTIG
+	default m if DRM_SUN8I_MIXER
+	help
+	  A video capture node that delivers the display's output (every
+	  layer, after the mixer's blend) as NV12 frames through the DE2
+	  writeback block (H3, H5), without DRM master. For a USB display or
+	  camera gadget, or a stream of the desktop under any compositor. If
+	  M is selected the module will be called sun8i_wb_v4l2.
+
 config DRM_SUN8I_TCON_TOP
 	tristate
 	default DRM_SUN4I if DRM_SUN8I_MIXER!=n

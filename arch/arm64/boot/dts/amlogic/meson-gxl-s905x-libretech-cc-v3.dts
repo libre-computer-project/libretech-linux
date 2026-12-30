@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2026 Libre Computer
+ *
+ * AML-S905X-CC-V3 on the open firmware chain (our TF-A, low-16 MiB block
+ * with the optional OP-TEE band at its top), the only chain this board
+ * boots: the control and booted DTB of its u-boot target.
+ */
+
+/dts-v1/;
+
+#include "meson-gxl-s905x-libretech-cc-v3.dtsi"
+#include "meson-gx-lc-firmware.dtsi"
+
+/ {
+	aliases {
+		/* no battery RTC: the vRTC, whose kept time the SC holds, is rtc0 */
+		rtc0 = &vrtc;
+	};
+};

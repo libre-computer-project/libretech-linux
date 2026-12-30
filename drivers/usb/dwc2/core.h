@@ -9,6 +9,7 @@
 #define __DWC2_CORE_H__
 
 #include <linux/acpi.h>
+#include <linux/hrtimer.h>
 #include <linux/phy/phy.h>
 #include <linux/regulator/consumer.h>
 #include <linux/usb/gadget.h>
@@ -98,6 +99,10 @@ struct dwc2_hsotg_req;
  * @desc_count: Count of entries within the DMA descriptor chain of EP.
  * @next_desc: index of next free descriptor in the ISOC chain under SW control.
  * @compl_desc: index of next descriptor to be completed by xFerComplete
+ * @isoc_waiting: oldest queued ISOC request that did not fit the descriptor
+ *                chain, NULL when all of them are in it.
+ * @isoc_in_chain: ISOC descriptors filled and not yet completed by software;
+ *                 the chain is full when this reaches its length.
  * @total_data: The total number of data bytes done.
  * @fifo_size: The size of the FIFO (for periodic IN endpoints)
  * @fifo_index: For Dedicated FIFO operation, only FIFO0 can be used for EP0.
@@ -154,6 +159,8 @@ struct dwc2_hsotg_ep {
 
 	unsigned int		next_desc;
 	unsigned int		compl_desc;
+	struct dwc2_hsotg_req	*isoc_waiting;
+	unsigned int		isoc_in_chain;
 
 	char                    name[10];
 };
@@ -163,11 +170,14 @@ struct dwc2_hsotg_ep {
  * @req: The USB gadget request
  * @queue: The list of requests for the endpoint this is queued for.
  * @saved_req_buf: variable to save req.buf when bounce buffers are used.
+ * @saved_num_sgs: req.num_sgs of an isochronous request copied to one buffer,
+ *                 0 when it was not.
  */
 struct dwc2_hsotg_req {
 	struct usb_request      req;
 	struct list_head        queue;
 	void *saved_req_buf;
+	unsigned int saved_num_sgs;
 };
 
 #if IS_ENABLED(CONFIG_USB_DWC2_PERIPHERAL) || \
@@ -424,9 +434,17 @@ enum dwc2_ep0_state {
  *                      back to DWC2_SPEED_PARAM_HIGH while device is gone.
  *			0 - No (default)
  *			1 - Yes
+ * @link_lost_check:    Gadget: reconnect a high-speed link the core has lost
+ *                      track of (dwc2_gadget_link_check()). RK3328 only.
+ *			0 - No (default)
+ *			1 - Yes
  * @service_interval:   Enable service interval based scheduling.
  *                      0 - No
  *                      1 - Yes
+ *
+ * @hcd_skip_phy_initialization: Shadow value of HCD skip_phy_initialization
+ *				 flag.
+ *				 See include/linux/usb/hcd.h for documentation.
  *
  * The following parameters may be specified when starting the module. These
  * parameters define how the DWC_otg controller should be configured. A
@@ -505,6 +523,9 @@ struct dwc2_core_params {
 	u32 g_tx_fifo_size[MAX_EPS_CHANNELS];
 
 	bool change_speed_quirk;
+	bool link_lost_check;
+
+	unsigned hcd_skip_phy_initialization:1;
 };
 
 /**
@@ -1107,6 +1128,7 @@ struct dwc2_hsotg {
 
 	/* DWC OTG HW Release versions */
 #define DWC2_CORE_REV_4_30a	0x4f54430a
+#define DWC2_CORE_REV_2_70a	0x4f54270a
 #define DWC2_CORE_REV_2_71a	0x4f54271a
 #define DWC2_CORE_REV_2_72a     0x4f54272a
 #define DWC2_CORE_REV_2_80a	0x4f54280a
@@ -1202,6 +1224,12 @@ struct dwc2_hsotg {
 	unsigned int dedicated_fifos:1;
 	unsigned char num_of_eps;
 	u32 fifo_map;
+	/* the FIFO map from probe (DT or defaults), for gadget_fifo_map "default" */
+	struct {
+		u32 rx;
+		u32 np_tx;
+		u32 tx[MAX_EPS_CHANNELS];
+	} fifo_default;
 
 	struct usb_request *ep0_reply;
 	struct usb_request *ctrl_req;
@@ -1224,6 +1252,14 @@ struct dwc2_hsotg {
 	unsigned int remote_wakeup_allowed:1;
 	struct dwc2_hsotg_ep *eps_in[MAX_EPS_CHANNELS];
 	struct dwc2_hsotg_ep *eps_out[MAX_EPS_CHANNELS];
+
+	/* dwc2_gadget_link_check(), under params.link_lost_check */
+	struct hrtimer link_timer;
+	bool link_up;		/* enumerated, and no bus reset since */
+	bool link_pulse;	/* the soft disconnect is held */
+	bool link_retry;	/* reconnected, and no frame since */
+	u32 link_sof;		/* DSTS.SOFFN when it last moved ... */
+	ktime_t link_at;	/* ... and when */
 #endif /* CONFIG_USB_DWC2_PERIPHERAL || CONFIG_USB_DWC2_DUAL_ROLE */
 };
 
@@ -1416,6 +1452,7 @@ int dwc2_hsotg_remove(struct dwc2_hsotg *hsotg);
 int dwc2_hsotg_suspend(struct dwc2_hsotg *dwc2);
 int dwc2_hsotg_resume(struct dwc2_hsotg *dwc2);
 int dwc2_gadget_init(struct dwc2_hsotg *hsotg);
+int dwc2_gadget_sysfs_init(struct dwc2_hsotg *hsotg);
 void dwc2_hsotg_core_init_disconnected(struct dwc2_hsotg *dwc2,
 				       bool reset);
 void dwc2_hsotg_core_disconnect(struct dwc2_hsotg *hsotg);

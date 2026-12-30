@@ -82,6 +82,14 @@ properties:
       - const: isp
       - const: csi2
 
+  rockchip,dmc-devfreq:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The memory controller whose devfreq sets the DRAM clock this ISP writes
+      its pictures with. While the ISP streams, the driver requests a minimum
+      DRAM rate from it, as the ISP can be short of memory bandwidth without
+      loading the bus enough for the devfreq governor to raise the rate.
+
   ports:
     $ref: /schemas/graph.yaml#/properties/ports
 

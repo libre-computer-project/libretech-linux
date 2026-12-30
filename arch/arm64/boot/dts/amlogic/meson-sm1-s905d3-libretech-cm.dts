@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2026 Libre Computer
+ *
+ * AML-S905D3-CM on the open firmware chain (our TF-A, low-16 MiB secure
+ * layout): the control and booted DTB of the aml-s905d3-cm u-boot target.
+ * The vendor chain boots the module on its carriers only:
+ * meson-sm1-s905d3-libretech-cm-rpi-cm4-io-vendor.dts and
+ * meson-sm1-s905d3-libretech-cm-rpi-cm5-io-vendor.dts.
+ */
+
+/dts-v1/;
+
+#include "meson-sm1.dtsi"
+#include "meson-libretech-cottonwood-cm.dtsi"
+#include "meson-sm1-libretech-cottonwood-cm.dtsi"
+#include "meson-g12-lc-firmware.dtsi"
+#include "meson-sm1-lc-scmi.dtsi"
+
+/ {
+	compatible = "libretech,aml-s905d3-cm", "amlogic,sm1";
+	model = "Libre Computer AML-S905D3-CM";
+
+	aliases {
+		/* no battery RTC: the vRTC, whose kept time the SC holds, is rtc0 */
+		rtc0 = &vrtc;
+	};
+
+	/*
+	 * `reboot maskrom`, as the AML-S905D3-CC: SYSTEM_RESET2 vendor type
+	 * 0x80000001 ("BootROM USB"), served by the Libre Computer BL31.
+	 */
+	psci {
+		reset-types {
+			mode-maskrom = <0x80000001 0>;
+		};
+	};
+
+	reserved-memory {
+		linux,cma {
+			/*
+			 * AML-S905D3-CM comes in up to 4 GiB RAM variants: a cap of
+			 * 896 MiB, 7/32 of 4 GiB. U-Boot sizes and places the pool
+			 * (meson_fixup_cma_size()), a static range at the top of the
+			 * largest free run below 1 GiB, of min(this value, 7/32 of
+			 * detected RAM, that run).
+			 */
+			size = <0x0 0x38000000>;
+		};
+	};
+};

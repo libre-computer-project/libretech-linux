@@ -32,7 +32,15 @@ int mtk_adsp_ipc_send(struct mtk_adsp_ipc *ipc, unsigned int idx, uint32_t msg)
 		return -EINVAL;
 
 	adsp_chan = &ipc->chans[idx];
-	ret = mbox_send_message(adsp_chan->ch, &msg);
+	/*
+	 * When the channel is still busy, the mailbox core queues the
+	 * pointer and the controller reads it later from the TX-done
+	 * poll, after this function has returned. So the command must
+	 * not live on this stack. Each channel carries one command
+	 * value (request or reply), so one slot per channel is enough.
+	 */
+	adsp_chan->msg = msg;
+	ret = mbox_send_message(adsp_chan->ch, &adsp_chan->msg);
 	if (ret < 0)
 		return ret;
 
