@@ -13,12 +13,15 @@
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/nvmem-provider.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/string.h>
+#include <linux/sys_soc.h>
 
 /* OTP Register Offsets */
 #define OTPC_SBPI_CTRL			0x0020
@@ -325,6 +328,8 @@ static struct nvmem_config otp_config = {
 	.add_legacy_fixed_of_cells = true,
 	.type = NVMEM_TYPE_OTP,
 	.read_only = true,
+	/* the dump carries the chip id: it identifies the board */
+	.root_only = true,
 	.stride = 1,
 	.word_size = sizeof(u8),
 	.reg_read = rockchip_otp_read,
@@ -420,6 +425,102 @@ static const struct of_device_id rockchip_otp_match[] = {
 };
 MODULE_DEVICE_TABLE(of, rockchip_otp_match);
 
+#define RK3568_CPU_CODE		0x3568
+#define RK3568_CHIP_ID_SIZE	16
+
+static void rockchip_otp_socinfo_unregister(void *soc_dev)
+{
+	soc_device_unregister(soc_dev);
+}
+
+/* The raw bytes of the devicetree's cell @name, which must be @size long. */
+static int rockchip_otp_read_dt_cell(struct nvmem_device *nvmem,
+				     struct device_node *layout,
+				     const char *name, u8 *buf, u32 size,
+				     u32 *bits)
+{
+	struct device_node *cell;
+	u32 reg[2];
+	int ret;
+
+	cell = of_get_child_by_name(layout, name);
+	if (!cell)
+		return -ENOENT;
+	ret = of_property_read_u32_array(cell, "reg", reg, 2);
+	if (!ret && bits)
+		ret = of_property_read_u32_array(cell, "bits", bits, 2);
+	of_node_put(cell);
+	if (ret)
+		return ret;
+	if (reg[1] != size)
+		return -EINVAL;
+
+	ret = nvmem_device_read(nvmem, reg[0], size, buf);
+	if (ret < 0)
+		return ret;
+
+	return ret == size ? 0 : -EIO;
+}
+
+/*
+ * The SoC device of an RK3568, from the OTP cells its devicetree names.  The
+ * RK3566 has the same OTP compatible and another cpu-code, so the code decides.
+ * serial_number is the 16-byte chip id's raw bytes in order as 32 lowercase
+ * hex, the string U-Boot sets as serial# from the same bytes.
+ */
+static void rk3568_otp_add_socinfo(struct device *dev,
+				   struct nvmem_device *nvmem)
+{
+	struct soc_device_attribute *attr;
+	struct soc_device *soc_dev;
+	struct device_node *layout;
+	u8 code[2], version, id[RK3568_CHIP_ID_SIZE];
+	int code_err, version_err, id_err;
+	u32 bits[2];
+
+	layout = of_nvmem_layout_get_container(nvmem);
+	if (!layout)
+		return;
+	code_err = rockchip_otp_read_dt_cell(nvmem, layout, "cpu-code", code,
+					     sizeof(code), NULL);
+	version_err = rockchip_otp_read_dt_cell(nvmem, layout, "cpu-version",
+						&version, sizeof(version), bits);
+	id_err = rockchip_otp_read_dt_cell(nvmem, layout, "id", id, sizeof(id),
+					   NULL);
+	of_node_put(layout);
+
+	if (code_err || (code[0] << 8 | code[1]) != RK3568_CPU_CODE)
+		return;
+	if (id_err || !memchr_inv(id, 0, sizeof(id))) {
+		dev_warn(dev, "no chip id, no soc device\n");
+		return;
+	}
+
+	attr = devm_kzalloc(dev, sizeof(*attr), GFP_KERNEL);
+	if (!attr)
+		return;
+	attr->family = "Rockchip";
+	attr->soc_id = "RK3568";
+	attr->serial_number = devm_kasprintf(dev, GFP_KERNEL, "%*phN",
+					     (int)sizeof(id), id);
+	if (!attr->serial_number)
+		return;
+	if (!version_err && bits[0] < 8 && bits[1] && bits[1] <= 8 - bits[0]) {
+		attr->revision = devm_kasprintf(dev, GFP_KERNEL, "%u",
+						(version >> bits[0]) &
+						((1U << bits[1]) - 1));
+		if (!attr->revision)
+			return;
+	}
+
+	soc_dev = soc_device_register(attr);
+	if (IS_ERR(soc_dev)) {
+		dev_warn(dev, "soc device: %pe\n", soc_dev);
+		return;
+	}
+	devm_add_action_or_reset(dev, rockchip_otp_socinfo_unregister, soc_dev);
+}
+
 static int rockchip_otp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -468,6 +569,10 @@ static int rockchip_otp_probe(struct platform_device *pdev)
 	if (IS_ERR(nvmem))
 		return dev_err_probe(dev, PTR_ERR(nvmem),
 				     "failed to register nvmem device\n");
+
+	if (of_device_is_compatible(dev->of_node, "rockchip,rk3568-otp"))
+		rk3568_otp_add_socinfo(dev, nvmem);
+
 	return 0;
 }
 

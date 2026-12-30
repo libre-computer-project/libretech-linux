@@ -376,6 +376,7 @@ struct ocelot_pinctrl {
 	u8 stride;
 	u8 altm_stride;
 	struct workqueue_struct *wq;
+	struct ocelot_irq_work *irq_work;	/* one per pin */
 };
 
 struct ocelot_match_data {
@@ -2207,8 +2208,6 @@ static void ocelot_irq_work(struct work_struct *work)
 	generic_handle_domain_irq(chip->irq.domain, gpio);
 	chained_irq_exit(parent_chip, w->irq_desc);
 	local_irq_enable();
-
-	kfree(w);
 }
 
 static void ocelot_irq_unmask_level(struct irq_data *data)
@@ -2260,14 +2259,9 @@ static void ocelot_irq_unmask_level(struct irq_data *data)
 		active = true;
 
 	if (active) {
-		struct ocelot_irq_work *work;
-
-		work = kmalloc_obj(*work, GFP_ATOMIC);
-		if (!work)
-			return;
+		struct ocelot_irq_work *work = &info->irq_work[gpio];
 
 		work->irq_desc = desc;
-		INIT_WORK(&work->irq_work, ocelot_irq_work);
 		queue_work(info->wq, &work->irq_work);
 	}
 }
@@ -2434,7 +2428,7 @@ static int ocelot_pinctrl_probe(struct platform_device *pdev)
 	struct ocelot_pinctrl *info;
 	struct reset_control *reset;
 	struct regmap *pincfg;
-	int ret;
+	int i, ret;
 	struct regmap_config regmap_config = {
 		.reg_bits = 32,
 		.val_bits = 32,
@@ -2454,6 +2448,14 @@ static int ocelot_pinctrl_probe(struct platform_device *pdev)
 				  GFP_KERNEL);
 	if (!info->desc)
 		return -ENOMEM;
+
+	info->irq_work = devm_kcalloc(dev, info->desc->npins,
+				      sizeof(*info->irq_work), GFP_KERNEL);
+	if (!info->irq_work)
+		return -ENOMEM;
+
+	for (i = 0; i < info->desc->npins; i++)
+		INIT_WORK(&info->irq_work[i].irq_work, ocelot_irq_work);
 
 	info->wq = alloc_ordered_workqueue("ocelot_ordered", 0);
 	if (!info->wq)

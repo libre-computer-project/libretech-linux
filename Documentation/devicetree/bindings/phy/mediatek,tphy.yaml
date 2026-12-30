@@ -248,6 +248,13 @@ patternProperties:
           Specify the flag to enable BC1.2 if support it
         type: boolean
 
+      mediatek,force-avalid:
+        description:
+          The port has no VBUS sense the PHY can use, so its session-valid
+          (AVALID) is forced on while the PHY is powered, as the driver
+          already sets its value. Only for U2 PHYs.
+        type: boolean
+
       mediatek,force-mode:
         description:
           The force mode is used to manually switch the shared phy mode between

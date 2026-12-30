@@ -23,70 +23,11 @@
 
 #include "rkvdec.h"
 #include "rkvdec-regs.h"
+#include "rkvdec-vp9-common.h"
 
 #define RKVDEC_VP9_PROBE_SIZE		4864
 #define RKVDEC_VP9_COUNT_SIZE		13232
 #define RKVDEC_VP9_MAX_SEGMAP_SIZE	73728
-
-struct rkvdec_vp9_intra_mode_probs {
-	u8 y_mode[105];
-	u8 uv_mode[23];
-};
-
-struct rkvdec_vp9_intra_only_frame_probs {
-	u8 coef_intra[4][2][128];
-	struct rkvdec_vp9_intra_mode_probs intra_mode[10];
-};
-
-struct rkvdec_vp9_inter_frame_probs {
-	u8 y_mode[4][9];
-	u8 comp_mode[5];
-	u8 comp_ref[5];
-	u8 single_ref[5][2];
-	u8 inter_mode[7][3];
-	u8 interp_filter[4][2];
-	u8 padding0[11];
-	u8 coef[2][4][2][128];
-	u8 uv_mode_0_2[3][9];
-	u8 padding1[5];
-	u8 uv_mode_3_5[3][9];
-	u8 padding2[5];
-	u8 uv_mode_6_8[3][9];
-	u8 padding3[5];
-	u8 uv_mode_9[9];
-	u8 padding4[7];
-	u8 padding5[16];
-	struct {
-		u8 joint[3];
-		u8 sign[2];
-		u8 classes[2][10];
-		u8 class0_bit[2];
-		u8 bits[2][10];
-		u8 class0_fr[2][2][3];
-		u8 fr[2][3];
-		u8 class0_hp[2];
-		u8 hp[2];
-	} mv;
-};
-
-struct rkvdec_vp9_probs {
-	u8 partition[16][3];
-	u8 pred[3];
-	u8 tree[7];
-	u8 skip[3];
-	u8 tx32[2][3];
-	u8 tx16[2][2];
-	u8 tx8[2][1];
-	u8 is_inter[4];
-	/* 128 bit alignment */
-	u8 padding0[3];
-	union {
-		struct rkvdec_vp9_inter_frame_probs inter;
-		struct rkvdec_vp9_intra_only_frame_probs intra_only;
-	};
-	/* 128 bit alignment */
-	u8 padding1[11];
-};
 
 /* Data structure describing auxiliary buffer format. */
 struct rkvdec_vp9_priv_tbl {
@@ -136,11 +77,6 @@ struct rkvdec_vp9_intra_frame_symbol_counts {
 	struct rkvdec_vp9_refs_counts ref_cnt[2][4][2][6][6];
 };
 
-struct rkvdec_vp9_run {
-	struct rkvdec_run base;
-	const struct v4l2_ctrl_vp9_frame *decode_params;
-};
-
 struct rkvdec_vp9_frame_info {
 	u32 valid : 1;
 	u32 segmapid : 1;
@@ -148,6 +84,7 @@ struct rkvdec_vp9_frame_info {
 	u32 reference_mode : 2;
 	u32 tx_mode : 3;
 	u32 interpolation_filter : 3;
+	u32 seg_en_since_intra : 1;
 	u32 flags;
 	u64 timestamp;
 	struct v4l2_vp9_segmentation seg;
@@ -165,27 +102,6 @@ struct rkvdec_vp9_ctx {
 	struct rkvdec_vp9_frame_info last;
 	struct rkvdec_regs regs;
 };
-
-static void write_coeff_plane(const u8 coef[6][6][3], u8 *coeff_plane)
-{
-	unsigned int idx = 0, byte_count = 0;
-	int k, m, n;
-	u8 p;
-
-	for (k = 0; k < 6; k++) {
-		for (m = 0; m < 6; m++) {
-			for (n = 0; n < 3; n++) {
-				p = coef[k][m][n];
-				coeff_plane[idx++] = p;
-				byte_count++;
-				if (byte_count == 27) {
-					idx += 5;
-					byte_count = 0;
-				}
-			}
-		}
-	}
-}
 
 static void init_intra_only_probs(struct rkvdec_ctx *ctx,
 				  const struct rkvdec_vp9_run *run)
@@ -348,31 +264,16 @@ static void init_probs(struct rkvdec_ctx *ctx,
 		init_inter_probs(ctx, run);
 }
 
-static struct rkvdec_decoded_buffer *
-get_ref_buf(struct rkvdec_ctx *ctx, struct vb2_v4l2_buffer *dst, u64 timestamp)
-{
-	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
-	struct vb2_queue *cap_q = &m2m_ctx->cap_q_ctx.q;
-	struct vb2_buffer *buf;
-
-	/*
-	 * If a ref is unused or invalid, address of current destination
-	 * buffer is returned.
-	 */
-	buf = vb2_find_buffer(cap_q, timestamp);
-	if (!buf)
-		buf = &dst->vb2_buf;
-
-	return vb2_to_rkvdec_decoded_buf(buf);
-}
-
+/*
+ * The co-located MVs follow the picture, which the hardware wrote at the
+ * CAPTURE format's strides: place them by the layout the frame was decoded
+ * with, not by its coded size, which is smaller after a resize.
+ */
 static dma_addr_t get_mv_base_addr(struct rkvdec_decoded_buffer *buf)
 {
-	unsigned int aligned_pitch, aligned_height, yuv_len;
+	unsigned int yuv_len;
 
-	aligned_height = round_up(buf->vp9.height, 64);
-	aligned_pitch = round_up(buf->vp9.width * buf->vp9.bit_depth, 512) / 8;
-	yuv_len = (aligned_height * aligned_pitch * 3) / 2;
+	yuv_len = (buf->vp9.aligned_height * buf->vp9.pitch * 3) / 2;
 
 	return vb2_dma_contig_plane_dma_addr(&buf->base.vb.vb2_buf, 0) +
 	       yuv_len;
@@ -387,7 +288,8 @@ static void config_ref_registers(struct rkvdec_ctx *ctx,
 	struct rkvdec_vp9_ctx *vp9_ctx = ctx->priv;
 	struct rkvdec_regs *regs = &vp9_ctx->regs;
 
-	aligned_height = round_up(ref_buf->vp9.height, 64);
+	/* the reference is read at the strides it was written with */
+	aligned_height = ref_buf->vp9.aligned_height;
 	regs->vp9.reg17_19[i].frameheight = ref_buf->vp9.height;
 	regs->vp9.reg17_19[i].framewidth = ref_buf->vp9.width;
 
@@ -396,7 +298,7 @@ static void config_ref_registers(struct rkvdec_ctx *ctx,
 	if (&ref_buf->base.vb == run->base.bufs.dst)
 		return;
 
-	aligned_pitch = round_up(ref_buf->vp9.width * ref_buf->vp9.bit_depth, 512) / 8;
+	aligned_pitch = ref_buf->vp9.pitch;
 	y_len = aligned_height * aligned_pitch;
 	yuv_len = (y_len * 3) / 2;
 
@@ -446,14 +348,6 @@ static void config_seg_registers(struct rkvdec_ctx *ctx, unsigned int segid)
 		(seg->flags & V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE);
 }
 
-static void update_dec_buf_info(struct rkvdec_decoded_buffer *buf,
-				const struct v4l2_ctrl_vp9_frame *dec_params)
-{
-	buf->vp9.width = dec_params->frame_width_minus_1 + 1;
-	buf->vp9.height = dec_params->frame_height_minus_1 + 1;
-	buf->vp9.bit_depth = dec_params->bit_depth;
-}
-
 static void update_ctx_cur_info(struct rkvdec_vp9_ctx *vp9_ctx,
 				struct rkvdec_decoded_buffer *buf,
 				const struct v4l2_ctrl_vp9_frame *dec_params)
@@ -489,16 +383,16 @@ static void config_registers(struct rkvdec_ctx *ctx,
 
 	dec_params = run->decode_params;
 	dst = vb2_to_rkvdec_decoded_buf(&run->base.bufs.dst->vb2_buf);
-	ref_bufs[0] = get_ref_buf(ctx, &dst->base.vb, dec_params->last_frame_ts);
-	ref_bufs[1] = get_ref_buf(ctx, &dst->base.vb, dec_params->golden_frame_ts);
-	ref_bufs[2] = get_ref_buf(ctx, &dst->base.vb, dec_params->alt_frame_ts);
+	ref_bufs[0] = get_ref_buf_vp9(ctx, &dst->base.vb, dec_params->last_frame_ts);
+	ref_bufs[1] = get_ref_buf_vp9(ctx, &dst->base.vb, dec_params->golden_frame_ts);
+	ref_bufs[2] = get_ref_buf_vp9(ctx, &dst->base.vb, dec_params->alt_frame_ts);
 
 	if (vp9_ctx->last.valid)
-		last = get_ref_buf(ctx, &dst->base.vb, vp9_ctx->last.timestamp);
+		last = get_ref_buf_vp9(ctx, &dst->base.vb, vp9_ctx->last.timestamp);
 	else
 		last = dst;
 
-	update_dec_buf_info(dst, dec_params);
+	update_dec_buf_info(ctx, dst, dec_params);
 	update_ctx_cur_info(vp9_ctx, dst, dec_params);
 	seg = &dec_params->seg;
 
@@ -525,7 +419,8 @@ static void config_registers(struct rkvdec_ctx *ctx,
 
 	stream_len = vb2_get_plane_payload(&run->base.bufs.src->vb2_buf, 0);
 
-	regs->common.stream_len = stream_len;
+	regs->common.stream_len = rkvdec_stream_len(&run->base.bufs.src->vb2_buf,
+						    128, stream_len);
 
 	/*
 	 * Reset count buffer, because decoder only output intra related syntax
@@ -535,11 +430,19 @@ static void config_registers(struct rkvdec_ctx *ctx,
 	if (intra_only)
 		memset(vp9_ctx->count_tbl.cpu, 0, vp9_ctx->count_tbl.size);
 
+	/*
+	 * The hardware writes a segment map only on a frame that codes one
+	 * (segmentation on and update_map), and reads the previous map from
+	 * SEGIDLAST. So the two maps change places after such a frame, and
+	 * every frame until the next one reads the map it wrote, as Rockchip's
+	 * MPP does. Switching before a frame instead, and on a frame with
+	 * segmentation off, pointed a frame that keeps its map at the map
+	 * before the last update (vp90-2-09-aq2, -19-skip, -15-segkey_adpq).
+	 */
 	vp9_ctx->cur.segmapid = vp9_ctx->last.segmapid;
-	if (!intra_only &&
-	    !(dec_params->flags & V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) &&
-	    (!(seg->flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED) ||
-	     (seg->flags & V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP)))
+	if (vp9_ctx->last.valid &&
+	    (vp9_ctx->last.seg.flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED) &&
+	    (vp9_ctx->last.seg.flags & V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP))
 		vp9_ctx->cur.segmapid++;
 
 	for (i = 0; i < ARRAY_SIZE(ref_bufs); i++)
@@ -591,9 +494,23 @@ static void config_registers(struct rkvdec_ctx *ctx,
 		}
 	}
 
+	/*
+	 * SEG_EN_LASTFRAME says some frame since the last reset had
+	 * segmentation on, not only the previous one (MPP's
+	 * segmentation_enable_flag_last). A frame with segmentation off in
+	 * between leaves the map alone, and with the bit clear the next frame
+	 * that keeps its map decoded wrong (vp90-2-19-skip-02). An intra or
+	 * error-resilient frame resets the previous segment IDs (the spec's
+	 * setup_past_independence), so it clears the state too.
+	 */
+	vp9_ctx->cur.seg_en_since_intra =
+		!intra_only && vp9_ctx->last.valid &&
+		!(dec_params->flags & V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) &&
+		vp9_ctx->last.seg_en_since_intra;
 	regs->vp9.reg33.segmentation_enable_lstframe =
-		vp9_ctx->last.valid && !intra_only &&
-		vp9_ctx->last.seg.flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED;
+		vp9_ctx->cur.seg_en_since_intra;
+	if (seg->flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED)
+		vp9_ctx->cur.seg_en_since_intra = 1;
 
 	regs->vp9.reg33.last_show_frame =
 		vp9_ctx->last.valid &&
@@ -643,17 +560,27 @@ static void config_registers(struct rkvdec_ctx *ctx,
 		offsetof(struct rkvdec_vp9_priv_tbl, segmap) +
 		(RKVDEC_VP9_MAX_SEGMAP_SIZE * vp9_ctx->cur.segmapid);
 
+	/*
+	 * The previous frame's motion vectors are used only at the same size
+	 * (the spec's UsePrevFrameMvs). Its buffer may be a smaller one.
+	 */
 	if (!intra_only &&
 	    !(dec_params->flags & V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) &&
-	    vp9_ctx->last.valid)
+	    vp9_ctx->last.valid &&
+	    last->vp9.width == dst->vp9.width &&
+	    last->vp9.height == dst->vp9.height)
 		mv_ref = last;
 	else
 		mv_ref = dst;
 
 	regs->vp9.refcolmv_base = get_mv_base_addr(mv_ref);
 
-	regs->vp9.performance_cycle = ctx->decoded_fmt.fmt.pix_mp.width |
-		       (ctx->decoded_fmt.fmt.pix_mp.height << 16);
+	/*
+	 * The VP9 decoder takes the current frame's size from this register
+	 * (MPP: "reuse reg64"). It is the frame's own size, which is smaller
+	 * than the capture format after a resize.
+	 */
+	regs->vp9.performance_cycle = dst->vp9.width | (dst->vp9.height << 16);
 
 	regs->vp9.reg44.strmd_error_e = 0xe;
 
@@ -666,22 +593,26 @@ static int validate_dec_params(struct rkvdec_ctx *ctx,
 {
 	unsigned int aligned_width, aligned_height;
 
-	/* We only support profile 0. */
-	if (dec_params->profile != 0) {
-		dev_err(ctx->dev->dev, "unsupported profile %d\n",
-			dec_params->profile);
+	/*
+	 * The frame control is refused when it is set, but a request queued
+	 * without one runs with the last or the default (1x1) control.
+	 */
+	if (!rkvdec_vp9_frame_supported(ctx, dec_params))
 		return -EINVAL;
-	}
 
 	aligned_width = round_up(dec_params->frame_width_minus_1 + 1, 64);
 	aligned_height = round_up(dec_params->frame_height_minus_1 + 1, 64);
 
 	/*
-	 * Userspace should update the capture/decoded format when the
-	 * resolution changes.
+	 * A frame may be smaller than the capture format: a VP9 resize to a
+	 * smaller size predicts from the larger references, which must stay
+	 * in the buffers the client allocated, so the format cannot be
+	 * changed under them. The frame is written at the format's strides,
+	 * and each buffer records that layout for when it is a reference. A
+	 * larger frame does not fit: userspace must update the capture format.
 	 */
-	if (aligned_width != ctx->decoded_fmt.fmt.pix_mp.width ||
-	    aligned_height != ctx->decoded_fmt.fmt.pix_mp.height) {
+	if (aligned_width > ctx->decoded_fmt.fmt.pix_mp.width ||
+	    aligned_height > ctx->decoded_fmt.fmt.pix_mp.height) {
 		dev_err(ctx->dev->dev,
 			"unexpected bitstream resolution %dx%d\n",
 			dec_params->frame_width_minus_1 + 1,
@@ -714,6 +645,11 @@ static int rkvdec_vp9_run_preamble(struct rkvdec_ctx *ctx,
 	ret = validate_dec_params(ctx, dec_params);
 	if (ret)
 		return ret;
+
+	/* prepared before the capture format grew: too small for it */
+	if (vb2_plane_size(&run->base.bufs.dst->vb2_buf, 0) <
+	    ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].sizeimage)
+		return -EINVAL;
 
 	run->decode_params = dec_params;
 
@@ -788,8 +724,7 @@ static int rkvdec_vp9_run(struct rkvdec_ctx *ctx)
 
 	schedule_delayed_work(&rkvdec->watchdog_work, msecs_to_jiffies(2000));
 
-	writel(1, rkvdec->regs + RKVDEC_REG_PREF_LUMA_CACHE_COMMAND);
-	writel(1, rkvdec->regs + RKVDEC_REG_PREF_CHR_CACHE_COMMAND);
+	rkvdec_config_cache(rkvdec);
 
 	if (rkvdec->variant->quirks & RKVDEC_QUIRK_DISABLE_QOS)
 		rkvdec_quirks_disable_qos(ctx);
@@ -1034,10 +969,26 @@ static int rkvdec_vp9_adjust_fmt(struct rkvdec_ctx *ctx,
 	return 0;
 }
 
+static int rkvdec_vp9_try_ctrl(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl)
+{
+	if (ctrl->id != V4L2_CID_STATELESS_VP9_FRAME)
+		return 0;
+
+	/*
+	 * S_FMT rounds any size to one the decoder has, and knows no profile:
+	 * the frame header is the first place that shows them.
+	 */
+	if (!rkvdec_vp9_frame_supported(ctx, ctrl->p_new.p_vp9_frame))
+		return -EINVAL;
+
+	return 0;
+}
+
 const struct rkvdec_coded_fmt_ops rkvdec_vp9_fmt_ops = {
 	.adjust_fmt = rkvdec_vp9_adjust_fmt,
 	.start = rkvdec_vp9_start,
 	.stop = rkvdec_vp9_stop,
 	.run = rkvdec_vp9_run,
 	.done = rkvdec_vp9_done,
+	.try_ctrl = rkvdec_vp9_try_ctrl,
 };

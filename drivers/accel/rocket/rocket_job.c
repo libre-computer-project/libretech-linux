@@ -8,28 +8,36 @@
 #include <drm/drm_gem.h>
 #include <drm/rocket_accel.h>
 #include <linux/align.h>
+#include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/overflow.h>
 #include <linux/iommu.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <soc/rockchip/rockchip_iommu.h>
 
 #include "rocket_core.h"
 #include "rocket_device.h"
 #include "rocket_drv.h"
+#include "rocket_gem.h"
 #include "rocket_job.h"
 #include "rocket_registers.h"
+#include "rocket_trace.h"
 
 #define JOB_TIMEOUT_MS 500
 
 /*
- * The PC unit fetches two 64-bit register commands per pc_data_amount unit,
- * and the field holds (regcmd_count + 1) / 2 - 1.
+ * The PC unit fetches pc_data_amount_scale 64-bit register commands per
+ * pc_data_amount unit, and the field holds the number of units minus one.
  */
-#define ROCKET_MAX_REGCMDS	((PC_REGISTER_AMOUNTS_PC_DATA_AMOUNT__MASK + 1) * 2U)
+#define ROCKET_MAX_REGCMDS(scale) \
+	((PC_REGISTER_AMOUNTS_PC_DATA_AMOUNT__MASK + 1) * (scale))
 
 /* Bits 3:0 of PC_BASE_ADDRESS hold the mode selection bit and reserved bits */
 #define ROCKET_REGCMD_ALIGN	16
+
+/* The size of the first struct drm_rocket_job. User space may know no more of it. */
+#define ROCKET_JOB_SIZE_VER0	offsetofend(struct drm_rocket_job, out_bo_handle_count)
 
 static struct rocket_job *
 to_rocket_job(struct drm_sched_job *sched_job)
@@ -72,6 +80,8 @@ rocket_copy_tasks(struct drm_device *dev,
 		  struct drm_rocket_job *job,
 		  struct rocket_job *rjob)
 {
+	struct rocket_device *rdev = to_rocket_device(dev);
+	unsigned int max_regcmds = ROCKET_MAX_REGCMDS(rdev->soc->pc_data_amount_scale);
 	int ret = 0;
 
 	if (job->task_struct_size < sizeof(struct drm_rocket_task))
@@ -105,9 +115,9 @@ rocket_copy_tasks(struct drm_device *dev,
 			goto fail;
 		}
 
-		if (task.regcmd_count > ROCKET_MAX_REGCMDS) {
+		if (task.regcmd_count > max_regcmds) {
 			drm_dbg(dev, "regcmd_count field in drm_rocket_task should be <= %u.\n",
-				ROCKET_MAX_REGCMDS);
+				max_regcmds);
 			ret = -EINVAL;
 			goto fail;
 		}
@@ -133,8 +143,11 @@ fail:
 
 static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *job)
 {
+	unsigned int scale = core->rdev->soc->pc_data_amount_scale;
 	struct rocket_task *task;
 	unsigned int extra_bit;
+	bool first = !job->next_task_idx;
+	u32 count = 1;
 
 	/* Don't queue the job if a reset is in progress */
 	if (atomic_read(&core->reset.pending))
@@ -142,8 +155,15 @@ static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *jo
 
 	/* GO ! */
 
+	if (job->linked)
+		count = min(job->task_count - job->next_task_idx,
+			    PC_TASK_CON_TASK_NUMBER__MASK);
+
 	task = &job->tasks[job->next_task_idx];
-	job->next_task_idx++;
+	job->next_task_idx += count;
+
+	/* The interrupt is masked until further down */
+	WRITE_ONCE(core->linked, job->linked);
 
 	rocket_pc_writel(core, BASE_ADDRESS, 0x1);
 
@@ -161,17 +181,35 @@ static void rocket_job_hw_submit(struct rocket_core *core, struct rocket_job *jo
 
 	rocket_pc_writel(core, BASE_ADDRESS, task->regcmd);
 	rocket_pc_writel(core, REGISTER_AMOUNTS,
-			 PC_REGISTER_AMOUNTS_PC_DATA_AMOUNT((task->regcmd_count + 1) / 2 - 1));
+			 PC_REGISTER_AMOUNTS_PC_DATA_AMOUNT((task->regcmd_count + scale - 1) /
+							    scale - 1));
 
-	rocket_pc_writel(core, INTERRUPT_MASK, PC_INTERRUPT_MASK_DPU_0 | PC_INTERRUPT_MASK_DPU_1);
-	rocket_pc_writel(core, INTERRUPT_CLEAR, PC_INTERRUPT_CLEAR_DPU_0 | PC_INTERRUPT_CLEAR_DPU_1);
+	/*
+	 * Bit 16 (MMU_IRQ) gates the core's IOMMU interrupt on the shared GIC
+	 * line; unmask it so rk_iommu_irq() runs on page faults and records
+	 * core->iommu_fault.
+	 */
+	rocket_pc_writel(core, INTERRUPT_MASK,
+			 PC_INTERRUPT_MASK_MMU_IRQ |
+			 PC_INTERRUPT_MASK_DPU_0 | PC_INTERRUPT_MASK_DPU_1 |
+			 PC_INTERRUPT_MASK_PPU_0 | PC_INTERRUPT_MASK_PPU_1);
+	rocket_pc_writel(core, INTERRUPT_CLEAR,
+			 PC_INTERRUPT_CLEAR_DPU_0 | PC_INTERRUPT_CLEAR_DPU_1 |
+			 PC_INTERRUPT_CLEAR_PPU_0 | PC_INTERRUPT_CLEAR_PPU_1);
 
+	/*
+	 * A task may read what the one before it writes. Without TASK_PP_EN the
+	 * PC fetches the next task's commands only after a task has finished.
+	 */
 	rocket_pc_writel(core, TASK_CON, PC_TASK_CON_RESERVED_0(1) |
 					 PC_TASK_CON_TASK_COUNT_CLEAR(1) |
-					 PC_TASK_CON_TASK_NUMBER(1) |
-					 PC_TASK_CON_TASK_PP_EN(1));
+					 PC_TASK_CON_TASK_NUMBER(count) |
+					 PC_TASK_CON_TASK_PP_EN(!job->linked));
 
 	rocket_pc_writel(core, TASK_DMA_BASE_ADDR, PC_TASK_DMA_BASE_ADDR_DMA_BASE_ADDR(0x0));
+
+	if (first)
+		core->job_start = ktime_get();
 
 	rocket_pc_writel(core, OPERATION_ENABLE, PC_OPERATION_ENABLE_OP_EN(1));
 
@@ -213,6 +251,7 @@ static void rocket_attach_object_fences(struct drm_gem_object **bos,
 static int rocket_job_push(struct rocket_job *job)
 {
 	struct rocket_device *rdev = job->rdev;
+	struct rocket_core *core;
 	struct drm_gem_object **bos;
 	struct ww_acquire_ctx acquire_ctx;
 	u32 bo_count;
@@ -246,6 +285,9 @@ static int rocket_job_push(struct rocket_job *job)
 
 		kref_get(&job->refcount); /* put by scheduler job completion */
 
+		core = container_of(job->base.sched, struct rocket_core, sched);
+		job->resume_failures = READ_ONCE(core->resume_failures);
+
 		drm_sched_entity_push_job(&job->base);
 	}
 
@@ -253,6 +295,13 @@ static int rocket_job_push(struct rocket_job *job)
 				    job->inference_done_fence, DMA_RESV_USAGE_READ);
 	rocket_attach_object_fences(job->out_bos, job->out_bo_count,
 				    job->inference_done_fence, DMA_RESV_USAGE_WRITE);
+
+	for (u32 i = 0; i < job->out_bo_count; i++) {
+		struct rocket_gem_object *bo = to_rocket_bo(job->out_bos[i]);
+
+		dma_fence_put(bo->write_fence);
+		bo->write_fence = dma_fence_get(job->inference_done_fence);
+	}
 
 err_unlock:
 	drm_gem_unlock_reservations(bos, bo_count, &acquire_ctx);
@@ -319,6 +368,38 @@ static struct rocket_core *sched_to_core(struct rocket_device *rdev,
 	return NULL;
 }
 
+/* The counters are touched only while somebody listens to the event */
+static void rocket_job_clear_counters(struct rocket_core *core)
+{
+	core->counters_cleared = core->counter_iomem && trace_rocket_job_done_enabled();
+	if (!core->counters_cleared)
+		return;
+
+	writel(ROCKET_COUNTER_CLEAR_ASSERT, core->counter_iomem + ROCKET_COUNTER_CLEAR);
+	writel(ROCKET_COUNTER_CLEAR_RELEASE, core->counter_iomem + ROCKET_COUNTER_CLEAR);
+}
+
+/* Call with the core powered and before the job's fence signals */
+static void rocket_job_trace_done(struct rocket_core *core, struct rocket_job *job,
+				  ktime_t end, int result)
+{
+	u32 dt_wr = 0, dt_rd = 0, wt_rd = 0;
+
+	if (!trace_rocket_job_done_enabled())
+		return;
+
+	if (core->counters_cleared) {
+		dt_wr = readl(core->counter_iomem + ROCKET_COUNTER_DT_WR);
+		dt_rd = readl(core->counter_iomem + ROCKET_COUNTER_DT_RD);
+		wt_rd = readl(core->counter_iomem + ROCKET_COUNTER_WT_RD);
+	}
+
+	trace_rocket_job_done(core->dev, job->inference_done_fence,
+			      job->next_task_idx, job->task_count,
+			      ktime_to_ns(ktime_sub(end, core->job_start)), result,
+			      core->counters_cleared, dt_wr, dt_rd, wt_rd);
+}
+
 static struct dma_fence *rocket_job_run(struct drm_sched_job *sched_job)
 {
 	struct rocket_job *job = to_rocket_job(sched_job);
@@ -329,6 +410,10 @@ static struct dma_fence *rocket_job_run(struct drm_sched_job *sched_job)
 
 	if (unlikely(job->base.s_fence->finished.error))
 		return NULL;
+
+	/* It waited while a system resume could not switch the core on */
+	if (job->resume_failures != READ_ONCE(core->resume_failures))
+		return ERR_PTR(-EIO);
 
 	/*
 	 * Nothing to execute: can happen if the job has finished while
@@ -349,12 +434,31 @@ static struct dma_fence *rocket_job_run(struct drm_sched_job *sched_job)
 	if (ret < 0)
 		goto err_put_fences;
 
+	WRITE_ONCE(core->iommu_fault, false);
+
 	ret = iommu_attach_group(job->vm->domain, core->iommu_group);
 	if (ret < 0)
 		goto err_put_pm;
 
+	/*
+	 * A system resume that could not switch the IOMMU on leaves it
+	 * suspended, with the core on. The attach then succeeds without
+	 * enabling it, and the job's addresses would reach the memory as they
+	 * are. Once the core has been idle, its next runtime resume tries the
+	 * IOMMU again.
+	 */
+	if (rockchip_iommu_bypassed(core->dev)) {
+		dev_err_ratelimited(core->dev, "the IOMMU is off, NPU job refused\n");
+		iommu_detach_group(NULL, core->iommu_group);
+		ret = -EIO;
+		goto err_put_pm;
+	}
+
+	rocket_devfreq_job_start(core);
+
 	scoped_guard(mutex, &core->job_lock) {
 		core->in_flight_job = job;
+		rocket_job_clear_counters(core);
 		rocket_job_hw_submit(core, job);
 	}
 
@@ -369,11 +473,33 @@ err_put_fences:
 	return ERR_PTR(ret);
 }
 
+/*
+ * Called from the IOMMU's interrupt handler. That interrupt shares its line
+ * with the core's, so the fault is on record before the core's own handler
+ * can see the job finish.
+ */
+int rocket_job_iommu_fault(struct iommu_domain *domain, struct device *dev,
+			   unsigned long iova, int flags, void *token)
+{
+	struct rocket_device *rdev = token;
+
+	for (unsigned int core = 0; core < rdev->max_cores; core++) {
+		if (dev->of_node && rdev->cores[core].iommu_node == dev->of_node)
+			WRITE_ONCE(rdev->cores[core].iommu_fault, true);
+	}
+
+	return 0;
+}
+
 static void rocket_job_handle_irq(struct rocket_core *core)
 {
 	pm_runtime_mark_last_busy(core->dev);
 
 	scoped_guard(mutex, &core->job_lock) {
+		/* The job has timed out. It is the reset's now. */
+		if (atomic_read(&core->reset.pending))
+			return;
+
 		/*
 		 * Stopping the block belongs under the lock. hw_submit() writes
 		 * OPERATION_ENABLE too, and outside the lock this zero can land
@@ -383,12 +509,21 @@ static void rocket_job_handle_irq(struct rocket_core *core)
 		rocket_pc_writel(core, INTERRUPT_CLEAR, 0x1ffff);
 
 		if (core->in_flight_job) {
-			if (core->in_flight_job->next_task_idx < core->in_flight_job->task_count) {
+			bool fault = READ_ONCE(core->iommu_fault);
+
+			if (!fault &&
+			    core->in_flight_job->next_task_idx < core->in_flight_job->task_count) {
 				rocket_job_hw_submit(core, core->in_flight_job);
 				return;
 			}
 
+			rocket_job_trace_done(core, core->in_flight_job, core->irq_time,
+					      fault ? -EIO : 0);
+
 			iommu_detach_group(NULL, core->iommu_group);
+			rocket_devfreq_job_end(core);
+			if (fault)
+				dma_fence_set_error(core->in_flight_job->done_fence, -EIO);
 			dma_fence_signal(core->in_flight_job->done_fence);
 			pm_runtime_put_autosuspend(core->dev);
 			core->in_flight_job = NULL;
@@ -396,10 +531,13 @@ static void rocket_job_handle_irq(struct rocket_core *core)
 	}
 }
 
+/* @error is what the job that did not finish reports */
 static void
-rocket_reset(struct rocket_core *core, struct drm_sched_job *bad)
+rocket_reset(struct rocket_core *core, struct drm_sched_job *bad, int error)
 {
 	bool put_job_ref;
+
+	lockdep_assert_held(&core->reset.lock);
 
 	if (!atomic_read(&core->reset.pending))
 		return;
@@ -407,10 +545,13 @@ rocket_reset(struct rocket_core *core, struct drm_sched_job *bad)
 	drm_sched_stop(&core->sched, bad);
 
 	scoped_guard(mutex, &core->job_lock) {
-		if (pm_runtime_get_if_active(core->dev) > 0) {
+		/*
+		 * A job in flight keeps the core on. Do not ask runtime PM: it
+		 * is disabled in the late phase of a system sleep.
+		 */
+		if (core->in_flight_job) {
 			rocket_pc_writel(core, INTERRUPT_MASK, 0x0);
 			rocket_pc_writel(core, INTERRUPT_CLEAR, 0x1ffff);
-			pm_runtime_put_autosuspend(core->dev);
 		}
 	}
 
@@ -423,14 +564,22 @@ rocket_reset(struct rocket_core *core, struct drm_sched_job *bad)
 	 */
 	scoped_guard(mutex, &core->job_lock) {
 		put_job_ref = core->in_flight_job;
-
-		iommu_detach_group(NULL, core->iommu_group);
+		if (put_job_ref)
+			rocket_job_trace_done(core, core->in_flight_job, ktime_get(), error);
 
 		core->in_flight_job = NULL;
 	}
 
-	/* Proceed with reset now. */
+	/*
+	 * Reset the NPU before detaching the IOMMU. A timed-out job can leave
+	 * the NPU's AXI master with transactions outstanding, and the detach
+	 * asks the IOMMU to stall until they drain. The reset quiesces the
+	 * master, so the detach completes.
+	 */
 	rocket_core_reset(core);
+
+	iommu_detach_group(NULL, core->iommu_group);
+	rocket_devfreq_job_end(core);
 
 	if (put_job_ref)
 		pm_runtime_put_autosuspend(core->dev);
@@ -438,8 +587,8 @@ rocket_reset(struct rocket_core *core, struct drm_sched_job *bad)
 	/* NPU has been reset, we can clear the reset pending bit. */
 	atomic_set(&core->reset.pending, 0);
 
-	/* Restart the scheduler */
-	drm_sched_start(&core->sched, 0);
+	/* Restart the scheduler, which ends the stopped job with the error */
+	drm_sched_start(&core->sched, error);
 }
 
 static enum drm_gpu_sched_stat rocket_job_timedout(struct drm_sched_job *sched_job)
@@ -447,11 +596,42 @@ static enum drm_gpu_sched_stat rocket_job_timedout(struct drm_sched_job *sched_j
 	struct rocket_job *job = to_rocket_job(sched_job);
 	struct rocket_device *rdev = job->rdev;
 	struct rocket_core *core = sched_to_core(rdev, sched_job->sched);
+	u32 raw_status, task_status;
+	unsigned int started;
+	bool fault;
 
-	dev_err(core->dev, "NPU job timed out");
+	/* A system sleep must not stop or start the queue during the reset */
+	guard(mutex)(&core->reset.lock);
 
-	atomic_set(&core->reset.pending, 1);
-	rocket_reset(core, sched_job);
+	/*
+	 * The timer runs until the scheduler frees the job, which can be long
+	 * after the job has ended. Let a last interrupt be handled first.
+	 */
+	synchronize_irq(core->irq);
+
+	scoped_guard(mutex, &core->job_lock) {
+		if (core->in_flight_job != job)
+			return DRM_GPU_SCHED_STAT_NO_HANG;
+
+		/*
+		 * From here on the interrupt thread leaves the job alone. If it
+		 * could still end the job, the queue would start the next one,
+		 * and the reset would hit that. So decide first and print later.
+		 */
+		atomic_set(&core->reset.pending, 1);
+
+		fault = READ_ONCE(core->iommu_fault);
+		started = job->next_task_idx;
+		raw_status = rocket_pc_readl(core, INTERRUPT_RAW_STATUS);
+		task_status = rocket_pc_readl(core, TASK_STATUS);
+	}
+
+	dev_err(core->dev,
+		"NPU job timed out%s: %u of %u tasks started, interrupts %#x, task status %#x\n",
+		fault ? " after an IOMMU fault" : "", started, job->task_count,
+		raw_status, task_status);
+
+	rocket_reset(core, sched_job, fault ? -EIO : -ETIME);
 
 	return DRM_GPU_SCHED_STAT_RESET;
 }
@@ -461,7 +641,9 @@ static void rocket_reset_work(struct work_struct *work)
 	struct rocket_core *core;
 
 	core = container_of(work, struct rocket_core, reset.work);
-	rocket_reset(core, NULL);
+
+	guard(mutex)(&core->reset.lock);
+	rocket_reset(core, NULL, -ECANCELED);
 }
 
 static const struct drm_sched_backend_ops rocket_sched_ops = {
@@ -483,14 +665,26 @@ static irqreturn_t rocket_job_irq_handler(int irq, void *data)
 {
 	struct rocket_core *core = data;
 	u32 raw_status = rocket_pc_readl(core, INTERRUPT_RAW_STATUS);
+	u32 status = raw_status;
 
 	WARN_ON(raw_status & PC_INTERRUPT_RAW_STATUS_DMA_READ_ERROR);
 	WARN_ON(raw_status & PC_INTERRUPT_RAW_STATUS_DMA_WRITE_ERROR);
 
-	if (!(raw_status & PC_INTERRUPT_RAW_STATUS_DPU_0 ||
-	      raw_status & PC_INTERRUPT_RAW_STATUS_DPU_1))
+	/*
+	 * Each linked task leaves its raw bit, but only the last interrupts. In
+	 * between, this can be the IOMMU's interrupt, which shares the line. The
+	 * job must not end then: the NPU is still at work.
+	 */
+	if (READ_ONCE(core->linked))
+		status = rocket_pc_readl(core, INTERRUPT_STATUS);
+
+	if (!(status & (PC_INTERRUPT_RAW_STATUS_DPU_0 |
+			PC_INTERRUPT_RAW_STATUS_DPU_1 |
+			PC_INTERRUPT_RAW_STATUS_PPU_0 |
+			PC_INTERRUPT_RAW_STATUS_PPU_1)))
 		return IRQ_NONE;
 
+	core->irq_time = ktime_get();
 	rocket_pc_writel(core, INTERRUPT_MASK, 0x0);
 
 	return IRQ_WAKE_THREAD;
@@ -511,6 +705,7 @@ int rocket_job_init(struct rocket_core *core)
 	INIT_WORK(&core->reset.work, rocket_reset_work);
 	spin_lock_init(&core->fence_lock);
 	mutex_init(&core->job_lock);
+	mutex_init(&core->reset.lock);
 
 	core->irq = platform_get_irq(to_platform_device(core->dev), 0);
 	if (core->irq < 0)
@@ -597,6 +792,50 @@ int rocket_job_is_idle(struct rocket_core *core)
 	return true;
 }
 
+void rocket_job_resume_queue(struct rocket_core *core)
+{
+	guard(mutex)(&core->reset.lock);
+
+	drm_sched_wqueue_start(&core->sched);
+}
+
+/*
+ * Start no more jobs and wait for the one on the core. The jobs still queued
+ * stay queued. A job that never ends is the scheduler's to time out within
+ * JOB_TIMEOUT_MS, so wait a second past that, then release the queue and give
+ * up.
+ *
+ * The reset after a timeout starts the queue again, so stop it anew each time.
+ * The lock keeps the reset out of the way: while it runs, the core looks idle.
+ */
+int rocket_job_suspend_queue(struct rocket_core *core)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(JOB_TIMEOUT_MS + 1000);
+	bool idle;
+
+	for (;;) {
+		scoped_guard(mutex, &core->reset.lock) {
+			drm_sched_wqueue_stop(&core->sched);
+			idle = rocket_job_is_idle(core);
+		}
+
+		if (idle)
+			break;
+
+		if (time_after(jiffies, end)) {
+			rocket_job_resume_queue(core);
+			return -ETIMEDOUT;
+		}
+
+		usleep_range(1000, 2000);
+	}
+
+	/* The handler still has the job's runtime PM reference to drop */
+	synchronize_irq(core->irq);
+
+	return 0;
+}
+
 static int rocket_ioctl_submit_job(struct drm_device *dev, struct drm_file *file,
 				   struct drm_rocket_job *job)
 {
@@ -608,6 +847,11 @@ static int rocket_ioctl_submit_job(struct drm_device *dev, struct drm_file *file
 	if (job->task_count == 0)
 		return -EINVAL;
 
+	if (job->flags & ~DRM_ROCKET_JOB_LINKED || job->reserved) {
+		drm_dbg(dev, "Unknown flags or reserved field in drm_rocket_job struct.\n");
+		return -EINVAL;
+	}
+
 	rjob = kzalloc_obj(*rjob);
 	if (!rjob)
 		return -ENOMEM;
@@ -615,6 +859,7 @@ static int rocket_ioctl_submit_job(struct drm_device *dev, struct drm_file *file
 	kref_init(&rjob->refcount);
 
 	rjob->rdev = rdev;
+	rjob->linked = job->flags & DRM_ROCKET_JOB_LINKED;
 	rjob->vm = rocket_vm_get(file_priv);
 
 	ret = drm_sched_job_init(&rjob->base,
@@ -658,13 +903,14 @@ int rocket_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 {
 	struct drm_rocket_submit *args = data;
 	struct drm_rocket_job *jobs;
+	size_t job_size;
 	int ret = 0;
 	unsigned int i = 0;
 
 	if (args->job_count == 0)
 		return 0;
 
-	if (args->job_struct_size < sizeof(struct drm_rocket_job)) {
+	if (args->job_struct_size < ROCKET_JOB_SIZE_VER0) {
 		drm_dbg(dev, "job_struct_size field in drm_rocket_submit struct is too small.\n");
 		return -EINVAL;
 	}
@@ -674,7 +920,10 @@ int rocket_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 		return -EINVAL;
 	}
 
-	jobs = kvmalloc_objs(*jobs, args->job_count);
+	/* Fields that user space does not know are 0 */
+	job_size = min_t(size_t, args->job_struct_size, sizeof(*jobs));
+
+	jobs = kvzalloc_objs(*jobs, args->job_count);
 	if (!jobs) {
 		drm_dbg(dev, "Failed to allocate incoming job array\n");
 		return -ENOMEM;
@@ -683,16 +932,28 @@ int rocket_ioctl_submit(struct drm_device *dev, void *data, struct drm_file *fil
 	for (i = 0; i < args->job_count; i++) {
 		if (copy_from_user(&jobs[i],
 				   u64_to_user_ptr(args->jobs) + i * args->job_struct_size,
-				   sizeof(*jobs))) {
+				   job_size)) {
 			ret = -EFAULT;
 			drm_dbg(dev, "Failed to copy incoming job array\n");
 			goto exit;
 		}
 	}
 
+	for (i = 0; i < args->job_count; i++) {
+		ret = rocket_ioctl_submit_job(dev, file, &jobs[i]);
+		if (ret) {
+			drm_dbg(dev, "Job %u of %u refused: %d\n",
+				i, args->job_count, ret);
+			break;
+		}
+	}
 
-	for (i = 0; i < args->job_count; i++)
-		rocket_ioctl_submit_job(dev, file, &jobs[i]);
+	/*
+	 * libdrm repeats an ioctl that returns -EINTR. That is right as long as
+	 * nothing is queued, but here it would queue the first jobs twice.
+	 */
+	if (ret == -EINTR && i > 0)
+		ret = -ECANCELED;
 
 exit:
 	kvfree(jobs);

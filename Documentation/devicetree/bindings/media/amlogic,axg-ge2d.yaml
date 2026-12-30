@@ -13,6 +13,7 @@ maintainers:
 properties:
   compatible:
     enum:
+      - amlogic,a9-ge2d
       - amlogic,axg-ge2d
 
   interrupts:
@@ -26,6 +27,19 @@ properties:
 
   clocks:
     minItems: 1
+    items:
+      - description: engine clock
+      - description: register bus clock
+      - description: memory port clock
+
+  clock-names:
+    items:
+      - const: core
+      - const: bus
+      - const: arb
+
+  power-domains:
+    maxItems: 1
 
 required:
   - compatible
@@ -33,6 +47,26 @@ required:
   - interrupts
   - clocks
   - resets
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: amlogic,a9-ge2d
+    then:
+      properties:
+        clocks:
+          minItems: 3
+      required:
+        - clock-names
+        - power-domains
+    else:
+      properties:
+        clocks:
+          maxItems: 1
+        clock-names: false
+        power-domains: false
 
 additionalProperties: false
 
@@ -44,4 +78,17 @@ examples:
           interrupts = <150>;
           clocks = <&clk_ge2d>;
           resets = <&reset_ge2d>;
+    };
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    ge2d@ff560000 {
+          compatible = "amlogic,a9-ge2d";
+          reg = <0xff560000 0x400>;
+          interrupts = <GIC_SPI 217 IRQ_TYPE_EDGE_RISING>;
+          clocks = <&clk_ge2d>, <&clk_sys_ge2d>, <&clk_vge>;
+          clock-names = "core", "bus", "arb";
+          resets = <&reset_ge2d>;
+          power-domains = <&pwrc_ge2d>;
     };

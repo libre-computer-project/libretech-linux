@@ -134,21 +134,51 @@ int __mt7921_mcu_regd_update(struct mt792x_dev *dev, u8 *alpha2,
 int mt7921_mcu_regd_update(struct mt792x_dev *dev, u8 *alpha2,
 			   enum environment_cap country_ie_env)
 {
-	int ret;
-
-	dev->regd_in_progress = true;
+	int ret = 0;
 
 	mt792x_mutex_acquire(dev);
-	ret = __mt7921_mcu_regd_update(dev, alpha2, country_ie_env);
+	/* the card is asleep or about to be: mt7921_regd_resume() does it */
+	if (!dev->pm.suspended) {
+		ret = __mt7921_mcu_regd_update(dev, alpha2, country_ie_env);
+		dev->regd_change = false;
+	}
 	mt792x_mutex_release(dev);
-
-	dev->regd_change = false;
-	dev->regd_in_progress = false;
-	wake_up(&dev->wait);
 
 	return ret;
 }
 EXPORT_SYMBOL_GPL(mt7921_mcu_regd_update);
+
+/* From here on no regulatory update sends a command, and none is under way.
+ * They come from works that the freezer does not stop, so they can run at any
+ * time of a system suspend. To be called before wake_work is cancelled, an
+ * update that has the mutex may wait for it.
+ */
+void mt7921_regd_suspend(struct mt792x_dev *dev)
+{
+	struct mt76_connac_pm *pm = &dev->pm;
+
+	do {
+		mutex_lock(&dev->mt76.mutex);
+		pm->suspended = true;
+		mutex_unlock(&dev->mt76.mutex);
+
+		/* a reset that was under way clears the flag at its end */
+		flush_work(&dev->reset_work);
+	} while (!pm->suspended);
+}
+EXPORT_SYMBOL_GPL(mt7921_regd_suspend);
+
+/* Does the update that came while the card was asleep, nothing repeats it. */
+void mt7921_regd_resume(struct mt792x_dev *dev)
+{
+	mt792x_mutex_acquire(dev);
+	/* first, for a command without an answer has to start a reset */
+	dev->pm.suspended = false;
+	__mt7921_mcu_regd_update(dev, dev->mt76.alpha2, dev->country_ie_env);
+	dev->regd_change = false;
+	mt792x_mutex_release(dev);
+}
+EXPORT_SYMBOL_GPL(mt7921_regd_resume);
 
 void mt7921_regd_notifier(struct wiphy *wiphy,
 			  struct regulatory_request *req)
@@ -157,6 +187,7 @@ void mt7921_regd_notifier(struct wiphy *wiphy,
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
 	struct mt76_connac_pm *pm = &dev->pm;
 	struct mt76_dev *mdev = &dev->mt76;
+	bool suspended;
 
 	if (req->initiator == NL80211_REGDOM_SET_BY_USER &&
 	    !dev->regd_user)
@@ -167,9 +198,13 @@ void mt7921_regd_notifier(struct wiphy *wiphy,
 	    dev->country_ie_env == req->country_ie_env)
 		return;
 
+	mutex_lock(&mdev->mutex);
 	memcpy(mdev->alpha2, req->alpha2, 2);
 	mdev->region = req->dfs_region;
 	dev->country_ie_env = req->country_ie_env;
+	dev->regd_change = true;
+	suspended = pm->suspended;
+	mutex_unlock(&mdev->mutex);
 
 	if (req->initiator == NL80211_REGDOM_SET_BY_USER) {
 		if (dev->mt76.alpha2[0] == '0' && dev->mt76.alpha2[1] == '0')
@@ -178,9 +213,7 @@ void mt7921_regd_notifier(struct wiphy *wiphy,
 			wiphy->regulatory_flags |= REGULATORY_COUNTRY_IE_IGNORE;
 	}
 
-	dev->regd_change = true;
-
-	if (pm->suspended)
+	if (suspended)
 		return;
 
 	if (MT7921_REGD_SUPPORTED(&dev->phy)) {
@@ -272,7 +305,8 @@ int mt7921_regd_update(struct mt792x_phy *phy, char *alpha2)
 	struct ieee80211_reg_rule *rule;
 	struct mt7921_regd_rule_ev *ev;
 	int i, num_of_rules = 0;
-	struct sk_buff *skb;
+	struct sk_buff *skb = NULL;
+	bool suspended;
 	int ret = 0;
 
 	if (dev->hw_full_reset)
@@ -282,8 +316,14 @@ int mt7921_regd_update(struct mt792x_phy *phy, char *alpha2)
 		return -EOPNOTSUPP;
 
 	mt792x_mutex_acquire(dev);
-	skb = mt7921_regd_query_regdb(phy, alpha2);
+	suspended = dev->pm.suspended;
+	if (!suspended)
+		skb = mt7921_regd_query_regdb(phy, alpha2);
 	mt792x_mutex_release(dev);
+
+	/* keep the rules that are in force, the card cannot be asked */
+	if (suspended)
+		return 0;
 
 	if (!skb) {
 		ret = -EINVAL;
@@ -335,9 +375,11 @@ int mt7921_regd_update(struct mt792x_phy *phy, char *alpha2)
 	regd->dfs_region = ev->dfs_region;
 
 	memcpy(regd->alpha2, alpha2, 2);
-	memcpy(mdev->alpha2, alpha2, 2);
 
+	mutex_lock(&mdev->mutex);
+	memcpy(mdev->alpha2, alpha2, 2);
 	dev->regd_change = true;
+	mutex_unlock(&mdev->mutex);
 	mt7921_mcu_regd_update(dev, alpha2, ENVIRON_ANY);
 
 	ret = regulatory_set_wiphy_regd(wiphy, regd);
@@ -374,6 +416,7 @@ int mt7921_regd_change(struct mt792x_phy *phy, char *alpha2)
 	struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(wiphy);
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
 	struct mt76_dev *mdev = &dev->mt76;
+	int ret = 0;
 
 	if (dev->hw_full_reset)
 		return 0;
@@ -394,8 +437,13 @@ int mt7921_regd_change(struct mt792x_phy *phy, char *alpha2)
 		return mt7921_regd_update(phy, alpha2);
 	else if (phy->chip_cap & MT792x_CHIP_CAP_11D_EN)
 		return regulatory_hint(wiphy, alpha2);
-	else
-		return mt7921_mcu_set_clc(dev, alpha2, ENVIRON_INDOOR);
+
+	mt792x_mutex_acquire(dev);
+	if (!dev->pm.suspended)
+		ret = mt7921_mcu_set_clc(dev, alpha2, ENVIRON_INDOOR);
+	mt792x_mutex_release(dev);
+
+	return ret;
 }
 
 int mt7921_regd_init(struct mt792x_phy *phy)

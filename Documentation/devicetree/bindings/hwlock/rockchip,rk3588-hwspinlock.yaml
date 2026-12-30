@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/hwlock/rockchip,rk3588-hwspinlock.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Rockchip hardware spinlocks
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description:
+  64 locks shared by the processors of the SoC, one register each.
+
+properties:
+  compatible:
+    enum:
+      - rockchip,rk3568-hwspinlock
+      - rockchip,rk3588-hwspinlock
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+
+  resets:
+    maxItems: 1
+
+  '#hwlock-cells':
+    const: 1
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - '#hwlock-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/rockchip,rk3588-cru.h>
+    #include <dt-bindings/reset/rockchip,rk3588-cru.h>
+
+    hwlock@fe5a0000 {
+        compatible = "rockchip,rk3588-hwspinlock";
+        reg = <0xfe5a0000 0x100>;
+        clocks = <&cru ACLK_SPINLOCK>;
+        resets = <&cru SRST_A_SPINLOCK>;
+        #hwlock-cells = <1>;
+    };

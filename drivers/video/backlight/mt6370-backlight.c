@@ -155,12 +155,25 @@ static int mt6370_init_backlight_properties(struct mt6370_priv *priv,
 		val |= prop_val;
 	}
 
-	ret = regmap_update_bits(priv->regmap, MT6370_REG_BL_PWM,
-				 val, val);
+	/*
+	 * The whole field, so an absent property clears what a bootloader set: a PWM
+	 * input left enabled with nothing driving it gates the backlight off.
+	 */
+	mask = MT6370_BL_PWM_EN_MASK | MT6370_BL_PWM_HYS_EN_MASK |
+	       MT6370_BL_PWM_HYS_SEL_MASK;
+	ret = regmap_update_bits(priv->regmap, MT6370_REG_BL_PWM, mask, val);
 	if (ret)
 		return ret;
 
+	/*
+	 * Each field this node describes is written whole, so a level a bootloader
+	 * or an earlier OS left (the chip keeps its registers across SoC resets)
+	 * cannot survive in bits the requested level has clear. The shutdown
+	 * enables are booleans, so they are always written; a select field is
+	 * written only when its property is given.
+	 */
 	val = 0;
+	mask = MT6370_BL_OVP_EN_MASK | MT6370_BL_OC_EN_MASK;
 	if (device_property_read_bool(dev, "mediatek,bled-ovp-shutdown"))
 		val |= MT6370_BL_OVP_EN_MASK;
 
@@ -172,6 +185,7 @@ static int mt6370_init_backlight_properties(struct mt6370_priv *priv,
 		ovp_uV = DIV_ROUND_UP(ovp_uV - MT6370_BL_OVP_MIN_UV,
 				      MT6370_BL_OVP_STEP_UV);
 		val |= ovp_uV << MT6370_BL_OVP_SEL_SHIFT;
+		mask |= MT6370_BL_OVP_SEL_MASK;
 	}
 
 	if (device_property_read_bool(dev, "mediatek,bled-ocp-shutdown"))
@@ -185,10 +199,11 @@ static int mt6370_init_backlight_properties(struct mt6370_priv *priv,
 		ocp_uA = DIV_ROUND_UP(ocp_uA - MT6370_BL_OCP_MIN_UA,
 				      MT6370_BL_OCP_STEP_UA);
 		val |= ocp_uA << MT6370_BL_OC_SEL_SHIFT;
+		mask |= MT6370_BL_OC_SEL_MASK;
 	}
 
 	ret = regmap_update_bits(priv->regmap, MT6370_REG_BL_BSTCTRL,
-				 val, val);
+				 mask, val);
 	if (ret)
 		return ret;
 
@@ -326,6 +341,22 @@ static void mt6370_bl_remove(struct platform_device *pdev)
 	backlight_update_status(priv->bl);
 }
 
+/*
+ * The MT6370 runs from the battery and keeps its registers through a system
+ * power-off. Brightness 0 clears only BL_EN and drops the enable GPIO, which
+ * is undriven once the SoC is off; with BL_EXT_EN still set the enable may
+ * then follow the floating pin. Clear both, so the backlight stays off
+ * through the off whatever the pin does. Probe sets BL_EXT_EN again.
+ */
+static void mt6370_bl_shutdown(struct platform_device *pdev)
+{
+	struct mt6370_priv *priv = platform_get_drvdata(pdev);
+
+	mt6370_bl_remove(pdev);
+	regmap_update_bits(priv->regmap, MT6370_REG_BL_EN,
+			   MT6370_BL_EXT_EN_MASK | MT6370_BL_EN_MASK, 0);
+}
+
 static const struct of_device_id mt6370_bl_of_match[] = {
 	{ .compatible = "mediatek,mt6370-backlight", .data = (void *)MT6370_VID_COMMON },
 	{ .compatible = "mediatek,mt6372-backlight", .data = (void *)MT6370_VID_6372 },
@@ -340,6 +371,7 @@ static struct platform_driver mt6370_bl_driver = {
 	},
 	.probe = mt6370_bl_probe,
 	.remove = mt6370_bl_remove,
+	.shutdown = mt6370_bl_shutdown,
 };
 module_platform_driver(mt6370_bl_driver);
 

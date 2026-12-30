@@ -24,6 +24,7 @@ properties:
               - mediatek,mt8188-vcodec-enc
               - mediatek,mt8192-vcodec-enc
               - mediatek,mt8195-vcodec-enc
+              - mediatek,mt8196-vcodec-enc
       - items:
           - const: mediatek,mt8186-vcodec-enc
           - const: mediatek,mt8183-vcodec-enc
@@ -58,6 +59,19 @@ properties:
     description:
       Describes point to scp.
 
+  mediatek,vcp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The video companion processor that runs the encoder firmware.
+
+  memory-region:
+    maxItems: 1
+    description:
+      Reserved memory for the encoder's buffers, used without an IOMMU.
+      The VCP firmware dereferences the rate-control buffers and reaches
+      DRAM only at bus addresses 0x180000000 to 0x1ffffffff, so the
+      region must lie there, end included.
+
   power-domains:
     maxItems: 1
 
@@ -73,9 +87,24 @@ required:
   - interrupts
   - clocks
   - clock-names
-  - iommus
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt8196-vcodec-enc
+
+    then:
+      required:
+        - mediatek,vcp
+    else:
+      required:
+        - iommus
+      properties:
+        mediatek,vcp: false
+        memory-region: false
+
   - if:
       properties:
         compatible:

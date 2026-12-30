@@ -215,6 +215,13 @@ static int meson_g12a_afbcd_pixel_fmt(u64 modifier, uint32_t format)
 	case DRM_FORMAT_XBGR8888:
 	case DRM_FORMAT_ABGR8888:
 		return MAFBC_FMT_RGBA8888;
+	case DRM_FORMAT_RGBA8888:
+	case DRM_FORMAT_RGBX8888:
+	case DRM_FORMAT_BGRA8888:
+	case DRM_FORMAT_BGRX8888:
+		if (modifier & AFBC_FORMAT_MOD_YTR)
+			return -EINVAL;
+		return MAFBC_FMT_RGBA8888;
 	case DRM_FORMAT_RGB888:
 		/* YTR is forbidden for non XBGR formats */
 		if (modifier & AFBC_FORMAT_MOD_YTR)
@@ -239,6 +246,10 @@ static int meson_g12a_afbcd_bpp(uint32_t format)
 	case DRM_FORMAT_ARGB8888:
 	case DRM_FORMAT_XBGR8888:
 	case DRM_FORMAT_ABGR8888:
+	case DRM_FORMAT_RGBA8888:
+	case DRM_FORMAT_RGBX8888:
+	case DRM_FORMAT_BGRA8888:
+	case DRM_FORMAT_BGRX8888:
 		return 32;
 	case DRM_FORMAT_RGB888:
 		return 24;
@@ -258,6 +269,10 @@ static int meson_g12a_afbcd_fmt_to_blk_mode(u64 modifier, uint32_t format)
 	case DRM_FORMAT_ARGB8888:
 	case DRM_FORMAT_XBGR8888:
 	case DRM_FORMAT_ABGR8888:
+	case DRM_FORMAT_RGBA8888:
+	case DRM_FORMAT_RGBX8888:
+	case DRM_FORMAT_BGRA8888:
+	case DRM_FORMAT_BGRX8888:
 		return OSD_MALI_COLOR_MODE_RGBA8888;
 	case DRM_FORMAT_RGB888:
 		return OSD_MALI_COLOR_MODE_RGB888;
@@ -312,13 +327,22 @@ static void meson_g12a_afbcd_exit(struct meson_drm *priv)
 
 static int meson_g12a_afbcd_enable(struct meson_drm *priv)
 {
+	u32 surf_cfg = 0;
+
+	if (priv->viu.osd1_afbcd)
+		surf_cfg |= VPU_MAFBC_S0_ENABLE;
+	if (priv->viu.osd2_afbcd)
+		surf_cfg |= VPU_MAFBC_S1_ENABLE;
+	if (priv->viu.osd3_afbcd)
+		surf_cfg |= VPU_MAFBC_S2_ENABLE;
+
 	meson_rdma_writel_sync(priv, VPU_MAFBC_IRQ_SURFACES_COMPLETED |
 			       VPU_MAFBC_IRQ_CONFIGURATION_SWAPPED |
 			       VPU_MAFBC_IRQ_DECODE_ERROR |
 			       VPU_MAFBC_IRQ_DETILING_ERROR,
 			       VPU_MAFBC_IRQ_MASK);
 
-	meson_rdma_writel_sync(priv, VPU_MAFBC_S0_ENABLE,
+	meson_rdma_writel_sync(priv, surf_cfg,
 			       VPU_MAFBC_SURFACE_CFG);
 
 	meson_rdma_writel_sync(priv, VPU_MAFBC_DIRECT_SWAP,
@@ -332,60 +356,142 @@ static int meson_g12a_afbcd_enable(struct meson_drm *priv)
 
 static int meson_g12a_afbcd_disable(struct meson_drm *priv)
 {
-	writel_bits_relaxed(VPU_MAFBC_S0_ENABLE, 0,
+	writel_bits_relaxed(VPU_MAFBC_S0_ENABLE | VPU_MAFBC_S1_ENABLE |
+			    VPU_MAFBC_S2_ENABLE, 0,
 			    priv->io_base + _REG(VPU_MAFBC_SURFACE_CFG));
 
 	return 0;
 }
 
-static int meson_g12a_afbcd_setup(struct meson_drm *priv)
+static u32 meson_g12a_afbcd_format_spec(u64 modifier, u32 pixel_format)
 {
-	u32 format = meson_g12a_afbcd_pixel_fmt(priv->afbcd.modifier,
-						priv->afbcd.format);
+	u32 format = meson_g12a_afbcd_pixel_fmt(modifier, pixel_format);
 
-	if (priv->afbcd.modifier & AFBC_FORMAT_MOD_YTR)
+	if (modifier & AFBC_FORMAT_MOD_YTR)
 		format |= VPU_MAFBC_YUV_TRANSFORM;
 
-	if (priv->afbcd.modifier & AFBC_FORMAT_MOD_SPLIT)
+	if (modifier & AFBC_FORMAT_MOD_SPLIT)
 		format |= VPU_MAFBC_BLOCK_SPLIT;
 
-	if (priv->afbcd.modifier & AFBC_FORMAT_MOD_TILED)
+	if (modifier & AFBC_FORMAT_MOD_TILED)
 		format |= VPU_MAFBC_TILED_HEADER_EN;
 
-	if ((priv->afbcd.modifier & AFBC_FORMAT_MOD_BLOCK_SIZE_MASK) ==
+	if ((modifier & AFBC_FORMAT_MOD_BLOCK_SIZE_MASK) ==
 		AFBC_FORMAT_MOD_BLOCK_SIZE_32x8)
 		format |= FIELD_PREP(VPU_MAFBC_SUPER_BLOCK_ASPECT, 1);
 
-	meson_rdma_writel_sync(priv, format,
-			       VPU_MAFBC_FORMAT_SPECIFIER_S0);
+	return format;
+}
 
-	meson_rdma_writel_sync(priv, priv->viu.osd1_addr,
-			       VPU_MAFBC_HEADER_BUF_ADDR_LOW_S0);
-	meson_rdma_writel_sync(priv, 0,
-			       VPU_MAFBC_HEADER_BUF_ADDR_HIGH_S0);
+static int meson_g12a_afbcd_setup(struct meson_drm *priv)
+{
+	if (priv->viu.osd1_afbcd) {
+		u32 format = meson_g12a_afbcd_format_spec(priv->afbcd.modifier,
+							  priv->afbcd.format);
 
-	meson_rdma_writel_sync(priv, priv->viu.osd1_width,
-			       VPU_MAFBC_BUFFER_WIDTH_S0);
-	meson_rdma_writel_sync(priv, ALIGN(priv->viu.osd1_height, 32),
-			       VPU_MAFBC_BUFFER_HEIGHT_S0);
+		meson_rdma_writel_sync(priv, format,
+				       VPU_MAFBC_FORMAT_SPECIFIER_S0);
 
-	meson_rdma_writel_sync(priv, 0,
-			       VPU_MAFBC_BOUNDING_BOX_X_START_S0);
-	meson_rdma_writel_sync(priv, priv->viu.osd1_width - 1,
-			       VPU_MAFBC_BOUNDING_BOX_X_END_S0);
-	meson_rdma_writel_sync(priv, 0,
-			       VPU_MAFBC_BOUNDING_BOX_Y_START_S0);
-	meson_rdma_writel_sync(priv, priv->viu.osd1_height - 1,
-			       VPU_MAFBC_BOUNDING_BOX_Y_END_S0);
+		meson_rdma_writel_sync(priv, priv->viu.osd1_addr,
+				       VPU_MAFBC_HEADER_BUF_ADDR_LOW_S0);
+		meson_rdma_writel_sync(priv, 0,
+				       VPU_MAFBC_HEADER_BUF_ADDR_HIGH_S0);
 
-	meson_rdma_writel_sync(priv, MESON_G12A_AFBCD_OUT_ADDR,
-			       VPU_MAFBC_OUTPUT_BUF_ADDR_LOW_S0);
-	meson_rdma_writel_sync(priv, 0,
-			       VPU_MAFBC_OUTPUT_BUF_ADDR_HIGH_S0);
+		meson_rdma_writel_sync(priv, priv->viu.osd1_width,
+				       VPU_MAFBC_BUFFER_WIDTH_S0);
+		meson_rdma_writel_sync(priv, priv->afbcd.aligned_height,
+				       VPU_MAFBC_BUFFER_HEIGHT_S0);
 
-	meson_rdma_writel_sync(priv, priv->viu.osd1_width *
-			       (meson_g12a_afbcd_bpp(priv->afbcd.format) / 8),
-			       VPU_MAFBC_OUTPUT_BUF_STRIDE_S0);
+		meson_rdma_writel_sync(priv, 0,
+				       VPU_MAFBC_BOUNDING_BOX_X_START_S0);
+		meson_rdma_writel_sync(priv, priv->viu.osd1_width - 1,
+				       VPU_MAFBC_BOUNDING_BOX_X_END_S0);
+		meson_rdma_writel_sync(priv, 0,
+				       VPU_MAFBC_BOUNDING_BOX_Y_START_S0);
+		meson_rdma_writel_sync(priv, priv->viu.osd1_height - 1,
+				       VPU_MAFBC_BOUNDING_BOX_Y_END_S0);
+
+		meson_rdma_writel_sync(priv, MESON_G12A_AFBCD_OUT_ADDR,
+				       VPU_MAFBC_OUTPUT_BUF_ADDR_LOW_S0);
+		meson_rdma_writel_sync(priv, 0,
+				       VPU_MAFBC_OUTPUT_BUF_ADDR_HIGH_S0);
+
+		meson_rdma_writel_sync(priv, priv->viu.osd1_width *
+				       (meson_g12a_afbcd_bpp(priv->afbcd.format) / 8),
+				       VPU_MAFBC_OUTPUT_BUF_STRIDE_S0);
+	}
+
+	if (priv->viu.osd2_afbcd) {
+		u32 format = meson_g12a_afbcd_format_spec(priv->afbcd.modifier2,
+							  priv->afbcd.format2);
+
+		meson_rdma_writel_sync(priv, format,
+				       VPU_MAFBC_FORMAT_SPECIFIER_S1);
+
+		meson_rdma_writel_sync(priv, priv->viu.osd2_addr,
+				       VPU_MAFBC_HEADER_BUF_ADDR_LOW_S1);
+		meson_rdma_writel_sync(priv, 0,
+				       VPU_MAFBC_HEADER_BUF_ADDR_HIGH_S1);
+
+		meson_rdma_writel_sync(priv, priv->viu.osd2_width,
+				       VPU_MAFBC_BUFFER_WIDTH_S1);
+		meson_rdma_writel_sync(priv, priv->afbcd.aligned_height2,
+				       VPU_MAFBC_BUFFER_HEIGHT_S1);
+
+		meson_rdma_writel_sync(priv, 0,
+				       VPU_MAFBC_BOUNDING_BOX_X_START_S1);
+		meson_rdma_writel_sync(priv, priv->viu.osd2_width - 1,
+				       VPU_MAFBC_BOUNDING_BOX_X_END_S1);
+		meson_rdma_writel_sync(priv, 0,
+				       VPU_MAFBC_BOUNDING_BOX_Y_START_S1);
+		meson_rdma_writel_sync(priv, priv->viu.osd2_height - 1,
+				       VPU_MAFBC_BOUNDING_BOX_Y_END_S1);
+
+		meson_rdma_writel_sync(priv, MESON_G12A_AFBCD_OUT_ADDR_S1,
+				       VPU_MAFBC_OUTPUT_BUF_ADDR_LOW_S1);
+		meson_rdma_writel_sync(priv, 0,
+				       VPU_MAFBC_OUTPUT_BUF_ADDR_HIGH_S1);
+
+		meson_rdma_writel_sync(priv, priv->viu.osd2_width *
+				       (meson_g12a_afbcd_bpp(priv->afbcd.format2) / 8),
+				       VPU_MAFBC_OUTPUT_BUF_STRIDE_S1);
+	}
+
+	if (priv->viu.osd3_afbcd) {
+		u32 format = meson_g12a_afbcd_format_spec(priv->afbcd.modifier3,
+							  priv->afbcd.format3);
+
+		meson_rdma_writel_sync(priv, format,
+				       VPU_MAFBC_FORMAT_SPECIFIER_S2);
+
+		meson_rdma_writel_sync(priv, priv->viu.osd3_addr,
+				       VPU_MAFBC_HEADER_BUF_ADDR_LOW_S2);
+		meson_rdma_writel_sync(priv, 0,
+				       VPU_MAFBC_HEADER_BUF_ADDR_HIGH_S2);
+
+		meson_rdma_writel_sync(priv, priv->viu.osd3_width,
+				       VPU_MAFBC_BUFFER_WIDTH_S2);
+		meson_rdma_writel_sync(priv, priv->afbcd.aligned_height3,
+				       VPU_MAFBC_BUFFER_HEIGHT_S2);
+
+		meson_rdma_writel_sync(priv, 0,
+				       VPU_MAFBC_BOUNDING_BOX_X_START_S2);
+		meson_rdma_writel_sync(priv, priv->viu.osd3_width - 1,
+				       VPU_MAFBC_BOUNDING_BOX_X_END_S2);
+		meson_rdma_writel_sync(priv, 0,
+				       VPU_MAFBC_BOUNDING_BOX_Y_START_S2);
+		meson_rdma_writel_sync(priv, priv->viu.osd3_height - 1,
+				       VPU_MAFBC_BOUNDING_BOX_Y_END_S2);
+
+		meson_rdma_writel_sync(priv, MESON_G12A_AFBCD_OUT_ADDR_S2,
+				       VPU_MAFBC_OUTPUT_BUF_ADDR_LOW_S2);
+		meson_rdma_writel_sync(priv, 0,
+				       VPU_MAFBC_OUTPUT_BUF_ADDR_HIGH_S2);
+
+		meson_rdma_writel_sync(priv, priv->viu.osd3_width *
+				       (meson_g12a_afbcd_bpp(priv->afbcd.format3) / 8),
+				       VPU_MAFBC_OUTPUT_BUF_STRIDE_S2);
+	}
 
 	return 0;
 }

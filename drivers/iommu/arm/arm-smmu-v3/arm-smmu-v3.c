@@ -2262,6 +2262,7 @@ static irqreturn_t arm_smmu_evtq_thread(int irq, void *dev)
 	do {
 		while (!queue_remove_raw(q, evt)) {
 			arm_smmu_decode_event(smmu, evt, &event);
+			arm_smmu_mtk_mm_note_event(smmu, event.id, event.sid);
 			if (arm_smmu_handle_event(smmu, evt, &event))
 				arm_smmu_dump_event(smmu, evt, &event, &rs);
 
@@ -2385,6 +2386,7 @@ static irqreturn_t arm_smmu_combined_irq_thread(int irq, void *dev)
 	arm_smmu_evtq_thread(irq, dev);
 	if (smmu->features & ARM_SMMU_FEAT_PRI)
 		arm_smmu_priq_thread(irq, dev);
+	arm_smmu_mtk_mm_report_faults(smmu);
 
 	return IRQ_HANDLED;
 }
@@ -2392,6 +2394,7 @@ static irqreturn_t arm_smmu_combined_irq_thread(int irq, void *dev)
 static irqreturn_t arm_smmu_combined_irq_handler(int irq, void *dev)
 {
 	arm_smmu_gerror_handler(irq, dev);
+	arm_smmu_mtk_mm_ack_irq(dev);
 	return IRQ_WAKE_THREAD;
 }
 
@@ -4570,6 +4573,17 @@ static void arm_smmu_get_resv_regions(struct device *dev,
 #define IS_HISI_PTT_DEVICE(pdev)	((pdev)->vendor == PCI_VENDOR_ID_HUAWEI && \
 					 (pdev)->device == 0xa12e)
 
+/*
+ * The DGX Spark (GB10) integrated GPU has no framebuffer: its GSP firmware
+ * runs from a system-memory heap the driver allocates page by page and then
+ * requires to be contiguous in the GPU's address space. Only a translating
+ * domain makes it so, so the GPU needs DMA translation even when the default
+ * domain is passthrough.
+ */
+#define IS_NVIDIA_GB10_IGPU(pdev)	((pdev)->vendor == PCI_VENDOR_ID_NVIDIA && \
+					 (pdev)->device >= 0x2e00 && \
+					 (pdev)->device <= 0x2e3f)
+
 static int arm_smmu_def_domain_type(struct device *dev)
 {
 	if (dev_is_pci(dev)) {
@@ -4577,6 +4591,9 @@ static int arm_smmu_def_domain_type(struct device *dev)
 
 		if (IS_HISI_PTT_DEVICE(pdev))
 			return IOMMU_DOMAIN_IDENTITY;
+
+		if (IS_NVIDIA_GB10_IGPU(pdev))
+			return IOMMU_DOMAIN_DMA;
 	}
 
 	return 0;
@@ -5014,18 +5031,9 @@ static void arm_smmu_setup_unique_irqs(struct arm_smmu_device *smmu)
 	}
 }
 
-static int arm_smmu_setup_irqs(struct arm_smmu_device *smmu)
+static void arm_smmu_request_irqs(struct arm_smmu_device *smmu)
 {
 	int ret, irq;
-	u32 irqen_flags = IRQ_CTRL_EVTQ_IRQEN | IRQ_CTRL_GERROR_IRQEN;
-
-	/* Disable IRQs first */
-	ret = arm_smmu_write_reg_sync(smmu, 0, ARM_SMMU_IRQ_CTRL,
-				      ARM_SMMU_IRQ_CTRLACK);
-	if (ret) {
-		dev_err(smmu->dev, "failed to disable irqs\n");
-		return ret;
-	}
 
 	irq = smmu->combined_irq;
 	if (irq) {
@@ -5042,6 +5050,28 @@ static int arm_smmu_setup_irqs(struct arm_smmu_device *smmu)
 			dev_warn(smmu->dev, "failed to enable combined irq\n");
 	} else
 		arm_smmu_setup_unique_irqs(smmu);
+}
+
+/*
+ * @request is false on resume: the lines are still requested, and only
+ * IRQ_CTRL needs writing again. Resume is only wired up for the MT8196 MM
+ * SMMU, which has a wired combined line and no MSIs to reprogram.
+ */
+static int arm_smmu_setup_irqs(struct arm_smmu_device *smmu, bool request)
+{
+	int ret;
+	u32 irqen_flags = IRQ_CTRL_EVTQ_IRQEN | IRQ_CTRL_GERROR_IRQEN;
+
+	/* Disable IRQs first */
+	ret = arm_smmu_write_reg_sync(smmu, 0, ARM_SMMU_IRQ_CTRL,
+				      ARM_SMMU_IRQ_CTRLACK);
+	if (ret) {
+		dev_err(smmu->dev, "failed to disable irqs\n");
+		return ret;
+	}
+
+	if (request)
+		arm_smmu_request_irqs(smmu);
 
 	if (smmu->features & ARM_SMMU_FEAT_PRI)
 		irqen_flags |= IRQ_CTRL_PRIQ_IRQEN;
@@ -5099,7 +5129,8 @@ static void arm_smmu_write_strtab(struct arm_smmu_device *smmu)
 	writel_relaxed(reg, smmu->base + ARM_SMMU_STRTAB_BASE_CFG);
 }
 
-static int arm_smmu_device_reset(struct arm_smmu_device *smmu)
+/* @resume: program the registers again, without requesting the interrupts */
+static int arm_smmu_device_reset(struct arm_smmu_device *smmu, bool resume)
 {
 	int ret;
 	u32 reg, enables;
@@ -5201,7 +5232,7 @@ static int arm_smmu_device_reset(struct arm_smmu_device *smmu)
 		}
 	}
 
-	ret = arm_smmu_setup_irqs(smmu);
+	ret = arm_smmu_setup_irqs(smmu, !resume);
 	if (ret) {
 		dev_err(smmu->dev, "failed to setup irqs\n");
 		return ret;
@@ -5680,6 +5711,9 @@ static int arm_smmu_device_dt_probe(struct platform_device *pdev,
 		static_branch_enable(&arm_smmu_erratum_repeat_tlbi_cfgi_key);
 	}
 
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt8196-mm-smmu"))
+		smmu->options |= ARM_SMMU_OPT_MTK_MM_STAGED;
+
 	return ret;
 }
 
@@ -5731,6 +5765,137 @@ static void arm_smmu_rmr_install_bypass_ste(struct arm_smmu_device *smmu)
 
 	iort_put_rmr_sids(dev_fwnode(smmu->dev), &rmr_list);
 }
+
+/*
+ * The MT8196 multimedia masters reach the MM SMMU with stream IDs that BL31
+ * assigns at boot (decoder 179, encoder 176, VCP 160, display EXDMA 144, GCE 199
+ * and 183, JPEG 164 and 165). They move behind translation one at a time, each
+ * by gaining "iommus"; a master without one must keep the physical addresses it
+ * has with the SMMU off. So every stream in the first level-2 table starts in
+ * bypass, and a master's own STE replaces that entry when it attaches.
+ */
+#define ARM_SMMU_MTK_MM_BYPASS_SIDS	256
+
+static bool mtk_mm_bypass_unattached;
+module_param(mtk_mm_bypass_unattached, bool, 0444);
+MODULE_PARM_DESC(mtk_mm_bypass_unattached,
+		 "MT8196 MM SMMU: put unattached streams 0-255 in bypass instead of abort (default false)");
+
+static void arm_smmu_mtk_mm_install_bypass_stes(struct arm_smmu_device *smmu)
+{
+	u32 sid, nsids;
+	int ret;
+
+	if (!(smmu->options & ARM_SMMU_OPT_MTK_MM_STAGED) ||
+	    !mtk_mm_bypass_unattached)
+		return;
+
+	nsids = smmu->sid_bits >= ilog2(ARM_SMMU_MTK_MM_BYPASS_SIDS) ?
+		ARM_SMMU_MTK_MM_BYPASS_SIDS : 1U << smmu->sid_bits;
+	for (sid = 0; sid < nsids; sid++) {
+		ret = arm_smmu_init_sid_strtab(smmu, sid);
+		if (ret) {
+			dev_err(smmu->dev, "SID 0x%x bypass failed: %d\n", sid, ret);
+			return;
+		}
+		/* Not yet programmed to the hardware, as for the RMR STEs */
+		arm_smmu_make_bypass_ste(smmu, arm_smmu_get_step_for_sid(smmu, sid));
+	}
+	dev_info(smmu->dev, "streams 0-%u bypass until their master attaches\n",
+		 nsids - 1);
+}
+
+/*
+ * The stream probe of arm-smmu-v3-mtk-mm.c: set an unattached stream of the
+ * staged range invalid, so that its traffic is aborted and C_BAD_STE names it
+ * in the event queue, or back to bypass. A stream whose master is attached is
+ * never touched (-EBUSY).
+ */
+int arm_smmu_mtk_mm_set_unattached_ste(struct arm_smmu_device *smmu, u32 sid,
+				       bool invalid)
+{
+	/* The STE writer uses only the master's smmu */
+	struct arm_smmu_master writer_master = { .smmu = smmu };
+	struct arm_smmu_ste target;
+	int ret = 0;
+
+	if (!(smmu->options & ARM_SMMU_OPT_MTK_MM_STAGED) ||
+	    sid >= ARM_SMMU_MTK_MM_BYPASS_SIDS || !arm_smmu_sid_in_range(smmu, sid))
+		return -ERANGE;
+
+	mutex_lock(&smmu->streams_mutex);
+	if (arm_smmu_find_master(smmu, sid)) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+	if (invalid)
+		memset(&target, 0, sizeof(target));
+	else
+		arm_smmu_make_bypass_ste(smmu, &target);
+	arm_smmu_write_ste(&writer_master, sid,
+			   arm_smmu_get_step_for_sid(smmu, sid), &target);
+out_unlock:
+	mutex_unlock(&smmu->streams_mutex);
+	return ret;
+}
+
+/*
+ * One command and a CMD_SYNC: 0 if the SMMU consumed them, -ETIMEDOUT after
+ * about a second if its command queue has stopped. The registers do not show
+ * that, as a stopped queue leaves CR0 and GERROR as they were.
+ */
+int arm_smmu_mtk_mm_check_cmdq(struct arm_smmu_device *smmu)
+{
+	return arm_smmu_cmdq_issue_cmd_with_sync(smmu, arm_smmu_make_cmd_cfgi_all());
+}
+
+/*
+ * The MM SMMU's power domain may switch off in suspend. Its registers then
+ * read back as after reset, CR0.SMMUEN clear, and the SMMU would let every
+ * translated master's IOVAs through as physical addresses. Program it again,
+ * early in resume, before any master's own resume can start DMA. The stream
+ * table, the page tables and the queues are in DRAM and survive.
+ */
+static int arm_smmu_resume(struct device *dev)
+{
+	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
+	struct arm_smmu_ll_queue *llq;
+	bool lost;
+	int ret;
+
+	if (!smmu || !(smmu->options & ARM_SMMU_OPT_MTK_MM_STAGED))
+		return 0;
+
+	lost = !(readl_relaxed(smmu->base + ARM_SMMU_CR0) & CR0_SMMUEN);
+	/* The wrapper first, as at probe; it is lost with the SMMU */
+	arm_smmu_mtk_mm_resume(smmu, lost);
+	if (!lost) {
+		ret = arm_smmu_mtk_mm_check_cmdq(smmu);
+		if (ret)
+			dev_err(dev, "resume: command queue stopped: %d\n", ret);
+		return ret;
+	}
+
+	/*
+	 * Nothing was queued across the sleep. Restart both queues empty where
+	 * software left them, so that the command queue's slot map keeps its
+	 * wrap and the event queue's consumer stays put.
+	 */
+	llq = &smmu->cmdq.q.llq;
+	llq->prod &= ~CMDQ_PROD_OWNED_FLAG;
+	llq->cons = llq->prod;
+	llq = &smmu->evtq.q.llq;
+	llq->prod = llq->cons;
+
+	ret = arm_smmu_device_reset(smmu, true);
+	if (ret)
+		dev_err(dev, "resume: reprogramming failed: %d\n", ret);
+	return ret;
+}
+
+static const struct dev_pm_ops arm_smmu_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(NULL, arm_smmu_resume)
+};
 
 static void arm_smmu_impl_remove(void *data)
 {
@@ -5864,9 +6029,15 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 
 	/* Check for RMRs and install bypass STEs if any */
 	arm_smmu_rmr_install_bypass_ste(smmu);
+	arm_smmu_mtk_mm_install_bypass_stes(smmu);
+
+	/* MT8196 MM SMMU: its wrapper, and the bypass trap of a test DTB */
+	ret = arm_smmu_mtk_mm_init(smmu, ioaddr);
+	if (ret)
+		return ret;
 
 	/* Reset the device */
-	ret = arm_smmu_device_reset(smmu);
+	ret = arm_smmu_device_reset(smmu, false);
 	if (ret) {
 		arm_smmu_device_disable(smmu);
 		return ret;
@@ -5925,6 +6096,7 @@ static struct platform_driver arm_smmu_driver = {
 		.name			= "arm-smmu-v3",
 		.of_match_table		= arm_smmu_of_match,
 		.suppress_bind_attrs	= true,
+		.pm			= pm_sleep_ptr(&arm_smmu_pm_ops),
 	},
 	.probe	= arm_smmu_device_probe,
 	.remove = arm_smmu_device_remove,

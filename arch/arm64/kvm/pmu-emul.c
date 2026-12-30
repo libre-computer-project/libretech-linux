@@ -443,11 +443,26 @@ void kvm_pmu_flush_hwstate(struct kvm_vcpu *vcpu)
  * @vcpu: The vcpu pointer
  *
  * Check if the PMU has overflowed while we were running in the guest, and
- * inject an interrupt if that was the case.
+ * inject an interrupt if that was the case. Interrupts are off here, so that
+ * an SPI has to wait for kvm_pmu_sync_spi().
  */
 void kvm_pmu_sync_hwstate(struct kvm_vcpu *vcpu)
 {
-	kvm_pmu_update_state(vcpu);
+	if (irq_is_ppi(vcpu->kvm, vcpu->arch.pmu.irq_num))
+		kvm_pmu_update_state(vcpu);
+}
+
+/**
+ * kvm_pmu_sync_spi - sync pmu state from cpu, if the PMU is wired to an SPI
+ * @vcpu: The vcpu pointer
+ *
+ * As kvm_pmu_sync_hwstate(), but called with interrupts on: vgic may have to
+ * send IPIs when it queues an SPI.
+ */
+void kvm_pmu_sync_spi(struct kvm_vcpu *vcpu)
+{
+	if (!irq_is_ppi(vcpu->kvm, vcpu->arch.pmu.irq_num))
+		kvm_pmu_update_state(vcpu);
 }
 
 /*

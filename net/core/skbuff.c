@@ -694,7 +694,11 @@ struct sk_buff *__alloc_skb(unsigned int size, gfp_t gfp_mask,
 		skb = napi_skb_cache_get(true);
 		if (unlikely(!skb))
 			return NULL;
-	} else if (!in_hardirq() && !irqs_disabled()) {
+	} else if (!IS_ENABLED(CONFIG_PREEMPT_RT) &&
+		   !in_hardirq() && !irqs_disabled()) {
+		/* On PREEMPT_RT the BH section and the cache's local lock are two
+		 * lock round trips per skb, more than the slab allocation they save.
+		 */
 		local_bh_disable();
 		skb = napi_skb_cache_get(false);
 		local_bh_enable();

@@ -158,6 +158,18 @@ config PM_SLEEP_SMP_NONZERO_CPU
 	non-zero numbered CPU, it may define ARCH_SUSPEND_NONZERO_CPU. This
 	will allow nohz_full mask to include CPU0.
 
+config PM_WAKE_DEPTH
+	bool "Move a suspend to the sleep a user-armed wake source can wake"
+	depends on SUSPEND
+	default y
+	help
+	  Before a suspend to deep (mem), ask the platform's provider which
+	  sleep each armed wake source can wake. A source the user armed
+	  (power/wakeup written, an ethtool WoL request, or a boot key the user
+	  set) that cannot wake deep moves the suspend to s2idle, or to a
+	  variant of deep the platform offers; an arm a kernel default made
+	  never moves it. With no provider registered nothing changes.
+
 config PM_AUTOSLEEP
 	bool "Opportunistic sleep"
 	depends on PM_SLEEP

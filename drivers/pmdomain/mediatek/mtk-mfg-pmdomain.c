@@ -439,6 +439,8 @@ static int mtk_mfg_send_ipi(struct mtk_mfg *mfg, struct mtk_mfg_ipi_msg *msg)
 
 	msg->magic = mfg->ipi_magic;
 
+	/* A reply that arrived after an earlier timeout is not this one's */
+	reinit_completion(&mfg->gf_mbox->rx_done);
 	ret = mbox_send_message(mfg->gf_mbox->ch, msg);
 	if (ret < 0) {
 		dev_err(dev, "Cannot send GPUFreq IPI command: %pe\n", ERR_PTR(ret));
@@ -888,7 +890,8 @@ static int mtk_mfg_init_nvmem_provider(struct mtk_mfg *mfg)
 	config.dev = dev;
 	config.read_only = true;
 	config.priv = mfg;
-	config.size = 4;
+	/* The device spans the shared memory up to the end of its only cell */
+	config.size = GF_REG_SHADER_PRESENT + sizeof(u32);
 	config.word_size = 4;
 
 	nvdev = devm_nvmem_register(dev, &config);

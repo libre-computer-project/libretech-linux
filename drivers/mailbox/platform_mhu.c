@@ -87,8 +87,17 @@ static int platform_mhu_startup(struct mbox_chan *chan)
 	val = readl_relaxed(mlink->tx_reg + INTR_STAT_OFS);
 	writel_relaxed(val, mlink->tx_reg + INTR_CLR_OFS);
 
+	/*
+	 * IRQF_NO_SUSPEND: the firmware on the other end (an SCMI platform)
+	 * still answers while device interrupts are suspended.  On resume
+	 * the secondary CPUs come up before dpm_resume_noirq(), and a cpufreq
+	 * policy whose CPUs were all offline re-inits there with SCMI
+	 * transfers, whose replies would otherwise stay masked until they
+	 * time out.  As the other firmware mailboxes (imx, qcom-cpucp, tegra-hsp).
+	 */
 	ret = request_irq(mlink->irq, platform_mhu_rx_interrupt,
-			  IRQF_SHARED, "platform_mhu_link", chan);
+			  IRQF_SHARED | IRQF_NO_SUSPEND, "platform_mhu_link",
+			  chan);
 	if (ret) {
 		dev_err(chan->mbox->dev,
 			"Unable to acquire IRQ %d\n", mlink->irq);

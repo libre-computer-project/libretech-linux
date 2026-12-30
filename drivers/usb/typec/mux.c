@@ -19,6 +19,22 @@
 
 #define TYPEC_MUX_MAX_DEVS	3
 
+/*
+ * A switch or mux class device takes the fwnode its provider passes, and no
+ * driver ever binds a class device. When that fwnode is a subnode rather than
+ * the provider's own node (the RK3399 Type-C PHY's dp-port / usb3-port), no
+ * driver binds the node either, so fw_devlink would hold the node's other
+ * consumers until the deferred-probe timeout. Mark it initialized, the way
+ * fw_devlink provides for devices that never probe. A provider's own node is
+ * left to the driver core, which marks it when the provider binds.
+ */
+static void typec_mux_fwnode_initialized(struct device *parent,
+					 struct fwnode_handle *fwnode)
+{
+	if (fwnode && fwnode != dev_fwnode(parent))
+		fwnode_dev_initialized(fwnode, true);
+}
+
 struct typec_switch {
 	struct typec_switch_dev *sw_devs[TYPEC_MUX_MAX_DEVS];
 	unsigned int num_sw_devs;
@@ -189,6 +205,7 @@ typec_switch_register(struct device *parent,
 
 	sw_dev->set = desc->set;
 
+	typec_mux_fwnode_initialized(parent, desc->fwnode);
 	device_initialize(&sw_dev->dev);
 	sw_dev->dev.parent = parent;
 	sw_dev->dev.fwnode = desc->fwnode;
@@ -446,6 +463,7 @@ typec_mux_register(struct device *parent, const struct typec_mux_desc *desc)
 
 	mux_dev->set = desc->set;
 
+	typec_mux_fwnode_initialized(parent, desc->fwnode);
 	device_initialize(&mux_dev->dev);
 	mux_dev->dev.parent = parent;
 	mux_dev->dev.fwnode = desc->fwnode;

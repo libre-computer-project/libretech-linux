@@ -7,6 +7,7 @@
 
 struct mtk_vcodec_dec_dev;
 struct mtk_vcodec_enc_dev;
+struct mtk_vcp;
 
 struct mtk_vcodec_fw {
 	enum mtk_vcodec_fw_type type;
@@ -14,6 +15,7 @@ struct mtk_vcodec_fw {
 	struct platform_device *pdev;
 	struct mtk_scp *scp;
 	enum mtk_vcodec_fw_use fw_use;
+	struct mtk_vcp *vcp;
 };
 
 struct mtk_vcodec_fw_ops {
@@ -48,5 +50,15 @@ mtk_vcodec_fw_scp_init(void *priv, enum mtk_vcodec_fw_use fw_use)
 	return ERR_PTR(-ENODEV);
 }
 #endif /* CONFIG_VIDEO_MEDIATEK_VCODEC_SCP */
+
+#if IS_ENABLED(CONFIG_VIDEO_MEDIATEK_VCODEC_VCP)
+struct mtk_vcodec_fw *mtk_vcodec_fw_vcp_init(void *priv, enum mtk_vcodec_fw_use fw_use);
+#else
+static inline struct mtk_vcodec_fw *
+mtk_vcodec_fw_vcp_init(void *priv, enum mtk_vcodec_fw_use fw_use)
+{
+	return ERR_PTR(-ENODEV);
+}
+#endif /* CONFIG_VIDEO_MEDIATEK_VCODEC_VCP */
 
 #endif /* _MTK_VCODEC_FW_PRIV_H_ */

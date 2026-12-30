@@ -474,8 +474,7 @@ static int mt7921_pci_suspend(struct device *device)
 	struct mt76_connac_pm *pm = &dev->pm;
 	int i, err;
 
-	pm->suspended = true;
-	flush_work(&dev->reset_work);
+	mt7921_regd_suspend(dev);
 	cancel_delayed_work_sync(&pm->ps_work);
 	cancel_work_sync(&pm->wake_work);
 
@@ -484,9 +483,6 @@ static int mt7921_pci_suspend(struct device *device)
 	err = mt792x_mcu_drv_pmctrl(dev);
 	if (err < 0)
 		goto restore_suspend;
-
-	wait_event_timeout(dev->wait,
-			   !dev->regd_in_progress, 5 * HZ);
 
 	err = mt7921_mcu_radio_led_ctrl(dev, EXT_CMD_RADIO_OFF_LED);
 	if (err < 0)
@@ -597,8 +593,11 @@ static int mt7921_pci_resume(struct device *device)
 	if (err < 0)
 		goto failed;
 
-	mt7921_mcu_regd_update(dev, mdev->alpha2, dev->country_ie_env);
 	err = mt7921_mcu_radio_led_ctrl(dev, EXT_CMD_RADIO_ON_LED);
+	if (err < 0)
+		goto failed;
+
+	mt7921_regd_resume(dev);
 failed:
 	pm->suspended = false;
 

@@ -46,6 +46,21 @@ struct vb2_dc_buf {
 	bool				non_coherent_mem;
 };
 
+/*
+ * VB2DC-IOVATRACE (WIP-DIAG, default off): log the imported-dmabuf IOMMU
+ * mapping lifetime -- MAP (dma_buf_map_attachment sets buf->dma_addr, the iova
+ * the consumer's DMA engine reads) and UNMAP (dma_buf_unmap_attachment clears
+ * it). Armed together with mdp_iova_trace, this is the mechanism-2 confirmation
+ * for the MT8195 SVPP2 MDP_RDMA region-2 fault: if the faulting iova was UNMAPPED
+ * (VB2DC-UNMAP dev=...:iova=X) shortly before the mtk-iommu fault on that same X
+ * (pa=0), the async RDMA read the buffer after its mapping was torn down
+ * (use-after-unmap). journald timestamps give the ordering; dev= lets you filter
+ * to the MDP larb/smi devices. Not for mainline. */
+static int vb2_dc_iovatrace;
+module_param(vb2_dc_iovatrace, int, 0644);
+MODULE_PARM_DESC(vb2_dc_iovatrace,
+		 "trace imported-dmabuf iova MAP/UNMAP lifetime (0=off, 1=on)");
+
 /*********************************************/
 /*        scatterlist table functions        */
 /*********************************************/
@@ -424,10 +439,26 @@ static void vb2_dc_dmabuf_ops_release(struct dma_buf *dbuf)
 	vb2_dc_put(dbuf->priv);
 }
 
+/*
+ * A coherent buffer needs nothing here. A non-coherent one (allocated for a
+ * queue that took V4L2_MEMORY_FLAG_NON_COHERENT) is cached in the CPU, and a
+ * reader through the exported fd relies on DMA_BUF_IOCTL_SYNC for what the
+ * prepare/finish hooks do at QBUF/DQBUF; without it, one that queued with
+ * the cache-sync hints reads lines it cached from the buffer's last use.
+ * Same maintenance as vb2_dc_prepare()/vb2_dc_finish().
+ */
 static int
 vb2_dc_dmabuf_ops_begin_cpu_access(struct dma_buf *dbuf,
 				   enum dma_data_direction direction)
 {
+	struct vb2_dc_buf *buf = dbuf->priv;
+
+	if (!buf->non_coherent_mem)
+		return 0;
+
+	if (buf->vaddr)
+		invalidate_kernel_vmap_range(buf->vaddr, buf->size);
+	dma_sync_sgtable_for_cpu(buf->dev, buf->dma_sgt, buf->dma_dir);
 	return 0;
 }
 
@@ -435,6 +466,14 @@ static int
 vb2_dc_dmabuf_ops_end_cpu_access(struct dma_buf *dbuf,
 				 enum dma_data_direction direction)
 {
+	struct vb2_dc_buf *buf = dbuf->priv;
+
+	if (!buf->non_coherent_mem)
+		return 0;
+
+	if (buf->vaddr)
+		flush_kernel_vmap_range(buf->vaddr, buf->size);
+	dma_sync_sgtable_for_device(buf->dev, buf->dma_sgt, buf->dma_dir);
 	return 0;
 }
 
@@ -725,6 +764,12 @@ static int vb2_dc_map_dmabuf(void *mem_priv)
 	buf->dma_sgt = sgt;
 	buf->vaddr = NULL;
 
+	if (vb2_dc_iovatrace)
+		dev_info(buf->dev,
+			 "VB2DC-MAP dev=%s iova=%pad size=%lu dir=%d\n",
+			 dev_name(buf->dev), &buf->dma_addr, buf->size,
+			 buf->dma_dir);
+
 	return 0;
 }
 
@@ -748,6 +793,12 @@ static void vb2_dc_unmap_dmabuf(void *mem_priv)
 		dma_buf_vunmap_unlocked(buf->db_attach->dmabuf, &map);
 		buf->vaddr = NULL;
 	}
+	if (vb2_dc_iovatrace)
+		dev_info(buf->dev,
+			 "VB2DC-UNMAP dev=%s iova=%pad size=%lu dir=%d\n",
+			 dev_name(buf->dev), &buf->dma_addr, buf->size,
+			 buf->dma_dir);
+
 	dma_buf_unmap_attachment_unlocked(buf->db_attach, sgt, buf->dma_dir);
 
 	buf->dma_addr = 0;
@@ -823,6 +874,31 @@ const struct vb2_mem_ops vb2_dma_contig_memops = {
 	.num_users	= vb2_dc_num_users,
 };
 EXPORT_SYMBOL_GPL(vb2_dma_contig_memops);
+
+/**
+ * vb2_dma_contig_plane_contig_size() - memory in one piece behind a plane
+ * @vb: a buffer that is prepared, or in the driver's buf_prepare
+ * @plane_no: the plane
+ *
+ * For an imported dma-buf vb2 checks that the length the client declared for
+ * the plane is contiguous.  A driver whose hardware writes further than that,
+ * as when two planes lie in one dma-buf, needs to know how far it can go.
+ *
+ * Return: bytes from the plane's DMA address on that are contiguous for the
+ * device, 0 if the plane has no memory.
+ */
+unsigned long vb2_dma_contig_plane_contig_size(struct vb2_buffer *vb,
+					       unsigned int plane_no)
+{
+	struct vb2_dc_buf *buf = vb->planes[plane_no].mem_priv;
+
+	if (!buf)
+		return 0;
+	if (buf->db_attach)
+		return buf->dma_sgt ? vb2_dc_get_contiguous_size(buf->dma_sgt) : 0;
+	return buf->size;
+}
+EXPORT_SYMBOL_GPL(vb2_dma_contig_plane_contig_size);
 
 /**
  * vb2_dma_contig_set_max_seg_size() - configure DMA max segment size

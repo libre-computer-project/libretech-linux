@@ -54,6 +54,7 @@ void kvm_vgic_early_init(struct kvm *kvm)
 	struct vgic_dist *dist = &kvm->arch.vgic;
 
 	xa_init_flags(&dist->lpi_xa, XA_FLAGS_LOCK_IRQ);
+	init_irq_work(&dist->lpi_release_work, vgic_release_lpis_work);
 }
 
 /* CREATION */
@@ -593,6 +594,9 @@ static void kvm_vgic_dist_destroy(struct kvm *kvm)
 	}
 
 out:
+	/* The vCPUs are gone, so nothing queues this any more */
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		irq_work_sync(&dist->lpi_release_work);
 	xa_destroy(&dist->lpi_xa);
 }
 

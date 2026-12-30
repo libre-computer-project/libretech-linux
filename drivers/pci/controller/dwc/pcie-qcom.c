@@ -414,8 +414,14 @@ static void qcom_pcie_set_slot_cap(struct dw_pcie *pci)
 	/*
 	 * Qcom PCIe Root Ports do not support Attention Button, so clear
 	 * Attention Button Present in Slot Capabilities.
+	 *
+	 * Also clear Hot-Plug Capable (HPC): advertising HPC marks the root
+	 * port as a hotplug bridge, causing __pci_bus_size_bridges() to reserve
+	 * an extra 2 MiB MMIO window at 1 MiB alignment on X1E80100 pcie4,
+	 * which leaves no 2 MiB-aligned slot for the WCN7850 Wi-Fi BAR0
+	 * (ath12k_pci fails with -EINVAL).
 	 */
-	val &= ~PCI_EXP_SLTCAP_ABP;
+	val &= ~(PCI_EXP_SLTCAP_ABP | PCI_EXP_SLTCAP_HPC);
 	writel(val, pci->dbi_base + offset + PCI_EXP_SLTCAP);
 
 	dw_pcie_dbi_ro_wr_dis(pci);

@@ -173,15 +173,15 @@
 			no-map;
 		};
 
-		adsp_dma_mem: memory@61000000 {
+		adsp_dma_mem: memory@60c00000 {
 			compatible = "shared-dma-pool";
-			reg = <0 0x61000000 0 0x100000>;
-			no-map;
+			reg = <0 0x60c00000 0 0x400000>;
+			reusable;
 		};
 
 		adsp_mem: memory@60000000 {
 			compatible = "shared-dma-pool";
-			reg = <0 0x60000000 0 0x1000000>;
+			reg = <0 0x60000000 0 0xc00000>;
 			no-map;
 		};
 
@@ -366,8 +366,7 @@
 	pinctrl-names = "default", "sleep";
 	pinctrl-0 = <&dpi_pins_default>;
 	pinctrl-1 = <&dpi_pins_sleep>;
-	/* TODO Re-enable after DP to Type-C port muxing can be described */
-	status = "disabled";
+	status = "okay";
 };
 
 &dpi_out {
@@ -435,7 +434,6 @@
 		ovdd-supply = <&mt6366_vsim2_reg>;
 		pwr18-supply = <&pp1800_dpbrdg_dx>;
 		reset-gpios = <&pio 177 GPIO_ACTIVE_LOW>;
-		extcon = <&usbc_extcon>;
 
 		ports {
 			#address-cells = <1>;
@@ -452,6 +450,40 @@
 
 			port@1 {
 				reg = <1>;
+
+				it6505_out: endpoint {
+					data-lanes = <0 1>;
+				};
+			};
+		};
+
+		/* Lanes 0/1 reach the left port, lanes 2/3 the right one. */
+		switches {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			switch@0 {
+				compatible = "typec-switch";
+				reg = <0>;
+				mode-switch;
+
+				port {
+					ite_typec0: endpoint {
+						remote-endpoint = <&typec_port0>;
+					};
+				};
+			};
+
+			switch@1 {
+				compatible = "typec-switch";
+				reg = <1>;
+				mode-switch;
+
+				port {
+					ite_typec1: endpoint {
+						remote-endpoint = <&typec_port1>;
+					};
+				};
 			};
 		};
 	};
@@ -1656,6 +1688,19 @@
 				power-role = "dual";
 				data-role = "host";
 				try-power-role = "source";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@1 {
+						reg = <1>;
+
+						typec_port0: endpoint {
+							remote-endpoint = <&ite_typec0>;
+						};
+					};
+				};
 			};
 
 			usb_c1: connector@1 {
@@ -1665,6 +1710,19 @@
 				power-role = "dual";
 				data-role = "host";
 				try-power-role = "source";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@1 {
+						reg = <1>;
+
+						typec_port1: endpoint {
+							remote-endpoint = <&ite_typec1>;
+						};
+					};
+				};
 			};
 		};
 

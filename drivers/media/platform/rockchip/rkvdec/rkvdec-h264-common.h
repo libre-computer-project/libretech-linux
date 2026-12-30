@@ -58,6 +58,10 @@ void assemble_hw_rps(struct v4l2_h264_reflist_builder *builder,
 void assemble_hw_scaling_list(struct rkvdec_h264_run *run,
 			      struct rkvdec_h264_scaling_list *scaling_list);
 int rkvdec_h264_adjust_fmt(struct rkvdec_ctx *ctx, struct v4l2_format *f);
-enum rkvdec_image_fmt rkvdec_h264_get_image_fmt(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl);
+enum rkvdec_image_fmt rkvdec_h264_get_image_fmt(struct rkvdec_ctx *ctx, u32 id,
+						union v4l2_ctrl_ptr p);
 int rkvdec_h264_validate_sps(struct rkvdec_ctx *ctx, const struct v4l2_ctrl_h264_sps *sps);
+bool rkvdec_h264_is_mbaff_422(const struct v4l2_ctrl_h264_sps *sps);
+bool rkvdec_h264_is_lossless(const struct v4l2_ctrl_h264_sps *sps);
+int rkvdec_h264_validate_pps(const struct v4l2_ctrl_h264_pps *pps);
 void rkvdec_h264_run_preamble(struct rkvdec_ctx *ctx, struct rkvdec_h264_run *run);

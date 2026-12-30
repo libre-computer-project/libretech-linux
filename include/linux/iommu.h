@@ -31,6 +31,14 @@
  * if the IOMMU page table format is equivalent.
  */
 #define IOMMU_PRIV	(1 << 5)
+/*
+ * Nobody but the device behind the IOMMU has to see its accesses through this
+ * mapping, so they may stay in the shareability domain of the device itself
+ * and are not coherent with the CPU caches. Whoever shares the memory with the
+ * device has to maintain the caches. ARM_MALI_LPAE page tables only, all other
+ * formats ignore it.
+ */
+#define IOMMU_DEVONLY	(1 << 6)
 
 struct iommu_ops;
 struct iommu_group;

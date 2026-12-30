@@ -715,6 +715,8 @@ struct phy_device {
 	unsigned is_on_sfp_module:1;
 	unsigned mac_managed_pm:1;
 	unsigned wol_enabled:1;
+	/* the wol_wake boot key was looked at (first attach only) */
+	unsigned wol_key_seen:1;
 	unsigned is_genphy_driven:1;
 
 	unsigned autoneg:1;
@@ -2023,12 +2025,15 @@ static inline bool phy_interrupt_is_valid(struct phy_device *phydev)
  */
 static inline bool phy_polling_mode(struct phy_device *phydev)
 {
-	if (phydev->state == PHY_CABLETEST)
-		if (phydev->drv->flags & PHY_POLL_CABLE_TEST)
+	/* phy_remove() clears drv, also while a MAC is still attached */
+	if (phydev->drv) {
+		if (phydev->state == PHY_CABLETEST &&
+		    phydev->drv->flags & PHY_POLL_CABLE_TEST)
 			return true;
 
-	if (phydev->drv->update_stats)
-		return true;
+		if (phydev->drv->update_stats)
+			return true;
+	}
 
 	return phydev->irq == PHY_POLL;
 }
@@ -2191,6 +2196,8 @@ void phy_device_remove(struct phy_device *phydev);
 int phy_get_c45_ids(struct phy_device *phydev);
 int phy_init_hw(struct phy_device *phydev);
 int phy_suspend(struct phy_device *phydev);
+bool phy_poweroff_wake_armed(void);
+bool phy_sleep_wake_armed(void);
 int phy_resume(struct phy_device *phydev);
 int __phy_resume(struct phy_device *phydev);
 int phy_loopback(struct phy_device *phydev, bool enable, int speed);

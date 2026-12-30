@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config VIDEO_MESON_TAHOE
+	tristate "Amlogic Tahoe H.264/H.265 encoder"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on VIDEO_DEV
+	depends on ARCH_MESON || COMPILE_TEST
+	depends on HAS_DMA && HAS_IOMEM && OF
+	depends on PM
+	select FW_LOADER
+	select V4L2_MEM2MEM_DEV
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Support for the "Tahoe" video encoder of the Amlogic A9 family
+	  (A311Y3). It encodes H.264 and H.265 with I and P frames, up to
+	  3840x2160.
+
+	  It needs Libre Computer's firmware, meson/venc/lc_a9_tahoe.bin.
+	  The first version of that only answers a ping (module parameter
+	  ping=1) and gives no video device.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called tahoe.

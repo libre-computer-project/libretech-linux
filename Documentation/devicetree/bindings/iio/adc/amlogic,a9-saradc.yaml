@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/iio/adc/amlogic,a9-saradc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic A9 SAR A/D converter
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description:
+  ADC with eight inputs, the last of which is wired to internal test voltages.
+  It is not register compatible with the ADC of earlier Amlogic SoCs.
+
+properties:
+  compatible:
+    const: amlogic,a9-saradc
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    items:
+      - description: register clock
+      - description: conversion clock
+
+  clock-names:
+    items:
+      - const: core
+      - const: adc
+
+  vref-supply:
+    description: Analog supply, which is also the full scale voltage.
+
+  "#io-channel-cells":
+    const: 1
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - "#io-channel-cells"
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+
+    adc@26000 {
+        compatible = "amlogic,a9-saradc";
+        reg = <0x26000 0x84>;
+        interrupts = <GIC_SPI 181 IRQ_TYPE_EDGE_RISING>;
+        clocks = <&clkc_periphs 66>, <&clkc_periphs 115>;
+        clock-names = "core", "adc";
+        vref-supply = <&vddao_1v8>;
+        #io-channel-cells = <1>;
+    };

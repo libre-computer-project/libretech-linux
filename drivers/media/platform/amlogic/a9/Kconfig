@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config VIDEO_A9_ISP_RAW
+	tristate "Amlogic A9 ISP raw capture"
+	depends on ARCH_MESON || COMPILE_TEST
+	depends on VIDEO_DEV
+	depends on OF
+	depends on PM
+	select MEDIA_CONTROLLER
+	select V4L2_FWNODE
+	select VIDEO_V4L2_SUBDEV_API
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Video4Linux2 driver that writes the raw frames of a camera on an
+	  Amlogic A9 SoC (A311Y3) to memory. It uses the input stage of the
+	  image signal processor (ISP), without any image processing, and it
+	  can capture a test pattern when no camera is connected.
+
+	  To compile this driver as a module choose m here. The module will
+	  be called a9-isp-raw.

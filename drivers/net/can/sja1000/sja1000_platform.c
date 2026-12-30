@@ -267,9 +267,6 @@ static int sp_probe(struct platform_device *pdev)
 		priv->irq_flags = IRQF_SHARED;
 	}
 
-	if (priv->flags & SJA1000_QUIRK_RESET_ON_OVERRUN)
-		priv->irq_flags |= IRQF_ONESHOT;
-
 	dev->irq = irq;
 	priv->reg_base = addr;
 
@@ -290,6 +287,10 @@ static int sp_probe(struct platform_device *pdev)
 	} else {
 		sp_populate(priv, pdata, res_mem->flags);
 	}
+
+	/* only now does priv->flags hold the quirks */
+	if (priv->flags & SJA1000_QUIRK_RESET_ON_OVERRUN)
+		priv->irq_flags |= IRQF_ONESHOT;
 
 	platform_set_drvdata(pdev, dev);
 	SET_NETDEV_DEV(dev, &pdev->dev);

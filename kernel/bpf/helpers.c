@@ -4424,6 +4424,7 @@ __bpf_kfunc struct bpf_key *bpf_lookup_user_key(s32 serial, u64 flags)
 
 	bkey->key = key_ref_to_ptr(key_ref);
 	bkey->has_ref = true;
+	bkey->is_static = false;
 
 	return bkey;
 }
@@ -4451,19 +4452,19 @@ __bpf_kfunc struct bpf_key *bpf_lookup_user_key(s32 serial, u64 flags)
  */
 __bpf_kfunc struct bpf_key *bpf_lookup_system_key(u64 id)
 {
-	struct bpf_key *bkey;
+	/* Not allocated: the caller may hold any lock */
+	static struct bpf_key keys[] = {
+		{ .key = NULL, .is_static = true },
+		{ .key = VERIFY_USE_SECONDARY_KEYRING, .is_static = true },
+		{ .key = VERIFY_USE_PLATFORM_KEYRING, .is_static = true },
+	};
+
+	BUILD_BUG_ON(ARRAY_SIZE(keys) != (unsigned long)VERIFY_USE_PLATFORM_KEYRING + 1);
 
 	if (system_keyring_id_check(id) < 0)
 		return NULL;
 
-	bkey = kmalloc_obj(*bkey, GFP_ATOMIC);
-	if (!bkey)
-		return NULL;
-
-	bkey->key = (struct key *)(unsigned long)id;
-	bkey->has_ref = false;
-
-	return bkey;
+	return &keys[id];
 }
 
 /**
@@ -4471,10 +4472,13 @@ __bpf_kfunc struct bpf_key *bpf_lookup_system_key(u64 id)
  * @bkey: bpf_key structure
  *
  * Decrement the reference count of the key inside *bkey*, if the pointer
- * is valid, and free *bkey*.
+ * is valid, and free *bkey*, unless it is one of bpf_lookup_system_key().
  */
 __bpf_kfunc void bpf_key_put(struct bpf_key *bkey)
 {
+	if (bkey->is_static)
+		return;
+
 	if (bkey->has_ref)
 		key_put(bkey->key);
 

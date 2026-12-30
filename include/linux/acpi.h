@@ -1656,6 +1656,21 @@ static inline void acpi_init_ffh(void) { }
 #endif
 
 #ifdef CONFIG_ACPI
+typedef int (*acpi_ffh_custom_handler_t)(struct acpi_ffh_info *info,
+					 acpi_integer *value,
+					 void *region_context);
+
+#if defined(CONFIG_ACPI_FFH) && defined(CONFIG_ARM64)
+int acpi_arm64_ffh_update_custom_offset_handler(acpi_ffh_custom_handler_t handler);
+#else
+static inline int acpi_arm64_ffh_update_custom_offset_handler(acpi_ffh_custom_handler_t handler)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+#endif /* CONFIG_ACPI */
+
+#ifdef CONFIG_ACPI
 extern void acpi_device_notify(struct device *dev);
 extern void acpi_device_notify_remove(struct device *dev);
 #else

@@ -1037,12 +1037,13 @@ intel_legacy_cursor_update(struct drm_plane *_plane,
 		 */
 		intel_psr_wait_for_idle_locked(crtc_state);
 
-		local_irq_disable();
+		if (!IS_ENABLED(CONFIG_PREEMPT_RT))
+			local_irq_disable();
 
 		intel_vblank_evade(&evade);
 
 		drm_crtc_vblank_put(&crtc->base);
-	} else {
+	} else if (!IS_ENABLED(CONFIG_PREEMPT_RT)) {
 		local_irq_disable();
 	}
 
@@ -1069,7 +1070,8 @@ intel_legacy_cursor_update(struct drm_plane *_plane,
 
 	end_vbl_count = intel_crtc_get_vblank_counter(joined_pipe_state[0].crtc);
 
-	local_irq_enable();
+	if (!IS_ENABLED(CONFIG_PREEMPT_RT))
+		local_irq_enable();
 
 	if (start_vbl_count != end_vbl_count)
 		drm_err(display->drm,

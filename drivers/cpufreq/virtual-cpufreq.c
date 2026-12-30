@@ -66,11 +66,12 @@
 
 static void __iomem *base;
 static DEFINE_PER_CPU(u32, perftbl_num_entries);
+static DEFINE_PER_CPU(u32, virt_max_freq);
 
 static void virt_scale_freq_tick(void)
 {
 	int cpu = smp_processor_id();
-	u32 max_freq = (u32)cpufreq_get_hw_max_freq(cpu);
+	u32 max_freq = __this_cpu_read(virt_max_freq);
 	u64 cur_freq;
 	unsigned long scale;
 
@@ -153,7 +154,7 @@ static int virt_cpufreq_get_sharing_cpus(struct cpufreq_policy *policy)
 	return 0;
 }
 
-static int virt_cpufreq_get_freq_info(struct cpufreq_policy *policy)
+static int virt_cpufreq_get_freq_info(struct cpufreq_policy *policy, u32 *max_freq)
 {
 	struct cpufreq_frequency_table *table;
 	u32 num_perftbl_entries, idx;
@@ -165,6 +166,7 @@ static int virt_cpufreq_get_freq_info(struct cpufreq_policy *policy)
 		policy->cpuinfo.max_freq = virt_cpufreq_get_perftbl_entry(policy->cpu, 0);
 
 		policy->cur = policy->cpuinfo.max_freq;
+		*max_freq = policy->cpuinfo.max_freq;
 		return 0;
 	}
 
@@ -172,8 +174,11 @@ static int virt_cpufreq_get_freq_info(struct cpufreq_policy *policy)
 	if (!table)
 		return -ENOMEM;
 
-	for (idx = 0; idx < num_perftbl_entries; idx++)
+	*max_freq = 0;
+	for (idx = 0; idx < num_perftbl_entries; idx++) {
 		table[idx].frequency = virt_cpufreq_get_perftbl_entry(policy->cpu, idx);
+		*max_freq = max(*max_freq, table[idx].frequency);
+	}
 
 	table[idx].frequency = CPUFREQ_TABLE_END;
 	policy->freq_table = table;
@@ -184,13 +189,14 @@ static int virt_cpufreq_get_freq_info(struct cpufreq_policy *policy)
 static int virt_cpufreq_cpu_init(struct cpufreq_policy *policy)
 {
 	struct device *cpu_dev;
-	int ret;
+	u32 max_freq;
+	int cpu, ret;
 
 	cpu_dev = get_cpu_device(policy->cpu);
 	if (!cpu_dev)
 		return -ENODEV;
 
-	ret = virt_cpufreq_get_freq_info(policy);
+	ret = virt_cpufreq_get_freq_info(policy, &max_freq);
 	if (ret) {
 		dev_warn(cpu_dev, "failed to get cpufreq info\n");
 		return ret;
@@ -221,6 +227,9 @@ static int virt_cpufreq_cpu_init(struct cpufreq_policy *policy)
 	 * source allows for more accurate freq_scale updates and only takes
 	 * effect if another FIE source such as AMUs have not been registered.
 	 */
+	for_each_cpu(cpu, policy->cpus)
+		per_cpu(virt_max_freq, cpu) = max_freq;
+
 	topology_set_scale_freq_source(&virt_sfd, policy->cpus);
 
 	return 0;

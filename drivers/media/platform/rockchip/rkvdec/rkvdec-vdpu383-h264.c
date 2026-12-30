@@ -451,8 +451,17 @@ static int rkvdec_h264_run(struct rkvdec_ctx *ctx)
 
 static int rkvdec_h264_try_ctrl(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
-	if (ctrl->id == V4L2_CID_STATELESS_H264_SPS)
+	if (ctrl->id == V4L2_CID_STATELESS_H264_SPS) {
+		/*
+		 * The CAPTURE format has a chroma plane, and nothing writes it
+		 * for 4:0:0.
+		 */
+		if (!ctrl->p_new.p_h264_sps->chroma_format_idc)
+			return -EINVAL;
 		return rkvdec_h264_validate_sps(ctx, ctrl->p_new.p_h264_sps);
+	}
+	if (ctrl->id == V4L2_CID_STATELESS_H264_PPS)
+		return rkvdec_h264_validate_pps(ctrl->p_new.p_h264_pps);
 
 	return 0;
 }

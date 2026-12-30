@@ -2,9 +2,16 @@
 obj-$(CONFIG_PHY_MESON8_HDMI_TX)		+= phy-meson8-hdmi-tx.o
 obj-$(CONFIG_PHY_MESON8B_USB2)			+= phy-meson8b-usb2.o
 obj-$(CONFIG_PHY_MESON_GXL_USB2)		+= phy-meson-gxl-usb2.o
+obj-$(CONFIG_PHY_MESON_A9_PCIE)			+= phy-meson-a9-pcie.o
+obj-$(CONFIG_PHY_MESON_A9_HDMI_TX)		+= phy-meson-a9-hdmi-tx.o
+obj-$(CONFIG_PHY_MESON_A9_USB2)			+= phy-meson-a9-usb2.o
+obj-$(CONFIG_PHY_MESON_A9_USB3)			+= phy-meson-a9-usb3.o
+obj-$(CONFIG_PHY_MESON_A9_HSGMII)		+= phy-meson-a9-hsgmii.o
 obj-$(CONFIG_PHY_MESON_G12A_USB2)		+= phy-meson-g12a-usb2.o
 obj-$(CONFIG_PHY_MESON_G12A_USB3_PCIE)		+= phy-meson-g12a-usb3-pcie.o
 obj-$(CONFIG_PHY_MESON_G12A_MIPI_DPHY_ANALOG)	+= phy-meson-g12a-mipi-dphy-analog.o
 obj-$(CONFIG_PHY_MESON_AXG_PCIE)		+= phy-meson-axg-pcie.o
 obj-$(CONFIG_PHY_MESON_AXG_MIPI_PCIE_ANALOG)	+= phy-meson-axg-mipi-pcie-analog.o
+obj-$(CONFIG_PHY_MESON_G12A_MIPI_CSI_DPHY_ANALOG) += phy-meson-g12a-mipi-csi-dphy-analog.o
+obj-$(CONFIG_PHY_MESON_G12A_MIPI_CSI_DPHY)	+= phy-meson-g12a-mipi-csi-dphy.o
 obj-$(CONFIG_PHY_MESON_AXG_MIPI_DPHY)		+= phy-meson-axg-mipi-dphy.o

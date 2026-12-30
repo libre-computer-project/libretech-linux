@@ -65,6 +65,52 @@ static struct drm_sched_entity_stats *drm_sched_entity_stats_new(void)
 }
 
 /**
+ * drm_sched_entity_stats_job_start - Expect the GPU time of a job
+ * @job: Scheduler job which is about to run.
+ *
+ * The real execution time is only known when the job has finished. Until then
+ * charge the entity with its average, so that it cannot fill the hardware queue
+ * for free.
+ */
+void drm_sched_entity_stats_job_start(struct drm_sched_job *job)
+{
+	struct drm_sched_entity_stats *stats = job->entity_stats;
+	unsigned long avg_us;
+
+	spin_lock(&stats->lock);
+	avg_us = ewma_drm_sched_avgtime_read(&stats->avg_job_us);
+	/* Unlocked read of the scheduler average, it is just heuristics. */
+	if (!avg_us)
+		avg_us = ewma_drm_sched_avgtime_read(&job->sched->avg_job_us);
+	job->expected_runtime = us_to_ktime(avg_us);
+	stats->inflight = ktime_add(stats->inflight, job->expected_runtime);
+	spin_unlock(&stats->lock);
+}
+
+static void __drm_sched_entity_stats_job_end(struct drm_sched_job *job)
+{
+	struct drm_sched_entity_stats *stats = job->entity_stats;
+
+	lockdep_assert_held(&stats->lock);
+
+	stats->inflight = ktime_sub(stats->inflight, job->expected_runtime);
+	job->expected_runtime = 0;
+}
+
+/**
+ * drm_sched_entity_stats_job_end - Stop expecting the GPU time of a job
+ * @job: Scheduler job to clean up.
+ *
+ * Does nothing if the job never ran, or was accounted already.
+ */
+void drm_sched_entity_stats_job_end(struct drm_sched_job *job)
+{
+	spin_lock(&job->entity_stats->lock);
+	__drm_sched_entity_stats_job_end(job);
+	spin_unlock(&job->entity_stats->lock);
+}
+
+/**
  * drm_sched_entity_stats_job_add_gpu_time - Account job execution time to entity
  * @job: Scheduler job to account.
  *
@@ -83,11 +129,23 @@ ktime_t drm_sched_entity_stats_job_add_gpu_time(struct drm_sched_job *job)
 	duration = ktime_sub(end, start);
 
 	spin_lock(&stats->lock);
+	__drm_sched_entity_stats_job_end(job);
 	stats->runtime = ktime_add(stats->runtime, duration);
 	ewma_drm_sched_avgtime_add(&stats->avg_job_us, ktime_to_us(duration));
 	spin_unlock(&stats->lock);
 
 	return duration;
+}
+
+/* The fair policy has one run queue, which holds entities of every priority. */
+static struct drm_sched_rq *
+drm_sched_entity_get_rq(struct drm_sched_entity *entity,
+			struct drm_gpu_scheduler *sched)
+{
+	if (sched->policy == DRM_SCHED_POLICY_FAIR)
+		return sched->sched_rq[DRM_SCHED_PRIORITY_KERNEL];
+
+	return sched->sched_rq[entity->priority];
 }
 
 /**
@@ -156,10 +214,8 @@ int drm_sched_entity_init(struct drm_sched_entity *entity,
 	}
 
 	entity->priority = priority;
-	entity->rq_priority = drm_sched_policy == DRM_SCHED_POLICY_FAIR ?
-			      DRM_SCHED_PRIORITY_KERNEL : priority;
 	if (sched_list[0]->sched_rq)
-		entity->rq = sched_list[0]->sched_rq[entity->rq_priority];
+		entity->rq = drm_sched_entity_get_rq(entity, sched_list[0]);
 
 	init_completion(&entity->entity_idle);
 
@@ -456,8 +512,6 @@ void drm_sched_entity_set_priority(struct drm_sched_entity *entity,
 {
 	spin_lock(&entity->lock);
 	entity->priority = priority;
-	if (drm_sched_policy != DRM_SCHED_POLICY_FAIR)
-		entity->rq_priority = priority;
 	spin_unlock(&entity->lock);
 }
 EXPORT_SYMBOL(drm_sched_entity_set_priority);
@@ -557,6 +611,7 @@ struct drm_sched_job *drm_sched_entity_pop_job(struct drm_sched_entity *entity)
 	prev_last_scheduled = entity->last_scheduled;
 	entity->last_scheduled = dma_fence_get(&sched_job->s_fence->finished);
 	spsc_queue_pop(&entity->job_queue);
+	drm_sched_entity_stats_job_start(sched_job);
 	drm_sched_rq_pop_entity(entity);
 	spin_unlock(&entity->lock);
 
@@ -595,7 +650,7 @@ void drm_sched_entity_select_rq(struct drm_sched_entity *entity)
 	}
 
 	sched = drm_sched_pick_best(entity->sched_list, entity->num_sched_list);
-	rq = sched ? sched->sched_rq[entity->rq_priority] : NULL;
+	rq = sched ? drm_sched_entity_get_rq(entity, sched) : NULL;
 	if (rq != entity->rq) {
 		drm_sched_rq_remove_entity(entity->rq, entity);
 		entity->rq = rq;

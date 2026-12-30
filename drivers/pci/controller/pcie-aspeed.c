@@ -293,7 +293,7 @@ static irqreturn_t aspeed_pcie_intr_handler(int irq, void *dev_id)
 	intx = FIELD_GET(ASPEED_PCIE_INTX_STS,
 			 readl(pcie->reg + platform->reg_intx_sts));
 	for_each_set_bit(bit, &intx, PCI_NUM_INTX)
-		generic_handle_domain_irq(pcie->intx_domain, bit);
+		generic_handle_domain_irq_safe(pcie->intx_domain, bit);
 
 	for (i = 0; i < 2; i++) {
 		int msi_sts_reg = platform->reg_msi_sts + (i * 4);
@@ -310,7 +310,7 @@ static irqreturn_t aspeed_pcie_intr_handler(int irq, void *dev_id)
 
 		for_each_set_bit(bit, &status, 32) {
 			bit += (i * 32);
-			generic_handle_domain_irq(pcie->msi_domain, bit);
+			generic_handle_domain_irq_safe(pcie->msi_domain, bit);
 		}
 	}
 

@@ -89,6 +89,7 @@ struct rockchip_pmu_info {
 #define QOS_BANDWIDTH		0x10
 #define QOS_SATURATION		0x14
 #define QOS_EXTCONTROL		0x18
+#define QOS_PRIO_UNSET		U32_MAX
 
 struct rockchip_pm_domain {
 	struct generic_pm_domain genpd;
@@ -97,11 +98,23 @@ struct rockchip_pm_domain {
 	int num_qos;
 	struct regmap **qos_regmap;
 	u32 *qos_save_regs[MAX_QOS_REGS_NUM];
+	/* per QoS port: the DT "priority-init" value, or QOS_PRIO_UNSET */
+	u32 *qos_prio_init;
 	int num_clks;
 	struct clk_bulk_data *clks;
 	struct device_node *node;
 	struct regulator *supply;
 	bool off_at_probe;
+	/* the last switch failed, so the PMU's status is not to be trusted */
+	bool unclean;
+	/* the last switch-off failed and left the bus closed */
+	bool bus_closed;
+	/* genpd was told off, but the domain may be on: its supply is kept */
+	bool kept_on;
+	/* an idle request was not released: no register, until a power cycle */
+	bool unreachable;
+	/* qos_save_regs has been filled */
+	bool qos_saved;
 };
 
 struct rockchip_pmu {
@@ -479,6 +492,7 @@ static int rockchip_pmu_save_qos(struct rockchip_pm_domain *pd)
 			    QOS_EXTCONTROL,
 			    &pd->qos_save_regs[4][i]);
 	}
+	pd->qos_saved = true;
 	return 0;
 }
 
@@ -505,6 +519,24 @@ static int rockchip_pmu_restore_qos(struct rockchip_pm_domain *pd)
 	}
 
 	return 0;
+}
+
+/*
+ * Program the QoS priorities a board asks for with "priority-init" on a QoS
+ * node. The registers sit in the domain, so this only runs with the domain
+ * powered and its clocks on; a read or write while it is off hangs the bus.
+ */
+static void rockchip_pmu_init_qos(struct rockchip_pm_domain *pd)
+{
+	int i;
+
+	if (!pd->qos_prio_init)
+		return;
+
+	for (i = 0; i < pd->num_qos; i++)
+		if (pd->qos_prio_init[i] != QOS_PRIO_UNSET)
+			regmap_write(pd->qos_regmap[i], QOS_PRIORITY,
+				     pd->qos_prio_init[i]);
 }
 
 static bool rockchip_pmu_domain_is_on(struct rockchip_pm_domain *pd)
@@ -679,6 +711,9 @@ static int rockchip_pd_power(struct rockchip_pm_domain *pd, bool power_on)
 
 	guard(mutex)(&pmu->mutex);
 
+	/* Whatever fails below, an unreachable domain must not stay in use */
+	pd->bus_closed = pd->unreachable;
+
 	if (rockchip_pmu_domain_is_on(pd) == power_on)
 		return 0;
 
@@ -691,17 +726,32 @@ static int rockchip_pd_power(struct rockchip_pm_domain *pd, bool power_on)
 	rockchip_pmu_ungate_clk(pd, true);
 
 	if (!power_on) {
-		rockchip_pmu_save_qos(pd);
+		/* After a failed switch the bus to the QoS registers may be closed */
+		if (!pd->unclean)
+			rockchip_pmu_save_qos(pd);
 
 		/* if powering down, idle request to NIU first */
 		ret = rockchip_pmu_set_idle_request(pd, true);
-		if (ret < 0)
+		if (ret < 0) {
+			/*
+			 * The domain stays on. Withdraw the request, or the
+			 * next access to a device in it stalls on a closed bus.
+			 */
+			if (rockchip_pmu_set_idle_request(pd, false) < 0)
+				pd->bus_closed = true;
 			goto out;
+		}
 	}
 
 	ret = rockchip_do_pmu_set_power_domain(pd, power_on);
-	if (ret < 0)
+	if (ret < 0) {
+		/* Do not let the domain come up later, with nobody using it. */
+		if (power_on)
+			rockchip_do_pmu_set_power_domain(pd, false);
+		else
+			pd->bus_closed = true;
 		goto out;
+	}
 
 	if (power_on) {
 		/* if powering up, leave idle mode */
@@ -711,12 +761,20 @@ static int rockchip_pd_power(struct rockchip_pm_domain *pd, bool power_on)
 			goto out;
 		}
 
-		rockchip_pmu_restore_qos(pd);
+		/*
+		 * If the bus closed before the first switch-off, nothing was
+		 * saved: keep the reset values, do not write zeros.
+		 */
+		if (!pd->unreachable || pd->qos_saved)
+			rockchip_pmu_restore_qos(pd);
+		rockchip_pmu_init_qos(pd);
+		WRITE_ONCE(pd->unreachable, false);
 	}
 
 out:
 	rockchip_pmu_ungate_clk(pd, false);
 	clk_bulk_disable(pd->num_clks, pd->clks);
+	pd->unclean = ret < 0;
 
 	return ret;
 }
@@ -746,15 +804,30 @@ static int rockchip_pd_regulator_enable(struct rockchip_pm_domain *pd)
 static int rockchip_pd_power_on(struct generic_pm_domain *domain)
 {
 	struct rockchip_pm_domain *pd = to_rockchip_pd(domain);
-	int ret;
+	int ret = 0;
 
-	ret = rockchip_pd_regulator_enable(pd);
-	if (ret)
-		return dev_err_probe(pd->pmu->dev, ret,
-				     "Failed to enable supply\n");
+	/*
+	 * rockchip_pd_power_off() has left the supply on for the sleep, or because
+	 * the domain did not switch off, or both. In each case it is counted once.
+	 */
+	if (!domain->sync_off && !pd->kept_on) {
+		ret = rockchip_pd_regulator_enable(pd);
+		if (ret)
+			return dev_err_probe(pd->pmu->dev, ret,
+					     "Failed to enable supply\n");
+	}
+	pd->kept_on = false;
 
-	ret = rockchip_pd_power(pd, true);
-	if (ret)
+	/*
+	 * A failed switch can leave the domain on with its bus closed, or on while
+	 * its supply was off. rockchip_pd_power() would take that for a domain that
+	 * is ready. Switch it off first, now that it has its supply.
+	 */
+	if (pd->unclean)
+		ret = rockchip_pd_power(pd, false);
+	if (!ret)
+		ret = rockchip_pd_power(pd, true);
+	if (ret && !domain->sync_off)
 		rockchip_pd_regulator_disable(pd);
 
 	return ret;
@@ -763,15 +836,127 @@ static int rockchip_pd_power_on(struct generic_pm_domain *domain)
 static int rockchip_pd_power_off(struct generic_pm_domain *domain)
 {
 	struct rockchip_pm_domain *pd = to_rockchip_pd(domain);
+	struct gpd_link *link;
 	int ret;
 
+	/* Do not cut the power above a domain that may still be on */
+	list_for_each_entry(link, &domain->parent_links, parent_node)
+		if (to_rockchip_pd(link->child)->kept_on)
+			return -EBUSY;
+
 	ret = rockchip_pd_power(pd, false);
+	if (ret && pd->bus_closed) {
+		/*
+		 * On an error genpd keeps the domain on and never calls power_on,
+		 * so the next register access goes to a closed bus and stalls the
+		 * CPU. Say off instead: the next use then has to go through
+		 * rockchip_pd_power_on(), which switches the domain off and on
+		 * again, or refuses.
+		 */
+		pd->kept_on = true;
+		dev_err(pd->pmu->dev,
+			"domain '%s' did not switch off (%d) and its bus may be closed: power %s, bus %s; next use needs a power cycle\n",
+			domain->name, ret,
+			rockchip_pmu_domain_is_on(pd) ? "on" : "off",
+			rockchip_pmu_domain_is_idle(pd) ? "idle" : "not idle");
+		return 0;
+	}
 	if (ret)
 		return ret;
 
-	rockchip_pd_regulator_disable(pd);
+	/*
+	 * In a system sleep the PMIC cannot be reached any more: its I2C or SPI
+	 * bus waits for an interrupt. A failed disable would also leave the
+	 * regulator's count one too high.
+	 */
+	if (!domain->sync_off)
+		rockchip_pd_regulator_disable(pd);
 	return ret;
 }
+
+static struct rockchip_pm_domain *rockchip_dev_to_pd(struct device *dev)
+{
+	struct generic_pm_domain *genpd;
+
+	if (IS_ERR_OR_NULL(dev) || IS_ERR_OR_NULL(dev->pm_domain))
+		return NULL;
+
+	genpd = container_of(dev->pm_domain, struct generic_pm_domain, domain);
+	if (genpd->power_on != rockchip_pd_power_on)
+		return NULL;
+
+	return to_rockchip_pd(genpd);
+}
+
+/**
+ * rockchip_pmu_bus_closed() - did the bus path of a device stay closed?
+ * @dev: a device, in a Rockchip power domain or not
+ *
+ * True once rockchip_pmu_idle_request() could not release an idle request in
+ * the device's domain, whichever device asked for it. An access to a register
+ * of any device in the domain can then hang the CPU, so a driver that shares
+ * the domain with the one that resets has to ask before it makes one.
+ *
+ * Only a power cycle of the domain that ends with the bus open changes the
+ * answer back, so not before every device in the domain has been suspended. A
+ * later release that works does not: an IOMMU still in use would be left with
+ * the TLB entries it was not told to drop.
+ *
+ * Context: any.
+ */
+bool rockchip_pmu_bus_closed(struct device *dev)
+{
+	struct rockchip_pm_domain *pd = rockchip_dev_to_pd(dev);
+
+	return pd && READ_ONCE(pd->unreachable);
+}
+EXPORT_SYMBOL_GPL(rockchip_pmu_bus_closed);
+
+/**
+ * rockchip_pmu_idle_request() - close or reopen a device's bus path at the NIU
+ * @dev: a device in a Rockchip power domain, held powered by its caller
+ * @idle: true to request idle and wait for it, false to release the request
+ *
+ * The bus-idle handshake the power-down path already performs, without the power
+ * transition: assert (or release) PMU_BUS_IDLE_REQ for the device's domain, wait
+ * for the ack, then for the idle status. A driver that resets a bus master through
+ * the CRU calls this with @idle true first, so the master's outstanding AXI
+ * transactions drain and the NIU stops forwarding before the reset lands, and
+ * with @idle false afterwards. Resetting a master with transactions in flight can
+ * wedge the interconnect for every CPU.
+ *
+ * While the request is held, the domain's slave path is closed as well: the
+ * caller must not touch the device's registers until the request is released.
+ * If the release fails, they stay out of reach until the domain has been
+ * switched off and on, and rockchip_pmu_bus_closed() tells the others.
+ *
+ * Takes pmu->mutex, which also keeps the request from racing the firmware's own
+ * use of PMU_BUS_IDLE_REQ around DRAM DVFS (rockchip_pmu_block()). Sleeps.
+ *
+ * Return: 0 on success; -ETIMEDOUT when the ack or the idle status never
+ * arrived; -EOPNOTSUPP when @dev is not in a Rockchip domain or the domain
+ * has no idle request.
+ */
+int rockchip_pmu_idle_request(struct device *dev, bool idle)
+{
+	struct rockchip_pm_domain *pd = rockchip_dev_to_pd(dev);
+	int ret;
+
+	if (!pd || !pd->info->req_mask)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&pd->pmu->mutex);
+	ret = rockchip_pmu_set_idle_request(pd, idle);
+	if (ret && !idle) {
+		WRITE_ONCE(pd->unreachable, true);
+		/* The switch-off must not read the QoS registers */
+		pd->unclean = true;
+	}
+	mutex_unlock(&pd->pmu->mutex);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rockchip_pmu_idle_request);
 
 static int rockchip_pd_attach_dev(struct generic_pm_domain *genpd,
 				  struct device *dev)
@@ -913,10 +1098,28 @@ static int rockchip_pm_add_one_domain(struct rockchip_pmu *pmu,
 		}
 
 		for (j = 0; j < pd->num_qos; j++) {
+			u32 prio;
+
 			qos_node = of_parse_phandle(node, "pm_qos", j);
 			if (!qos_node) {
 				error = -ENODEV;
 				goto err_unprepare_clocks;
+			}
+			if (!of_property_read_u32(qos_node, "priority-init", &prio)) {
+				if (!pd->qos_prio_init) {
+					pd->qos_prio_init = devm_kmalloc_array(pmu->dev,
+									       pd->num_qos,
+									       sizeof(u32),
+									       GFP_KERNEL);
+					if (!pd->qos_prio_init) {
+						of_node_put(qos_node);
+						error = -ENOMEM;
+						goto err_unprepare_clocks;
+					}
+					memset32(pd->qos_prio_init, QOS_PRIO_UNSET,
+						 pd->num_qos);
+				}
+				pd->qos_prio_init[j] = prio;
 			}
 			pd->qos_regmap[j] = syscon_node_to_regmap(qos_node);
 			of_node_put(qos_node);
@@ -948,6 +1151,17 @@ static int rockchip_pm_add_one_domain(struct rockchip_pmu *pmu,
 	pd->off_at_probe = pd->info->need_regulator ||
 			   (parent && parent->off_at_probe);
 
+	/* A domain left on by the bootloader never sees a power-on here. */
+	if (pd->qos_prio_init && rockchip_pmu_domain_is_on(pd) &&
+	    !clk_bulk_enable(pd->num_clks, pd->clks)) {
+		mutex_lock(&pmu->mutex);
+		rockchip_pmu_ungate_clk(pd, true);
+		rockchip_pmu_init_qos(pd);
+		rockchip_pmu_ungate_clk(pd, false);
+		mutex_unlock(&pmu->mutex);
+		clk_bulk_disable(pd->num_clks, pd->clks);
+	}
+
 	pd->genpd.power_off = rockchip_pd_power_off;
 	pd->genpd.power_on = rockchip_pd_power_on;
 	pd->genpd.attach_dev = rockchip_pd_attach_dev;
@@ -955,6 +1169,9 @@ static int rockchip_pm_add_one_domain(struct rockchip_pmu *pmu,
 	pd->genpd.flags = GENPD_FLAG_PM_CLK | GENPD_FLAG_NO_STAY_ON;
 	if (pd_info->active_wakeup)
 		pd->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
+	if (pd_info->need_regulator &&
+	    of_property_present(node, "domain-supply"))
+		pd->genpd.flags |= GENPD_FLAG_SUPPLY_SLEEPS;
 	pm_genpd_init(&pd->genpd, NULL,
 		      pd->off_at_probe || !rockchip_pmu_domain_is_on(pd) ||
 		      (pd->info->mem_status_mask && !rockchip_pmu_domain_is_mem_on(pd)));
@@ -1328,7 +1545,7 @@ static const struct rockchip_domain_info rk3288_pm_domains[] = {
 static const struct rockchip_domain_info rk3328_pm_domains[] = {
 	[RK3328_PD_CORE]	= DOMAIN_RK3328("core",  0, BIT(0), BIT(0), false),
 	[RK3328_PD_GPU]		= DOMAIN_RK3328("gpu",   0, BIT(1), BIT(1), false),
-	[RK3328_PD_BUS]		= DOMAIN_RK3328("bus",   0, BIT(2), BIT(2), true),
+	[RK3328_PD_BUS]		= DOMAIN_RK3328("bus",   0, BIT(7), BIT(7), true),
 	[RK3328_PD_MSCH]	= DOMAIN_RK3328("msch",  0, BIT(3), BIT(3), true),
 	[RK3328_PD_PERI]	= DOMAIN_RK3328("peri",  0, BIT(4), BIT(4), true),
 	[RK3328_PD_VIDEO]	= DOMAIN_RK3328("video", 0, BIT(5), BIT(5), false),

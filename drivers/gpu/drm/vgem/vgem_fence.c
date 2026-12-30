@@ -79,7 +79,13 @@ static struct dma_fence *vgem_fence_create(struct vgem_file *vfile,
 	dma_fence_init(&fence->base, &vgem_fence_ops, &fence->lock,
 		       dma_fence_context_alloc(1), 1);
 
-	timer_setup(&fence->timer, vgem_fence_timeout, TIMER_IRQSAFE);
+	/*
+	 * The last reference may be dropped in hard interrupt context, where
+	 * only an irqsafe timer can be deleted. Not so on PREEMPT_RT, and there
+	 * the callback of an irqsafe timer could not take the fence lock.
+	 */
+	timer_setup(&fence->timer, vgem_fence_timeout,
+		    IS_ENABLED(CONFIG_PREEMPT_RT) ? 0 : TIMER_IRQSAFE);
 
 	/* We force the fence to expire within 10s to prevent driver hangs */
 	mod_timer(&fence->timer, jiffies + VGEM_FENCE_TIMEOUT);

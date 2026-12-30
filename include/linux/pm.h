@@ -776,6 +776,8 @@ struct dev_pm_info {
 	struct wakeup_source	*wakeup;
 	bool			work_in_progress;	/* Owned by the PM core */
 	bool			wakeup_path:1;
+	bool			wakeup_user:1;	/* armed by a user write, not a kernel default */
+	bool			wakeup_held:1;	/* always-on firmware wakes on it, veto or not */
 	bool			syscore:1;
 	bool			no_pm_callbacks:1;	/* Owned by the PM core */
 	bool			smart_suspend:1;	/* Owned by the PM core */

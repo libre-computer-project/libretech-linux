@@ -14,6 +14,7 @@
 #include <linux/err.h>
 #include <linux/gpio/driver.h>
 #include <linux/io.h>
+#include <linux/irq_work.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -58,8 +59,11 @@ struct virtio_gpio {
 	/* irq support */
 	struct virtqueue *event_vq;
 	struct mutex irq_lock; /* Protects irq operation */
-	raw_spinlock_t eventq_lock; /* Protects queuing of the buffer */
+	spinlock_t event_vq_lock; /* Protects event_vq, taken before eventq_lock */
+	raw_spinlock_t eventq_lock; /* Protects the state of the irq lines */
 	struct vgpio_irq_line *irq_lines;
+	unsigned long *irq_requeue; /* Lines that irq_work has to queue */
+	struct irq_work irq_work;
 };
 
 static int _virtio_gpio_req(struct virtio_gpio *vgpio, u16 type, u16 gpio,
@@ -210,6 +214,8 @@ static int virtio_gpio_set(struct gpio_chip *gc, unsigned int gpio, int value)
 }
 
 /* Interrupt handling */
+
+/* Queue the buffer of a line, unless it is queued or the line is off */
 static void virtio_gpio_irq_prepare(struct virtio_gpio *vgpio, u16 gpio)
 {
 	struct vgpio_irq_line *irq_line = &vgpio->irq_lines[gpio];
@@ -218,8 +224,13 @@ static void virtio_gpio_irq_prepare(struct virtio_gpio *vgpio, u16 gpio)
 	struct scatterlist *sgs[2], req_sg, res_sg;
 	int ret;
 
-	if (WARN_ON(irq_line->queued || irq_line->masked || irq_line->disabled))
-		return;
+	guard(spinlock_irqsave)(&vgpio->event_vq_lock);
+
+	scoped_guard(raw_spinlock, &vgpio->eventq_lock) {
+		if (irq_line->queued || irq_line->masked || irq_line->disabled)
+			return;
+		irq_line->queued = true;
+	}
 
 	ireq->gpio = cpu_to_le16(gpio);
 	sg_init_one(&req_sg, ireq, sizeof(*ireq));
@@ -230,11 +241,24 @@ static void virtio_gpio_irq_prepare(struct virtio_gpio *vgpio, u16 gpio)
 	ret = virtqueue_add_sgs(vgpio->event_vq, sgs, 1, 1, irq_line, GFP_ATOMIC);
 	if (ret) {
 		dev_err(&vgpio->vdev->dev, "failed to add request to eventq\n");
+		scoped_guard(raw_spinlock, &vgpio->eventq_lock)
+			irq_line->queued = false;
 		return;
 	}
 
-	irq_line->queued = true;
 	virtqueue_kick(vgpio->event_vq);
+}
+
+/* Runs without a raw lock held, and in a thread on PREEMPT_RT */
+static void virtio_gpio_irq_work(struct irq_work *work)
+{
+	struct virtio_gpio *vgpio = container_of(work, struct virtio_gpio, irq_work);
+	unsigned int gpio;
+
+	for_each_set_bit(gpio, vgpio->irq_requeue, vgpio->gc.ngpio) {
+		if (test_and_clear_bit(gpio, vgpio->irq_requeue))
+			virtio_gpio_irq_prepare(vgpio, gpio);
+	}
 }
 
 static void virtio_gpio_irq_enable(struct irq_data *d)
@@ -286,10 +310,14 @@ static void virtio_gpio_irq_unmask(struct irq_data *d)
 
 	raw_spin_lock(&vgpio->eventq_lock);
 	irq_line->masked = false;
-
-	/* Queue the buffer unconditionally on unmask */
-	virtio_gpio_irq_prepare(vgpio, d->hwirq);
 	raw_spin_unlock(&vgpio->eventq_lock);
+
+	/*
+	 * Queue the buffer unconditionally on unmask. The caller holds a raw
+	 * lock, under which event_vq_lock may not be taken.
+	 */
+	set_bit(d->hwirq, vgpio->irq_requeue);
+	irq_work_queue(&vgpio->irq_work);
 }
 
 static int virtio_gpio_irq_set_type(struct irq_data *d, unsigned int type)
@@ -339,7 +367,7 @@ static void virtio_gpio_irq_bus_sync_unlock(struct irq_data *d)
 	struct virtio_gpio *vgpio = gpiochip_get_data(gc);
 	struct vgpio_irq_line *irq_line = &vgpio->irq_lines[d->hwirq];
 	u8 type = irq_line->disabled ? VIRTIO_GPIO_IRQ_TYPE_NONE : irq_line->type;
-	unsigned long flags;
+	bool queue;
 
 	if (irq_line->update_pending) {
 		irq_line->update_pending = false;
@@ -347,12 +375,12 @@ static void virtio_gpio_irq_bus_sync_unlock(struct irq_data *d)
 				NULL);
 
 		/* Queue the buffer only after interrupt is enabled */
-		raw_spin_lock_irqsave(&vgpio->eventq_lock, flags);
-		if (irq_line->queue_pending) {
+		scoped_guard(raw_spinlock_irqsave, &vgpio->eventq_lock) {
+			queue = irq_line->queue_pending;
 			irq_line->queue_pending = false;
-			virtio_gpio_irq_prepare(vgpio, d->hwirq);
 		}
-		raw_spin_unlock_irqrestore(&vgpio->eventq_lock, flags);
+		if (queue)
+			virtio_gpio_irq_prepare(vgpio, d->hwirq);
 	}
 
 	mutex_unlock(&vgpio->irq_lock);
@@ -361,34 +389,27 @@ static void virtio_gpio_irq_bus_sync_unlock(struct irq_data *d)
 static bool ignore_irq(struct virtio_gpio *vgpio, int gpio,
 		       struct vgpio_irq_line *irq_line)
 {
-	bool ignore = false;
+	/* Read it before the buffer can be queued again */
+	u8 status = irq_line->ires.status;
 
-	raw_spin_lock(&vgpio->eventq_lock);
-	irq_line->queued = false;
+	scoped_guard(raw_spinlock_irqsave, &vgpio->eventq_lock) {
+		irq_line->queued = false;
 
-	/* Interrupt is disabled currently */
-	if (irq_line->masked || irq_line->disabled) {
-		ignore = true;
-		goto unlock;
+		/* Interrupt is disabled currently */
+		if (irq_line->masked || irq_line->disabled)
+			return true;
 	}
 
 	/*
 	 * Buffer is returned as the interrupt was disabled earlier, but is
 	 * enabled again now. Requeue the buffers.
 	 */
-	if (irq_line->ires.status == VIRTIO_GPIO_IRQ_STATUS_INVALID) {
+	if (status == VIRTIO_GPIO_IRQ_STATUS_INVALID) {
 		virtio_gpio_irq_prepare(vgpio, gpio);
-		ignore = true;
-		goto unlock;
+		return true;
 	}
 
-	if (WARN_ON(irq_line->ires.status != VIRTIO_GPIO_IRQ_STATUS_VALID))
-		ignore = true;
-
-unlock:
-	raw_spin_unlock(&vgpio->eventq_lock);
-
-	return ignore;
+	return WARN_ON(status != VIRTIO_GPIO_IRQ_STATUS_VALID);
 }
 
 static void virtio_gpio_event_vq(struct virtqueue *vq)
@@ -400,7 +421,8 @@ static void virtio_gpio_event_vq(struct virtqueue *vq)
 	unsigned int len;
 
 	while (true) {
-		irq_line = virtqueue_get_buf(vgpio->event_vq, &len);
+		scoped_guard(spinlock_irqsave, &vgpio->event_vq_lock)
+			irq_line = virtqueue_get_buf(vgpio->event_vq, &len);
 		if (!irq_line)
 			break;
 
@@ -422,7 +444,8 @@ static void virtio_gpio_event_vq(struct virtqueue *vq)
 		if (unlikely(ignore_irq(vgpio, gpio, irq_line)))
 			continue;
 
-		ret = generic_handle_domain_irq(vgpio->gc.irq.domain, gpio);
+		/* The interrupt of the virtqueue is threaded on PREEMPT_RT */
+		ret = generic_handle_domain_irq_safe(vgpio->gc.irq.domain, gpio);
 		if (ret)
 			dev_err(dev, "failed to handle interrupt: %d\n", ret);
 	}
@@ -590,6 +613,10 @@ static int virtio_gpio_probe(struct virtio_device *vdev)
 		if (!vgpio->irq_lines)
 			return -ENOMEM;
 
+		vgpio->irq_requeue = devm_bitmap_zalloc(dev, ngpio, GFP_KERNEL);
+		if (!vgpio->irq_requeue)
+			return -ENOMEM;
+
 		gpio_irq_chip = devm_kzalloc_obj(dev, *gpio_irq_chip);
 		if (!gpio_irq_chip)
 			return -ENOMEM;
@@ -618,7 +645,9 @@ static int virtio_gpio_probe(struct virtio_device *vdev)
 		}
 
 		mutex_init(&vgpio->irq_lock);
+		spin_lock_init(&vgpio->event_vq_lock);
 		raw_spin_lock_init(&vgpio->eventq_lock);
+		init_irq_work(&vgpio->irq_work, virtio_gpio_irq_work);
 	}
 
 	ret = virtio_gpio_alloc_vqs(vgpio, vdev);
@@ -644,6 +673,8 @@ static void virtio_gpio_remove(struct virtio_device *vdev)
 	struct virtio_gpio *vgpio = vdev->priv;
 
 	gpiochip_remove(&vgpio->gc);
+	if (vgpio->irq_lines)
+		irq_work_sync(&vgpio->irq_work);
 	virtio_gpio_free_vqs(vdev);
 }
 

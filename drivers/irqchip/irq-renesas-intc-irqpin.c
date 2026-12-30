@@ -290,7 +290,7 @@ static irqreturn_t intc_irqpin_irq_handler(int irq, void *dev_id)
 	if (intc_irqpin_read(p, INTC_IRQPIN_REG_SOURCE) & bit) {
 		intc_irqpin_write(p, INTC_IRQPIN_REG_SOURCE, ~bit);
 		intc_irqpin_dbg(i, "demux2");
-		generic_handle_irq(i->domain_irq);
+		generic_handle_irq_safe(i->domain_irq);
 		return IRQ_HANDLED;
 	}
 	return IRQ_NONE;

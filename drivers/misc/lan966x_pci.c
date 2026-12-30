@@ -44,7 +44,7 @@ static irqreturn_t pci_dev_irq_handler(int irq, void *data)
 	struct pci_dev_intr_ctrl *intr_ctrl = data;
 	int ret;
 
-	ret = generic_handle_domain_irq(intr_ctrl->irq_domain, 0);
+	ret = generic_handle_domain_irq_safe(intr_ctrl->irq_domain, 0);
 	return ret ? IRQ_NONE : IRQ_HANDLED;
 }
 

@@ -41,16 +41,27 @@ struct panfrost_perfcnt {
 	bool owns_as_ref;
 };
 
+/*
+ * The user's runtime PM reference keeps the GPU on, but not if a system resume
+ * could not switch it on.
+ */
+static bool panfrost_perfcnt_gpu_is_off(struct panfrost_device *pfdev)
+{
+	return test_bit(PANFROST_COMP_BIT_GPU, pfdev->is_suspended);
+}
+
 static void panfrost_perfcnt_hw_disable(struct panfrost_device *pfdev)
 {
 	struct panfrost_perfcnt *perfcnt = pfdev->perfcnt;
 
-	gpu_write(pfdev, GPU_PERFCNT_CFG,
-		  GPU_PERFCNT_CFG_MODE(GPU_PERFCNT_CFG_MODE_OFF));
-	gpu_write(pfdev, GPU_PRFCNT_JM_EN, 0x0);
-	gpu_write(pfdev, GPU_PRFCNT_SHADER_EN, 0x0);
-	gpu_write(pfdev, GPU_PRFCNT_MMU_L2_EN, 0x0);
-	gpu_write(pfdev, GPU_PRFCNT_TILER_EN, 0);
+	if (!panfrost_perfcnt_gpu_is_off(pfdev)) {
+		gpu_write(pfdev, GPU_PERFCNT_CFG,
+			  GPU_PERFCNT_CFG_MODE(GPU_PERFCNT_CFG_MODE_OFF));
+		gpu_write(pfdev, GPU_PRFCNT_JM_EN, 0x0);
+		gpu_write(pfdev, GPU_PRFCNT_SHADER_EN, 0x0);
+		gpu_write(pfdev, GPU_PRFCNT_MMU_L2_EN, 0x0);
+		gpu_write(pfdev, GPU_PRFCNT_TILER_EN, 0);
+	}
 
 	if (perfcnt->owns_as_ref) {
 		panfrost_cycle_counter_put(pfdev);
@@ -80,6 +91,9 @@ static int panfrost_perfcnt_hw_enable(struct panfrost_device *pfdev)
 
 	lockdep_assert_held(&pfdev->reset.lock);
 	drm_WARN_ON(&pfdev->base, perfcnt->owns_as_ref);
+
+	if (panfrost_perfcnt_gpu_is_off(pfdev))
+		return -EIO;
 
 	ret = panfrost_mmu_as_get(pfdev, perfcnt->mapping->mmu);
 	if (ret < 0)
@@ -128,7 +142,8 @@ static int panfrost_perfcnt_dump_locked(struct panfrost_device *pfdev, u32 *stat
 
 	scoped_guard(rwsem_read, &pfdev->reset.lock) {
 		*state = perfcnt->state;
-		if (perfcnt->state & PANFROST_PERFCNT_SESSION_DEAD)
+		if (perfcnt->state & PANFROST_PERFCNT_SESSION_DEAD ||
+		    panfrost_perfcnt_gpu_is_off(pfdev))
 			return -EIO;
 
 		perfcnt->state = 0;

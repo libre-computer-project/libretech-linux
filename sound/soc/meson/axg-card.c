@@ -5,6 +5,8 @@
 
 #include <linux/module.h>
 #include <linux/of_platform.h>
+#include <sound/jack.h>
+#include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/soc-dai.h>
 
@@ -51,6 +53,28 @@ static int axg_card_tdm_be_hw_params(struct snd_pcm_substream *substream,
 static const struct snd_soc_ops axg_card_tdm_be_ops = {
 	.hw_params = axg_card_tdm_be_hw_params,
 };
+
+/*
+ * "amlogic,loopback-native-rate": the loopback captures at the rate the
+ * interface already runs at, whatever rate its front-end asked for. A capture
+ * FIFO with a resampler converts it; one without refuses the stream.
+ */
+static int axg_card_tdm_lb_fixup(struct snd_soc_pcm_runtime *rtd,
+				 struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_dai *dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct axg_tdm_stream *ts =
+		snd_soc_dai_dma_data_get(dai, SNDRV_PCM_STREAM_CAPTURE);
+	struct snd_interval *rate = hw_param_interval(params,
+						      SNDRV_PCM_HW_PARAM_RATE);
+	int peer_rate = axg_tdm_stream_peer_rate(ts);
+
+	/* Another stream holds the interface: it sets the rate */
+	if (peer_rate)
+		rate->min = rate->max = peer_rate;
+
+	return 0;
+}
 
 static int axg_card_tdm_dai_init(struct snd_soc_pcm_runtime *rtd)
 {
@@ -101,6 +125,7 @@ static int axg_card_tdm_dai_lb_init(struct snd_soc_pcm_runtime *rtd)
 }
 
 static int axg_card_add_tdm_loopback(struct snd_soc_card *card,
+				     struct device_node *node,
 				     int *index)
 {
 	struct meson_card *priv = snd_soc_card_get_drvdata(card);
@@ -138,6 +163,8 @@ static int axg_card_add_tdm_loopback(struct snd_soc_card *card,
 	lb->no_pcm = 1;
 	lb->ops = &axg_card_tdm_be_ops;
 	lb->init = axg_card_tdm_dai_lb_init;
+	if (of_property_read_bool(node, "amlogic,loopback-native-rate"))
+		lb->be_hw_params_fixup = axg_card_tdm_lb_fixup;
 
 	/* Provide the same link data to the loopback */
 	priv->link_data[*index + 1] = priv->link_data[*index];
@@ -230,7 +257,7 @@ static int axg_card_parse_codecs_masks(struct snd_soc_card *card,
 
 	be->codec_masks = codec_mask;
 
-	for_each_child_of_node_scoped(node, np) {
+	for_each_available_child_of_node_scoped(node, np) {
 		snd_soc_of_get_slot_mask(np, "dai-tdm-slot-rx-mask",
 					 &codec_mask->rx);
 		snd_soc_of_get_slot_mask(np, "dai-tdm-slot-tx-mask",
@@ -277,7 +304,7 @@ static int axg_card_parse_tdm(struct snd_soc_card *card,
 
 	/* Add loopback if the pad dai has playback */
 	if (!link->capture_only) {
-		ret = axg_card_add_tdm_loopback(card, index);
+		ret = axg_card_add_tdm_loopback(card, node, index);
 		if (ret)
 			return ret;
 	}
@@ -287,7 +314,8 @@ static int axg_card_parse_tdm(struct snd_soc_card *card,
 
 static int axg_card_cpu_is_capture_fe(struct device_node *np)
 {
-	return of_device_is_compatible(np, DT_PREFIX "axg-toddr");
+	return of_device_is_compatible(np, DT_PREFIX "axg-toddr") ||
+		of_device_is_compatible(np, DT_PREFIX "a9-toddr");
 }
 
 static int axg_card_cpu_is_playback_fe(struct device_node *np)
@@ -300,10 +328,42 @@ static int axg_card_cpu_is_tdm_iface(struct device_node *np)
 	return of_device_is_compatible(np, DT_PREFIX "axg-tdm-iface");
 }
 
+static int axg_card_cpu_is_a9_tohdmitx(struct device_node *np)
+{
+	return of_device_is_compatible(np, DT_PREFIX "a9-tohdmitx");
+}
+
 static int axg_card_cpu_is_codec(struct device_node *np)
 {
 	return of_device_is_compatible(np, DT_PREFIX "g12a-tohdmitx") ||
-		of_device_is_compatible(np, DT_PREFIX "g12a-toacodec");
+		of_device_is_compatible(np, DT_PREFIX "g12a-toacodec") ||
+		axg_card_cpu_is_a9_tohdmitx(np);
+}
+
+/* Tell user space when a display is connected */
+static int axg_card_hdmi_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_component *component = snd_soc_rtd_to_codec(rtd, 0)->component;
+	struct snd_soc_jack *jack;
+	int ret;
+
+	jack = devm_kzalloc_obj(rtd->card->dev, *jack);
+	if (!jack)
+		return -ENOMEM;
+
+	ret = snd_soc_card_jack_new(rtd->card, "HDMI", SND_JACK_AVOUT, jack);
+	if (ret)
+		return ret;
+
+	ret = snd_soc_component_set_jack(component, jack, NULL);
+
+	return ret == -ENOTSUPP ? 0 : ret;
+}
+
+static void axg_card_hdmi_exit(struct snd_soc_pcm_runtime *rtd)
+{
+	snd_soc_component_set_jack(snd_soc_rtd_to_codec(rtd, 0)->component,
+				   NULL, NULL);
 }
 
 static int axg_card_add_link(struct snd_soc_card *card, struct device_node *np,
@@ -339,6 +399,10 @@ static int axg_card_add_link(struct snd_soc_card *card, struct device_node *np,
 	if (axg_card_cpu_is_codec(dai_link->cpus->of_node)) {
 		dai_link->c2c_params = &codec_params;
 		dai_link->num_c2c_params = 1;
+		if (axg_card_cpu_is_a9_tohdmitx(dai_link->cpus->of_node)) {
+			dai_link->init = axg_card_hdmi_init;
+			dai_link->exit = axg_card_hdmi_exit;
+		}
 	} else {
 		dai_link->no_pcm = 1;
 		if (axg_card_cpu_is_tdm_iface(dai_link->cpus->of_node))
@@ -366,6 +430,7 @@ static struct platform_driver axg_card_pdrv = {
 	.driver = {
 		.name = "axg-sound-card",
 		.of_match_table = axg_card_of_match,
+		.pm = &snd_soc_pm_ops,
 	},
 };
 module_platform_driver(axg_card_pdrv);

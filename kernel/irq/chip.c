@@ -943,7 +943,12 @@ void handle_percpu_devid_irq(struct irq_desc *desc)
 		chip->irq_eoi(&desc->irq_data);
 }
 
-static void
+/*
+ * Returns false if @handle was refused. The caller takes and drops the runtime
+ * PM reference of a chained interrupt, because both can sleep and desc->lock is
+ * held here.
+ */
+static bool
 __irq_do_set_handler(struct irq_desc *desc, irq_flow_handler_t handle,
 		     int is_chained, const char *name)
 {
@@ -968,13 +973,13 @@ __irq_do_set_handler(struct irq_desc *desc, irq_flow_handler_t handle,
 			 * right away.
 			 */
 			if (WARN_ON(is_chained))
-				return;
+				return false;
 			/* Try the parent */
 			irq_data = irq_data->parent_data;
 		}
 #endif
 		if (WARN_ON(!irq_data || irq_data->chip == &no_irq_chip))
-			return;
+			return false;
 	}
 
 	/* Uninstall? */
@@ -982,10 +987,8 @@ __irq_do_set_handler(struct irq_desc *desc, irq_flow_handler_t handle,
 		if (desc->irq_data.chip != &no_irq_chip)
 			mask_ack_irq(desc);
 		irq_state_set_disabled(desc);
-		if (is_chained) {
+		if (is_chained)
 			desc->action = NULL;
-			irq_chip_pm_put(irq_desc_get_irq_data(desc));
-		}
 		desc->depth = 1;
 	}
 	desc->handle_irq = handle;
@@ -1011,29 +1014,53 @@ __irq_do_set_handler(struct irq_desc *desc, irq_flow_handler_t handle,
 		irq_settings_set_norequest(desc);
 		irq_settings_set_nothread(desc);
 		desc->action = &chained_action;
-		WARN_ON(irq_chip_pm_get(irq_desc_get_irq_data(desc)));
 		irq_activate_and_startup(desc, IRQ_RESEND);
 	}
 	irq_proc_update_valid(desc);
+	return true;
+}
+
+static void irq_set_chained_handler_pm(unsigned int irq, irq_flow_handler_t handle,
+				       const char *name, bool set_data, void *data)
+{
+	bool install = handle && handle != handle_bad_irq;
+	struct irq_desc *desc = irq_to_desc(irq);
+	bool got = false, done = false;
+
+	if (!desc)
+		return;
+
+	if (install)
+		got = !WARN_ON(irq_chip_pm_get(irq_desc_get_irq_data(desc)));
+
+	scoped_irqdesc_get_and_buslock(irq, 0) {
+		if (set_data)
+			scoped_irqdesc->irq_common_data.handler_data = data;
+		done = __irq_do_set_handler(scoped_irqdesc, handle, 1, name);
+	}
+
+	/* Keep the reference while the handler is installed */
+	if (install ? got && !done : done)
+		irq_chip_pm_put(irq_desc_get_irq_data(desc));
 }
 
 void __irq_set_handler(unsigned int irq, irq_flow_handler_t handle, int is_chained,
 		       const char *name)
 {
+	if (is_chained) {
+		irq_set_chained_handler_pm(irq, handle, name, false, NULL);
+		return;
+	}
+
 	scoped_irqdesc_get_and_buslock(irq, 0)
-		__irq_do_set_handler(scoped_irqdesc, handle, is_chained, name);
+		__irq_do_set_handler(scoped_irqdesc, handle, 0, name);
 }
 EXPORT_SYMBOL_GPL(__irq_set_handler);
 
 void irq_set_chained_handler_and_data(unsigned int irq, irq_flow_handler_t handle,
 				      void *data)
 {
-	scoped_irqdesc_get_and_buslock(irq, 0) {
-		struct irq_desc *desc = scoped_irqdesc;
-
-		desc->irq_common_data.handler_data = data;
-		__irq_do_set_handler(desc, handle, 1, NULL);
-	}
+	irq_set_chained_handler_pm(irq, handle, NULL, true, data);
 }
 EXPORT_SYMBOL_GPL(irq_set_chained_handler_and_data);
 

@@ -21,6 +21,7 @@ properties:
 
   compatible:
     enum:
+      - rockchip,rk3568-rknn-core
       - rockchip,rk3588-rknn-core
 
   reg:
@@ -48,7 +49,12 @@ properties:
   iommus:
     maxItems: 1
 
+  '#cooling-cells':
+    const: 2
+
   npu-supply: true
+
+  operating-points-v2: true
 
   power-domains:
     maxItems: 1
@@ -75,7 +81,19 @@ required:
   - resets
   - reset-names
   - npu-supply
-  - sram-supply
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: rockchip,rk3588-rknn-core
+    then:
+      required:
+        - sram-supply
+    else:
+      properties:
+        sram-supply: false
 
 additionalProperties: false
 

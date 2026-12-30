@@ -117,7 +117,7 @@ struct rkvdec_hevc_priv_tbl {
 struct rkvdec_hevc_ctx {
 	struct rkvdec_aux_buf			priv_tbl;
 	struct v4l2_ctrl_hevc_scaling_matrix	scaling_matrix_cache;
-	struct v4l2_ctrl_hevc_ext_sps_st_rps	st_cache;
+	struct rkvdec_hevc_st_rps_cache		st_cache;
 	struct rkvdec_vdpu381_regs_hevc		regs;
 };
 
@@ -373,9 +373,11 @@ static void rkvdec_write_regs(struct rkvdec_ctx *ctx)
 	rkvdec_memcpy_toio(rkvdec->regs + OFFSET_CODEC_ADDR_REGS,
 			   &hevc_ctx->regs.hevc_addr,
 			   sizeof(hevc_ctx->regs.hevc_addr));
-	rkvdec_memcpy_toio(rkvdec->regs + OFFSET_POC_HIGHBIT_REGS,
-			   &hevc_ctx->regs.hevc_highpoc,
-			   sizeof(hevc_ctx->regs.hevc_highpoc));
+	/* The VDPU346 has no such registers in Rockchip's MPP */
+	if (!(rkvdec->variant->quirks & RKVDEC_QUIRK_VDPU346))
+		rkvdec_memcpy_toio(rkvdec->regs + OFFSET_POC_HIGHBIT_REGS,
+				   &hevc_ctx->regs.hevc_highpoc,
+				   sizeof(hevc_ctx->regs.hevc_highpoc));
 }
 
 static void config_registers(struct rkvdec_ctx *ctx,
@@ -415,7 +417,9 @@ static void config_registers(struct rkvdec_ctx *ctx,
 		!!(dec_params->flags & V4L2_HEVC_DECODE_PARAM_FLAG_IDR_PIC);
 
 	/* Set input stream length */
-	regs->common.reg016_stream_len = vb2_get_plane_payload(&src_buf->vb2_buf, 0);
+	regs->common.reg016_stream_len =
+		rkvdec_stream_len(&src_buf->vb2_buf, 64,
+				  vb2_get_plane_payload(&src_buf->vb2_buf, 0));
 
 	/* Set max slice number */
 	regs->common.reg017_slice_number.slice_num = 1;
@@ -444,6 +448,14 @@ static void config_registers(struct rkvdec_ctx *ctx,
 	regs->common.reg026_block_gating_en.sram_auto_gating_e = 1;
 	regs->common.reg026_block_gating_en.cru_auto_gating_e = 1;
 	regs->common.reg026_block_gating_en.reg_cfg_gating_en = 1;
+
+	if (ctx->dev->variant->quirks & RKVDEC_QUIRK_VDPU346) {
+		regs->common.reg026_block_gating_en.busifd_auto_gating_e = 1;
+		regs->common.reg024_cabac_error_en_lowbits.cabac_err_en_lowbits =
+			VDPU346_HEVC_CABAC_ERR_EN_LOW;
+		regs->common.reg025_cabac_error_en_highbits.cabac_err_en_highbits =
+			VDPU346_HEVC_CABAC_ERR_EN_HIGH;
+	}
 
 	/* Set timeout threshold */
 	pixels = dst_fmt->height * dst_fmt->width;
@@ -593,8 +605,19 @@ static int rkvdec_hevc_run(struct rkvdec_ctx *ctx)
 	struct rkvdec_hevc_run run;
 	struct rkvdec_hevc_ctx *hevc_ctx = ctx->priv;
 	struct rkvdec_hevc_priv_tbl *tbl = hevc_ctx->priv_tbl.cpu;
+	bool no_rps;
+	int ret;
 
 	rkvdec_hevc_run_preamble(ctx, &run);
+
+	no_rps = (!run.ext_sps_lt_rps && run.sps->num_long_term_ref_pics_sps) ||
+		 (!run.ext_sps_st_rps && run.sps->num_short_term_ref_pic_sets);
+
+	if (no_rps && (rkvdec->variant->quirks & RKVDEC_QUIRK_VDPU346)) {
+		dev_err_ratelimited(rkvdec->dev, "Long and short term RPS not set\n");
+		rkvdec_run_postamble(ctx, &run.base);
+		return -EINVAL;
+	}
 
 	rkvdec_hevc_assemble_hw_scaling_list(ctx, &run, &tbl->scaling_list,
 					     &hevc_ctx->scaling_matrix_cache);
@@ -604,11 +627,14 @@ static int rkvdec_hevc_run(struct rkvdec_ctx *ctx)
 	 * On vdpu381, not setting the long and short term ref sets will just output wrong frames.
 	 * Let's just warn about it and let the decoder run anyway.
 	 */
-	if ((!ctx->has_sps_lt_rps && run.sps->num_long_term_ref_pics_sps) ||
-	    (!ctx->has_sps_st_rps && run.sps->num_short_term_ref_pic_sets)) {
+	if (no_rps) {
 		dev_warn_ratelimited(rkvdec->dev, "Long and short term RPS not set\n");
 	} else {
-		rkvdec_hevc_assemble_hw_rps(&run, &tbl->rps, &hevc_ctx->st_cache);
+		ret = rkvdec_hevc_assemble_hw_rps(ctx, &run, &tbl->rps, &hevc_ctx->st_cache);
+		if (ret) {
+			rkvdec_run_postamble(ctx, &run.base);
+			return ret;
+		}
 	}
 
 	config_registers(ctx, &run);
@@ -616,6 +642,8 @@ static int rkvdec_hevc_run(struct rkvdec_ctx *ctx)
 	rkvdec_run_postamble(ctx, &run.base);
 
 	rkvdec_schedule_watchdog(rkvdec, hevc_ctx->regs.common.reg032_timeout_threshold);
+
+	rkvdec_vdpu381_config_cache(rkvdec);
 
 	/* Start decoding! */
 	writel(VDPU381_DEC_E_BIT, rkvdec->regs + VDPU381_REG_DEC_E);

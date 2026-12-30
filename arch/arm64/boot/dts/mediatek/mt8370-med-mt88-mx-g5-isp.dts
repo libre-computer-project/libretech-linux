@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
+/*
+ * MED-MT88-MX-G5 with the ISP bring-up nodes: SCP core 1 and the IMGSYS local
+ * arbiters. Kept out of the production board file because core 1 reserves
+ * 160 MiB. Its firmware, scp-core1-libre-computer.img, is in the package
+ * firmware-libre-computer.
+ *
+ * Larb ids, clocks and power domains are MediaTek's (bsp-linux mtk-v6.6
+ * mt8188.dtsi). The topology is mainline's: a larb behind a sub-common names
+ * the sub-common in mediatek,smi, and the sub-common names the common.
+ */
+#include "mt8370-med-mt88-mx-g5.dts"
+
+/ {
+	model = "Libre Computer MED-MT88-MX-G5 (ISP bring-up)";
+};
+
+&{/reserved-memory} {
+	/*
+	 * Core 1's image has its DRAM segment at 0x70000000. The rest of the
+	 * window holds the IMGSYS working buffers, about 100 MiB.
+	 */
+	scp_c1_mem: memory@70000000 {
+		compatible = "shared-dma-pool";
+		reg = <0 0x70000000 0 0x0a000000>;
+		no-map;
+	};
+};
+
+/*
+ * mt8390-genio-common.dtsi gives core 0 the whole 1 MiB for the vendor's
+ * single-core image. Core 1 needs its share back, and the open core 0 image
+ * ends at 0xd0000.
+ */
+&scp_c0 {
+	reg = <0x0 0xd0000>;
+};
+
+&scp_c1 {
+	firmware-name = "mediatek/mt8188/scp-core1-libre-computer.img";
+	memory-region = <&scp_c1_mem>;
+	status = "okay";
+};
+
+&{/soc} {
+	larb9: smi@15001000 {
+		compatible = "mediatek,mt8188-smi-larb";
+		reg = <0 0x15001000 0 0x1000>;
+		clocks = <&imgsys CLK_IMGSYS_MAIN_LARB9>,
+			 <&imgsys CLK_IMGSYS_MAIN_LARB9>;
+		clock-names = "apb", "smi";
+		power-domains = <&spm MT8188_POWER_DOMAIN_IMG_MAIN>;
+		mediatek,larb-id = <SMI_L9_ID>;
+		mediatek,smi = <&smi_sub_common_img0_4x1>;
+	};
+
+	smi_sub_common_img0_4x1: smi@15002000 {
+		compatible = "mediatek,mt8188-smi-sub-common";
+		reg = <0 0x15002000 0 0x1000>;
+		clocks = <&imgsys CLK_IMGSYS_MAIN_LARB9>,
+			 <&imgsys CLK_IMGSYS_MAIN_LARB9>,
+			 <&imgsys CLK_IMGSYS_MAIN_GALS>;
+		clock-names = "apb", "smi", "gals0";
+		power-domains = <&spm MT8188_POWER_DOMAIN_IMG_MAIN>;
+		mediatek,smi = <&vdo_smi_common>;
+	};
+
+	larb10: smi@15120000 {
+		compatible = "mediatek,mt8188-smi-larb";
+		reg = <0 0x15120000 0 0x1000>;
+		clocks = <&imgsys CLK_IMGSYS_MAIN_DIP0>,
+			 <&imgsys1_dip_top CLK_IMGSYS1_DIP_TOP_LARB10>;
+		clock-names = "apb", "smi";
+		power-domains = <&spm MT8188_POWER_DOMAIN_DIP>;
+		mediatek,larb-id = <SMI_L10_ID>;
+		mediatek,smi = <&smi_sub_common_img0_4x1>;
+	};
+
+	larb15: smi@15140000 {
+		compatible = "mediatek,mt8188-smi-larb";
+		reg = <0 0x15140000 0 0x1000>;
+		clocks = <&imgsys1_dip_top CLK_IMGSYS1_DIP_TOP_LARB10>,
+			 <&imgsys1_dip_nr CLK_IMGSYS1_DIP_NR_LARB15>;
+		clock-names = "apb", "smi";
+		power-domains = <&spm MT8188_POWER_DOMAIN_DIP>;
+		mediatek,larb-id = <SMI_L15_ID>;
+		mediatek,smi = <&smi_sub_common_img1_4x1>;
+	};
+
+	larb11a: smi@15230000 {
+		compatible = "mediatek,mt8188-smi-larb";
+		reg = <0 0x15230000 0 0x1000>;
+		clocks = <&imgsys CLK_IMGSYS_MAIN_WPE0>,
+			 <&imgsys_wpe1 CLK_IMGSYS_WPE1_LARB11>;
+		clock-names = "apb", "smi";
+		power-domains = <&spm MT8188_POWER_DOMAIN_DIP>;
+		mediatek,larb-id = <SMI_L11A_ID>;
+		mediatek,smi = <&smi_sub_common_img0_4x1>;
+	};
+
+	larb11b: smi@15530000 {
+		compatible = "mediatek,mt8188-smi-larb";
+		reg = <0 0x15530000 0 0x1000>;
+		clocks = <&imgsys CLK_IMGSYS_MAIN_WPE1>,
+			 <&imgsys_wpe2 CLK_IMGSYS_WPE2_LARB11>;
+		clock-names = "apb", "smi";
+		power-domains = <&spm MT8188_POWER_DOMAIN_DIP>;
+		mediatek,larb-id = <SMI_L11B_ID>;
+		mediatek,smi = <&smi_sub_common_img1_4x1>;
+	};
+
+	larb11c: smi@15630000 {
+		compatible = "mediatek,mt8188-smi-larb";
+		reg = <0 0x15630000 0 0x1000>;
+		clocks = <&imgsys CLK_IMGSYS_MAIN_WPE2>,
+			 <&imgsys_wpe3 CLK_IMGSYS_WPE3_LARB11>;
+		clock-names = "apb", "smi";
+		power-domains = <&spm MT8188_POWER_DOMAIN_DIP>;
+		mediatek,larb-id = <SMI_L11C_ID>;
+		mediatek,smi = <&smi_sub_common_img0_4x1>;
+	};
+};
+
+&vdo_iommu {
+	mediatek,larbs = <&larb0 &larb2 &larb5 &larb9 &larb10
+			  &larb11a &larb11c &larb19 &larb21>;
+};
+
+&vpp_iommu {
+	mediatek,larbs = <&larb1 &larb3 &larb4 &larb6 &larb7 &larb11b
+			  &larb12 &larb15 &larb23>;
+};
+
+#include "mt8188-imgsys.dtsi"

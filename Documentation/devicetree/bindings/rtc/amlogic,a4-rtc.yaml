@@ -22,6 +22,10 @@ properties:
           - amlogic,a5-rtc
       - items:
           - enum:
+              - amlogic,a9-rtc
+          - const: amlogic,a4-rtc
+      - items:
+          - enum:
               - amlogic,c3-rtc
           - const: amlogic,a5-rtc
 

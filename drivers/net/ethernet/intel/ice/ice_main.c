@@ -2600,7 +2600,10 @@ static struct ice_tx_ring *ice_xdp_ring_from_qid(struct ice_vsi *vsi, int qid)
 	struct ice_q_vector *q_vector;
 	struct ice_tx_ring *ring;
 
-	if (static_key_enabled(&ice_xdp_locking_key))
+	/* With a ring per CPU, use one of the own vector: its NAPI, which also
+	 * sends for AF_XDP, does not lock the ring.
+	 */
+	if (vsi->num_xdp_txq < num_possible_cpus())
 		return vsi->xdp_rings[qid % vsi->num_xdp_txq];
 
 	q_vector = vsi->rx_rings[qid]->q_vector;
@@ -2706,7 +2709,7 @@ int ice_prepare_xdp_rings(struct ice_vsi *vsi, struct bpf_prog *prog,
 	if (__ice_vsi_get_qs(&xdp_qs_cfg))
 		goto err_map_xdp;
 
-	if (static_key_enabled(&ice_xdp_locking_key))
+	if (vsi->num_xdp_txq < num_possible_cpus())
 		netdev_warn(vsi->netdev,
 			    "Could not allocate one XDP Tx ring per CPU, XDP_TX/XDP_REDIRECT actions will be slower\n");
 
@@ -2874,7 +2877,8 @@ int ice_vsi_determine_xdp_res(struct ice_vsi *vsi)
 
 	vsi->num_xdp_txq = min_t(u16, avail, cpus);
 
-	if (vsi->num_xdp_txq < cpus)
+	/* On PREEMPT_RT two tasks of one CPU can be in the middle of a transmit */
+	if (vsi->num_xdp_txq < cpus || IS_ENABLED(CONFIG_PREEMPT_RT))
 		static_branch_inc(&ice_xdp_locking_key);
 
 	return 0;

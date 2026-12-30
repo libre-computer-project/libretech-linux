@@ -23,6 +23,7 @@
 #include <linux/once.h>
 #include <linux/pci.h>
 #include <linux/suspend.h>
+#include <linux/swiotlb.h>
 #include <linux/t10-pi.h>
 #include <linux/types.h>
 #include <linux/io-64-nonatomic-lo-hi.h>
@@ -2944,6 +2945,17 @@ static int nvme_setup_host_mem(struct nvme_dev *dev)
 	if (!dev->ctrl.hmpre)
 		return 0;
 
+	/*
+	 * A restricted DMA pool holds the queues and the bounce buffers of all
+	 * I/O. The host memory buffer would come from it too and could leave
+	 * nothing for them. The controller must work without the buffer.
+	 */
+	if (is_swiotlb_for_alloc(dev->dev)) {
+		dev_info(dev->ctrl.device,
+			 "restricted DMA pool, not using a host memory buffer.\n");
+		return 0;
+	}
+
 	preferred = min(preferred, max);
 	if (min > max) {
 		dev_warn(dev->ctrl.device,
@@ -3914,6 +3926,23 @@ static unsigned long check_vendor_combination_bug(struct pci_dev *pdev)
 		    dmi_match(DMI_BOARD_NAME, "PH4PRX1_PH6PRX1") ||
 		    dmi_match(DMI_BOARD_NAME, "PH6PG01_PH6PG71"))
 			return NVME_QUIRK_FORCE_NO_SIMPLE_SUSPEND;
+	} else if (pdev->vendor == 0x144d && pdev->device == 0xa80c) {
+		/*
+		 * Samsung SSD 990 PRO 4TB (S4LV008 "Pascal" controller,
+		 * 144d:a80c) drops off the PCIe bus under load when APST
+		 * autonomously enters its PS3 deep-idle state and then fails to
+		 * wake: an admin-queue command times out, the controller reset
+		 * fails (CSTS=0x1), the device is disabled (-19), and the btrfs
+		 * rootfs + swapfile go read-only, hard-resetting the box. Seen
+		 * (and captured over netconsole) on a Lenovo Legion
+		 * (LNVNB161216) used as a Libre Computer build host; SMART is
+		 * clean (0 media/data-integrity errors, 3% wear), so this is an
+		 * APST firmware quirk, not media failure. Disable APST entirely
+		 * (equivalent to nvme_core.default_ps_max_latency_us=0).
+		 */
+		if (dmi_match(DMI_BOARD_VENDOR, "LENOVO") &&
+		    dmi_match(DMI_BOARD_NAME, "LNVNB161216"))
+			return NVME_QUIRK_NO_APST;
 	}
 
 	/*

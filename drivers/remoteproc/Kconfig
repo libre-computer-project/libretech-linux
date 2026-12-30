@@ -65,6 +65,21 @@ config INGENIC_VPU_RPROC
 	  This can be either built-in or a loadable module.
 	  If unsure say N.
 
+config MTK_APU_RPROC
+	tristate "MediaTek APU remoteproc support"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on ARM || ARM64
+	depends on RPMSG_MTK_SCP
+	depends on PM
+	depends on MAILBOX
+	select MTK_APU_MBOX
+	select MTK_APUSYS_SUPPORT
+	help
+	  Say y here to support MediaTek AI Processing Unit Subsystem
+	  via the remote processor framework.
+
+	  It's safe to say N here.
+
 config MTK_SCP
 	tristate "Mediatek SCP support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
@@ -72,6 +87,19 @@ config MTK_SCP
 	help
 	  Say y here to support Mediatek's System Companion Processor (SCP) via
 	  the remote processor framework.
+
+	  It's safe to say N here.
+
+config MTK_VCP_RPROC
+	tristate "MediaTek VCP support"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on ARCH_DMA_ADDR_T_64BIT
+	depends on MTK_VCP_MBOX
+	depends on HAVE_ARM_SMCCC
+	help
+	  Say y here to support MediaTek's Video Companion Processor (VCP),
+	  found on MT8196, via the remote processor framework. The VCP runs
+	  the firmware that the video decoder and encoder drivers talk to.
 
 	  It's safe to say N here.
 

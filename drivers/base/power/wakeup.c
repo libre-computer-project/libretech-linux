@@ -36,6 +36,16 @@ static DEFINE_RAW_SPINLOCK(wakeup_irq_lock);
 static atomic_t pm_abort_suspend __read_mostly;
 
 /*
+ * Set from the start of a system suspend (pm_suspend_start_mark()) until it
+ * returns. start_wakeups counts the wake requests (pm_suspend_wake_request())
+ * reported meanwhile: they came after the suspend started, so the freezer's
+ * pm_wakeup_clear(0), whose job is to drop the hard wakeups reported before
+ * it, keeps them.
+ */
+static bool suspend_started;
+static atomic_t start_wakeups = ATOMIC_INIT(0);
+
+/*
  * Combined counters of registered wakeup events and wakeup events in progress.
  * They need to be modified together atomically, so it's better to use one
  * atomic variable to hold them both.
@@ -899,6 +909,47 @@ void pm_system_wakeup(void)
 }
 EXPORT_SYMBOL_GPL(pm_system_wakeup);
 
+/**
+ * pm_suspend_wake_request - Report a wake request during a system suspend.
+ *
+ * For a driver whose event is a request to wake on a device the user armed
+ * for wakeup (an RTC alarm, input on a wake-enabled console). If a system
+ * suspend has started, abort it wherever in the entry it is, the filesystem
+ * sync before the freezer included, or end suspend-to-idle; otherwise do
+ * nothing. Wakeup-source accounting is the caller's, as before.
+ */
+void pm_suspend_wake_request(void)
+{
+	if (!READ_ONCE(suspend_started))
+		return;
+	/* Count it before raising pm_abort_suspend; see pm_wakeup_clear(). */
+	atomic_inc(&start_wakeups);
+	smp_mb__after_atomic();
+	pm_system_wakeup();
+}
+EXPORT_SYMBOL_GPL(pm_suspend_wake_request);
+
+/**
+ * pm_suspend_start_mark - Mark the start or the end of a system suspend.
+ * @start: true at the start of enter_state(), false when it returns.
+ *
+ * A wake request (pm_suspend_wake_request()) reported while the mark is set
+ * aborts the suspend wherever in the entry it comes, the filesystem sync before
+ * the freezer included. Other hard wakeups are unchanged: the freezer still
+ * drops the ones reported before it.
+ */
+void pm_suspend_start_mark(bool start)
+{
+	if (start) {
+		atomic_set(&start_wakeups, 0);
+		smp_wmb();
+		WRITE_ONCE(suspend_started, true);
+	} else {
+		WRITE_ONCE(suspend_started, false);
+		atomic_set(&start_wakeups, 0);
+	}
+}
+
 void pm_system_cancel_wakeup(void)
 {
 	atomic_dec_if_positive(&pm_abort_suspend);
@@ -917,8 +968,19 @@ void pm_wakeup_clear(unsigned int irq_number)
 
 	raw_spin_unlock_irq(&wakeup_irq_lock);
 
-	if (!irq_number)
+	if (!irq_number) {
 		atomic_set(&pm_abort_suspend, 0);
+		/*
+		 * Keep the wake requests reported since the suspend started.
+		 * pm_suspend_wake_request() counts one in start_wakeups before
+		 * it raises pm_abort_suspend, so one whose raise this set wiped
+		 * is in the count read below.
+		 */
+		if (READ_ONCE(suspend_started)) {
+			smp_mb();
+			atomic_add(atomic_read(&start_wakeups), &pm_abort_suspend);
+		}
+	}
 }
 
 void pm_system_irq_wakeup(unsigned int irq_number)

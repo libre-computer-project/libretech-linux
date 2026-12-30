@@ -126,11 +126,15 @@ extern int hw_breakpoint_slots(int type);
 #ifdef CONFIG_HAVE_HW_BREAKPOINT
 extern void hw_breakpoint_thread_switch(struct task_struct *next);
 extern void ptrace_hw_copy_thread(struct task_struct *task);
+extern void ptrace_hbp_send_sig(void);
 #else
 static inline void hw_breakpoint_thread_switch(struct task_struct *next)
 {
 }
 static inline void ptrace_hw_copy_thread(struct task_struct *task)
+{
+}
+static inline void ptrace_hbp_send_sig(void)
 {
 }
 #endif

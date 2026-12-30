@@ -5,6 +5,7 @@
  */
 
 #include "vdec_h264_req_common.h"
+#include "../mtk_vcodec_dec.h"
 
 /* get used parameters for sps/pps */
 #define GET_MTK_VDEC_FLAG(cond, flag) \
@@ -14,18 +15,24 @@
 
 void mtk_vdec_h264_get_ref_list(u8 *ref_list,
 				const struct v4l2_h264_reference *v4l2_ref_list,
-				int num_valid)
+				int num_valid, bool field_abi)
 {
 	u32 i;
 
 	/*
-	 * TODO The firmware does not support field decoding. Future
-	 * implementation must use v4l2_ref_list[i].fields to obtain
-	 * the reference field parity.
+	 * A firmware that advertises MTK_VDEC_IS_SUPPORT_H264_FIELD reads the
+	 * parity of each entry: bit 6 set on a bottom-field reference. Only a
+	 * field picture's list holds one (the builder gives every entry of a
+	 * frame picture's list V4L2_H264_FRAME_REF), so a frame picture's list
+	 * is the index alone either way. Without the capability the list is
+	 * the index alone on every picture.
 	 */
-
-	for (i = 0; i < num_valid; i++)
+	for (i = 0; i < num_valid; i++) {
 		ref_list[i] = v4l2_ref_list[i].index;
+		if (field_abi &&
+		    v4l2_ref_list[i].fields == V4L2_H264_BOTTOM_FIELD_REF)
+			ref_list[i] |= MTK_H264_REF_BOTTOM_FIELD;
+	}
 
 	/*
 	 * The firmware expects unused reflist entries to have the value 0x20.
@@ -64,8 +71,10 @@ void mtk_vdec_h264_fill_dpb_info(struct mtk_vcodec_dec_ctx *ctx,
 
 		vb = vb2_find_buffer(vq, dpb->reference_ts);
 		if (!vb) {
-			dev_err(&ctx->dev->plat_dev->dev,
-				"Reference invalid: dpb_index(%d) reference_ts(%lld)",
+			/* a legal frame_num-gap frame has none:
+			 * mtk_vdec_h264_fill_missing_refs() */
+			dev_dbg(&ctx->dev->plat_dev->dev,
+				"Reference without a buffer: dpb_index(%d) reference_ts(%lld)",
 				index, dpb->reference_ts);
 			continue;
 		}
@@ -79,15 +88,57 @@ void mtk_vdec_h264_fill_dpb_info(struct mtk_vcodec_dec_ctx *ctx,
 		vb2_v4l2 = container_of(vb, struct vb2_v4l2_buffer, vb2_buf);
 		h264_dpb_info[index].field = vb2_v4l2->field;
 
-		h264_dpb_info[index].y_dma_addr =
-			vb2_dma_contig_plane_dma_addr(vb, 0);
+		/* a linear-capture reference lives in the buffer's MM21 shadow */
+		h264_dpb_info[index].y_dma_addr = mtk_vdec_cap_plane_addr(vb, 0);
 		if (ctx->q_data[MTK_Q_DATA_DST].fmt->num_planes == 2)
-			h264_dpb_info[index].c_dma_addr =
-				vb2_dma_contig_plane_dma_addr(vb, 1);
+			h264_dpb_info[index].c_dma_addr = mtk_vdec_cap_plane_addr(vb, 1);
 		else
 			h264_dpb_info[index].c_dma_addr =
 				h264_dpb_info[index].y_dma_addr +
 				ctx->picinfo.fb_sz[0];
+	}
+}
+
+/*
+ * A frame the decoding process for gaps in frame_num infers (8.2.5.2) is a
+ * short-term reference with no picture: the client keeps it in the DPB
+ * (VALID | ACTIVE, reference_ts matching no buffer), where it takes part in
+ * reference marking and in reference list initialisation -- the kernel's
+ * list builder counts it -- but the bitstream never predicts from it.
+ * mtk_vdec_h264_fill_dpb_info() finds no buffer for it and leaves the slot as
+ * an earlier picture left it (a stale address and reference flag), which the
+ * firmware then reads. Give it the picture being decoded instead: a valid
+ * buffer the decoder owns, never read for prediction. (GStreamer's
+ * v4l2slh264dec sends these frames; JVT MR3_TANDBERG_B, MR4_TANDBERG_C and
+ * MR5_TANDBERG_C have frame_num gaps.)
+ */
+void mtk_vdec_h264_fill_missing_refs(struct mtk_vcodec_dec_ctx *ctx,
+				     struct slice_api_h264_decode_param *decode_params,
+				     struct mtk_h264_dpb_info *h264_dpb_info)
+{
+	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->m2m_ctx);
+	const struct slice_h264_dpb_entry *dpb;
+	struct vb2_queue *vq;
+	int index;
+
+	if (!dst)
+		return;
+	vq = v4l2_m2m_get_vq(ctx->m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	for (index = 0; index < V4L2_H264_NUM_DPB_ENTRIES; index++) {
+		struct mtk_h264_dpb_info *info = &h264_dpb_info[index];
+
+		dpb = &decode_params->dpb[index];
+		if (!(dpb->flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE) ||
+		    vb2_find_buffer(vq, dpb->reference_ts))
+			continue;
+
+		info->reference_flag = (dpb->flags & V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM) ? 2 : 1;
+		info->field = dst->field;
+		info->y_dma_addr = mtk_vdec_cap_plane_addr(&dst->vb2_buf, 0);
+		if (ctx->q_data[MTK_Q_DATA_DST].fmt->num_planes == 2)
+			info->c_dma_addr = mtk_vdec_cap_plane_addr(&dst->vb2_buf, 1);
+		else
+			info->c_dma_addr = info->y_dma_addr + ctx->picinfo.fb_sz[0];
 	}
 }
 
@@ -195,7 +246,8 @@ void mtk_vdec_h264_copy_scaling_matrix(struct slice_api_h264_scaling_matrix *dst
 void
 mtk_vdec_h264_copy_decode_params(struct slice_api_h264_decode_param *dst_params,
 				 const struct v4l2_ctrl_h264_decode_params *src_params,
-				 const struct v4l2_h264_dpb_entry dpb[V4L2_H264_NUM_DPB_ENTRIES])
+				 const struct v4l2_h264_dpb_entry dpb[V4L2_H264_NUM_DPB_ENTRIES],
+				 bool field_abi)
 {
 	struct slice_h264_dpb_entry *dst_entry;
 	const struct v4l2_h264_dpb_entry *src_entry;
@@ -212,6 +264,14 @@ mtk_vdec_h264_copy_decode_params(struct slice_api_h264_decode_param *dst_params,
 		dst_entry->bottom_field_order_cnt =
 			src_entry->bottom_field_order_cnt;
 		dst_entry->flags = src_entry->flags;
+		/*
+		 * Field ABI: which parities of an active entry are reference,
+		 * in bits 8-9 (bits 0-3 are the V4L2 DPB flags).
+		 */
+		if (field_abi &&
+		    (src_entry->flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE))
+			dst_entry->flags |= (u32)(src_entry->fields & 3) <<
+					    MTK_H264_DPB_FIELDS_SHIFT;
 	}
 
 	/* num_slices is a leftover from the old H.264 support and is ignored

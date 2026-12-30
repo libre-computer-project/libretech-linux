@@ -432,14 +432,18 @@ static void arcnet_reply_work(struct work_struct *t)
 	struct sk_buff *ackskb, *skb;
 	struct sock_exterr_skb *serr;
 	struct sock *sk;
+	int reply_status;
 	int ret;
 
-	local_irq_disable();
+	spin_lock_irq(&lp->lock);
 	skb = lp->outgoing.skb;
 	if (!skb || !skb->sk) {
-		local_irq_enable();
+		spin_unlock_irq(&lp->lock);
 		return;
 	}
+	lp->outgoing.skb = NULL;
+	reply_status = lp->reply_status;
+	spin_unlock_irq(&lp->lock);
 
 	sock_hold(skb->sk);
 	sk = skb->sk;
@@ -447,7 +451,7 @@ static void arcnet_reply_work(struct work_struct *t)
 	sock_put(skb->sk);
 
 	if (!ackskb) {
-		local_irq_enable();
+		dev_kfree_skb(skb);
 		return;
 	}
 
@@ -456,19 +460,16 @@ static void arcnet_reply_work(struct work_struct *t)
 	serr->ee.ee_errno = ENOMSG;
 	serr->ee.ee_origin = SO_EE_ORIGIN_TXSTATUS;
 	serr->ee.ee_data = skb_shinfo(skb)->tskey;
-	serr->ee.ee_info = lp->reply_status;
+	serr->ee.ee_info = reply_status;
 
 	/* finally erasing outgoing skb */
-	dev_kfree_skb(lp->outgoing.skb);
-	lp->outgoing.skb = NULL;
+	dev_kfree_skb(skb);
 
 	ackskb->dev = lp->dev;
 
 	ret = sock_queue_err_skb(sk, ackskb);
 	if (ret)
-		dev_kfree_skb_irq(ackskb);
-
-	local_irq_enable();
+		dev_kfree_skb(ackskb);
 };
 
 struct net_device *alloc_arcdev(const char *name)

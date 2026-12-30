@@ -25,7 +25,6 @@
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
-#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -1329,58 +1328,6 @@ static void arm_smmu_iotlb_sync(struct iommu_domain *domain,
 	arm_smmu_rpm_put(smmu);
 }
 
-static phys_addr_t arm_smmu_iova_to_phys_hard(struct iommu_domain *domain,
-					      dma_addr_t iova)
-{
-	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
-	struct arm_smmu_device *smmu = smmu_domain->smmu;
-	struct arm_smmu_cfg *cfg = &smmu_domain->cfg;
-	struct io_pgtable_ops *ops= smmu_domain->pgtbl_ops;
-	struct device *dev = smmu->dev;
-	void __iomem *reg;
-	u32 tmp;
-	u64 phys;
-	unsigned long va, flags;
-	int ret, idx = cfg->cbndx;
-	phys_addr_t addr = 0;
-
-	ret = arm_smmu_rpm_get(smmu);
-	if (ret < 0)
-		return 0;
-
-	spin_lock_irqsave(&smmu_domain->cb_lock, flags);
-	va = iova & ~0xfffUL;
-	if (cfg->fmt == ARM_SMMU_CTX_FMT_AARCH64)
-		arm_smmu_cb_writeq(smmu, idx, ARM_SMMU_CB_ATS1PR, va);
-	else
-		arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_ATS1PR, va);
-
-	reg = arm_smmu_page(smmu, ARM_SMMU_CB(smmu, idx)) + ARM_SMMU_CB_ATSR;
-	if (readl_poll_timeout_atomic(reg, tmp, !(tmp & ARM_SMMU_CB_ATSR_ACTIVE),
-				      5, 50)) {
-		spin_unlock_irqrestore(&smmu_domain->cb_lock, flags);
-		dev_err(dev,
-			"iova to phys timed out on %pad. Falling back to software table walk.\n",
-			&iova);
-		arm_smmu_rpm_put(smmu);
-		return ops->iova_to_phys(ops, iova);
-	}
-
-	phys = arm_smmu_cb_readq(smmu, idx, ARM_SMMU_CB_PAR);
-	spin_unlock_irqrestore(&smmu_domain->cb_lock, flags);
-	if (phys & ARM_SMMU_CB_PAR_F) {
-		dev_err(dev, "translation fault!\n");
-		dev_err(dev, "PAR = 0x%llx\n", phys);
-		goto out;
-	}
-
-	addr = (phys & GENMASK_ULL(39, 12)) | (iova & 0xfff);
-out:
-	arm_smmu_rpm_put(smmu);
-
-	return addr;
-}
-
 static phys_addr_t arm_smmu_iova_to_phys(struct iommu_domain *domain,
 					dma_addr_t iova)
 {
@@ -1390,10 +1337,11 @@ static phys_addr_t arm_smmu_iova_to_phys(struct iommu_domain *domain,
 	if (!ops)
 		return 0;
 
-	if (smmu_domain->smmu->features & ARM_SMMU_FEAT_TRANS_OPS &&
-			smmu_domain->stage == ARM_SMMU_DOMAIN_S1)
-		return arm_smmu_iova_to_phys_hard(domain, iova);
-
+	/*
+	 * Callers may be atomic, for example a DMA sync behind the IOMMU with a
+	 * raw lock held, so walk the tables in software: the ATS1PR registers
+	 * would need the device resumed and cb_lock, which both may sleep.
+	 */
 	return ops->iova_to_phys(ops, iova);
 }
 
@@ -1778,10 +1726,8 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 	}
 
 	if ((id & ARM_SMMU_ID0_S1TS) &&
-	    ((smmu->version < ARM_SMMU_V2) || !(id & ARM_SMMU_ID0_ATOSNS))) {
-		smmu->features |= ARM_SMMU_FEAT_TRANS_OPS;
+	    ((smmu->version < ARM_SMMU_V2) || !(id & ARM_SMMU_ID0_ATOSNS)))
 		dev_notice(smmu->dev, "\taddress translation ops\n");
-	}
 
 	/*
 	 * In order for DMA API calls to work properly, we must defer to what

@@ -101,7 +101,7 @@ static irqreturn_t mlxbf3_gpio_irq_handler(int irq, void *ptr)
 	writel(pending, gs->gpio_cause_io + MLXBF_GPIO_CAUSE_OR_CLRCAUSE);
 
 	for_each_set_bit(level, &pending, gc->ngpio)
-		generic_handle_domain_irq(gc->irq.domain, level);
+		generic_handle_domain_irq_safe(gc->irq.domain, level);
 
 	return IRQ_RETVAL(pending);
 }

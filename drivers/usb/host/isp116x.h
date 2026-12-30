@@ -279,6 +279,7 @@ struct isp116x {
 	struct isp116x_ep *periodic[PERIODIC_SIZE];
 	unsigned periodic_count;
 	u16 fmindex;
+	u32 last_frame;		/* for isp116x_get_frame() */
 
 	/* Schedule for the current frame */
 	struct isp116x_ep *atl_active;

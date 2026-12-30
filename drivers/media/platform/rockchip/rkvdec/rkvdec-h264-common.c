@@ -53,8 +53,24 @@ void assemble_hw_rps(struct v4l2_h264_reflist_builder *builder,
 	const struct v4l2_h264_dpb_entry *dpb = dec_params->dpb;
 
 	u32 i, j;
+	u16 invalid_pic_num = 0x8000;
 
 	memset(hw_rps, 0, sizeof(*hw_rps));
+
+	/*
+	 * Pick a pic_num not used by any active DPB entry (0x8000 is outside
+	 * the valid range for log2_max_frame_num_minus4 <= 11; the scan also
+	 * covers log2_max_frame_num_minus4 == 12).
+	 */
+	for (i = 0; i < ARRAY_SIZE(dec_params->dpb); ) {
+		if ((dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE) &&
+		    (u16)builder->refs[i].frame_num == invalid_pic_num) {
+			invalid_pic_num++;
+			i = 0;
+			continue;
+		}
+		i++;
+	}
 
 	/*
 	 * Assign an invalid pic_num if DPB entry at that position is inactive.
@@ -63,8 +79,10 @@ void assemble_hw_rps(struct v4l2_h264_reflist_builder *builder,
 	 * corruption.
 	 */
 	for (i = 0; i < ARRAY_SIZE(dec_params->dpb); i++) {
-		if (!(dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE))
+		if (!(dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE)) {
+			rkvdec_set_bw_field(hw_rps->info, RPS_FRAME_NUM(i), invalid_pic_num);
 			continue;
+		}
 
 		rkvdec_set_bw_field(hw_rps->info, RPS_FRAME_NUM(i), builder->refs[i].frame_num);
 	}
@@ -138,11 +156,11 @@ int rkvdec_h264_adjust_fmt(struct rkvdec_ctx *ctx,
 }
 
 enum rkvdec_image_fmt rkvdec_h264_get_image_fmt(struct rkvdec_ctx *ctx,
-						struct v4l2_ctrl *ctrl)
+						u32 id, union v4l2_ctrl_ptr p)
 {
-	const struct v4l2_ctrl_h264_sps *sps = ctrl->p_new.p_h264_sps;
+	const struct v4l2_ctrl_h264_sps *sps = p.p_h264_sps;
 
-	if (ctrl->id != V4L2_CID_STATELESS_H264_SPS)
+	if (id != V4L2_CID_STATELESS_H264_SPS)
 		return RKVDEC_IMG_FMT_ANY;
 
 	if (sps->bit_depth_luma_minus8 == 0) {
@@ -188,6 +206,42 @@ int rkvdec_h264_validate_sps(struct rkvdec_ctx *ctx,
 
 	if (width > ctx->coded_fmt.fmt.pix_mp.width ||
 	    height > ctx->coded_fmt.fmt.pix_mp.height)
+		return -EINVAL;
+
+	return 0;
+}
+
+/*
+ * 4:2:2 is decoded right in frame and in field pictures, but not in frame
+ * pictures that switch between the two by macroblock pair (MBAFF): the
+ * hardware ends such a picture as done, and it is wrong.
+ */
+bool rkvdec_h264_is_mbaff_422(const struct v4l2_ctrl_h264_sps *sps)
+{
+	return sps->chroma_format_idc == 2 &&
+	       sps->flags & V4L2_H264_SPS_FLAG_MB_ADAPTIVE_FRAME_FIELD;
+}
+
+/*
+ * In such a sequence (only High 4:4:4 Predictive has it) a block of QP' 0 has
+ * no transform. The hardware ignores the flag and transforms it: the picture is
+ * ended as done, and is wrong. The sequence does not tell if it has such blocks.
+ */
+bool rkvdec_h264_is_lossless(const struct v4l2_ctrl_h264_sps *sps)
+{
+	return sps->flags & V4L2_H264_SPS_FLAG_QPPRIME_Y_ZERO_TRANSFORM_BYPASS;
+}
+
+/*
+ * The hardware takes the macroblocks in raster order and has no field for a
+ * slice group map: it would decode such a picture wrong without an error.
+ * So it does with redundant_pic_cnt_present_flag, though that has a field, and
+ * even if no slice is redundant.
+ */
+int rkvdec_h264_validate_pps(const struct v4l2_ctrl_h264_pps *pps)
+{
+	if (pps->num_slice_groups_minus1 ||
+	    pps->flags & V4L2_H264_PPS_FLAG_REDUNDANT_PIC_CNT_PRESENT)
 		return -EINVAL;
 
 	return 0;

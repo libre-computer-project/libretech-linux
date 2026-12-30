@@ -20,6 +20,7 @@
 
 #include <linux/dmapool.h>
 #include <linux/iopoll.h>
+#include <linux/scatterlist.h>
 
 #include "mtu3.h"
 #include "mtu3_trace.h"
@@ -221,40 +222,34 @@ static struct qmu_gpd *advance_deq_gpd(struct mtu3_gpd_ring *ring)
 	return ring->dequeue;
 }
 
-/* check if a ring is empty */
-static bool gpd_ring_empty(struct mtu3_gpd_ring *ring)
+/*
+ * GPDs a new request may take: one GPD is reserved to simplify GPD
+ * preparation, so a ring of MAX_GPD_NUM holds MAX_GPD_NUM - 1
+ */
+unsigned int mtu3_free_gpds(struct mtu3_ep *mep)
 {
-	struct qmu_gpd *enq = ring->enqueue;
-	struct qmu_gpd *next;
+	struct mtu3_gpd_ring *ring = &mep->gpd_ring;
+	unsigned int used;
 
-	if (ring->enqueue < ring->end)
-		next = enq + 1;
-	else
-		next = ring->start;
+	used = (ring->enqueue - ring->dequeue + MAX_GPD_NUM) % MAX_GPD_NUM;
 
-	/* one gpd is reserved to simplify gpd preparation */
-	return next == ring->dequeue;
+	return MAX_GPD_NUM - 1 - used;
 }
 
-int mtu3_prepare_transfer(struct mtu3_ep *mep)
-{
-	return gpd_ring_empty(&mep->gpd_ring);
-}
-
-static int mtu3_prepare_tx_gpd(struct mtu3_ep *mep, struct mtu3_request *mreq)
+static struct qmu_gpd *mtu3_prepare_tx_gpd(struct mtu3_ep *mep, dma_addr_t dma,
+					   u32 len, bool zlp)
 {
 	struct qmu_gpd *enq;
 	struct mtu3_gpd_ring *ring = &mep->gpd_ring;
 	struct qmu_gpd *gpd = ring->enqueue;
-	struct usb_request *req = &mreq->request;
 	struct mtu3 *mtu = mep->mtu;
 	dma_addr_t enq_dma;
 	u32 ext_addr;
 
 	gpd->dw0_info = 0;	/* SW own it */
-	gpd->buffer = cpu_to_le32(lower_32_bits(req->dma));
-	ext_addr = GPD_EXT_BUF(mtu, upper_32_bits(req->dma));
-	gpd->dw3_info = cpu_to_le32(GPD_DATA_LEN(mtu, req->length));
+	gpd->buffer = cpu_to_le32(lower_32_bits(dma));
+	ext_addr = GPD_EXT_BUF(mtu, upper_32_bits(dma));
+	gpd->dw3_info = cpu_to_le32(GPD_DATA_LEN(mtu, len));
 
 	/* get the next GPD */
 	enq = advance_enq_gpd(ring);
@@ -267,7 +262,7 @@ static int mtu3_prepare_tx_gpd(struct mtu3_ep *mep, struct mtu3_request *mreq)
 	ext_addr |= GPD_EXT_NGP(mtu, upper_32_bits(enq_dma));
 	gpd->dw0_info = cpu_to_le32(ext_addr);
 
-	if (req->zero) {
+	if (zlp) {
 		if (mtu->gen2cp)
 			gpd->dw0_info |= cpu_to_le32(GPD_FLAGS_ZLP);
 		else
@@ -278,26 +273,25 @@ static int mtu3_prepare_tx_gpd(struct mtu3_ep *mep, struct mtu3_request *mreq)
 	mb();
 	gpd->dw0_info |= cpu_to_le32(GPD_FLAGS_IOC | GPD_FLAGS_HWO);
 
-	mreq->gpd = gpd;
 	trace_mtu3_prepare_gpd(mep, gpd);
 
-	return 0;
+	return gpd;
 }
 
-static int mtu3_prepare_rx_gpd(struct mtu3_ep *mep, struct mtu3_request *mreq)
+static struct qmu_gpd *mtu3_prepare_rx_gpd(struct mtu3_ep *mep, dma_addr_t dma,
+					   u32 len)
 {
 	struct qmu_gpd *enq;
 	struct mtu3_gpd_ring *ring = &mep->gpd_ring;
 	struct qmu_gpd *gpd = ring->enqueue;
-	struct usb_request *req = &mreq->request;
 	struct mtu3 *mtu = mep->mtu;
 	dma_addr_t enq_dma;
 	u32 ext_addr;
 
 	gpd->dw0_info = 0;	/* SW own it */
-	gpd->buffer = cpu_to_le32(lower_32_bits(req->dma));
-	ext_addr = GPD_EXT_BUF(mtu, upper_32_bits(req->dma));
-	gpd->dw0_info = cpu_to_le32(GPD_RX_BUF_LEN(mtu, req->length));
+	gpd->buffer = cpu_to_le32(lower_32_bits(dma));
+	ext_addr = GPD_EXT_BUF(mtu, upper_32_bits(dma));
+	gpd->dw0_info = cpu_to_le32(GPD_RX_BUF_LEN(mtu, len));
 
 	/* get the next GPD */
 	enq = advance_enq_gpd(ring);
@@ -313,19 +307,90 @@ static int mtu3_prepare_rx_gpd(struct mtu3_ep *mep, struct mtu3_request *mreq)
 	mb();
 	gpd->dw0_info |= cpu_to_le32(GPD_FLAGS_IOC | GPD_FLAGS_HWO);
 
-	mreq->gpd = gpd;
 	trace_mtu3_prepare_gpd(mep, gpd);
 
-	return 0;
+	return gpd;
 }
 
+/*
+ * The GPDs a scatterlist request takes if each mapped segment gets one, or 0
+ * if it may not be split that way. QMU has no buffer descriptors here, so each
+ * GPD is a buffer of its own: on IN, a GPD that does not end on a packet
+ * boundary ends the host's transfer with a short packet; on OUT, a short
+ * packet ends one GPD and the request's later GPDs would take the next
+ * transfer. So IN needs every segment but the last to be whole packets, OUT
+ * needs a single segment, and the ring needs room for the request beside
+ * others (half the ring at most). An isochronous request is one service
+ * interval's data, so it is never split either.
+ */
+unsigned int mtu3_sg_gpds(struct mtu3_ep *mep, struct usb_request *req)
+{
+	struct mtu3 *mtu = mep->mtu;
+	u32 max = mtu->gen2cp ? GPD_BUF_SIZE_EL : GPD_BUF_SIZE;
+	struct scatterlist *sg;
+	unsigned int n = 0;
+	u32 left = req->length, len;
+	int i;
+
+	for_each_sg(req->sg, sg, req->num_mapped_sgs, i) {
+		len = min_t(u32, sg_dma_len(sg), left);
+		left -= len;
+		n++;
+		if (len > max)
+			return 0;
+		/* a zero-length GPD is QMU's ZLP error path on old SoCs */
+		if (left && (!mep->is_in || mep->type == USB_ENDPOINT_XFER_ISOC ||
+			     !len || len % mep->maxp))
+			return 0;
+		if (!left)
+			break;
+	}
+
+	if (left || n > MAX_GPD_NUM / 2)
+		return 0;
+
+	return n;
+}
+
+/*
+ * Queue @mreq on its endpoint's ring: one GPD for a linear buffer, one GPD
+ * per mapped segment for a scatterlist. The caller has checked
+ * with mtu3_sg_gpds() that the segments may be split this way and with
+ * mtu3_free_gpds() that the ring has room, and has set mreq->gpds_left.
+ */
 void mtu3_insert_gpd(struct mtu3_ep *mep, struct mtu3_request *mreq)
 {
+	struct usb_request *req = &mreq->request;
+	struct qmu_gpd *gpd, *first = NULL;
+	struct scatterlist *sg;
+	u32 left, len;
+	int i;
 
-	if (mep->is_in)
-		mtu3_prepare_tx_gpd(mep, mreq);
-	else
-		mtu3_prepare_rx_gpd(mep, mreq);
+	if (!req->num_mapped_sgs) {
+		if (mep->is_in)
+			mreq->gpd = mtu3_prepare_tx_gpd(mep, req->dma,
+							req->length, req->zero);
+		else
+			mreq->gpd = mtu3_prepare_rx_gpd(mep, req->dma,
+							req->length);
+		return;
+	}
+
+	left = req->length;
+	for_each_sg(req->sg, sg, req->num_mapped_sgs, i) {
+		len = min_t(u32, sg_dma_len(sg), left);
+		left -= len;
+		if (mep->is_in)
+			gpd = mtu3_prepare_tx_gpd(mep, sg_dma_address(sg), len,
+						  !left && req->zero);
+		else
+			gpd = mtu3_prepare_rx_gpd(mep, sg_dma_address(sg), len);
+		if (!first)
+			first = gpd;
+		if (!left)
+			break;
+	}
+	mreq->gpd = first;
 }
 
 int mtu3_qmu_start(struct mtu3_ep *mep)
@@ -533,11 +598,16 @@ static void qmu_done_tx(struct mtu3 *mtu, u8 epnum)
 		}
 
 		request = &mreq->request;
-		request->actual = GPD_DATA_LEN(mtu, le32_to_cpu(gpd->dw3_info));
+		request->actual += GPD_DATA_LEN(mtu, le32_to_cpu(gpd->dw3_info));
 		trace_mtu3_complete_gpd(mep, gpd);
-		mtu3_req_complete(mep, request, 0);
-
 		gpd = advance_deq_gpd(ring);
+
+		/* a scatterlist request completes with its last GPD */
+		if (--mreq->gpds_left) {
+			mreq->gpd = gpd;
+			continue;
+		}
+		mtu3_req_complete(mep, request, 0);
 	}
 
 	dev_dbg(mtu->dev, "%s EP%d, deq=%p, enq=%p, complete\n",
@@ -572,6 +642,7 @@ static void qmu_done_rx(struct mtu3 *mtu, u8 epnum)
 		}
 		req = &mreq->request;
 
+		/* one GPD per OUT request: mtu3_sg_gpds() splits none */
 		req->actual = GPD_DATA_LEN(mtu, le32_to_cpu(gpd->dw3_info));
 		trace_mtu3_complete_gpd(mep, gpd);
 		mtu3_req_complete(mep, req, 0);

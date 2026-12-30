@@ -3250,8 +3250,10 @@ int bmp280_common_probe(struct device *dev,
 		}
 	}
 
-	if (i == data->chip_info->num_chip_id)
-		dev_warn(dev, "bad chip id: 0x%x is not a known chip id\n", chip_id);
+	if (i == data->chip_info->num_chip_id) {
+		dev_err(dev, "bad chip id: 0x%x is not a known chip id\n", chip_id);
+		return -ENODEV;
+	}
 
 	if (data->chip_info->preinit) {
 		ret = data->chip_info->preinit(data);

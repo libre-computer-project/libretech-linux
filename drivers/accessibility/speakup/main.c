@@ -2239,10 +2239,10 @@ static int keyboard_notifier_call(struct notifier_block *nb,
 
 	/*
 	 * First, determine whether we are handling a fake keypress on
-	 * the current processor.  If we are, then return NOTIFY_OK,
+	 * the current task.  If we are, then return NOTIFY_OK,
 	 * to pass the keystroke up the chain.  This prevents us from
 	 * trying to take the Speakup lock while it is held by the
-	 * processor on which the simulated keystroke was generated.
+	 * task which generated the simulated keystroke.
 	 * Also, the simulated keystrokes should be ignored by Speakup.
 	 */
 

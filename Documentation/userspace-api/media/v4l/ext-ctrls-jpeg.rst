@@ -49,6 +49,8 @@ JPEG Control IDs
       - Subsample Cr, Cb components horizontally by 4 and vertically by 2.
     * - ``V4L2_JPEG_CHROMA_SUBSAMPLING_GRAY``
       - Use only luminance component.
+    * - ``V4L2_JPEG_CHROMA_SUBSAMPLING_440``
+      - Vertically subsample Cr, Cb components by a factor of 2.
 
 
 

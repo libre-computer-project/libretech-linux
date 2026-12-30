@@ -272,6 +272,7 @@ static int get_ssusb_rscs(struct platform_device *pdev, struct ssusb_mtk *ssusb)
 		ssusb->dr_mode = USB_DR_MODE_OTG;
 
 	of_property_read_u32(node, "mediatek,u3p-dis-msk", &ssusb->u3p_dis_msk);
+	ssusb->force_vbus = of_property_read_bool(node, "mediatek,force-vbus");
 
 	if (ssusb->dr_mode == USB_DR_MODE_PERIPHERAL)
 		goto out;
@@ -512,6 +513,7 @@ static int resume_ip_and_ports(struct ssusb_mtk *ssusb, pm_message_t msg)
 static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
 {
 	struct ssusb_mtk *ssusb = dev_get_drvdata(dev);
+	bool phy_first;
 	int ret = 0;
 
 	dev_dbg(dev, "%s\n", __func__);
@@ -538,11 +540,25 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
 		return -EINVAL;
 	}
 
-	ret = wait_for_ip_sleep(ssusb);
-	if (ret)
-		goto sleep_err;
+	/*
+	 * A device-role U2 PHY reports a valid session (VBUS / A valid forced
+	 * on at PHY power-on) until it is powered off, and the IP does not
+	 * report sleep under a valid session. So on a gadget system suspend the
+	 * PHYs go off before the wait, not after it.
+	 */
+	phy_first = !ssusb->is_host && !PMSG_IS_AUTO(msg);
+	if (phy_first)
+		ssusb_phy_power_off(ssusb);
 
-	ssusb_phy_power_off(ssusb);
+	ret = wait_for_ip_sleep(ssusb);
+	if (ret) {
+		if (phy_first)
+			ssusb_phy_power_on(ssusb);
+		goto sleep_err;
+	}
+
+	if (!phy_first)
+		ssusb_phy_power_off(ssusb);
 	clk_bulk_disable_unprepare(BULK_CLKS_CNT, ssusb->clks);
 	if (device_may_wakeup(dev) && (ssusb->is_host || PMSG_IS_AUTO(msg)))
 		ssusb_wakeup_set(ssusb, true);

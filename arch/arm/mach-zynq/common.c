@@ -118,6 +118,15 @@ static void __init zynq_init_machine(void)
 	soc_dev_attr->revision = kasprintf(GFP_KERNEL, "0x%x", system_rev);
 	soc_dev_attr->soc_id = kasprintf(GFP_KERNEL, "0x%x",
 					 zynq_slcr_get_device_id());
+	/*
+	 * The die's unique id is the PL's 57-bit Device DNA, which the PS cannot
+	 * read: only a PL design (DNA_PORT) or JTAG can, and at runtime the PL
+	 * belongs to whatever bitstream the system loads. The bootloader reads it
+	 * from the hardware and passes it as the root serial-number, the same
+	 * property arm32 already takes system_serial from, so that is this soc
+	 * device's serial_number. A boot without it leaves the attribute absent.
+	 */
+	of_property_read_string(of_root, "serial-number", &soc_dev_attr->serial_number);
 
 	soc_dev = soc_device_register(soc_dev_attr);
 	if (IS_ERR(soc_dev)) {

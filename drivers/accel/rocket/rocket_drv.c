@@ -39,7 +39,7 @@ rocket_vm_destroy(struct kref *kref)
 }
 
 static struct rocket_vm *
-rocket_vm_create(struct device *dev)
+rocket_vm_create(struct rocket_device *rdev)
 {
 	struct rocket_vm *vm = kmalloc_obj(*vm);
 	u64 start, end;
@@ -48,12 +48,13 @@ rocket_vm_create(struct device *dev)
 	if (!vm)
 		return ERR_PTR(-ENOMEM);
 
-	vm->domain = iommu_paging_domain_alloc(dev);
+	vm->domain = iommu_paging_domain_alloc(rdev->cores[0].dev);
 	if (IS_ERR(vm->domain)) {
 		err = ERR_CAST(vm->domain);
 		kfree(vm);
 		return err;
 	}
+	iommu_set_fault_handler(vm->domain, rocket_job_iommu_fault, rdev);
 
 	start = vm->domain->geometry.aperture_start;
 	end = vm->domain->geometry.aperture_end;
@@ -94,7 +95,7 @@ rocket_open(struct drm_device *dev, struct drm_file *file)
 	}
 
 	rocket_priv->rdev = rdev;
-	rocket_priv->vm = rocket_vm_create(rdev->cores[0].dev);
+	rocket_priv->vm = rocket_vm_create(rdev);
 	if (IS_ERR(rocket_priv->vm)) {
 		ret = PTR_ERR(rocket_priv->vm);
 		goto err_free;
@@ -174,8 +175,12 @@ static int rocket_core_hw_index(struct device *dev)
 
 static int rocket_probe(struct platform_device *pdev)
 {
+	const struct rocket_soc_data *soc = of_device_get_match_data(&pdev->dev);
 	int index = rocket_core_hw_index(&pdev->dev);
 	int ret;
+
+	if (!soc)
+		return -ENODEV;
 
 	if (index < 0)
 		return index;
@@ -185,7 +190,7 @@ static int rocket_probe(struct platform_device *pdev)
 		rdev_group = devres_open_group(&drm_dev->dev, NULL, GFP_KERNEL);
 		if (!rdev_group)
 			return -ENOMEM;
-		rdev = rocket_device_init(drm_dev, &rocket_drm_driver);
+		rdev = rocket_device_init(drm_dev, &rocket_drm_driver, soc);
 		if (IS_ERR(rdev)) {
 			int err = PTR_ERR(rdev);
 
@@ -242,11 +247,25 @@ static void rocket_remove(struct platform_device *pdev)
 	}
 }
 
-static const struct of_device_id dt_match[] = {
-	{ .compatible = "rockchip,rk3588-rknn-core" },
+static const struct rocket_soc_data rk3568_soc_data = {
+	/* The highest one at the lowest voltage. More gains 4 % and needs up to 125 mV more */
+	.default_rate = 600000000,
+	.dma_bits = 32,
+	.pc_data_amount_scale = 1,
+	.counter_offset = 0x8000,
+};
+
+static const struct rocket_soc_data rk3588_soc_data = {
+	.dma_bits = 40,
+	.pc_data_amount_scale = 2,
+};
+
+const struct of_device_id rocket_dt_match[] = {
+	{ .compatible = "rockchip,rk3568-rknn-core", .data = &rk3568_soc_data },
+	{ .compatible = "rockchip,rk3588-rknn-core", .data = &rk3588_soc_data },
 	{}
 };
-MODULE_DEVICE_TABLE(of, dt_match);
+MODULE_DEVICE_TABLE(of, rocket_dt_match);
 
 static int find_core_for_dev(struct device *dev)
 {
@@ -275,6 +294,8 @@ static int rocket_device_runtime_resume(struct device *dev)
 		return err;
 	}
 
+	rocket_devfreq_unpark(&rdev->cores[core]);
+
 	return 0;
 }
 
@@ -289,14 +310,94 @@ static int rocket_device_runtime_suspend(struct device *dev)
 	if (!rocket_job_is_idle(&rdev->cores[core]))
 		return -EBUSY;
 
+	/* -EBUSY keeps the core on and lets a later suspend try again */
+	if (rocket_devfreq_park(&rdev->cores[core]))
+		return -EBUSY;
+
 	clk_bulk_disable_unprepare(ARRAY_SIZE(rdev->cores[core].clks), rdev->cores[core].clks);
+
+	return 0;
+}
+
+static int rocket_device_suspend_late(struct device *dev)
+{
+	struct rocket_device *rdev = dev_get_drvdata(dev);
+	int core = find_core_for_dev(dev);
+	int ret;
+
+	if (core < 0)
+		return -ENODEV;
+
+	/*
+	 * The runtime suspend refuses while the core has a job, which would call
+	 * the whole system sleep off. A client can have many jobs queued, so do
+	 * not wait for all of them: hold the queue until the system resumes.
+	 */
+	ret = rocket_job_suspend_queue(&rdev->cores[core]);
+	if (ret)
+		return ret;
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		rocket_job_resume_queue(&rdev->cores[core]);
+
+	return ret;
+}
+
+static int rocket_device_resume_early(struct device *dev)
+{
+	struct rocket_device *rdev = dev_get_drvdata(dev);
+	int core = find_core_for_dev(dev);
+	int ret;
+
+	if (core < 0)
+		return -ENODEV;
+
+	ret = pm_runtime_force_resume(dev);
+
+	/*
+	 * If the core did not come on, the jobs that wait now cannot run before
+	 * rocket_device_resume(), and a device that resumes earlier may wait for
+	 * one. So start the queue all the same: these jobs then end with an
+	 * error. A later job tries to switch the core on again.
+	 */
+	if (pm_runtime_status_suspended(dev))
+		WRITE_ONCE(rdev->cores[core].resume_failures,
+			   rdev->cores[core].resume_failures + 1);
+
+	rocket_job_resume_queue(&rdev->cores[core]);
+
+	return ret;
+}
+
+/*
+ * Another device's suspend or resume can wait for a job, and there is no order
+ * between the two devices. So the queue runs until all devices are suspended,
+ * and again before the first one resumes. The IOMMU is on for all that time: it
+ * is suspended after the core, and resumed before it, in the same two phases.
+ *
+ * The PM core disables runtime PM before rocket_device_suspend_late(). A job can
+ * start after that only if the core is on already, so keep it on from here. If
+ * it cannot be switched on, that is no reason to refuse the sleep.
+ */
+static int rocket_device_suspend(struct device *dev)
+{
+	pm_runtime_get_sync(dev);
+
+	return 0;
+}
+
+static int rocket_device_resume(struct device *dev)
+{
+	pm_runtime_put_autosuspend(dev);
 
 	return 0;
 }
 
 EXPORT_GPL_DEV_PM_OPS(rocket_pm_ops) = {
 	RUNTIME_PM_OPS(rocket_device_runtime_suspend, rocket_device_runtime_resume, NULL)
-	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+	SYSTEM_SLEEP_PM_OPS(rocket_device_suspend, rocket_device_resume)
+	LATE_SYSTEM_SLEEP_PM_OPS(rocket_device_suspend_late, rocket_device_resume_early)
 };
 
 static struct platform_driver rocket_driver = {
@@ -305,17 +406,35 @@ static struct platform_driver rocket_driver = {
 	.driver	 = {
 		.name = "rocket",
 		.pm = pm_ptr(&rocket_pm_ops),
-		.of_match_table = dt_match,
+		.of_match_table = rocket_dt_match,
 	},
 };
 
 static int __init rocket_register(void)
 {
-	drm_dev = platform_device_register_simple("rknn", -1, NULL, 0);
-	if (IS_ERR(drm_dev))
-		return PTR_ERR(drm_dev);
+	int ret;
 
-	return platform_driver_register(&rocket_driver);
+	ret = rocket_devfreq_register();
+	if (ret)
+		return ret;
+
+	drm_dev = platform_device_register_simple("rknn", -1, NULL, 0);
+	if (IS_ERR(drm_dev)) {
+		ret = PTR_ERR(drm_dev);
+		goto err_governor;
+	}
+
+	ret = platform_driver_register(&rocket_driver);
+	if (ret)
+		goto err_device;
+
+	return 0;
+
+err_device:
+	platform_device_unregister(drm_dev);
+err_governor:
+	rocket_devfreq_unregister();
+	return ret;
 }
 
 static void __exit rocket_unregister(void)
@@ -323,6 +442,7 @@ static void __exit rocket_unregister(void)
 	platform_driver_unregister(&rocket_driver);
 
 	platform_device_unregister(drm_dev);
+	rocket_devfreq_unregister();
 }
 
 module_init(rocket_register);

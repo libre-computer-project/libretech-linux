@@ -219,7 +219,7 @@ struct c67x00_lcp {
 struct c67x00_hpi {
 	void __iomem *base;
 	int regstep;
-	spinlock_t lock;
+	raw_spinlock_t lock;
 	struct c67x00_lcp lcp;
 };
 

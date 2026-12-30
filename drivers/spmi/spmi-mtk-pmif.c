@@ -393,32 +393,36 @@ static int pmif_spmi_read_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 		pmif_writel(arb, pbus, cmd, inf_reg->ch_send);
 
 		/*
-		 * Wait for Software Interface FSM state to be WFVLDCLR or to
-		 * return an error.
+		 * Wait for Software Interface FSM state to be WFVLDCLR.
+		 *
+		 * The error flag stays set from the last transfer, maybe to
+		 * another slave, until this one ends. So it says nothing before
+		 * that.
 		 *
 		 * If this is WFVLDCLR, read the data and clear the valid flag;
 		 * If error or timeout, retry for a maximum of 3 times as a
 		 * workaround for an hardware issue.
 		 */
 		ret = readl_poll_timeout_atomic(pbus->base + arb->data->regs[inf_reg->ch_sta],
-						data,
-						GET_SWINF(data) == SWINF_WFVLDCLR ||
-						GET_SWINFERR(data),
+						data, GET_SWINF(data) == SWINF_WFVLDCLR,
 						PMIF_DELAY_US, PMIF_TIMEOUT_US / 2);
 		if (ret < 0)
 			continue;
 
-		if (GET_SWINFERR(data)) {
-			ret = -EIO;
-			continue;
-		}
+		if (!GET_SWINFERR(data))
+			break;
 
-		break;
+		/* End the failed transfer, or the channel takes no other command */
+		pmif_writel(arb, pbus, 1, inf_reg->ch_rdy);
+		readl_poll_timeout_atomic(pbus->base + arb->data->regs[inf_reg->ch_sta],
+					  data, GET_SWINF(data) == SWINF_IDLE,
+					  PMIF_DELAY_US, PMIF_TIMEOUT_US / 2);
+		ret = -EIO;
 	} while (++retry < 3);
 
 	if (ret < 0) {
 		raw_spin_unlock_irqrestore(&pbus->lock, flags);
-		dev_err(&ctrl->dev, "failed to wait for SWINF_WFVLDCLR\n");
+		dev_err(&ctrl->dev, "slave %u: reading 0x%04x failed: %d\n", sid, addr, ret);
 		return ret;
 	}
 
@@ -491,10 +495,9 @@ static int pmif_spmi_write_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 	return 0;
 }
 
-static void mtk_spmi_handle_chained_irq(struct irq_desc *desc)
+static irqreturn_t mtk_spmi_irq_thread(int irq, void *data)
 {
-	struct pmif_bus *pbus = irq_desc_get_handler_data(desc);
-	struct irq_chip *chip = irq_desc_get_chip(desc);
+	struct pmif_bus *pbus = data;
 	struct pmif *arb = to_mtk_pmif(pbus->ctrl);
 	u8 regidx_min, regidx_max;
 	bool irq_handled = false;
@@ -506,31 +509,44 @@ static void mtk_spmi_handle_chained_irq(struct irq_desc *desc)
 	regidx_max = pbus->irq_max_sid / 4;
 	regidx_max += SPMI_SLV_3_0_EINT;
 
-	chained_irq_enter(chip, desc);
-
 	for (i = regidx_min; i <= regidx_max; i++) {
 		u32 val = mtk_spmi_readl(arb, pbus, i);
 
 		while (val) {
+			unsigned int virq;
 			u8 bit = __ffs(val);
-			u8 bank = bit / 7;
+			u8 bank = bit / 8;
 			u8 sid = ((i - SPMI_SLV_3_0_EINT) * 4) + bank;
+			u32 bank_mask = PMIF_RCS_IRQ_MASK << (8 * bank);
 
-			val &= ~(PMIF_RCS_IRQ_MASK << (8 * bank));
+			val &= ~bank_mask;
 
-			/* Check if IRQs for this SID are enabled */
-			if (!(pbus->irq_en & BIT(sid)))
+			virq = irq_find_mapping(pbus->dom, sid);
+
+			/*
+			 * Check if IRQs for this SID are enabled and mapped; if not,
+			 * mask the unhandled SIDs to avoid interrupt storms.
+			 */
+			if (!virq || !(pbus->irq_en & BIT(sid))) {
+				mtk_spmi_writel(arb, pbus, bank_mask, i);
 				continue;
+			}
 
-			generic_handle_domain_irq_safe(pbus->dom, sid);
+			/*
+			 * Acknowledge the SID's status before its handler runs, as
+			 * the cros driver does (rcs_irq_handler()): the field is
+			 * latched, and the nested flow never calls irq_eoi, so a
+			 * status left set re-raises the RCS interrupt for good. A
+			 * request the slave makes while its handler runs latches
+			 * again and comes back as a new interrupt.
+			 */
+			mtk_spmi_writel(arb, pbus, bank_mask, i);
+			handle_nested_irq(virq);
 			irq_handled = true;
 		}
 	}
 
-	if (!irq_handled)
-		handle_bad_irq(desc);
-
-	chained_irq_exit(chip, desc);
+	return irq_handled ? IRQ_HANDLED : IRQ_NONE;
 }
 
 static void mtk_spmi_rcs_irq_eoi(struct irq_data *d)
@@ -632,7 +648,9 @@ static int mtk_spmi_rcs_irq_alloc(struct irq_domain *d, unsigned int virq,
 		irq_set_lockdep_class(virq, &mtk_spmi_rcs_irqlock_class,
 				      &mtk_spmi_rcs_irqreq_class);
 		irq_domain_set_info(d, virq, hwirq, &mtk_spmi_rcs_irq_chip,
-				    pbus, handle_level_irq, NULL, NULL);
+				    pbus, handle_simple_irq, NULL, NULL);
+		irq_set_parent(virq, pbus->irq);
+		irq_set_nested_thread(virq, true);
 	}
 
 	return 0;
@@ -698,8 +716,8 @@ static void mtk_spmi_irq_remove(struct pmif_bus *pbus)
 	if (!pbus->dom)
 		return;
 
-	irq_set_chained_handler_and_data(pbus->irq, NULL, NULL);
 	irq_domain_remove(pbus->dom);
+	irq_dispose_mapping(pbus->irq);
 }
 
 static int mtk_spmi_bus_probe(struct platform_device *pdev,
@@ -773,12 +791,17 @@ static int mtk_spmi_bus_probe(struct platform_device *pdev,
 
 	raw_spin_lock_init(&pbus->lock);
 
+	if (pbus->dom) {
+		err = devm_request_threaded_irq(&pdev->dev, pbus->irq,
+						NULL, mtk_spmi_irq_thread,
+						IRQF_ONESHOT, dev_name(&ctrl->dev), pbus);
+		if (err)
+			goto err_remove_irq;
+	}
+
 	err = spmi_controller_add(ctrl);
 	if (err)
 		goto err_remove_irq;
-
-	if (pbus->dom)
-		irq_set_chained_handler_and_data(pbus->irq, mtk_spmi_handle_chained_irq, pbus);
 
 	return 0;
 
@@ -811,6 +834,14 @@ static int mtk_spmi_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, arb);
 
+	/* The slave devices may already be accessed while adding the buses */
+	chan_offset = PMIF_CHAN_OFFSET * arb->data->soc_chan;
+	arb->chan.ch_sta = PMIF_SWINF_0_STA + chan_offset;
+	arb->chan.wdata = PMIF_SWINF_0_WDATA_31_0 + chan_offset;
+	arb->chan.rdata = PMIF_SWINF_0_RDATA_31_0 + chan_offset;
+	arb->chan.ch_send = PMIF_SWINF_0_ACC + chan_offset;
+	arb->chan.ch_rdy = PMIF_SWINF_0_VLD_CLR + chan_offset;
+
 	if (!arb->data->num_spmi_buses) {
 		ret = mtk_spmi_bus_probe(pdev, node, arb->data, &arb->bus[cur_bus]);
 		if (ret)
@@ -827,13 +858,6 @@ static int mtk_spmi_probe(struct platform_device *pdev)
 			cur_bus++;
 		}
 	}
-
-	chan_offset = PMIF_CHAN_OFFSET * arb->data->soc_chan;
-	arb->chan.ch_sta = PMIF_SWINF_0_STA + chan_offset;
-	arb->chan.wdata = PMIF_SWINF_0_WDATA_31_0 + chan_offset;
-	arb->chan.rdata = PMIF_SWINF_0_RDATA_31_0 + chan_offset;
-	arb->chan.ch_send = PMIF_SWINF_0_ACC + chan_offset;
-	arb->chan.ch_rdy = PMIF_SWINF_0_VLD_CLR + chan_offset;
 
 	return 0;
 }

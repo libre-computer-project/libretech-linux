@@ -409,24 +409,40 @@ static u32 rtl8366rb_get_irqmask(struct irq_data *d)
 static void rtl8366rb_mask_irq(struct irq_data *d)
 {
 	struct realtek_priv *priv = irq_data_get_irq_chip_data(d);
-	int ret;
+	struct rtl8366rb *rb = priv->chip_data;
 
-	ret = regmap_update_bits(priv->map, RTL8366RB_INTERRUPT_MASK_REG,
-				 rtl8366rb_get_irqmask(d), 0);
-	if (ret)
-		dev_err(priv->dev, "could not mask IRQ\n");
+	rb->irq_mask &= ~rtl8366rb_get_irqmask(d);
 }
 
 static void rtl8366rb_unmask_irq(struct irq_data *d)
 {
 	struct realtek_priv *priv = irq_data_get_irq_chip_data(d);
+	struct rtl8366rb *rb = priv->chip_data;
+
+	rb->irq_mask |= rtl8366rb_get_irqmask(d);
+}
+
+static void rtl8366rb_irq_bus_lock(struct irq_data *d)
+{
+	struct realtek_priv *priv = irq_data_get_irq_chip_data(d);
+	struct rtl8366rb *rb = priv->chip_data;
+
+	mutex_lock(&rb->irq_lock);
+}
+
+/* The register access sleeps, so it cannot be done in irq_mask/irq_unmask */
+static void rtl8366rb_irq_bus_sync_unlock(struct irq_data *d)
+{
+	struct realtek_priv *priv = irq_data_get_irq_chip_data(d);
+	struct rtl8366rb *rb = priv->chip_data;
 	int ret;
 
-	ret = regmap_update_bits(priv->map, RTL8366RB_INTERRUPT_MASK_REG,
-				 rtl8366rb_get_irqmask(d),
-				 rtl8366rb_get_irqmask(d));
+	ret = regmap_write(priv->map, RTL8366RB_INTERRUPT_MASK_REG,
+			   rb->irq_mask);
 	if (ret)
-		dev_err(priv->dev, "could not unmask IRQ\n");
+		dev_err(priv->dev, "could not write the IRQ mask\n");
+
+	mutex_unlock(&rb->irq_lock);
 }
 
 static irqreturn_t rtl8366rb_irq(int irq, void *data)
@@ -465,6 +481,8 @@ static struct irq_chip rtl8366rb_irq_chip = {
 	.name = "RTL8366RB",
 	.irq_mask = rtl8366rb_mask_irq,
 	.irq_unmask = rtl8366rb_unmask_irq,
+	.irq_bus_lock = rtl8366rb_irq_bus_lock,
+	.irq_bus_sync_unlock = rtl8366rb_irq_bus_sync_unlock,
 };
 
 static int rtl8366rb_irq_map(struct irq_domain *domain, unsigned int irq,
@@ -493,6 +511,7 @@ static const struct irq_domain_ops rtl8366rb_irqdomain_ops = {
 
 static int rtl8366rb_setup_cascaded_irq(struct realtek_priv *priv)
 {
+	struct rtl8366rb *rb = priv->chip_data;
 	struct device_node *intc;
 	unsigned long irq_trig;
 	int irq;
@@ -518,6 +537,14 @@ static int rtl8366rb_setup_cascaded_irq(struct realtek_priv *priv)
 			  &val);
 	if (ret) {
 		dev_err(priv->dev, "can't read interrupt status\n");
+		goto out_put_node;
+	}
+
+	mutex_init(&rb->irq_lock);
+	ret = regmap_read(priv->map, RTL8366RB_INTERRUPT_MASK_REG,
+			  &rb->irq_mask);
+	if (ret) {
+		dev_err(priv->dev, "can't read interrupt mask\n");
 		goto out_put_node;
 	}
 

@@ -5020,7 +5020,13 @@ static void nfsd4_construct_sequence_response(struct nfsd4_session *session,
 {
 	struct nfs4_client *clp = session->se_client;
 
-	seq->maxslots_response = max(session->se_target_maxslots,
+	/*
+	 * The client forgets every slot above maxslots_response, and starts
+	 * a slot it uses again at seqid 1.  So until free_session_slots() has
+	 * run, report the slots that still exist, with the seqids they hold.
+	 * The lower target_maxslots is what makes the client stop using them.
+	 */
+	seq->maxslots_response = max(session->se_fchannel.maxreqs,
 				     seq->maxslots);
 	seq->target_maxslots = session->se_target_maxslots;
 

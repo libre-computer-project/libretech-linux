@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/mfd/mediatek,mt6363.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT6363 and MT6373 SPMI PMICs
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description:
+  The MediaTek MT6363 and MT6373 are SPMI PMICs with buck and LDO
+  regulators and an Auxiliary ADC. Their interrupts are routed through
+  the SPMI controller, which maps them by SPMI slave ID.
+
+properties:
+  compatible:
+    enum:
+      - mediatek,mt6363
+      - mediatek,mt6373
+
+  reg:
+    maxItems: 1
+
+  "#address-cells":
+    const: 1
+
+  "#size-cells":
+    const: 0
+
+  adc:
+    type: object
+    $ref: /schemas/iio/adc/mediatek,mt6359-auxadc.yaml#
+    unevaluatedProperties: false
+
+patternProperties:
+  "^regulators@[0-9a-f]+$":
+    type: object
+    description:
+      The PMIC's regulators. The unit address is the regulator driver's
+      register base, 0x30.
+
+required:
+  - compatible
+  - reg
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: mediatek,mt6363
+    then:
+      patternProperties:
+        "^regulators@[0-9a-f]+$":
+          $ref: /schemas/regulator/mediatek,mt6363-regulator.yaml#
+  - if:
+      properties:
+        compatible:
+          const: mediatek,mt6373
+    then:
+      patternProperties:
+        "^regulators@[0-9a-f]+$":
+          $ref: /schemas/regulator/mediatek,mt6373-regulator.yaml#
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/spmi/spmi.h>
+
+    spmi {
+      #address-cells = <2>;
+      #size-cells = <0>;
+
+      pmic@4 {
+        compatible = "mediatek,mt6363";
+        reg = <0x4 SPMI_USID>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        adc {
+          compatible = "mediatek,mt6363-auxadc";
+          #io-channel-cells = <1>;
+        };
+
+        regulators@30 {
+          compatible = "mediatek,mt6363-regulator";
+          reg = <0x30>;
+
+          vio18 {
+            regulator-name = "pp1800_vio18_s3";
+            regulator-always-on;
+          };
+        };
+      };
+
+      pmic@5 {
+        compatible = "mediatek,mt6373";
+        reg = <0x5 SPMI_USID>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        adc {
+          compatible = "mediatek,mt6373-auxadc";
+          #io-channel-cells = <1>;
+        };
+
+        regulators@30 {
+          compatible = "mediatek,mt6373-regulator";
+          reg = <0x30>;
+
+          vio28 {
+            regulator-name = "mt6373_vio28";
+            regulator-always-on;
+          };
+        };
+      };
+    };
+...

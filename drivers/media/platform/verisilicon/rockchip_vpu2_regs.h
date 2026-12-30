@@ -9,7 +9,16 @@
 #ifndef ROCKCHIP_VPU2_REGS_H_
 #define ROCKCHIP_VPU2_REGS_H_
 
-/* Encoder registers. */
+/*
+ * Encoder registers.
+ *
+ * Rockchip MPP numbers the VEPU2 registers by index (swNN, byte offset NN * 4
+ * from the encoder base) in mpp/hal/vpu/vp8e/hal_vp8e_vepu2_reg.h; the VP8
+ * comments below name the MPP field each define covers. VP8 segments 1..3
+ * (i = segment - 1) are sw0..sw26, nine registers per segment; segment 0 is
+ * sw65..sw71 and sw100.
+ */
+#define VEPU2_VP8_NUM_REGS			184	/* sw0..sw183 */
 #define VEPU_REG_VP8_QUT_1ST(i)			(0x000 + ((i) * 0x24))
 #define     VEPU_REG_VP8_QUT_DC_Y2(x)			(((x) & 0x3fff) << 16)
 #define     VEPU_REG_VP8_QUT_DC_Y1(x)			(((x) & 0x3fff) << 0)
@@ -44,15 +53,18 @@
 #define     VEPU_REG_VP8_DEQUT_AC_CHR(x)		(((x) & 0x1ff) << 18)
 #define     VEPU_REG_VP8_DEQUT_AC_Y2(x)			(((x) & 0x1ff) << 9)
 #define     VEPU_REG_VP8_DEQUT_AC_Y1(x)			(((x) & 0x1ff) << 0)
-#define VEPU_REG_ADDR_VP8_SEG_MAP		0x06c
+#define VEPU_REG_ADDR_VP8_SEG_MAP		0x06c	/* sw27 base_segment_map */
+/* sw28..sw32: b_mode_{2i}_penalty [11:0], b_mode_{2i+1}_penalty [27:16] */
 #define VEPU_REG_VP8_INTRA_4X4_PENALTY(i)	(0x070 + ((i) * 0x4))
 #define     VEPU_REG_VP8_INTRA_4X4_PENALTY_0(x)		(((x) & 0xfff) << 0)
 #define     VEPU_REG_VP8_INTRA_4x4_PENALTY_1(x)		(((x) & 0xfff) << 16)
+/* sw33: mode0/mode1_penalty, sw34: mode2/mode3_penalty (intra 16x16) */
 #define VEPU_REG_VP8_INTRA_16X16_PENALTY(i)	(0x084 + ((i) * 0x4))
 #define     VEPU_REG_VP8_INTRA_16X16_PENALTY_0(x)	(((x) & 0xfff) << 0)
 #define     VEPU_REG_VP8_INTRA_16X16_PENALTY_1(x)	(((x) & 0xfff) << 16)
+/* sw40: lf_mode_delta0 [30:24], lf_ref_delta0 [22:16], cost_inter [11:0] */
 #define VEPU_REG_VP8_CONTROL			0x0a0
-#define     VEPU_REG_VP8_LF_MODE_DELTA_BPRED(x)		(((x) & 0x1f) << 24)
+#define     VEPU_REG_VP8_LF_MODE_DELTA_BPRED(x)		(((x) & 0x7f) << 24)
 #define     VEPU_REG_VP8_LF_REF_DELTA_INTRA_MB(x)	(((x) & 0x7f) << 16)
 #define     VEPU_REG_VP8_INTER_TYPE_BIT_COST(x)		(((x) & 0xfff) << 0)
 #define VEPU_REG_VP8_REF_FRAME_VAL		0x0a4
@@ -69,6 +81,7 @@
 #define	VEPU_REG_JPEG_LUMA_QUAT(i)		(0x000 + ((i) * 0x4))
 #define	VEPU_REG_JPEG_CHROMA_QUAT(i)		(0x040 + ((i) * 0x4))
 #define VEPU_REG_INTRA_SLICE_BITMAP(i)		(0x0b0 + ((i) * 0x4))
+/* sw44 base_partition1, sw45 base_partition2: the DCT token partitions */
 #define VEPU_REG_ADDR_VP8_DCT_PART(i)		(0x0b0 + ((i) * 0x4))
 #define VEPU_REG_INTRA_AREA_CTRL		0x0b8
 #define     VEPU_REG_INTRA_AREA_TOP(x)			(((x) & 0xff) << 24)
@@ -128,6 +141,10 @@
 #define     VEPU_REG_CHECKPOINT_CHECK1(x)		(((x) & 0xffff) << 16)
 #define     VEPU_REG_CHECKPOINT_RESULT(x) \
 		((((x) >> (16 - 16 * ((i) & 1))) & 0xffff) * 32)
+/*
+ * Segment 0 quantiser, sw65..sw69 (and sw100 below): quant [13:0] (2^16 /
+ * step), zbin [22:14], round [30:23]; sw70/sw71 the dequantiser steps.
+ */
 #define VEPU_REG_VP8_SEG0_QUANT_AC_Y1		0x104
 #define     VEPU_REG_VP8_SEG0_RND_AC_Y1(x)		(((x) & 0xff) << 23)
 #define     VEPU_REG_VP8_SEG0_ZBIN_AC_Y1(x)		(((x) & 0x1ff) << 14)
@@ -164,6 +181,7 @@
 #define     VEPU_REG_VP8_SEG0_DQUT_AC_CHR(x)		(((x) & 0x1ff) << 17)
 #define     VEPU_REG_VP8_SEG0_DQUT_DC_CHR(x)		(((x) & 0xff) << 9)
 #define     VEPU_REG_VP8_SEG0_DQUT_AC_Y2(x)		(((x) & 0x1ff) << 0)
+/* sw72 bool_enc_value: the software bool encoder's "bottom" */
 #define VEPU_REG_VP8_BOOL_ENC_VALUE		0x120
 #define VEPU_REG_CHKPT_DELTA_QP			0x124
 #define     VEPU_REG_CHKPT_DELTA_QP_CHK0(x)		(((x) & 0x0f) << 0)
@@ -173,6 +191,11 @@
 #define     VEPU_REG_CHKPT_DELTA_QP_CHK4(x)		(((x) & 0x0f) << 16)
 #define     VEPU_REG_CHKPT_DELTA_QP_CHK5(x)		(((x) & 0x0f) << 20)
 #define     VEPU_REG_CHKPT_DELTA_QP_CHK6(x)		(((x) & 0x0f) << 24)
+/*
+ * sw73: golden_penalty [31:24], filter_sharpness [23:21], filter_level
+ * [20:15], dct_partition_count [14:13], bool_enc_value_bits [12:8],
+ * bool_enc_range [7:0].
+ */
 #define VEPU_REG_VP8_ENC_CTRL2			0x124
 #define     VEPU_REG_VP8_ZERO_MV_PENALTY_FOR_REF2(x)	(((x) & 0xff) << 24)
 #define     VEPU_REG_VP8_FILTER_SHARPNESS(x)		(((x) & 0x07) << 21)
@@ -189,6 +212,7 @@
 #define VEPU_REG_INTRA_INTER_MODE		0x12c
 #define     VEPU_REG_INTRA16X16_MODE(x)			(((x) & 0xffff) << 16)
 #define     VEPU_REG_INTER_MODE(x)			(((x) & 0xffff) << 0)
+#define VEPU_REG_ADDR_VP8_REF_LUMA2		0x130	/* sw76 base_ref_lum2 */
 #define VEPU_REG_ENC_CTRL2			0x130
 #define     VEPU_REG_PPS_INIT_QP(x)			(((x) & 0x3f) << 26)
 #define     VEPU_REG_SLICE_FILTER_ALPHA(x)		(((x) & 0xf) << 22)
@@ -202,6 +226,8 @@
 #define VEPU_REG_ADDR_NEXT_PIC			0x13c
 #define VEPU_REG_ADDR_MV_OUT			0x140
 #define VEPU_REG_ADDR_CABAC_TBL			0x144
+/* sw81 base_cabac_ctx: in VP8 mode, the probability table the block reads */
+#define VEPU_REG_ADDR_VP8_PROB_TBL		0x144
 #define VEPU_REG_ROI1				0x148
 #define     VEPU_REG_ROI1_TOP_MB(x)			(((x) & 0xff) << 24)
 #define     VEPU_REG_ROI1_BOTTOM_MB(x)			(((x) & 0xff) << 16)
@@ -258,6 +284,8 @@
 #define     VEPU_REG_FRAME_TYPE_INTER			(0x0 << 6)
 #define     VEPU_REG_FRAME_TYPE_INTRA			(0x1 << 6)
 #define     VEPU_REG_FRAME_TYPE_MVCINTER		(0x2 << 6)
+/* sw103 encoding_mode 1 is VP8 (MPP hal_vp8e_base.c alloc_buffer()) */
+#define     VEPU_REG_ENCODE_FORMAT_VP8			(0x1 << 4)
 #define     VEPU_REG_ENCODE_FORMAT_JPEG			(0x2 << 4)
 #define     VEPU_REG_ENCODE_FORMAT_H264			(0x3 << 4)
 #define     VEPU_REG_ENCODE_ENABLE			BIT(0)
@@ -276,6 +304,7 @@
 #define     VEPU_REG_TEST_REG				BIT(19)
 #define     VEPU_REG_TEST_MEMORY			BIT(18)
 #define     VEPU_REG_TEST_LEN(x)			(((x) & 0x3ffff) << 0)
+#define VEPU_REG_ADDR_VP8_REF_CHROMA2		0x1a8	/* sw106 base_ref_chr2 */
 #define VEPU_REG_ENC_CTRL3			0x1a8
 #define     VEPU_REG_PPS_ID(x)				(((x) & 0xff) << 24)
 #define     VEPU_REG_INTRA_PRED_MODE(x)			(((x) & 0xff) << 16)
@@ -284,6 +313,7 @@
 #define     VEPU_REG_MV_PENALTY_16X8_8X16(x)		(((x) & 0x3ff) << 20)
 #define     VEPU_REG_MV_PENALTY_8X8(x)			(((x) & 0x3ff) << 10)
 #define     VEPU_REG_MV_PENALTY_8X4_4X8(x)		(((x) & 0x3ff) << 0)
+/* sw108 base_prob_count: the block writes its symbol counts here */
 #define VEPU_REG_ADDR_VP8_PROB_CNT		0x1b0
 #define VEPU_REG_INTERRUPT			0x1b4
 #define     VEPU_REG_INTERRUPT_NON			BIT(28)
@@ -305,6 +335,21 @@
 #define     VEPU_REG_DMV_PENALTY_TABLE_BIT(x, i)        ((x) << (i) * 8)
 #define VEPU_REG_DMV_Q_PIXEL_PENALTY_TBL(i)	(0x260 + ((i) * 0x4))
 #define     VEPU_REG_DMV_Q_PIXEL_PENALTY_TABLE_BIT(x, i)	((x) << (i) * 8)
+
+/*
+ * vpu post-processor registers, offsets from the decoder base: registers
+ * 0..41 (Rockchip MPP's VDPU2 register set, hal_jpegd_vdpu2_reg.h, which
+ * numbers each register by its index: 42..49 are unused and the decoder
+ * starts at 50, VDPU_REG_DEC_CTRL0).
+ */
+#define VDPU_REG_PP_AXI_CTRL			0x000 // 0
+#define VDPU_REG_PP_OUT_LUMA_BASE		0x054 // 21
+#define VDPU_REG_PP_IN_SIZE			0x088 // 34
+#define VDPU_REG_PP_OUT_SIZE			0x08c // 35
+#define VDPU_REG_PP_DATA_ENDIAN			0x094 // 37
+#define VDPU_REG_PP_FORMAT			0x098 // 38
+#define VDPU_REG_PP_DISPLAY_WIDTH		0x09c // 39
+#define VDPU_REG_PP_CTRL			0x0a4 // 41
 
 /* vpu decoder register */
 #define VDPU_REG_DEC_CTRL0			0x0c8 // 50

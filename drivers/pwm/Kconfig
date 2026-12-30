@@ -500,6 +500,7 @@ config PWM_MESON
 	tristate "Amlogic Meson PWM driver"
 	depends on ARCH_MESON || COMPILE_TEST
 	depends on COMMON_CLK && HAS_IOMEM
+	depends on MESON_SM || !MESON_SM
 	help
 	  The platform driver for Amlogic Meson PWM controller.
 

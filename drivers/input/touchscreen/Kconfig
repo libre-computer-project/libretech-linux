@@ -370,6 +370,17 @@ config TOUCHSCREEN_EXC3000
 	  To compile this driver as a module, choose M here: the
 	  module will be called exc3000.
 
+config TOUCHSCREEN_FOCALTECH_FT8006S
+	tristate "FocalTech FT8006S SPI touchscreen"
+	depends on SPI
+	# it follows a DRM panel, so if DRM=m this can't be 'y'
+	depends on DRM || !DRM
+	help
+	  Say Y here for a FocalTech FT8006S touchscreen on SPI.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called focaltech-ft8006s.
+
 config TOUCHSCREEN_FUJITSU
 	tristate "Fujitsu serial touchscreen"
 	select SERIO

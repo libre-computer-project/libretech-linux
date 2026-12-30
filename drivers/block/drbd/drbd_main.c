@@ -3683,7 +3683,9 @@ void lock_all_resources(void)
 	int __maybe_unused i = 0;
 
 	mutex_lock(&resources_mutex);
-	local_irq_disable();
+	/* req_lock is a sleeping lock on PREEMPT_RT, and never taken from hard irq there */
+	if (!IS_ENABLED(CONFIG_PREEMPT_RT))
+		local_irq_disable();
 	for_each_resource(resource, &drbd_resources)
 		spin_lock_nested(&resource->req_lock, i++);
 }
@@ -3694,7 +3696,8 @@ void unlock_all_resources(void)
 
 	for_each_resource(resource, &drbd_resources)
 		spin_unlock(&resource->req_lock);
-	local_irq_enable();
+	if (!IS_ENABLED(CONFIG_PREEMPT_RT))
+		local_irq_enable();
 	mutex_unlock(&resources_mutex);
 }
 

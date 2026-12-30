@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/amlogic,a9-vdin.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic A9 video capture engine VDIN0
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description:
+  VDIN0 writes the video of the HDMI receiver to memory. Its registers are
+  inside the register window of the display controller, and it shares the
+  display controller's reset register. So it is a child node of the display
+  controller, without registers of its own.
+
+properties:
+  compatible:
+    const: amlogic,a9-vdin
+
+  interrupts:
+    maxItems: 1
+    description: Start of a frame
+
+  clocks:
+    items:
+      - description: VPU core clock
+      - description: VPU register bus clock
+
+  clock-names:
+    items:
+      - const: vpu
+      - const: vapb
+
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+    description: Video from the HDMI receiver
+
+required:
+  - compatible
+  - interrupts
+  - clocks
+  - clock-names
+  - port
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/amlogic,a9-peripherals-clkc.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    video-capture {
+        compatible = "amlogic,a9-vdin";
+        interrupts = <GIC_SPI 210 IRQ_TYPE_EDGE_RISING>;
+        clocks = <&clkc_periphs CLKID_VPU>,
+                 <&clkc_periphs CLKID_VAPB>;
+        clock-names = "vpu", "vapb";
+
+        port {
+            vdin_in_hdmirx: endpoint {
+                remote-endpoint = <&hdmirx_out>;
+            };
+        };
+    };
+...

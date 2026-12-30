@@ -28,7 +28,10 @@ struct rocket_job {
 
 	struct rocket_task *tasks;
 	u32 task_count;
+	/* The first task that the NPU has not been given yet */
 	u32 next_task_idx;
+	/* The NPU follows the links from task to task */
+	bool linked;
 
 	/* Fence to be signaled by drm-sched once its done with the job */
 	struct dma_fence *inference_done_fence;
@@ -37,6 +40,9 @@ struct rocket_job {
 	struct dma_fence *done_fence;
 
 	struct rocket_vm *vm;
+
+	/* rocket_core.resume_failures when the job was pushed */
+	unsigned int resume_failures;
 
 	struct kref refcount;
 };
@@ -48,5 +54,9 @@ void rocket_job_fini(struct rocket_core *core);
 int rocket_job_open(struct rocket_file_priv *rocket_priv);
 void rocket_job_close(struct rocket_file_priv *rocket_priv);
 int rocket_job_is_idle(struct rocket_core *core);
+int rocket_job_suspend_queue(struct rocket_core *core);
+void rocket_job_resume_queue(struct rocket_core *core);
+int rocket_job_iommu_fault(struct iommu_domain *domain, struct device *dev,
+			   unsigned long iova, int flags, void *token);
 
 #endif

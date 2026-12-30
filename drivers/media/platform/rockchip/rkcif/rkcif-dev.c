@@ -39,6 +39,17 @@ static const struct rkcif_match_data px30_vip_match_data = {
 	.dvp = &rkcif_px30_vip_dvp_match_data,
 };
 
+static const char *const rk3328_vip_clks[] = {
+	"aclk",
+	"hclk",
+};
+
+static const struct rkcif_match_data rk3328_vip_match_data = {
+	.clks = rk3328_vip_clks,
+	.clks_num = ARRAY_SIZE(rk3328_vip_clks),
+	.dvp = &rkcif_px30_vip_dvp_match_data,
+};
+
 static const char *const rk3568_vicap_clks[] = {
 	"aclk",
 	"hclk",
@@ -88,6 +99,10 @@ static const struct of_device_id rkcif_plat_of_match[] = {
 	{
 		.compatible = "rockchip,px30-vip",
 		.data = &px30_vip_match_data,
+	},
+	{
+		.compatible = "rockchip,rk3328-vip",
+		.data = &rk3328_vip_match_data,
 	},
 	{
 		.compatible = "rockchip,rk3568-vicap",

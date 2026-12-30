@@ -5,10 +5,23 @@ menu "Allwinner"
 config SND_SUN4I_CODEC
 	tristate "Allwinner A10 Codec Support"
 	select SND_SOC_GENERIC_DMAENGINE_PCM
+	select SND_SOC_AUDIOPP_CHAIN
 	select REGMAP_MMIO
 	help
 	  Select Y or M to add support for the Codec embedded in the Allwinner
-	  A10 and affiliated SoCs.
+	  A10 and affiliated SoCs. On the H3 and H5 the DAC's DRC runs an
+	  audio-pp chain's full-band DRC stage, set through the "AED Chain"
+	  bytes control.
+
+config SND_SUN8I_H3_CODEC_DRC_KUNIT_TEST
+	tristate "KUnit tests for the H3/H5 codec DRC words" if !KUNIT_ALL_TESTS
+	depends on KUNIT && SND_SUN4I_CODEC
+	default KUNIT_ALL_TESTS
+	help
+	  Checks the H3/H5 codec's DRC words, computed in integer arithmetic
+	  from an audio-pp DRC stage's threshold, ratio and times, against
+	  double-precision values, and checks that out-of-range input is
+	  refused.
 
 config SND_SUN8I_CODEC
 	tristate "Allwinner SUN8I audio codec"

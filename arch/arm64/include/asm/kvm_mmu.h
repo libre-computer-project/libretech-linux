@@ -356,7 +356,7 @@ static inline u64 get_vmid(u64 vttbr)
 
 static inline bool kvm_s2_mmu_valid(struct kvm_s2_mmu *mmu)
 {
-	return !(mmu->tlb_vttbr & VTTBR_CNP_BIT);
+	return !(READ_ONCE(mmu->tlb_vttbr) & VTTBR_CNP_BIT);
 }
 
 static inline bool kvm_is_nested_s2_mmu(struct kvm *kvm, struct kvm_s2_mmu *mmu)

@@ -54,6 +54,8 @@ struct rk_spdif_dev {
 
 	struct clk *mclk;
 	struct clk *hclk;
+	/* the machine driver chose mclk's rate through set_sysclk */
+	bool sysclk_set;
 
 	struct snd_dmaengine_dai_dma_data playback_dma_data;
 
@@ -107,11 +109,42 @@ static int rk_spdif_hw_params(struct snd_pcm_substream *substream,
 			      struct snd_soc_dai *dai)
 {
 	struct rk_spdif_dev *spdif = snd_soc_dai_get_drvdata(dai);
-	unsigned int mclk_rate = clk_get_rate(spdif->mclk);
 	unsigned int val = SPDIF_CFGR_HALFWORD_ENABLE;
+	unsigned long mclk_rate;
 	int bmc, div, ret, i;
 	u16 *fc;
 	u8 cs[CS_BYTE];
+
+	/* bmc = 128fs */
+	bmc = 128 * params_rate(params);
+
+	/*
+	 * mclk reaches bmc through an integer divider (1 to 256), so a rate the
+	 * machine driver chose is kept only when it divides to bmc exactly, as
+	 * mclk-fs always does. A card with no mclk-fs can still call set_sysclk:
+	 * the simple-card family passes the DAI's own clock rate at card init
+	 * when the card names no clock, which is whatever mclk was left at.
+	 * Dividing that plays at the wrong rate, so run mclk at 128fs instead,
+	 * as the driver did before set_sysclk existed.
+	 */
+	mclk_rate = clk_get_rate(spdif->mclk);
+	if (!spdif->sysclk_set || !mclk_rate || mclk_rate % bmc ||
+	    mclk_rate / bmc > 256) {
+		ret = clk_set_rate(spdif->mclk, bmc);
+		if (ret) {
+			dev_err(spdif->dev, "Failed to set mclk to %d: %d\n",
+				bmc, ret);
+			return ret;
+		}
+		mclk_rate = clk_get_rate(spdif->mclk);
+	}
+
+	div = DIV_ROUND_CLOSEST(mclk_rate, bmc);
+	if (div < 1 || div > 256) {
+		dev_err(spdif->dev, "mclk %lu Hz cannot be divided to %d Hz\n",
+			mclk_rate, bmc);
+		return -EINVAL;
+	}
 
 	ret = snd_pcm_create_iec958_consumer_hw_params(params, cs, sizeof(cs));
 	if (ret < 0)
@@ -124,9 +157,6 @@ static int rk_spdif_hw_params(struct snd_pcm_substream *substream,
 	regmap_update_bits(spdif->regmap, SPDIF_CFGR, SPDIF_CFGR_CSE_MASK,
 			   SPDIF_CFGR_CSE_EN);
 
-	/* bmc = 128fs */
-	bmc = 128 * params_rate(params);
-	div = DIV_ROUND_CLOSEST(mclk_rate, bmc);
 	val |= SPDIF_CFGR_CLK_DIV(div);
 
 	switch (params_format(params)) {
@@ -228,14 +258,21 @@ static int rk_spdif_set_sysclk(struct snd_soc_dai *dai,
 	struct rk_spdif_dev *spdif = snd_soc_dai_get_drvdata(dai);
 	int ret;
 
-	if (!freq)
+	/* the simple-card family passes 0 from hw_free to drop its choice */
+	if (!freq) {
+		spdif->sysclk_set = false;
 		return 0;
+	}
 
 	ret = clk_set_rate(spdif->mclk, freq);
-	if (ret)
+	if (ret) {
 		dev_err(spdif->dev, "Failed to set mclk: %d\n", ret);
+		return ret;
+	}
 
-	return ret;
+	spdif->sysclk_set = true;
+
+	return 0;
 }
 
 static const struct snd_soc_dai_ops rk_spdif_dai_ops = {
@@ -255,6 +292,8 @@ static struct snd_soc_dai_driver rk_spdif_dai = {
 			    SNDRV_PCM_FMTBIT_S20_3LE |
 			    SNDRV_PCM_FMTBIT_S24_LE |
 			    SNDRV_PCM_FMTBIT_S32_LE),
+		/* S32_LE is sent as its top 24 bits (VDW_24, left-justified) */
+		.sig_bits = 24,
 	},
 	.ops = &rk_spdif_dai_ops,
 };
@@ -408,6 +447,7 @@ static int rk_spdif_probe(struct platform_device *pdev)
 }
 
 static const struct dev_pm_ops rk_spdif_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 	RUNTIME_PM_OPS(rk_spdif_runtime_suspend, rk_spdif_runtime_resume, NULL)
 };
 

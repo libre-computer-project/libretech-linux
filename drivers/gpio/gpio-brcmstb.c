@@ -8,6 +8,7 @@
 #include <linux/module.h>
 #include <linux/irqdomain.h>
 #include <linux/irqchip/chained_irq.h>
+#include <linux/irq_work.h>
 #include <linux/interrupt.h>
 #include <linux/platform_device.h>
 #include <linux/string_choices.h>
@@ -54,6 +55,7 @@ struct brcmstb_gpio_priv {
 	int parent_irq;
 	int num_gpios;
 	int parent_wake_irq;
+	struct irq_work wakeup_work;
 	bool suspended;
 };
 
@@ -284,6 +286,15 @@ static irqreturn_t brcmstb_gpio_wake_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/* pm_wakeup_event() takes sleeping locks on PREEMPT_RT, and the handler is chained */
+static void brcmstb_gpio_wakeup_work_fn(struct irq_work *work)
+{
+	struct brcmstb_gpio_priv *priv = container_of(work, struct brcmstb_gpio_priv,
+						      wakeup_work);
+
+	pm_wakeup_event(&priv->pdev->dev, 0);
+}
+
 static void brcmstb_gpio_irq_bank_handler(struct brcmstb_gpio_bank *bank)
 {
 	struct brcmstb_gpio_priv *priv = bank->parent_priv;
@@ -296,7 +307,7 @@ static void brcmstb_gpio_irq_bank_handler(struct brcmstb_gpio_bank *bank)
 
 		if (priv->suspended && bank->wake_active & status) {
 			priv->suspended = false;
-			pm_wakeup_event(&priv->pdev->dev, 0);
+			irq_work_queue(&priv->wakeup_work);
 		}
 
 		for_each_set_bit(offset, &status, 32) {
@@ -407,6 +418,7 @@ static void brcmstb_gpio_remove(struct platform_device *pdev)
 
 	if (priv->parent_irq > 0)
 		irq_set_chained_handler_and_data(priv->parent_irq, NULL, NULL);
+	irq_work_sync(&priv->wakeup_work);
 
 	/* Remove all IRQ mappings and delete the domain */
 	if (priv->irq_domain) {
@@ -644,6 +656,7 @@ static int brcmstb_gpio_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	platform_set_drvdata(pdev, priv);
 	INIT_LIST_HEAD(&priv->bank_list);
+	init_irq_work(&priv->wakeup_work, brcmstb_gpio_wakeup_work_fn);
 
 	reg_base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(reg_base))

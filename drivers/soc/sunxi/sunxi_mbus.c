@@ -63,7 +63,19 @@ static int sunxi_mbus_notifier(struct notifier_block *nb,
 	struct device *dev = __dev;
 	int ret;
 
-	if (event != BUS_NOTIFY_ADD_DEVICE)
+	/*
+	 * Unbinding a driver frees the device's DMA range map
+	 * (device_unbind_cleanup()), and the next probe rebuilds it only from
+	 * the DT, which for these devices says nothing. Set the offset again
+	 * at bind -- notified after dma_configure, before the probe -- or a
+	 * rebound device does DMA at its CPU physical addresses: the H5's
+	 * video engine, after a module reload, wrote its bitstream 1 GiB away
+	 * from the buffer and left that zero.
+	 */
+	if (event != BUS_NOTIFY_ADD_DEVICE && event != BUS_NOTIFY_BIND_DRIVER)
+		return NOTIFY_DONE;
+
+	if (dev->dma_range_map)
 		return NOTIFY_DONE;
 
 	/*

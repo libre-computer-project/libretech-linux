@@ -1583,6 +1583,10 @@ struct task_struct {
 
 	/* Used by memcontrol for targeted memcg charge: */
 	struct mem_cgroup		*active_memcg;
+#ifdef CONFIG_PREEMPT_RT
+	/* The same for the softirqs that this task runs: */
+	struct mem_cgroup		*softirq_active_memcg;
+#endif
 
 	/* Cache for current->cgroups->memcg->nodeinfo[nid]->objcg lookups: */
 	struct obj_cgroup		*objcg;

@@ -427,6 +427,20 @@ config BT_MTKUART
 	  Say Y here to compile support for MediaTek Bluetooth UART devices
 	  into the kernel or say M to compile it as module (btmtkuart).
 
+config BT_MTKCONSYS
+	tristate "MediaTek CONSYS HCI driver (connectivity subsystem STP)"
+	depends on MTK_CONSYS
+	select BT_MTK
+	help
+	  MediaTek Bluetooth on the MT6771 / MT8183-family SoCs, attached to the
+	  in-kernel CONSYS connectivity subsystem driver. HCI frames ride that
+	  subsystem's STP multiplexer on the BT task, over a polled BTIF register
+	  window: there is no serial port and no serdev in this path, and the
+	  ROM patches are downloaded by mtk-consys, not here.
+
+	  Say M here to get a Bluetooth hci_dev (hci0) for a chip mtk-consys has
+	  powered and patched; the consys driver must be loaded with bt_hci=1.
+
 config BT_QCOMSMD
 	tristate "Qualcomm SMD based HCI support"
 	depends on RPMSG || (COMPILE_TEST && RPMSG=n)

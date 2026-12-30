@@ -3,14 +3,21 @@ config CRYPTO_DEV_AMLOGIC_GXL
 	depends on HAS_IOMEM
 	default m if ARCH_MESON
 	select CRYPTO_SKCIPHER
+	select CRYPTO_HASH
 	select CRYPTO_ENGINE
 	select CRYPTO_ECB
 	select CRYPTO_CBC
+	select CRYPTO_CTR
 	select CRYPTO_AES
+	select CRYPTO_DES
+	select CRYPTO_SHA1
+	select CRYPTO_SHA256
+	select CRYPTO_HMAC
 	help
 	  Select y here to have support for the cryptographic offloader
 	  available on Amlogic GXL SoC.
-	  This hardware handles AES ciphers in ECB/CBC mode.
+	  This hardware handles AES ciphers in ECB/CBC/CTR mode and
+	  SHA-1/SHA-224/SHA-256 hashes (including HMAC).
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called amlogic-gxl-crypto.

@@ -35,6 +35,8 @@
 #define SUN8I_THS_CTRL2				0x40
 #define SUN8I_THS_IC				0x44
 #define SUN8I_THS_IS				0x48
+#define SUN8I_THS_ALARM_CTRL(i)			(0x50 + 4 * (i))
+#define SUN8I_THS_SHUTDOWN_CTRL(i)		(0x60 + 4 * (i))
 #define SUN8I_THS_MFC				0x70
 #define SUN8I_THS_TEMP_CALIB			0x74
 #define SUN8I_THS_TEMP_DATA			0x80
@@ -50,7 +52,14 @@
 
 #define SUN8I_THS_CTRL0_T_ACQ0(x)		(GENMASK(15, 0) & (x))
 #define SUN8I_THS_CTRL2_T_ACQ1(x)		((GENMASK(15, 0) & (x)) << 16)
-#define SUN8I_THS_DATA_IRQ_STS(x)		BIT(x + 8)
+#define SUN8I_THS_ALARM_IRQ_STS(x)		BIT(x)
+#define SUN8I_THS_SHUT_IRQ_STS(x)		BIT((x) + 4)
+#define SUN8I_THS_DATA_IRQ_STS(x)		BIT((x) + 8)
+#define SUN8I_THS_ALARM_OFF_STS(x)		BIT((x) + 12)
+#define SUN8I_THS_ALARM_T_HOT(x)		(((x) & GENMASK(11, 0)) << 16)
+#define SUN8I_THS_ALARM_T_HYST(x)		((x) & GENMASK(11, 0))
+#define SUN8I_THS_SHUT_T_HOT(x)			(((x) & GENMASK(11, 0)) << 16)
+#define SUN8I_THS_SHUTDOWN_TEMP_MC		105000
 
 #define SUN50I_THS_CTRL0_T_ACQ(x)		(GENMASK(15, 0) & ((x) - 1))
 #define SUN50I_THS_CTRL0_T_SAMPLE_PER(x)	((GENMASK(15, 0) & ((x) - 1)) << 16)
@@ -80,6 +89,8 @@ struct ths_thermal_chip {
 	unsigned long	(*irq_ack)(struct ths_device *tmdev);
 	int		(*calc_temp)(struct ths_device *tmdev,
 				     int id, int reg);
+	int		(*calc_reg)(struct ths_device *tmdev,
+				    int id, int temp);
 };
 
 struct ths_device {
@@ -114,6 +125,65 @@ static int sun50i_h5_calc_temp(struct ths_device *tmdev,
 		return -1590 * reg / 10 + 276000;
 }
 
+static int sun8i_ths_calc_reg(struct ths_device *tmdev,
+			      int id, int temp)
+{
+	int reg = DIV_ROUND_CLOSEST((tmdev->chip->offset - temp) * 10,
+				    tmdev->chip->scale);
+
+	return clamp(reg, 1, 0xfff);
+}
+
+static int sun50i_h5_calc_reg(struct ths_device *tmdev,
+			      int id, int temp)
+{
+	int reg;
+
+	/* Boundary reg == 0x500 corresponds to 70552 mC */
+	if (temp <= 70552)
+		reg = (223000 - temp) * 10 / 1191;
+	else if (!id)
+		reg = (259000 - temp) * 10 / 1452;
+	else
+		reg = (276000 - temp) * 10 / 1590;
+
+	return clamp(reg, 1, 0xfff);
+}
+
+static int sun8i_ths_set_trips(struct thermal_zone_device *tz, int low, int high)
+{
+	struct tsensor *s = thermal_zone_device_priv(tz);
+	struct ths_device *tmdev = s->tmdev;
+	int hot_reg, hyst_reg;
+
+	if (!tmdev->chip->calc_reg)
+		return 0;
+
+	if (high == INT_MAX) {
+		regmap_update_bits(tmdev->regmap, SUN8I_THS_IC,
+				   SUN8I_THS_ALARM_IRQ_STS(s->id), 0);
+		return 0;
+	}
+
+	hot_reg = tmdev->chip->calc_reg(tmdev, s->id,
+					high - tmdev->chip->ft_deviation);
+	hyst_reg = tmdev->chip->calc_reg(tmdev, s->id,
+					 (low == -INT_MAX ? high - 2000 : low) -
+					 tmdev->chip->ft_deviation);
+	/* Lower ADC value = hotter; keep hysteresis >= hot */
+	if (hyst_reg < hot_reg)
+		hyst_reg = hot_reg;
+
+	regmap_write(tmdev->regmap, SUN8I_THS_ALARM_CTRL(s->id),
+		     SUN8I_THS_ALARM_T_HOT(hot_reg) |
+		     SUN8I_THS_ALARM_T_HYST(hyst_reg));
+	regmap_update_bits(tmdev->regmap, SUN8I_THS_IC,
+			   SUN8I_THS_ALARM_IRQ_STS(s->id),
+			   SUN8I_THS_ALARM_IRQ_STS(s->id));
+
+	return 0;
+}
+
 static int sun8i_ths_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	struct tsensor *s = thermal_zone_device_priv(tz);
@@ -143,6 +213,7 @@ static int sun8i_ths_get_temp(struct thermal_zone_device *tz, int *temp)
 
 static const struct thermal_zone_device_ops ths_ops = {
 	.get_temp = sun8i_ths_get_temp,
+	.set_trips = sun8i_ths_set_trips,
 };
 
 static const struct regmap_config config = {
@@ -160,9 +231,13 @@ static unsigned long sun8i_h3_irq_ack(struct ths_device *tmdev)
 	regmap_read(tmdev->regmap, SUN8I_THS_IS, &state);
 
 	for (i = 0; i < tmdev->chip->sensor_num; i++) {
-		if (state & SUN8I_THS_DATA_IRQ_STS(i)) {
-			regmap_write(tmdev->regmap, SUN8I_THS_IS,
-				     SUN8I_THS_DATA_IRQ_STS(i));
+		u32 mask = SUN8I_THS_DATA_IRQ_STS(i) |
+			   SUN8I_THS_ALARM_IRQ_STS(i) |
+			   SUN8I_THS_ALARM_OFF_STS(i) |
+			   SUN8I_THS_SHUT_IRQ_STS(i);
+
+		if (state & mask) {
+			regmap_write(tmdev->regmap, SUN8I_THS_IS, state & mask);
 			bitmap_set(&irq_bitmap, i, 1);
 		}
 	}
@@ -453,6 +528,18 @@ static int sun8i_h3_thermal_init(struct ths_device *tmdev)
 	 *   = 365
 	 */
 	val = GENMASK(7 + tmdev->chip->sensor_num, 8);
+	if (tmdev->chip->calc_reg) {
+		int i;
+
+		for (i = 0; i < tmdev->chip->sensor_num; i++) {
+			int shut_reg = tmdev->chip->calc_reg(tmdev, i,
+							     SUN8I_THS_SHUTDOWN_TEMP_MC);
+
+			regmap_write(tmdev->regmap, SUN8I_THS_SHUTDOWN_CTRL(i),
+				     SUN8I_THS_SHUT_T_HOT(shut_reg));
+			val |= SUN8I_THS_SHUT_IRQ_STS(i);
+		}
+	}
 	regmap_write(tmdev->regmap, SUN8I_THS_IC,
 		     SUN50I_H6_THS_PC_TEMP_PERIOD(365) | val);
 	/*
@@ -617,6 +704,7 @@ static const struct ths_thermal_chip sun8i_h3_ths = {
 	.init = sun8i_h3_thermal_init,
 	.irq_ack = sun8i_h3_irq_ack,
 	.calc_temp = sun8i_ths_calc_temp,
+	.calc_reg = sun8i_ths_calc_reg,
 };
 
 static const struct ths_thermal_chip sun8i_r40_ths = {
@@ -667,6 +755,7 @@ static const struct ths_thermal_chip sun50i_h5_ths = {
 	.init = sun8i_h3_thermal_init,
 	.irq_ack = sun8i_h3_irq_ack,
 	.calc_temp = sun50i_h5_calc_temp,
+	.calc_reg = sun50i_h5_calc_reg,
 };
 
 static const struct ths_thermal_chip sun50i_h6_ths = {

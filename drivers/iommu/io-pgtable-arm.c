@@ -561,9 +561,11 @@ static arm_lpae_iopte arm_lpae_prot_to_pte(struct arm_lpae_io_pgtable *data,
 	 * Also Mali has its own notions of shareability wherein its Inner
 	 * domain covers the cores within the GPU, and its Outer domain is
 	 * "outside the GPU" (i.e. either the Inner or System domain in CPU
-	 * terms, depending on coherency).
+	 * terms, depending on coherency). So a Mali mapping gets the Inner
+	 * domain only if nobody outside the GPU has to see the accesses.
 	 */
-	if (prot & IOMMU_CACHE && data->iop.fmt != ARM_MALI_LPAE)
+	if (prot & IOMMU_CACHE &&
+	    (data->iop.fmt != ARM_MALI_LPAE || prot & IOMMU_DEVONLY))
 		pte |= ARM_LPAE_PTE_SH_IS;
 	else
 		pte |= ARM_LPAE_PTE_SH_OS;

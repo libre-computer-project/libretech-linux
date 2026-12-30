@@ -476,8 +476,19 @@ static int rockchip_irq_reqres(struct irq_data *d)
 {
 	struct irq_chip_generic *gc = irq_data_get_irq_chip_data(d);
 	struct rockchip_pin_bank *bank = gc->private;
+	int ret;
 
-	return gpiochip_reqres_irq(&bank->gpio_chip, d->hwirq);
+	ret = gpiochip_reqres_irq(&bank->gpio_chip, d->hwirq);
+	if (ret)
+		return ret;
+
+	/*
+	 * A masked line still latches its edges. One from before anybody had
+	 * the interrupt is not the new owner's: drop it.
+	 */
+	rockchip_gpio_writel(bank, BIT(d->hwirq), bank->gpio_regs->port_eoi);
+
+	return 0;
 }
 
 static void rockchip_irq_relres(struct irq_data *d)

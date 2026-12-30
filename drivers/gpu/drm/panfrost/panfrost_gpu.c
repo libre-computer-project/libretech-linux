@@ -399,7 +399,8 @@ void panfrost_cycle_counter_put(struct panfrost_device *pfdev)
 		return;
 
 	spin_lock(&pfdev->cycle_counter.lock);
-	if (atomic_dec_return(&pfdev->cycle_counter.use_count) == 0)
+	if (atomic_dec_return(&pfdev->cycle_counter.use_count) == 0 &&
+	    !test_bit(PANFROST_COMP_BIT_GPU, pfdev->is_suspended))
 		gpu_write(pfdev, GPU_CMD, GPU_CMD_CYCLE_COUNT_STOP);
 	spin_unlock(&pfdev->cycle_counter.lock);
 }
@@ -554,7 +555,8 @@ int panfrost_gpu_init(struct panfrost_device *pfdev)
 
 void panfrost_gpu_fini(struct panfrost_device *pfdev)
 {
-	panfrost_gpu_power_off(pfdev);
+	if (!test_bit(PANFROST_COMP_BIT_GPU, pfdev->is_suspended))
+		panfrost_gpu_power_off(pfdev);
 }
 
 u32 panfrost_gpu_get_latest_flush_id(struct panfrost_device *pfdev)

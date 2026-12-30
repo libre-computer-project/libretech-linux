@@ -10,6 +10,7 @@
 struct device_node;
 struct platform_device;
 
+struct meson_card_jack;
 struct snd_soc_card;
 struct snd_pcm_substream;
 struct snd_pcm_hw_params;
@@ -26,6 +27,7 @@ struct meson_card {
 	const struct meson_card_match_data *match_data;
 	struct snd_soc_card card;
 	void **link_data;
+	struct meson_card_jack *jack;
 };
 
 unsigned int meson_card_parse_daifmt(struct device_node *node,

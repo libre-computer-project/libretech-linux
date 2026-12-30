@@ -52,12 +52,10 @@ int wave5_vpu_init_with_bitcode(struct device *dev, u8 *bitcode, size_t size)
 int wave5_vpu_flush_instance(struct vpu_instance *inst)
 {
 	int ret = 0;
-	int mutex_ret = 0;
 	int retry = 0;
 
-	mutex_ret = mutex_lock_interruptible(&inst->dev->hw_lock);
-	if (mutex_ret)
-		return mutex_ret;
+	/* As in wave5_vpu_dec_close() */
+	mutex_lock(&inst->dev->hw_lock);
 	do {
 		/*
 		 * Repeat the FLUSH command until the firmware reports that the
@@ -81,15 +79,11 @@ int wave5_vpu_flush_instance(struct vpu_instance *inst)
 
 			mutex_unlock(&inst->dev->hw_lock);
 			wave5_vpu_dec_get_output_info(inst, &dec_info);
-			mutex_ret = mutex_lock_interruptible(&inst->dev->hw_lock);
-			if (mutex_ret)
-				return mutex_ret;
+			mutex_lock(&inst->dev->hw_lock);
 			if (dec_info.index_frame_display >= 0) {
 				mutex_unlock(&inst->dev->hw_lock);
 				wave5_vpu_dec_set_disp_flag(inst, dec_info.index_frame_display);
-				mutex_ret = mutex_lock_interruptible(&inst->dev->hw_lock);
-				if (mutex_ret)
-					return mutex_ret;
+				mutex_lock(&inst->dev->hw_lock);
 			}
 		}
 	} while (ret != 0);
@@ -214,7 +208,6 @@ int wave5_vpu_dec_close(struct vpu_instance *inst, u32 *fail_res)
 	struct vpu_device *vpu_dev = inst->dev;
 	int i;
 	struct dec_output_info dec_info;
-	int ret_mutex;
 
 	*fail_res = 0;
 	if (!inst->codec_info)
@@ -222,11 +215,8 @@ int wave5_vpu_dec_close(struct vpu_instance *inst, u32 *fail_res)
 
 	pm_runtime_resume_and_get(inst->dev->dev);
 
-	ret_mutex = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret_mutex) {
-		pm_runtime_put_sync(inst->dev->dev);
-		return ret_mutex;
-	}
+	/* Nobody comes back to an instance that is not closed now */
+	mutex_lock(&vpu_dev->hw_lock);
 
 	do {
 		ret = wave5_vpu_dec_finish_seq(inst, fail_res);
@@ -250,11 +240,7 @@ int wave5_vpu_dec_close(struct vpu_instance *inst, u32 *fail_res)
 
 		mutex_unlock(&vpu_dev->hw_lock);
 		wave5_vpu_dec_get_output_info(inst, &dec_info);
-		ret_mutex = mutex_lock_interruptible(&vpu_dev->hw_lock);
-		if (ret_mutex) {
-			pm_runtime_put_sync(inst->dev->dev);
-			return ret_mutex;
-		}
+		mutex_lock(&vpu_dev->hw_lock);
 	} while (ret != 0);
 
 	dev_dbg(inst->dev->dev, "%s: dec_finish_seq complete\n", __func__);
@@ -284,9 +270,8 @@ int wave5_vpu_dec_issue_seq_init(struct vpu_instance *inst)
 	int ret;
 	struct vpu_device *vpu_dev = inst->dev;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	/* This is the job of a queue: nobody could try again after a signal */
+	mutex_lock(&vpu_dev->hw_lock);
 
 	ret = wave5_vpu_dec_init_seq(inst);
 
@@ -301,9 +286,8 @@ int wave5_vpu_dec_complete_seq_init(struct vpu_instance *inst, struct dec_initia
 	int ret;
 	struct vpu_device *vpu_dev = inst->dev;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	/* This is the job of a queue: nobody could try again after a signal */
+	mutex_lock(&vpu_dev->hw_lock);
 
 	ret = wave5_vpu_dec_get_seq_info(inst, info);
 	if (!ret)
@@ -342,9 +326,8 @@ int wave5_vpu_dec_register_frame_buffer_ex(struct vpu_instance *inst, int num_of
 	    height < p_dec_info->initial_info.pic_height)
 		return -EINVAL;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	/* This is the job of a queue: nobody could try again after a signal */
+	mutex_lock(&vpu_dev->hw_lock);
 
 	fb = inst->frame_buf;
 	ret = wave5_vpu_dec_register_framebuffer(inst, &fb[p_dec_info->num_of_decoding_fbs],
@@ -369,13 +352,11 @@ int wave5_vpu_dec_get_bitstream_buffer(struct vpu_instance *inst, dma_addr_t *pr
 	dma_addr_t wr_ptr;
 	int room;
 	struct vpu_device *vpu_dev = inst->dev;
-	int ret;
 
 	p_dec_info = &inst->codec_info->dec_info;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	/* This is the job of a queue: nobody could try again after a signal */
+	mutex_lock(&vpu_dev->hw_lock);
 	rd_ptr = wave5_dec_get_rd_ptr(inst);
 	mutex_unlock(&vpu_dev->hw_lock);
 
@@ -432,9 +413,8 @@ int wave5_vpu_dec_update_bitstream_buffer(struct vpu_instance *inst, size_t size
 		p_dec_info->stream_rd_ptr = rd_ptr;
 	}
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	/* This is the job of a queue: nobody could try again after a signal */
+	mutex_lock(&vpu_dev->hw_lock);
 	ret = wave5_vpu_dec_set_bitstream_flag(inst, (size == 0));
 	mutex_unlock(&vpu_dev->hw_lock);
 
@@ -450,9 +430,8 @@ int wave5_vpu_dec_start_one_frame(struct vpu_instance *inst, u32 *res_fail)
 	if (p_dec_info->stride == 0) /* this means frame buffers have not been registered. */
 		return -EINVAL;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	/* This is the job of a queue: nobody could try again after a signal */
+	mutex_lock(&vpu_dev->hw_lock);
 
 	ret = wave5_vpu_decode(inst, res_fail);
 
@@ -484,12 +463,10 @@ int wave5_vpu_dec_set_rd_ptr(struct vpu_instance *inst, dma_addr_t addr, int upd
 
 dma_addr_t wave5_vpu_dec_get_rd_ptr(struct vpu_instance *inst)
 {
-	int ret;
-	dma_addr_t rd_ptr = 0;
+	dma_addr_t rd_ptr;
 
-	ret = mutex_lock_interruptible(&inst->dev->hw_lock);
-	if (ret)
-		return rd_ptr;
+	/* As in wave5_vpu_dec_close() */
+	mutex_lock(&inst->dev->hw_lock);
 
 	rd_ptr = wave5_dec_get_rd_ptr(inst);
 
@@ -515,9 +492,8 @@ int wave5_vpu_dec_get_output_info(struct vpu_instance *inst, struct dec_output_i
 
 	p_dec_info = &inst->codec_info->dec_info;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	/* wave5_vpu_dec_close() relies on this to empty the queue */
+	mutex_lock(&vpu_dev->hw_lock);
 
 	memset(info, 0, sizeof(*info));
 
@@ -626,9 +602,8 @@ int wave5_vpu_dec_clr_disp_flag(struct vpu_instance *inst, int index)
 	if (index >= p_dec_info->num_of_display_fbs)
 		return -EINVAL;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	/* QBUF and the job of a queue can't try again after a signal */
+	mutex_lock(&vpu_dev->hw_lock);
 	ret = wave5_dec_clr_disp_flag(inst, index);
 	mutex_unlock(&vpu_dev->hw_lock);
 
@@ -644,9 +619,8 @@ int wave5_vpu_dec_set_disp_flag(struct vpu_instance *inst, int index)
 	if (index >= p_dec_info->num_of_display_fbs)
 		return -EINVAL;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	/* As in wave5_vpu_dec_close() */
+	mutex_lock(&vpu_dev->hw_lock);
 	ret = wave5_dec_set_disp_flag(inst, index);
 	mutex_unlock(&vpu_dev->hw_lock);
 
@@ -752,11 +726,8 @@ int wave5_vpu_enc_close(struct vpu_instance *inst, u32 *fail_res)
 
 	pm_runtime_resume_and_get(inst->dev->dev);
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret) {
-		pm_runtime_put_sync(inst->dev->dev);
-		return ret;
-	}
+	/* As in wave5_vpu_dec_close() */
+	mutex_lock(&vpu_dev->hw_lock);
 
 	do {
 		ret = wave5_vpu_enc_finish_seq(inst, fail_res);
@@ -817,9 +788,8 @@ int wave5_vpu_enc_register_frame_buffer(struct vpu_instance *inst, unsigned int 
 	if (height <= 0)
 		return -EINVAL;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	/* The next STREAMON would not come here again after a signal */
+	mutex_lock(&vpu_dev->hw_lock);
 
 	p_enc_info->num_frame_buffers = num;
 	p_enc_info->stride = stride;
@@ -885,9 +855,8 @@ int wave5_vpu_enc_start_one_frame(struct vpu_instance *inst, struct enc_param *p
 	if (ret)
 		return ret;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	/* This is the job of a queue: nobody could try again after a signal */
+	mutex_lock(&vpu_dev->hw_lock);
 
 	p_enc_info->pts_map[param->src_idx] = param->pts;
 
@@ -904,9 +873,8 @@ int wave5_vpu_enc_get_output_info(struct vpu_instance *inst, struct enc_output_i
 	int ret;
 	struct vpu_device *vpu_dev = inst->dev;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	/* As in wave5_vpu_dec_close() */
+	mutex_lock(&vpu_dev->hw_lock);
 
 	ret = wave5_vpu_enc_get_result(inst, info);
 	if (ret) {
@@ -993,9 +961,8 @@ int wave5_vpu_enc_complete_seq_init(struct vpu_instance *inst, struct enc_initia
 	if (!info)
 		return -EINVAL;
 
-	ret = mutex_lock_interruptible(&vpu_dev->hw_lock);
-	if (ret)
-		return ret;
+	/* The firmware has answered: a signal must not leave that unread */
+	mutex_lock(&vpu_dev->hw_lock);
 
 	ret = wave5_vpu_enc_get_seq_info(inst, info);
 	if (ret) {

@@ -299,7 +299,6 @@ struct arm_smmu_device {
 #define ARM_SMMU_FEAT_TRANS_S1		(1 << 2)
 #define ARM_SMMU_FEAT_TRANS_S2		(1 << 3)
 #define ARM_SMMU_FEAT_TRANS_NESTED	(1 << 4)
-#define ARM_SMMU_FEAT_TRANS_OPS		(1 << 5)
 #define ARM_SMMU_FEAT_VMID16		(1 << 6)
 #define ARM_SMMU_FEAT_FMT_AARCH64_4K	(1 << 7)
 #define ARM_SMMU_FEAT_FMT_AARCH64_16K	(1 << 8)
@@ -383,7 +382,7 @@ struct arm_smmu_domain {
 	struct arm_smmu_cfg		cfg;
 	enum arm_smmu_domain_stage	stage;
 	struct mutex			init_mutex; /* Protects smmu pointer */
-	spinlock_t			cb_lock; /* Serialises ATS1* ops and TLB syncs */
+	spinlock_t			cb_lock; /* Serialises TLB syncs and SCTLR updates */
 	struct iommu_domain		domain;
 };
 

@@ -1194,7 +1194,12 @@ static void cp2112_gpio_irq_shutdown(struct irq_data *d)
 
 	if (!dev->irq_mask) {
 		dev->gpio_poll = false;
-		cancel_delayed_work_sync(&dev->gpio_poll_worker);
+		/*
+		 * Called with the irq descriptor lock held, so do not wait for
+		 * a running poll: it sees gpio_poll cleared and does not requeue
+		 * itself. cp2112_remove() does the wait.
+		 */
+		cancel_delayed_work(&dev->gpio_poll_worker);
 	}
 }
 
@@ -1387,6 +1392,7 @@ static int cp2112_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	return ret;
 
 err_gpiochip_remove:
+	disable_delayed_work_sync(&dev->gpio_poll_worker);
 	gpiochip_remove(&dev->gc);
 err_free_i2c:
 	i2c_del_adapter(&dev->adap);
@@ -1406,10 +1412,8 @@ static void cp2112_remove(struct hid_device *hdev)
 	sysfs_remove_group(&hdev->dev.kobj, &cp2112_attr_group);
 	i2c_del_adapter(&dev->adap);
 
-	if (dev->gpio_poll) {
-		dev->gpio_poll = false;
-		cancel_delayed_work_sync(&dev->gpio_poll_worker);
-	}
+	/* For good: the irqs can still be requested until the chip is gone */
+	disable_delayed_work_sync(&dev->gpio_poll_worker);
 
 	gpiochip_remove(&dev->gc);
 	/* i2c_del_adapter has finished removing all i2c devices from our

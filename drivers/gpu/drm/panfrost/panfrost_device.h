@@ -43,11 +43,18 @@ enum panfrost_drv_comp_bits {
  * @GPU_PM_VREG_OFF: Allow turning off regulators during system suspend
  * @GPU_PM_RT: Allow disabling clocks and asserting the reset control during
  *  system runtime suspend
+ * @GPU_PM_RT_CLK_UNPREPARE: Disable and unprepare the clocks in runtime
+ *  suspend, and prepare and enable them in runtime resume, while the GPU
+ *  power domains are still on. For SoCs whose GPU clock gates sit inside
+ *  the GPU power domains, so the clocks cannot be touched once the domains
+ *  are off. System sleep goes through runtime suspend, so it needs no
+ *  separate clock step (use instead of GPU_PM_CLK_DIS).
  */
 enum panfrost_gpu_pm {
 	GPU_PM_CLK_DIS,
 	GPU_PM_VREG_OFF,
-	GPU_PM_RT
+	GPU_PM_RT,
+	GPU_PM_RT_CLK_UNPREPARE,
 };
 
 /**
@@ -147,6 +154,22 @@ struct panfrost_device {
 	struct panfrost_features features;
 	const struct panfrost_compatible *comp;
 	DECLARE_BITMAP(is_suspended, PANFROST_COMP_BIT_MAX);
+	/*
+	 * The clocks and the regulator are off for a system sleep. Changed only
+	 * with runtime PM disabled or in the runtime resume.
+	 */
+	bool sleep_off;
+	/*
+	 * What panfrost_clks_disable() has switched off: clock and bus_clock,
+	 * and bus_ace_clock. Changed as above, and in probe and remove.
+	 */
+	bool clocks_off;
+	bool bus_ace_off;
+	/*
+	 * Counts the system resumes that did not switch the GPU on. A job that
+	 * was pushed before one of them does not run any more.
+	 */
+	unsigned int resume_failures;
 
 	spinlock_t as_lock;
 	unsigned long as_alloc_mask;
@@ -167,6 +190,10 @@ struct panfrost_device {
 		struct work_struct work;
 		struct rw_semaphore lock;
 		atomic_t pending;
+		/* Held while a reset or a system sleep stops or starts the job queues */
+		struct mutex queue_lock;
+		/* The queues are stopped for a system sleep. Protected by queue_lock. */
+		bool queues_held;
 	} reset;
 
 	struct mutex shrinker_lock;

@@ -2519,7 +2519,17 @@ static void clk_change_rate(struct clk_core *core)
 	if (core->flags & CLK_OPS_PARENT_ENABLE)
 		clk_core_disable_unprepare(parent);
 
-	if (core->notifier_count && old_rate != core->rate)
+	/*
+	 * Close every PRE_RATE_CHANGE with a POST_RATE_CHANGE. PRE went out
+	 * because the predicted rate differed (old_rate != new_rate); the rate
+	 * read back can still equal old_rate when round_rate promised a rate
+	 * the hardware cannot make exactly (a fractional PLL row recalculating
+	 * 1 Hz low). Keying POST on the read-back alone left notifiers that act
+	 * on PRE -- e.g. Rockchip's frac mux, which parks the mux on the frac
+	 * path until POST -- in their PRE state for good.
+	 */
+	if (core->notifier_count &&
+	    (old_rate != core->rate || old_rate != core->new_rate))
 		__clk_notify(core, POST_RATE_CHANGE, old_rate, core->rate);
 
 	if (core->flags & CLK_RECALC_NEW_RATES)

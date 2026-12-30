@@ -25,6 +25,7 @@
 #define MXC4005_REG_YOUT_LOWER		0x06
 #define MXC4005_REG_ZOUT_UPPER		0x07
 #define MXC4005_REG_ZOUT_LOWER		0x08
+#define MXC4005_REG_TOUT		0x09
 
 #define MXC4005_REG_INT_MASK0		0x0A
 
@@ -38,8 +39,12 @@
 #define MXC4005_REG_INT_CLR1_SW_RST	0x10
 
 #define MXC4005_REG_CONTROL		0x0D
+#define MXC4005_REG_CONTROL_PD		BIT(0)
 #define MXC4005_REG_CONTROL_MASK_FSR	GENMASK(6, 5)
 #define MXC4005_CONTROL_FSR_SHIFT	5
+
+#define MXC4005_TEMP_SCALE_MC		586
+#define MXC4005_TEMP_OFFSET_MC		25000
 
 #define MXC4005_REG_DEVICE_ID		0x0E
 
@@ -112,6 +117,7 @@ static bool mxc4005_is_readable_reg(struct device *dev, unsigned int reg)
 	case MXC4005_REG_YOUT_LOWER:
 	case MXC4005_REG_ZOUT_UPPER:
 	case MXC4005_REG_ZOUT_LOWER:
+	case MXC4005_REG_TOUT:
 	case MXC4005_REG_DEVICE_ID:
 	case MXC4005_REG_CONTROL:
 		return true;
@@ -223,6 +229,7 @@ static int mxc4005_read_raw(struct iio_dev *indio_dev,
 			    int *val, int *val2, long mask)
 {
 	struct mxc4005_data *data = iio_priv(indio_dev);
+	unsigned int reg;
 	int ret;
 
 	switch (mask) {
@@ -238,17 +245,37 @@ static int mxc4005_read_raw(struct iio_dev *indio_dev,
 			*val = sign_extend32(ret >> chan->scan_type.shift,
 					     chan->scan_type.realbits - 1);
 			return IIO_VAL_INT;
+		case IIO_TEMP:
+			ret = regmap_read(data->regmap, MXC4005_REG_TOUT, &reg);
+			if (ret < 0)
+				return ret;
+			*val = sign_extend32(reg, 7);
+			return IIO_VAL_INT;
 		default:
 			return -EINVAL;
 		}
+	case IIO_CHAN_INFO_OFFSET:
+		if (chan->type != IIO_TEMP)
+			return -EINVAL;
+		*val = MXC4005_TEMP_OFFSET_MC;
+		*val2 = MXC4005_TEMP_SCALE_MC;
+		return IIO_VAL_FRACTIONAL;
 	case IIO_CHAN_INFO_SCALE:
-		ret = mxc4005_read_scale(data);
-		if (ret < 0)
-			return ret;
+		switch (chan->type) {
+		case IIO_ACCEL:
+			ret = mxc4005_read_scale(data);
+			if (ret < 0)
+				return ret;
 
-		*val = 0;
-		*val2 = ret;
-		return IIO_VAL_INT_PLUS_MICRO;
+			*val = 0;
+			*val2 = ret;
+			return IIO_VAL_INT_PLUS_MICRO;
+		case IIO_TEMP:
+			*val = MXC4005_TEMP_SCALE_MC;
+			return IIO_VAL_INT;
+		default:
+			return -EINVAL;
+		}
 	default:
 		return -EINVAL;
 	}
@@ -318,6 +345,13 @@ static const struct iio_chan_spec mxc4005_channels[] = {
 	MXC4005_CHANNEL(X, MXC4005_REG_XOUT_UPPER),
 	MXC4005_CHANNEL(Y, MXC4005_REG_YOUT_UPPER),
 	MXC4005_CHANNEL(Z, MXC4005_REG_ZOUT_UPPER),
+	{
+		.type = IIO_TEMP,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
+				      BIT(IIO_CHAN_INFO_SCALE) |
+				      BIT(IIO_CHAN_INFO_OFFSET),
+		.scan_index = -1,
+	},
 	IIO_CHAN_SOFT_TIMESTAMP(3),
 };
 
@@ -516,8 +550,15 @@ static int mxc4005_suspend(struct device *dev)
 
 	/* Save control to restore it on resume */
 	ret = regmap_read(data->regmap, MXC4005_REG_CONTROL, &data->control);
-	if (ret < 0)
+	if (ret < 0) {
 		dev_err(data->dev, "failed to read reg_control\n");
+		return ret;
+	}
+
+	ret = regmap_write(data->regmap, MXC4005_REG_CONTROL,
+			   data->control | MXC4005_REG_CONTROL_PD);
+	if (ret < 0)
+		dev_err(data->dev, "failed to enter power-down mode\n");
 
 	return ret;
 }

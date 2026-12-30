@@ -6,8 +6,8 @@
  */
 #include <linux/types.h>
 #include <linux/slab.h>
-#include <linux/preempt.h>
-#include <linux/percpu.h>
+#include <linux/sched.h>
+#include <linux/spinlock.h>
 #include <linux/input.h>
 
 #include "speakup.h"
@@ -15,7 +15,9 @@
 #define PRESSED 1
 #define RELEASED 0
 
-static DEFINE_PER_CPU(int, reporting_keystroke);
+/* The task that reports the fake key, NULL when none does */
+static struct task_struct *reporting_task;
+static DEFINE_SPINLOCK(reporting_lock);
 
 static struct input_dev *virt_keyboard;
 
@@ -60,28 +62,27 @@ void speakup_fake_down_arrow(void)
 {
 	unsigned long flags;
 
-	/* disable keyboard interrupts */
-	local_irq_save(flags);
-	/* don't change CPU */
-	preempt_disable();
+	/*
+	 * An interrupt handler that reports a real key must not run as this
+	 * task. The lock keeps interrupts off, or, with PREEMPT_RT, such a
+	 * handler is a thread of its own.
+	 */
+	spin_lock_irqsave(&reporting_lock, flags);
 
-	__this_cpu_write(reporting_keystroke, true);
+	WRITE_ONCE(reporting_task, current);
 	input_report_key(virt_keyboard, KEY_DOWN, PRESSED);
 	input_report_key(virt_keyboard, KEY_DOWN, RELEASED);
 	input_sync(virt_keyboard);
-	__this_cpu_write(reporting_keystroke, false);
+	WRITE_ONCE(reporting_task, NULL);
 
-	/* re-enable preemption */
-	preempt_enable();
-	/* re-enable keyboard interrupts */
-	local_irq_restore(flags);
+	spin_unlock_irqrestore(&reporting_lock, flags);
 }
 
 /*
- * Are we handling a simulated key press on the current CPU?
+ * Are we handling a simulated key press of the current task?
  * Returns a boolean.
  */
 bool speakup_fake_key_pressed(void)
 {
-	return this_cpu_read(reporting_keystroke);
+	return READ_ONCE(reporting_task) == current;
 }

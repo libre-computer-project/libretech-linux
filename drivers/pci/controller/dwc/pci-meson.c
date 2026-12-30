@@ -6,9 +6,13 @@
  * Author: Yue Wang <yue.wang@amlogic.com>
  */
 
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/irqdomain.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
@@ -16,7 +20,10 @@
 #include <linux/types.h>
 #include <linux/phy/phy.h>
 #include <linux/module.h>
+#include <linux/of_pci.h>
+#include <linux/regulator/consumer.h>
 
+#include "../../pci.h"
 #include "pcie-designware.h"
 
 #define to_meson_pcie(x) dev_get_drvdata((x)->dev)
@@ -36,7 +43,23 @@
 #define PCIE_CFG_STATUS17		0x44
 #define PM_CURRENT_STATE(x)		(((x) >> 7) & 0x1)
 
-#define PORT_CLK_RATE			100000000UL
+/* The same registers on A9 */
+#define A9_PCIE_CFG0			0x0
+#define A9_DEVICE_TYPE			GENMASK(8, 5)
+#define A9_DEVICE_TYPE_RC		0x4
+#define A9_APP_LTSSM_ENABLE		BIT(14)
+
+#define A9_PCIE_STATUS			0x78
+#define A9_SMLH_LINK_UP			BIT(10)
+#define A9_RDLH_LINK_UP			BIT(12)
+
+#define A9_MAX_PAYLOAD_SIZE		128
+#define A9_NUM_RESETS			10
+#define A9_NUM_PORT_IRQS		2
+
+#define WAIT_LINKUP_TIMEOUT		100000
+#define WAIT_LINKUP_INTERVAL		1000
+#define PORT_CLK_RATE			100000000ULL
 #define MAX_PAYLOAD_SIZE		256
 #define MAX_READ_REQ_SIZE		256
 #define PCIE_RESET_DELAY		500
@@ -61,13 +84,28 @@ struct meson_pcie_rc_reset {
 	struct reset_control *apb;
 };
 
+struct meson_pcie;
+
+struct meson_pcie_data {
+	const struct dw_pcie_ops *ops;
+	const struct dw_pcie_host_ops *host_ops;
+	/* Turns on everything the controller registers need. */
+	int (*setup)(struct platform_device *pdev, struct meson_pcie *mp);
+};
+
 struct meson_pcie {
 	struct dw_pcie pci;
 	void __iomem *cfg_base;
 	struct meson_pcie_clk_res clk_res;
 	struct meson_pcie_rc_reset mrst;
+	struct reset_control *a9_resets[A9_NUM_RESETS];
+	struct irq_domain *port_irq_domain;
+	int port_irqs[A9_NUM_PORT_IRQS];
+	int num_port_irqs;
+	int port_virq;
 	struct gpio_desc *reset_gpio;
 	struct phy *phy;
+	bool link_up_before_suspend;
 };
 
 static struct reset_control *meson_pcie_get_reset(struct meson_pcie *mp,
@@ -256,6 +294,50 @@ static void meson_pcie_ltssm_enable(struct meson_pcie *mp)
 	meson_cfg_writel(mp, val, PCIE_CFG0);
 }
 
+static void meson_pcie_ltssm_disable(struct meson_pcie *mp)
+{
+	u32 val;
+
+	val = meson_cfg_readl(mp, PCIE_CFG0);
+	val &= ~APP_LTSSM_ENABLE;
+	meson_cfg_writel(mp, val, PCIE_CFG0);
+}
+
+static int meson_pcie_enable_clocks(struct meson_pcie *mp)
+{
+	struct meson_pcie_clk_res *res = &mp->clk_res;
+	int ret;
+
+	ret = clk_prepare_enable(res->port_clk);
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(res->general_clk);
+	if (ret)
+		goto err_port;
+
+	ret = clk_prepare_enable(res->clk);
+	if (ret)
+		goto err_general;
+
+	return 0;
+
+err_general:
+	clk_disable_unprepare(res->general_clk);
+err_port:
+	clk_disable_unprepare(res->port_clk);
+	return ret;
+}
+
+static void meson_pcie_disable_clocks(struct meson_pcie *mp)
+{
+	struct meson_pcie_clk_res *res = &mp->clk_res;
+
+	clk_disable_unprepare(res->clk);
+	clk_disable_unprepare(res->general_clk);
+	clk_disable_unprepare(res->port_clk);
+}
+
 static int meson_size_to_payload(struct meson_pcie *mp, int size)
 {
 	struct device *dev = mp->pci.dev;
@@ -315,6 +397,14 @@ static int meson_pcie_start_link(struct dw_pcie *pci)
 	return 0;
 }
 
+static void meson_pcie_stop_link(struct dw_pcie *pci)
+{
+	struct meson_pcie *mp = to_meson_pcie(pci);
+
+	meson_pcie_ltssm_disable(mp);
+	gpiod_set_value_cansleep(mp->reset_gpio, 1);
+}
+
 static int meson_pcie_rd_own_conf(struct pci_bus *bus, u32 devfn,
 				  int where, int size, u32 *val)
 {
@@ -350,10 +440,40 @@ static struct pci_ops meson_pci_ops = {
 static bool meson_pcie_link_up(struct dw_pcie *pci)
 {
 	struct meson_pcie *mp = to_meson_pcie(pci);
-	u32 state12;
+	struct device *dev = pci->dev;
+	u32 speed_okay = 0;
+	u32 cnt = 0;
+	u32 state12, state17, smlh_up, ltssm_up, rdlh_up;
 
-	state12 = meson_cfg_readl(mp, PCIE_CFG_STATUS12);
-	return IS_SMLH_LINK_UP(state12) && IS_RDLH_LINK_UP(state12);
+	do {
+		state12 = meson_cfg_readl(mp, PCIE_CFG_STATUS12);
+		state17 = meson_cfg_readl(mp, PCIE_CFG_STATUS17);
+		smlh_up = IS_SMLH_LINK_UP(state12);
+		rdlh_up = IS_RDLH_LINK_UP(state12);
+		ltssm_up = IS_LTSSM_UP(state12);
+
+		if (PM_CURRENT_STATE(state17) < PCIE_GEN3)
+			speed_okay = 1;
+
+		if (smlh_up)
+			dev_dbg(dev, "smlh_link_up is on\n");
+		if (rdlh_up)
+			dev_dbg(dev, "rdlh_link_up is on\n");
+		if (ltssm_up)
+			dev_dbg(dev, "ltssm_up is on\n");
+		if (speed_okay)
+			dev_dbg(dev, "speed_okay\n");
+
+		if (smlh_up && rdlh_up && ltssm_up && speed_okay)
+			return true;
+
+		cnt += WAIT_LINKUP_INTERVAL;
+
+		udelay(WAIT_LINKUP_INTERVAL);
+	} while (cnt < WAIT_LINKUP_TIMEOUT);
+
+	dev_err(dev, "error: wait linkup timeout\n");
+	return false;
 }
 
 static int meson_pcie_host_init(struct dw_pcie_rp *pp)
@@ -376,36 +496,15 @@ static const struct dw_pcie_host_ops meson_pcie_host_ops = {
 static const struct dw_pcie_ops dw_pcie_ops = {
 	.link_up = meson_pcie_link_up,
 	.start_link = meson_pcie_start_link,
+	.stop_link = meson_pcie_stop_link,
 };
 
-static int meson_pcie_probe(struct platform_device *pdev)
+static int meson_pcie_setup(struct platform_device *pdev, struct meson_pcie *mp)
 {
 	struct device *dev = &pdev->dev;
-	struct dw_pcie *pci;
-	struct meson_pcie *mp;
 	int ret;
 
-	mp = devm_kzalloc_obj(dev, *mp);
-	if (!mp)
-		return -ENOMEM;
-
-	pci = &mp->pci;
-	pci->dev = dev;
-	pci->ops = &dw_pcie_ops;
-	pci->pp.ops = &meson_pcie_host_ops;
-	pci->num_lanes = 1;
-
-	mp->phy = devm_phy_get(dev, "pcie");
-	if (IS_ERR(mp->phy)) {
-		dev_err(dev, "get phy failed, %pe\n", mp->phy);
-		return PTR_ERR(mp->phy);
-	}
-
-	mp->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
-	if (IS_ERR(mp->reset_gpio)) {
-		dev_err(dev, "get reset gpio failed\n");
-		return PTR_ERR(mp->reset_gpio);
-	}
+	mp->pci.pp.suspend_poweroff = true;
 
 	ret = meson_pcie_get_resets(mp);
 	if (ret) {
@@ -437,6 +536,341 @@ static int meson_pcie_probe(struct platform_device *pdev)
 		goto err_phy;
 	}
 
+	return 0;
+
+err_phy:
+	meson_pcie_power_off(mp);
+	return ret;
+}
+
+/*
+ * The root port reports errors and link bandwidth changes on lines of their
+ * own, while the PCI core knows one interrupt per port. Combine the lines into
+ * one level interrupt for the port. The INTx interrupts of the devices behind
+ * the port have another line, which the interrupt-map describes.
+ */
+static const char * const meson_a9_port_irq_names[A9_NUM_PORT_IRQS] = {
+	"aer", "bw_mg",
+};
+
+static struct lock_class_key meson_a9_port_irq_lock_class;
+static struct lock_class_key meson_a9_port_irq_request_class;
+
+static void meson_a9_port_irq_mask(struct irq_data *d)
+{
+	struct meson_pcie *mp = irq_data_get_irq_chip_data(d);
+	int i;
+
+	for (i = 0; i < mp->num_port_irqs; i++)
+		disable_irq_nosync(mp->port_irqs[i]);
+}
+
+static void meson_a9_port_irq_unmask(struct irq_data *d)
+{
+	struct meson_pcie *mp = irq_data_get_irq_chip_data(d);
+	int i;
+
+	for (i = 0; i < mp->num_port_irqs; i++)
+		enable_irq(mp->port_irqs[i]);
+}
+
+static struct irq_chip meson_a9_port_irq_chip = {
+	.name = "A9 PCIe port",
+	.irq_mask = meson_a9_port_irq_mask,
+	.irq_unmask = meson_a9_port_irq_unmask,
+	.flags = IRQCHIP_SKIP_SET_WAKE,
+};
+
+static int meson_a9_port_irq_map(struct irq_domain *domain, unsigned int irq,
+				 irq_hw_number_t hwirq)
+{
+	/* Masking takes the lock of the parent interrupts. */
+	irq_set_lockdep_class(irq, &meson_a9_port_irq_lock_class,
+			      &meson_a9_port_irq_request_class);
+	irq_set_chip_and_handler(irq, &meson_a9_port_irq_chip,
+				 handle_level_irq);
+	irq_set_chip_data(irq, domain->host_data);
+
+	return 0;
+}
+
+static const struct irq_domain_ops meson_a9_port_irq_domain_ops = {
+	.map = meson_a9_port_irq_map,
+};
+
+static irqreturn_t meson_a9_port_irq_handler(int irq, void *data)
+{
+	struct meson_pcie *mp = data;
+
+	generic_handle_domain_irq(mp->port_irq_domain, 0);
+
+	return IRQ_HANDLED;
+}
+
+static void meson_a9_port_irq_domain_remove(void *data)
+{
+	struct meson_pcie *mp = data;
+
+	irq_dispose_mapping(mp->port_virq);
+	irq_domain_remove(mp->port_irq_domain);
+}
+
+static int meson_a9_pcie_init_port_irq(struct platform_device *pdev,
+				       struct meson_pcie *mp)
+{
+	struct device *dev = &pdev->dev;
+	int i, irq, ret;
+
+	for (i = 0; i < A9_NUM_PORT_IRQS; i++) {
+		irq = platform_get_irq_byname_optional(pdev,
+						meson_a9_port_irq_names[i]);
+		if (irq == -ENXIO)
+			break;
+		if (irq < 0)
+			return irq;
+		mp->port_irqs[i] = irq;
+	}
+
+	/* An older device tree has neither: leave the port to interrupt-map */
+	if (i < A9_NUM_PORT_IRQS) {
+		dev_warn(dev, "no port interrupts, errors are not reported\n");
+		return 0;
+	}
+
+	mp->port_irq_domain = irq_domain_create_linear(dev_fwnode(dev), 1,
+						&meson_a9_port_irq_domain_ops,
+						mp);
+	if (!mp->port_irq_domain)
+		return -ENOMEM;
+
+	mp->port_virq = irq_create_mapping(mp->port_irq_domain, 0);
+	ret = devm_add_action_or_reset(dev, meson_a9_port_irq_domain_remove,
+				       mp);
+	if (ret)
+		return ret;
+	if (!mp->port_virq)
+		return -ENOMEM;
+
+	/* The lines stay off until somebody requests the port interrupt. */
+	for (i = 0; i < A9_NUM_PORT_IRQS; i++) {
+		ret = devm_request_irq(dev, mp->port_irqs[i],
+				       meson_a9_port_irq_handler,
+				       IRQF_NO_AUTOEN | IRQF_NO_THREAD,
+				       meson_a9_port_irq_names[i], mp);
+		if (ret)
+			return ret;
+	}
+	mp->num_port_irqs = A9_NUM_PORT_IRQS;
+
+	return 0;
+}
+
+static int meson_a9_pcie_setup(struct platform_device *pdev,
+			       struct meson_pcie *mp)
+{
+	struct device *dev = &pdev->dev;
+	struct clk_bulk_data *clks;
+	u32 lanes = 1;
+	int i, ret;
+
+	ret = meson_pcie_get_mems(pdev, mp);
+	if (ret)
+		return ret;
+
+	ret = meson_a9_pcie_init_port_irq(pdev, mp);
+	if (ret)
+		return dev_err_probe(dev, ret, "no port interrupt\n");
+
+	ret = devm_regulator_get_enable_optional(dev, "vpcie3v3");
+	if (ret && ret != -ENODEV)
+		return dev_err_probe(dev, ret, "no slot supply\n");
+
+	/* Rates come from assigned-clock-rates. */
+	ret = devm_clk_bulk_get_all_enabled(dev, &clks);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "no clocks\n");
+
+	for (i = 0; i < A9_NUM_RESETS; i++) {
+		mp->a9_resets[i] =
+			devm_reset_control_get_exclusive_by_index(dev, i);
+		if (IS_ERR(mp->a9_resets[i]))
+			return dev_err_probe(dev, PTR_ERR(mp->a9_resets[i]),
+					     "no reset %d\n", i);
+
+		ret = reset_control_assert(mp->a9_resets[i]);
+		if (ret)
+			return ret;
+	}
+
+	/* The PHY splits its two lanes unless the link uses both. */
+	of_property_read_u32(dev->of_node, "num-lanes", &lanes);
+	phy_set_bus_width(mp->phy, lanes);
+
+	/*
+	 * The controller leaves reset after the PHY does and before the PHY is
+	 * set up, as in the vendor driver.
+	 */
+	ret = phy_init(mp->phy);
+	if (ret)
+		return dev_err_probe(dev, ret, "PHY init failed\n");
+
+	for (i = 0; i < A9_NUM_RESETS; i++) {
+		ret = reset_control_deassert(mp->a9_resets[i]);
+		if (ret)
+			goto err_exit;
+		usleep_range(10, 20);
+	}
+
+	ret = phy_power_on(mp->phy);
+	if (ret) {
+		dev_err(dev, "PHY power on failed, %d\n", ret);
+		goto err_exit;
+	}
+
+	return 0;
+
+err_exit:
+	phy_exit(mp->phy);
+	return ret;
+}
+
+static int meson_a9_pcie_map_irq(const struct pci_dev *pdev, u8 slot, u8 pin)
+{
+	struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
+	struct meson_pcie *mp = dev_get_drvdata(bridge->dev.parent);
+
+	if (pci_is_root_bus(pdev->bus) && mp->port_virq)
+		return mp->port_virq;
+
+	return of_irq_parse_and_map_pci(pdev, slot, pin);
+}
+
+/* L0s causes receiver errors and replay time-outs here, so do not offer it */
+static void meson_a9_pcie_clear_l0s(struct dw_pcie *pci)
+{
+	u8 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	u32 val;
+
+	dw_pcie_dbi_ro_wr_en(pci);
+	val = dw_pcie_readl_dbi(pci, offset + PCI_EXP_LNKCAP);
+	val &= ~PCI_EXP_LNKCAP_ASPM_L0S;
+	dw_pcie_writel_dbi(pci, offset + PCI_EXP_LNKCAP, val);
+	dw_pcie_dbi_ro_wr_dis(pci);
+}
+
+static int meson_a9_pcie_host_init(struct dw_pcie_rp *pp)
+{
+	struct meson_pcie *mp = to_meson_pcie(to_dw_pcie_from_pp(pp));
+	u32 val;
+
+	pp->bridge->map_irq = meson_a9_pcie_map_irq;
+
+	meson_a9_pcie_clear_l0s(&mp->pci);
+
+	val = meson_cfg_readl(mp, A9_PCIE_CFG0);
+	val &= ~(A9_APP_LTSSM_ENABLE | A9_DEVICE_TYPE);
+	val |= FIELD_PREP(A9_DEVICE_TYPE, A9_DEVICE_TYPE_RC);
+	meson_cfg_writel(mp, val, A9_PCIE_CFG0);
+
+	meson_set_max_payload(mp, A9_MAX_PAYLOAD_SIZE);
+	meson_set_max_rd_req_size(mp, MAX_READ_REQ_SIZE);
+
+	return 0;
+}
+
+static int meson_a9_pcie_start_link(struct dw_pcie *pci)
+{
+	struct meson_pcie *mp = to_meson_pcie(pci);
+	u32 val;
+
+	val = meson_cfg_readl(mp, A9_PCIE_CFG0);
+	meson_cfg_writel(mp, val | A9_APP_LTSSM_ENABLE, A9_PCIE_CFG0);
+
+	/* The reference clock runs since the PHY was set up. */
+	gpiod_set_value_cansleep(mp->reset_gpio, 1);
+	msleep(PCIE_T_PVPERL_MS);
+	gpiod_set_value_cansleep(mp->reset_gpio, 0);
+
+	return 0;
+}
+
+static void meson_a9_pcie_stop_link(struct dw_pcie *pci)
+{
+	struct meson_pcie *mp = to_meson_pcie(pci);
+	u32 val;
+
+	val = meson_cfg_readl(mp, A9_PCIE_CFG0);
+	meson_cfg_writel(mp, val & ~A9_APP_LTSSM_ENABLE, A9_PCIE_CFG0);
+
+	gpiod_set_value_cansleep(mp->reset_gpio, 1);
+}
+
+static bool meson_a9_pcie_link_up(struct dw_pcie *pci)
+{
+	u32 up = A9_SMLH_LINK_UP | A9_RDLH_LINK_UP;
+
+	/* Not the LTSSM state: that leaves L0 while the link saves power. */
+	return (meson_cfg_readl(to_meson_pcie(pci), A9_PCIE_STATUS) & up) == up;
+}
+
+static const struct dw_pcie_host_ops meson_a9_pcie_host_ops = {
+	.init = meson_a9_pcie_host_init,
+};
+
+static const struct dw_pcie_ops meson_a9_dw_pcie_ops = {
+	.link_up = meson_a9_pcie_link_up,
+	.start_link = meson_a9_pcie_start_link,
+	.stop_link = meson_a9_pcie_stop_link,
+};
+
+static const struct meson_pcie_data meson_axg_pcie_data = {
+	.ops = &dw_pcie_ops,
+	.host_ops = &meson_pcie_host_ops,
+	.setup = meson_pcie_setup,
+};
+
+static const struct meson_pcie_data meson_a9_pcie_data = {
+	.ops = &meson_a9_dw_pcie_ops,
+	.host_ops = &meson_a9_pcie_host_ops,
+	.setup = meson_a9_pcie_setup,
+};
+
+static int meson_pcie_probe(struct platform_device *pdev)
+{
+	const struct meson_pcie_data *data;
+	struct device *dev = &pdev->dev;
+	struct dw_pcie *pci;
+	struct meson_pcie *mp;
+	int ret;
+
+	mp = devm_kzalloc_obj(dev, *mp);
+	if (!mp)
+		return -ENOMEM;
+
+	data = device_get_match_data(dev);
+
+	pci = &mp->pci;
+	pci->dev = dev;
+	pci->ops = data->ops;
+	pci->pp.ops = data->host_ops;
+	pci->num_lanes = 1;
+
+	mp->phy = devm_phy_get(dev, "pcie");
+	if (IS_ERR(mp->phy)) {
+		dev_err(dev, "get phy failed, %pe\n", mp->phy);
+		return PTR_ERR(mp->phy);
+	}
+
+	mp->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(mp->reset_gpio)) {
+		dev_err(dev, "get reset gpio failed\n");
+		return PTR_ERR(mp->reset_gpio);
+	}
+
+	ret = data->setup(pdev, mp);
+	if (ret)
+		return ret;
+
 	platform_set_drvdata(pdev, mp);
 
 	ret = dw_pcie_host_init(&pci->pp);
@@ -460,12 +894,109 @@ static void meson_pcie_remove(struct platform_device *pdev)
 	meson_pcie_power_off(mp);
 }
 
+static void meson_pcie_shutdown(struct platform_device *pdev)
+{
+	struct meson_pcie *mp = platform_get_drvdata(pdev);
+
+	/*
+	 * The PCI devices are children of this one, so their drivers have shut
+	 * them down already.
+	 */
+	dw_pcie_stop_link(&mp->pci);
+}
+
+static int meson_pcie_suspend_noirq(struct device *dev)
+{
+	struct meson_pcie *mp = dev_get_drvdata(dev);
+	u32 state12;
+
+	if (!mp->cfg_base || mp->pci.suspended)
+		return 0;
+
+	/*
+	 * AXG/G12 PCIe cuts RC power during suspend and has no DT msg resource
+	 * or hardware PME_Turn_Off bit, so dw_pcie_suspend_noirq() would fail
+	 * with -ENOSPC when a link is up. Unconditionally stop LTSSM + assert
+	 * PERST#, gate clocks, and power down the PHY (matching BSP v2 host).
+	 */
+	state12 = meson_cfg_readl(mp, PCIE_CFG_STATUS12);
+	mp->link_up_before_suspend = IS_SMLH_LINK_UP(state12) &&
+				     IS_RDLH_LINK_UP(state12) &&
+				     IS_LTSSM_UP(state12);
+	meson_pcie_stop_link(&mp->pci);
+	meson_pcie_disable_clocks(mp);
+	meson_pcie_power_off(mp);
+	mp->pci.suspended = true;
+
+	return 0;
+}
+
+static int meson_pcie_resume_noirq(struct device *dev)
+{
+	struct meson_pcie *mp = dev_get_drvdata(dev);
+	struct dw_pcie *pci = &mp->pci;
+	int ret;
+
+	if (!mp->cfg_base || !pci->suspended)
+		return 0;
+
+	ret = meson_pcie_power_on(mp);
+	if (ret)
+		return ret;
+
+	ret = meson_pcie_reset(mp);
+	if (ret)
+		goto err_power_off;
+
+	ret = meson_pcie_enable_clocks(mp);
+	if (ret)
+		goto err_power_off;
+
+	ret = meson_pcie_host_init(&pci->pp);
+	if (ret)
+		goto err_disable_clks;
+
+	dw_pcie_setup_rc(&pci->pp);
+
+	ret = meson_pcie_start_link(pci);
+	if (ret)
+		goto err_disable_clks;
+
+	if (mp->link_up_before_suspend) {
+		ret = dw_pcie_wait_for_link(pci);
+		if (ret)
+			goto err_stop_link;
+	}
+
+	pci->suspended = false;
+
+	return 0;
+
+err_stop_link:
+	meson_pcie_stop_link(pci);
+err_disable_clks:
+	meson_pcie_disable_clocks(mp);
+err_power_off:
+	meson_pcie_power_off(mp);
+	return ret;
+}
+
+static const struct dev_pm_ops meson_pcie_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(meson_pcie_suspend_noirq,
+				  meson_pcie_resume_noirq)
+};
 static const struct of_device_id meson_pcie_of_match[] = {
 	{
+		.compatible = "amlogic,a9-pcie",
+		.data = &meson_a9_pcie_data,
+	},
+	{
 		.compatible = "amlogic,axg-pcie",
+		.data = &meson_axg_pcie_data,
 	},
 	{
 		.compatible = "amlogic,g12a-pcie",
+		.data = &meson_axg_pcie_data,
 	},
 	{},
 };
@@ -474,9 +1005,11 @@ MODULE_DEVICE_TABLE(of, meson_pcie_of_match);
 static struct platform_driver meson_pcie_driver = {
 	.probe = meson_pcie_probe,
 	.remove = meson_pcie_remove,
+	.shutdown = meson_pcie_shutdown,
 	.driver = {
 		.name = "meson-pcie",
 		.of_match_table = meson_pcie_of_match,
+		.pm = pm_sleep_ptr(&meson_pcie_pm_ops),
 	},
 };
 

@@ -1754,8 +1754,8 @@ static int iwl_fill_data_tbs(struct iwl_trans *trans, struct sk_buff *skb,
 }
 
 #ifdef CONFIG_INET
-static void *iwl_pcie_get_page_hdr(struct iwl_trans *trans,
-				   size_t len, struct sk_buff *skb)
+static void *__iwl_pcie_get_page_hdr(struct iwl_trans *trans,
+				     size_t len, struct sk_buff *skb)
 {
 	struct iwl_trans_pcie *trans_pcie = IWL_TRANS_GET_PCIE_TRANS(trans);
 	struct iwl_tso_hdr_page *p = this_cpu_ptr(trans_pcie->txqs.tso_hdr_page);
@@ -1822,6 +1822,19 @@ out:
 	p->pos += len;
 
 	return ret;
+}
+
+static void *iwl_pcie_get_page_hdr(struct iwl_trans *trans,
+				   size_t len, struct sk_buff *skb)
+{
+	struct iwl_trans_pcie *trans_pcie = IWL_TRANS_GET_PCIE_TRANS(trans);
+	void *hdr;
+
+	local_lock_nested_bh(&trans_pcie->txqs.tso_hdr_page->bh_lock);
+	hdr = __iwl_pcie_get_page_hdr(trans, len, skb);
+	local_unlock_nested_bh(&trans_pcie->txqs.tso_hdr_page->bh_lock);
+
+	return hdr;
 }
 
 /**

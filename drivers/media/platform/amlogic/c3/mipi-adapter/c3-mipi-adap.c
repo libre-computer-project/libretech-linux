@@ -73,11 +73,13 @@ enum {
 #define CSI2_CLK_RESET_CLK_ENABLE_MASK			BIT(1)
 #define CSI2_CLK_RESET_CLK_ENABLE_EN			BIT(1)
 #define CSI2_CLK_RESET_CLK_ENABLE_DIS			(0 << 1)
+#define CSI2_CLK_RESET_AUTO_GATE_DIS			BIT(2) /* A9 */
 
 #define CSI2_GEN_CTRL0					ADAP_REG_F(0x04)
 #define CSI2_GEN_CTRL0_VC0_MASK				BIT(0)
 #define CSI2_GEN_CTRL0_VC0_EN				BIT(0)
 #define CSI2_GEN_CTRL0_VC0_DIS				(0 << 0)
+#define CSI2_GEN_CTRL0_VC_ALL				GENMASK(3, 0)
 #define CSI2_GEN_CTRL0_ENABLE_PACKETS_MASK		GENMASK(20, 16)
 #define CSI2_GEN_CTRL0_ENABLE_PACKETS_RAW		BIT(16)
 #define CSI2_GEN_CTRL0_ENABLE_PACKETS_YUV		(2 << 16)
@@ -105,6 +107,8 @@ enum {
 #define CSI2_VC_MODE_HS_ISP_SEL_VC_1			(2 << 20)
 #define CSI2_VC_MODE_HS_ISP_SEL_VC_2			(4 << 20)
 #define CSI2_VC_MODE_HS_ISP_SEL_VC_3			(8 << 20)
+#define CSI2_VC_MODE_VS_MEM_SEL_VC_MASK			GENMASK(27, 24)
+#define CSI2_VC_MODE_VS_NONE_PIX_VC_MASK		GENMASK(31, 28)
 
 /* C3 MIPI adapter READER register */
 #define MIPI_ADAPT_DDR_RD0_CNTL0			ADAP_REG_R(0x00)
@@ -165,6 +169,8 @@ enum {
 #define MIPI_ADAP_MIN_WIDTH		160
 #define MIPI_ADAP_MAX_HEIGHT		2240
 #define MIPI_ADAP_MIN_HEIGHT		120
+#define A9_MIPI_ADAP_MAX_WIDTH		8192
+#define A9_MIPI_ADAP_MAX_HEIGHT		6144
 #define MIPI_ADAP_DEFAULT_WIDTH		1920
 #define MIPI_ADAP_DEFAULT_HEIGHT	1080
 #define MIPI_ADAP_DEFAULT_FMT		MEDIA_BUS_FMT_SRGGB10_1X10
@@ -176,15 +182,28 @@ enum {
 	C3_MIPI_ADAP_PAD_MAX
 };
 
+struct c3_adap_device;
+
 /*
  * struct c3_adap_info - mipi adapter information
  *
  * @clocks: array of mipi adapter clock names
  * @clock_num: actual clock number
+ * @max_width: largest frame width
+ * @max_height: largest frame height
+ * @frontend_only: the adapter has no top and reader registers
+ * @start: set the adapter up for a frame format and start it
+ * @stop: stop the adapter, optional
  */
 struct c3_adap_info {
 	char *clocks[MIPI_ADAP_CLOCK_NUM_MAX];
 	u32 clock_num;
+	u32 max_width;
+	u32 max_height;
+	bool frontend_only;
+	void (*start)(struct c3_adap_device *adap,
+		      struct v4l2_mbus_framefmt *fmt);
+	void (*stop)(struct c3_adap_device *adap);
 };
 
 /*
@@ -434,6 +453,63 @@ static void c3_mipi_adap_cfg_alig(struct c3_adap_device *adap,
 				 MIPI_ADAPT_ALIG_CNTL8_START_EN);
 }
 
+static void c3_mipi_adap_start(struct c3_adap_device *adap,
+			       struct v4l2_mbus_framefmt *fmt)
+{
+	c3_mipi_adap_cfg_top(adap);
+	c3_mipi_adap_cfg_frontend(adap, fmt);
+	c3_mipi_adap_cfg_rd0(adap);
+	c3_mipi_adap_cfg_pixel0(adap, fmt);
+	c3_mipi_adap_cfg_alig(adap, fmt);
+}
+
+static void a9_mipi_adap_reset(struct c3_adap_device *adap)
+{
+	c3_mipi_adap_update_bits(adap, CSI2_CLK_RESET,
+				 CSI2_CLK_RESET_SW_RESET_MASK,
+				 CSI2_CLK_RESET_SW_RESET_APPLY);
+	c3_mipi_adap_update_bits(adap, CSI2_CLK_RESET,
+				 CSI2_CLK_RESET_SW_RESET_MASK,
+				 CSI2_CLK_RESET_SW_RESET_RELEASE);
+	c3_mipi_adap_update_bits(adap, CSI2_CLK_RESET,
+				 CSI2_CLK_RESET_CLK_ENABLE_MASK,
+				 CSI2_CLK_RESET_CLK_ENABLE_EN);
+	c3_mipi_adap_update_bits(adap, CSI2_CLK_RESET,
+				 CSI2_CLK_RESET_AUTO_GATE_DIS,
+				 CSI2_CLK_RESET_AUTO_GATE_DIS);
+}
+
+/*
+ * The A9 adapter passes the pixels straight to the ISP: it has no reader,
+ * pixel or alignment stage, and it learns the frame size from the data.
+ */
+static void a9_mipi_adap_start(struct c3_adap_device *adap,
+			       struct v4l2_mbus_framefmt *fmt)
+{
+	u32 vc_mode = CSI2_VC_MODE_VS_ISP_SEL_VC_MASK |
+		      CSI2_VC_MODE_HS_ISP_SEL_VC_MASK |
+		      CSI2_VC_MODE_VS_MEM_SEL_VC_MASK |
+		      CSI2_VC_MODE_VS_NONE_PIX_VC_MASK;
+
+	a9_mipi_adap_reset(adap);
+
+	/* Take the frame and line signals from all virtual channels */
+	c3_mipi_adap_update_bits(adap, CSI2_VC_MODE, vc_mode, vc_mode);
+
+	/* Receive RAW packets on all virtual channels */
+	c3_mipi_adap_update_bits(adap, CSI2_GEN_CTRL0,
+				 CSI2_GEN_CTRL0_ENABLE_PACKETS_MASK |
+				 CSI2_GEN_CTRL0_VC_ALL,
+				 CSI2_GEN_CTRL0_ENABLE_PACKETS_RAW |
+				 CSI2_GEN_CTRL0_VC_ALL);
+}
+
+static void a9_mipi_adap_stop(struct c3_adap_device *adap)
+{
+	a9_mipi_adap_reset(adap);
+	c3_mipi_adap_update_bits(adap, CSI2_GEN_CTRL0, CSI2_GEN_CTRL0_VC_ALL, 0);
+}
+
 /* V4L2 subdev operations */
 
 static int c3_mipi_adap_enable_streams(struct v4l2_subdev *sd,
@@ -459,11 +535,7 @@ static int c3_mipi_adap_enable_streams(struct v4l2_subdev *sd,
 
 	fmt = v4l2_subdev_state_get_format(state, C3_MIPI_ADAP_PAD_SINK);
 
-	c3_mipi_adap_cfg_top(adap);
-	c3_mipi_adap_cfg_frontend(adap, fmt);
-	c3_mipi_adap_cfg_rd0(adap);
-	c3_mipi_adap_cfg_pixel0(adap, fmt);
-	c3_mipi_adap_cfg_alig(adap, fmt);
+	adap->info->start(adap, fmt);
 
 	ret = v4l2_subdev_enable_streams(src_sd, adap->src_pad->index, BIT(0));
 	if (ret) {
@@ -480,6 +552,9 @@ static int c3_mipi_adap_disable_streams(struct v4l2_subdev *sd,
 {
 	struct c3_adap_device *adap = v4l2_get_subdevdata(sd);
 	struct v4l2_subdev *src_sd;
+
+	if (adap->info->stop)
+		adap->info->stop(adap);
 
 	if (adap->src_pad) {
 		src_sd = media_entity_to_v4l2_subdev(adap->src_pad->entity);
@@ -525,6 +600,7 @@ static int c3_mipi_adap_set_fmt(struct v4l2_subdev *sd,
 				struct v4l2_subdev_state *state,
 				struct v4l2_subdev_format *format)
 {
+	struct c3_adap_device *adap = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt *fmt;
 	const struct c3_adap_pix_format *pix_format;
 
@@ -538,9 +614,9 @@ static int c3_mipi_adap_set_fmt(struct v4l2_subdev *sd,
 	fmt = v4l2_subdev_state_get_format(state, format->pad);
 	fmt->code = pix_format->code;
 	fmt->width = clamp_t(u32, format->format.width,
-			     MIPI_ADAP_MIN_WIDTH, MIPI_ADAP_MAX_WIDTH);
+			     MIPI_ADAP_MIN_WIDTH, adap->info->max_width);
 	fmt->height = clamp_t(u32, format->format.height,
-			      MIPI_ADAP_MIN_HEIGHT, MIPI_ADAP_MAX_HEIGHT);
+			      MIPI_ADAP_MIN_HEIGHT, adap->info->max_height);
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
 	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
 	fmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
@@ -735,13 +811,16 @@ static int c3_mipi_adap_ioremap_resource(struct c3_adap_device *adap)
 	struct device *dev = adap->dev;
 	struct platform_device *pdev = to_platform_device(dev);
 
-	adap->top = devm_platform_ioremap_resource_byname(pdev, "top");
-	if (IS_ERR(adap->top))
-		return PTR_ERR(adap->top);
-
 	adap->fd = devm_platform_ioremap_resource_byname(pdev, "fd");
 	if (IS_ERR(adap->fd))
 		return PTR_ERR(adap->fd);
+
+	if (adap->info->frontend_only)
+		return 0;
+
+	adap->top = devm_platform_ioremap_resource_byname(pdev, "top");
+	if (IS_ERR(adap->top))
+		return PTR_ERR(adap->top);
 
 	adap->rd = devm_platform_ioremap_resource_byname(pdev, "rd");
 	if (IS_ERR(adap->rd))
@@ -814,13 +893,29 @@ static void c3_mipi_adap_remove(struct platform_device *pdev)
 
 static const struct c3_adap_info c3_mipi_adap_info = {
 	.clocks = {"vapb", "isp0"},
-	.clock_num = 2
+	.clock_num = 2,
+	.max_width = MIPI_ADAP_MAX_WIDTH,
+	.max_height = MIPI_ADAP_MAX_HEIGHT,
+	.start = c3_mipi_adap_start,
+};
+
+static const struct c3_adap_info a9_mipi_adap_info = {
+	.clocks = {"vapb", "isp0"},
+	.clock_num = 2,
+	.max_width = A9_MIPI_ADAP_MAX_WIDTH,
+	.max_height = A9_MIPI_ADAP_MAX_HEIGHT,
+	.frontend_only = true,
+	.start = a9_mipi_adap_start,
+	.stop = a9_mipi_adap_stop,
 };
 
 static const struct of_device_id c3_mipi_adap_of_match[] = {
 	{
 		.compatible = "amlogic,c3-mipi-adapter",
 		.data = &c3_mipi_adap_info
+	}, {
+		.compatible = "amlogic,a9-mipi-adapter",
+		.data = &a9_mipi_adap_info,
 	},
 	{ },
 };

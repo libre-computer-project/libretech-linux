@@ -13,6 +13,7 @@
 #ifndef __PINCTRL_SAMSUNG_H
 #define __PINCTRL_SAMSUNG_H
 
+#include <linux/clk.h>
 #include <linux/pinctrl/pinctrl.h>
 #include <linux/pinctrl/pinmux.h>
 #include <linux/pinctrl/pinconf.h>
@@ -342,6 +343,22 @@ struct samsung_pinctrl_drv_data {
 	void (*suspend)(struct samsung_pin_bank *bank);
 	void (*resume)(struct samsung_pin_bank *bank);
 };
+
+/*
+ * clk_enable() and clk_disable() take a spinlock_t, which sleeps on PREEMPT_RT,
+ * and the irq_chip callbacks need the clock with the irq descriptor lock held.
+ * There the clock stays enabled from probe on.
+ */
+static inline int samsung_pclk_enable(struct samsung_pinctrl_drv_data *drvdata)
+{
+	return IS_ENABLED(CONFIG_PREEMPT_RT) ? 0 : clk_enable(drvdata->pclk);
+}
+
+static inline void samsung_pclk_disable(struct samsung_pinctrl_drv_data *drvdata)
+{
+	if (!IS_ENABLED(CONFIG_PREEMPT_RT))
+		clk_disable(drvdata->pclk);
+}
 
 /**
  * struct samsung_pinctrl_of_match_data: OF match device specific configuration data.

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_MEDIATEK_ISP_DIP
+	tristate "MediaTek MT8183 DIP (ISP 5.0 image processing) driver"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on VIDEO_DEV
+	depends on OF
+	depends on MTK_SCP
+	depends on VIDEO_MEDIATEK_MDP3
+	select MEDIA_CONTROLLER
+	select MEDIA_CONTROLLER_REQUEST_API
+	select VIDEO_V4L2_SUBDEV_API
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Memory-to-memory image processing on the MT8183: raw to YUV with up
+	  to two scaled outputs. SCP firmware builds the register program for
+	  each frame, and MDP3 runs it, fed by the ISP over the direct link.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk_dip.

@@ -606,7 +606,7 @@ static irqreturn_t rzg3s_pcie_msi_irq(int irq, void *data)
 	for_each_set_bit(bit, bitmap, RZG3S_PCI_MSI_INT_NR) {
 		int ret;
 
-		ret = generic_handle_domain_irq(msi->domain, bit);
+		ret = generic_handle_domain_irq_safe(msi->domain, bit);
 		if (ret) {
 			u8 reg_bit = bit % RZG3S_PCI_MSI_INT_PER_REG;
 			u8 reg_id = bit / RZG3S_PCI_MSI_INT_PER_REG;

@@ -169,6 +169,13 @@ void vgic_put_irq(struct kvm *kvm, struct vgic_irq *irq)
 	struct vgic_dist *dist = &kvm->arch.vgic;
 	unsigned long flags;
 
+	/* xa_lock sleeps on PREEMPT_RT: leave a dead LPI to the irq_work */
+	if (IS_ENABLED(CONFIG_PREEMPT_RT) && !preemptible()) {
+		if (__vgic_put_irq(kvm, irq))
+			irq_work_queue(&dist->lpi_release_work);
+		return;
+	}
+
 	/*
 	 * Normally the lock is only taken when the refcount drops to 0.
 	 * Acquire/release it early on lockdep kernels to make locking issues
@@ -194,6 +201,12 @@ static void vgic_release_deleted_lpis(struct kvm *kvm)
 	unsigned long flags, intid;
 	struct vgic_irq *irq;
 
+	/* As in vgic_put_irq() */
+	if (IS_ENABLED(CONFIG_PREEMPT_RT) && !preemptible()) {
+		irq_work_queue(&dist->lpi_release_work);
+		return;
+	}
+
 	xa_lock_irqsave(&dist->lpi_xa, flags);
 
 	xa_for_each(&dist->lpi_xa, intid, irq) {
@@ -202,6 +215,12 @@ static void vgic_release_deleted_lpis(struct kvm *kvm)
 	}
 
 	xa_unlock_irqrestore(&dist->lpi_xa, flags);
+}
+
+/* Runs in a thread on PREEMPT_RT, the only place that queues it */
+void vgic_release_lpis_work(struct irq_work *work)
+{
+	vgic_release_deleted_lpis(container_of(work, struct kvm, arch.vgic.lpi_release_work));
 }
 
 void vgic_flush_pending_lpis(struct kvm_vcpu *vcpu)
@@ -407,7 +426,7 @@ static bool vgic_validate_injection(struct vgic_irq *irq, bool level, void *owne
 	return false;
 }
 
-static bool vgic_model_needs_bcst_kick(struct kvm *kvm)
+bool vgic_model_needs_bcst_kick(struct kvm *kvm)
 {
 	/*
 	 * A GICv3 (or GICv3-like) system exposing a GICv3 to the guest
@@ -422,6 +441,34 @@ static bool vgic_model_needs_bcst_kick(struct kvm *kvm)
 }
 
 /*
+ * As long as an SPI is on an ap_list, any vCPU may deactivate it, and all of
+ * them have to trap that. Bits 1 and up of active_spis count these SPIs, bit 0
+ * says that no vCPU runs without the trap any more. Call this before the SPI
+ * is queued, so that no vCPU can take it earlier, and with interrupts on.
+ */
+static void vgic_get_active_spi(struct kvm *kvm)
+{
+	atomic_t *spis = &kvm->arch.vgic.active_spis;
+
+	if (atomic_add_return(2, spis) & 1)
+		return;
+
+	/* A vCPU that another request already made leave may not have left yet */
+	kvm_make_all_cpus_request(kvm, KVM_REQ_IRQ_PENDING | KVM_REQUEST_WAIT);
+	atomic_fetch_or(1, spis);
+}
+
+static void vgic_put_active_spi(struct kvm *kvm)
+{
+	atomic_t *spis = &kvm->arch.vgic.active_spis;
+	int old = atomic_read(spis);
+
+	/* The last one also clears bit 0 */
+	while (!atomic_try_cmpxchg(spis, &old, old <= 3 ? 0 : old - 2))
+		;
+}
+
+/*
  * Check whether an IRQ needs to (and can) be queued to a VCPU's ap list.
  * Do the queuing if necessary, taking the right locks in the right order.
  * Returns true when the IRQ was queued, false otherwise.
@@ -432,8 +479,9 @@ static bool vgic_model_needs_bcst_kick(struct kvm *kvm)
 bool vgic_queue_irq_unlock(struct kvm *kvm, struct vgic_irq *irq,
 			   unsigned long flags) __releases(&irq->irq_lock)
 {
+	bool needs_traps = vgic_model_needs_bcst_kick(kvm) && vgic_valid_spi(kvm, irq->intid);
 	struct kvm_vcpu *vcpu;
-	bool bcast;
+	bool counted = false;
 
 	lockdep_assert_held(&irq->irq_lock);
 
@@ -453,6 +501,9 @@ retry:
 		 * no more work for us to do.
 		 */
 		raw_spin_unlock_irqrestore(&irq->irq_lock, flags);
+
+		if (counted)
+			vgic_put_active_spi(kvm);
 
 		/*
 		 * We have to kick the VCPU here, because we could be
@@ -477,6 +528,11 @@ retry:
 	raw_spin_unlock_irqrestore(&irq->irq_lock, flags);
 
 	/* someone can do stuff here, which we re-check below */
+
+	if (needs_traps && !counted) {
+		vgic_get_active_spi(kvm);
+		counted = true;
+	}
 
 	raw_spin_lock_irqsave(&vcpu->arch.vgic_cpu.ap_list_lock, flags);
 	raw_spin_lock(&irq->irq_lock);
@@ -511,20 +567,11 @@ retry:
 	list_add_tail(&irq->ap_list, &vcpu->arch.vgic_cpu.ap_list_head);
 	irq->vcpu = vcpu;
 
-	/* A new SPI may result in deactivation trapping on all vcpus */
-	bcast = (vgic_model_needs_bcst_kick(vcpu->kvm) &&
-		 vgic_valid_spi(vcpu->kvm, irq->intid) &&
-		 atomic_fetch_inc(&vcpu->kvm->arch.vgic.active_spis) == 0);
-
 	raw_spin_unlock(&irq->irq_lock);
 	raw_spin_unlock_irqrestore(&vcpu->arch.vgic_cpu.ap_list_lock, flags);
 
-	if (!bcast) {
-		kvm_make_request(KVM_REQ_IRQ_PENDING, vcpu);
-		kvm_vcpu_kick(vcpu);
-	} else {
-		kvm_make_all_cpus_request(vcpu->kvm, KVM_REQ_IRQ_PENDING);
-	}
+	kvm_make_request(KVM_REQ_IRQ_PENDING, vcpu);
+	kvm_vcpu_kick(vcpu);
 
 	return true;
 }
@@ -773,6 +820,10 @@ static struct kvm_vcpu *vgic_predict_target(struct kvm *kvm, struct vgic_irq *ir
 	if (!target) {
 		list_del(&irq->ap_list);
 		irq->vcpu = NULL;
+
+		/* Pairs with vgic_get_active_spi() in vgic_queue_irq_unlock() */
+		if (vgic_model_needs_bcst_kick(kvm) && vgic_valid_spi(kvm, irq->intid))
+			vgic_put_active_spi(kvm);
 
 		if (vgic_put_irq_norelease(kvm, irq))
 			target = ERR_PTR(-ENOENT);

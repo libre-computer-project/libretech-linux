@@ -41,7 +41,10 @@
 #define MT6358_DCM_CK_SW_EN		GENMASK(1, 0)
 #define MT6358_IMP0_CLEAR		(BIT(14) | BIT(7))
 #define MT6358_IMP0_IRQ_RDY		BIT(8)
+#define MT6358_IMP0_MODE		BIT(15)
+#define MT6358_IMP0_CNT			GENMASK(5, 0)
 #define MT6358_IMP1_AUTOREPEAT_EN	BIT(15)
+#define MT6358_IMP1_AUTOREPEAT_PRD	GENMASK(9, 0)
 
 #define MT6359_IMP0_CONV_EN		BIT(0)
 #define MT6359_IMP1_IRQ_RDY		BIT(15)
@@ -150,6 +153,9 @@ struct mtk_pmic_auxadc_chan {
  * @imp_adc_num:    ADC channel for battery impedance readings
  * @is_spmi:        Defines whether this PMIC communicates over SPMI
  * @no_reset:       If true, this PMIC does not support ADC reset
+ * @imp_setup:      If true, program the impedance count, mode and auto-repeat
+ *                  period before a conversion instead of relying on the
+ *                  bootloader to have done it
  * @read_imp:       Callback to read impedance channels
  */
 struct mtk_pmic_auxadc_info {
@@ -163,6 +169,7 @@ struct mtk_pmic_auxadc_info {
 	u8 imp_adc_num;
 	bool is_spmi;
 	bool no_reset;
+	bool imp_setup;
 	int (*read_imp)(struct mt6359_auxadc *adc_dev,
 			const struct iio_chan_spec *chan, int *vbat, int *ibat);
 };
@@ -252,7 +259,7 @@ static const u16 mt6357_auxadc_regs[] = {
 
 static const struct iio_chan_spec mt6358_auxadc_channels[] = {
 	MTK_PMIC_IIO_CHAN(MT6358, bat_adc, BATADC, 0, 15, IIO_RESISTANCE),
-	MTK_PMIC_IIO_CHAN(MT6358, cdt_v, VCDT, 2, 12, IIO_TEMP),
+	MTK_PMIC_IIO_CHAN(MT6358, cdt_v, VCDT, 2, 12, IIO_VOLTAGE),
 	MTK_PMIC_IIO_CHAN(MT6358, batt_temp, BAT_TEMP, 3, 12, IIO_TEMP),
 	MTK_PMIC_IIO_CHAN(MT6358, chip_temp, CHIP_TEMP, 4, 12, IIO_TEMP),
 	MTK_PMIC_IIO_CHAN(MT6358, acc_det, ACCDET, 5, 12, IIO_RESISTANCE),
@@ -271,7 +278,7 @@ static const struct iio_chan_spec mt6358_auxadc_channels[] = {
 
 static const struct mtk_pmic_auxadc_chan mt6358_auxadc_ch_desc[] = {
 	MTK_PMIC_ADC_CHAN(BATADC, PMIC_AUXADC_RQST0, 0, PMIC_AUXADC_IMP0, 8, 128, 3, 1),
-	MTK_PMIC_ADC_CHAN(VCDT, PMIC_AUXADC_RQST0, 0, PMIC_AUXADC_IMP0, 8, 8, 1, 1),
+	MTK_PMIC_ADC_CHAN(VCDT, PMIC_AUXADC_RQST0, 2, PMIC_AUXADC_IMP0, 8, 8, 1, 1),
 	MTK_PMIC_ADC_CHAN(BAT_TEMP, PMIC_AUXADC_RQST0, 3, PMIC_AUXADC_IMP0, 8, 8, 2, 1),
 	MTK_PMIC_ADC_CHAN(CHIP_TEMP, PMIC_AUXADC_RQST0, 4, PMIC_AUXADC_IMP0, 8, 8, 1, 1),
 	MTK_PMIC_ADC_CHAN(ACCDET, PMIC_AUXADC_RQST0, 5, PMIC_AUXADC_IMP0, 8, 8, 1, 1),
@@ -284,8 +291,8 @@ static const struct mtk_pmic_auxadc_chan mt6358_auxadc_ch_desc[] = {
 	MTK_PMIC_ADC_CHAN(VPROC_TEMP, PMIC_AUXADC_RQST1, 9, PMIC_AUXADC_IMP0, 8, 8, 1, 1),
 	MTK_PMIC_ADC_CHAN(VGPU_TEMP, PMIC_AUXADC_RQST1, 10, PMIC_AUXADC_IMP0, 8, 8, 1, 1),
 
-	/* Battery impedance channels */
-	MTK_PMIC_ADC_CHAN(VBAT, 0, 0, PMIC_AUXADC_IMP0, 8, 128, 7, 2),
+	/* Battery impedance channels: BATSNS, behind the same 3:1 divider */
+	MTK_PMIC_ADC_CHAN(VBAT, 0, 0, PMIC_AUXADC_IMP0, 8, 128, 3, 1),
 };
 
 static const u16 mt6358_auxadc_regs[] = {
@@ -468,6 +475,22 @@ static int mt6358_start_imp_conv(struct mt6359_auxadc *adc_dev, const struct iio
 	u32 val;
 	int ret;
 
+	/*
+	 * MediaTek's own driver programs these once at init (one sample per
+	 * conversion, the impedance mode, an auto-repeat period of 6), and on
+	 * its boards the bootloader does too. A board booted without that
+	 * bootloader keeps the reset values, mode 0, and the conversion never
+	 * signals ready.
+	 */
+	if (cinfo->imp_setup) {
+		regmap_update_bits(regmap, cinfo->regs[PMIC_AUXADC_IMP0],
+				   MT6358_IMP0_MODE | MT6358_IMP0_CNT,
+				   MT6358_IMP0_MODE | FIELD_PREP(MT6358_IMP0_CNT, 1));
+		regmap_update_bits(regmap, cinfo->regs[PMIC_AUXADC_IMP1],
+				   MT6358_IMP1_AUTOREPEAT_PRD,
+				   FIELD_PREP(MT6358_IMP1_AUTOREPEAT_PRD, 6));
+	}
+
 	regmap_set_bits(regmap, cinfo->regs[PMIC_AUXADC_DCM_CON], MT6358_DCM_CK_SW_EN);
 	regmap_set_bits(regmap, cinfo->regs[PMIC_AUXADC_IMP1], MT6358_IMP1_AUTOREPEAT_EN);
 
@@ -501,8 +524,9 @@ static int mt6358_read_imp(struct mt6359_auxadc *adc_dev,
 
 	mt6358_stop_imp_conv(adc_dev);
 
+	/* The bits above the result are the ready flag, as on every channel */
 	if (vbat)
-		*vbat = val_v;
+		*vbat = val_v & GENMASK(chan->scan_type.realbits - 1, 0);
 	if (ibat)
 		*ibat = 0;
 
@@ -566,6 +590,7 @@ static const struct mtk_pmic_auxadc_info mt6358_chip_info = {
 	.desc = mt6358_auxadc_ch_desc,
 	.regs = mt6358_auxadc_regs,
 	.imp_adc_num = MT6358_IMP_ADC_NUM,
+	.imp_setup = true,
 	.read_imp = mt6358_read_imp,
 	.vref_mV = 1800,
 };
@@ -769,14 +794,15 @@ static int mt6359_auxadc_read_raw(struct iio_dev *indio_dev,
 	int ret;
 
 	if (mask == IIO_CHAN_INFO_SCALE) {
+		/*
+		 * The ADC spans vref_mV x ratio over 2^realbits codes and
+		 * reports raw as a code: give the millivolts per code, so that
+		 * raw x scale is millivolts as the IIO ABI and its in-kernel
+		 * consumers (iio-rescale, iio_read_channel_processed) expect.
+		 */
 		*val = desc->r_ratio.numerator * cinfo->vref_mV;
-
-		if (desc->r_ratio.denominator > 1) {
-			*val2 = desc->r_ratio.denominator;
-			return IIO_VAL_FRACTIONAL;
-		}
-
-		return IIO_VAL_INT;
+		*val2 = desc->r_ratio.denominator << chan->scan_type.realbits;
+		return IIO_VAL_FRACTIONAL;
 	}
 
 	scoped_guard(mutex, &adc_dev->lock) {

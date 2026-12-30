@@ -141,9 +141,13 @@ int kvm_arch_set_irq_inatomic(struct kvm_kernel_irq_routing_entry *e,
 	case KVM_IRQ_ROUTING_IRQCHIP:
 		/*
 		 * Injecting SPIs is always possible in atomic context
-		 * as long as the damn vgic is initialized.
+		 * as long as the damn vgic is initialized, unless all
+		 * vCPUs may have to be told: that takes IPIs, which need
+		 * interrupts on.
 		 */
 		if (unlikely(!vgic_initialized(kvm)))
+			break;
+		if (vgic_model_needs_bcst_kick(kvm) && (irqs_disabled() || !in_task()))
 			break;
 		return vgic_irqfd_set_irq(e, kvm, irq_source_id, 1, line_status);
 	}

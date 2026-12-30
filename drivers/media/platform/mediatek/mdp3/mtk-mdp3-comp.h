@@ -9,17 +9,35 @@
 
 #include "mtk-mdp3-cmdq.h"
 
+/*
+ * A component with no GCE subsys (CMDQ_SUBSYS_INVALID: MT8189 mdpsys) is
+ * written and polled by physical address; the others through their subsys.
+ * cmdq_pkt_write*_pa() take the high half from pa_base and the low 16 bits
+ * from offset, so both get the full address.
+ */
 #define MM_REG_WRITE_MASK(cmd, id, base, ofst, val, mask)	\
 do {								\
 	typeof(mask) (m) = (mask);				\
-	cmdq_pkt_write_mask_subsys(&((cmd)->pkt), (id), (base),	\
-				   (base) + (ofst), (val),	\
-		(((m) & (ofst##_MASK)) == (ofst##_MASK)) ?	\
-			(0xffffffff) : (m));			\
+	u32 _wm = (((m) & (ofst##_MASK)) == (ofst##_MASK)) ?	\
+		  (0xffffffff) : (m);				\
+	if ((id) == CMDQ_SUBSYS_INVALID)			\
+		cmdq_pkt_write_mask_pa(&((cmd)->pkt), id,	\
+				       (base) + (ofst), (base) + (ofst), \
+				       (val), _wm);		\
+	else							\
+		cmdq_pkt_write_mask_subsys(&((cmd)->pkt), (id), (base), \
+					   (base) + (ofst), (val), _wm); \
 } while (0)
 
 #define MM_REG_WRITE(cmd, id, base, ofst, val)			\
-	cmdq_pkt_write_subsys(&((cmd)->pkt), (id), (base), (base) + (ofst), (val))
+do {								\
+	if ((id) == CMDQ_SUBSYS_INVALID)			\
+		cmdq_pkt_write_pa(&((cmd)->pkt), id,		\
+				  (base) + (ofst), (base) + (ofst), (val)); \
+	else							\
+		cmdq_pkt_write_subsys(&((cmd)->pkt), (id), (base), \
+				      (base) + (ofst), (val));	\
+} while (0)
 
 #define MM_REG_WAIT(cmd, evt)					\
 do {								\
@@ -52,14 +70,25 @@ do {								\
 #define MM_REG_POLL_MASK(cmd, id, base, ofst, val, _mask)	\
 do {								\
 	typeof(_mask) (_m) = (_mask);				\
-	cmdq_pkt_poll_mask(&((cmd)->pkt), id,			\
-		(base) + (ofst), (val),				\
-		(((_m) & (ofst##_MASK)) == (ofst##_MASK)) ?	\
-			(0xffffffff) : (_m));			\
+	u32 _pm = (((_m) & (ofst##_MASK)) == (ofst##_MASK)) ?	\
+		  (0xffffffff) : (_m);				\
+	if ((id) == CMDQ_SUBSYS_INVALID)			\
+		cmdq_pkt_poll_addr(&((cmd)->pkt),		\
+				   (base) + (ofst), (val), _pm); \
+	else							\
+		cmdq_pkt_poll_mask(&((cmd)->pkt), id,		\
+				   (base) + (ofst), (val), _pm); \
 } while (0)
 
 #define MM_REG_POLL(cmd, id, base, ofst, val)			\
-	cmdq_pkt_poll(&((cmd)->pkt), id, (base) + (ofst), (val))
+do {								\
+	if ((id) == CMDQ_SUBSYS_INVALID)			\
+		cmdq_pkt_poll_addr(&((cmd)->pkt), (base) + (ofst), \
+				   (val), 0xffffffff);		\
+	else							\
+		cmdq_pkt_poll(&((cmd)->pkt), id,		\
+			      (base) + (ofst), (val));		\
+} while (0)
 
 enum mtk_mdp_comp_id {
 	MDP_COMP_NONE = -1,	/* Invalid engine */
@@ -226,7 +255,14 @@ struct mdp_comp {
 	u32				alias_id;
 	s32				gce_event[MDP_GCE_EVENT_MAX];
 	const struct mdp_comp_ops	*ops;
+	/* FG: the grain tables, on comp_dev (mdp_fg_tables_get) */
+	void				*fg_tbl;
+	dma_addr_t			fg_tbl_dma;
 };
+
+struct mdp_dev;
+int mdp_fg_tables_get(struct mdp_dev *mdp);
+void mdp_fg_tables_put(struct mdp_dev *mdp);
 
 struct mdp_comp_ctx {
 	struct mdp_comp			*comp;

@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/phy/amlogic,a9-hsgmii-phy.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic A9 HSGMII SerDes PHY
+
+maintainers:
+  - Neil Armstrong <neil.armstrong@linaro.org>
+
+description:
+  SerDes between the 2.5G Ethernet MAC and an external Ethernet PHY. It runs
+  at 1.25 Gbaud for SGMII and at 3.125 Gbaud for 2500BASE-X. The coding
+  sublayer is part of the MAC. The lane is shared with USB 3.0 port B and the
+  PCIe 2.0 PHY.
+
+properties:
+  compatible:
+    const: amlogic,a9-hsgmii-phy
+
+  reg:
+    items:
+      - description: SerDes registers
+      - description: Fused trims, one word shared with the USB 3.0 and PCIe PHYs
+
+  reg-names:
+    items:
+      - const: phy
+      - const: trim
+
+  clocks:
+    maxItems: 1
+
+  resets:
+    items:
+      - description: SerDes logic
+      - description: SerDes registers
+
+  reset-names:
+    items:
+      - const: phy
+      - const: apb
+
+  mux-controls:
+    maxItems: 1
+    description:
+      Switch that connects the lane to this PHY (state 0), to the PCIe PHY
+      (state 1) or to the USB 3.0 PHY (state 2).
+
+  power-domains:
+    maxItems: 1
+
+  "#phy-cells":
+    const: 0
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - clocks
+  - resets
+  - reset-names
+  - mux-controls
+  - "#phy-cells"
+
+additionalProperties: false
+
+examples:
+  - |
+    phy@fe4c2000 {
+        compatible = "amlogic,a9-hsgmii-phy";
+        reg = <0xfe4c2000 0x22c>, <0xfe01034c 0x4>;
+        reg-names = "phy", "trim";
+        clocks = <&clkc 10>;
+        resets = <&reset 121>, <&reset 122>;
+        reset-names = "phy", "apb";
+        mux-controls = <&u3_lane_mux>;
+        power-domains = <&pwrc 27>;
+        #phy-cells = <0>;
+    };

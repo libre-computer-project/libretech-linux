@@ -11,6 +11,7 @@
 
 #include <linux/mailbox_client.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
@@ -51,6 +52,8 @@ struct zynqmp_pm_event_info {
 
 static struct zynqmp_pm_work_struct *zynqmp_pm_init_suspend_work, *zynqmp_pm_init_restart_work;
 static struct mbox_chan *rx_chan;
+/* Makes a work that runs before the probe has set rx_chan wait for it */
+static DEFINE_MUTEX(rx_chan_lock);
 
 enum pm_suspend_mode {
 	PM_SUSPEND_MODE_FIRST = 0,
@@ -128,7 +131,6 @@ static void ipi_receive_callback(struct mbox_client *cl, void *data)
 {
 	struct zynqmp_ipi_message *msg = (struct zynqmp_ipi_message *)data;
 	u32 payload[CB_PAYLOAD_SIZE];
-	int ret;
 
 	memcpy(payload, msg->data, sizeof(msg->len));
 	/* First element is callback API ID, others are callback arguments */
@@ -139,15 +141,14 @@ static void ipi_receive_callback(struct mbox_client *cl, void *data)
 		/* Copy callback arguments into work's structure */
 		memcpy(zynqmp_pm_init_suspend_work->args, &payload[1],
 		       sizeof(zynqmp_pm_init_suspend_work->args));
-
-		queue_work(system_dfl_wq,
-			   &zynqmp_pm_init_suspend_work->callback_work);
-
-		/* Send NULL message to mbox controller to ack the message */
-		ret = mbox_send_message(rx_chan, NULL);
-		if (ret)
-			pr_err("IPI ack failed. Error %d\n", ret);
+	} else {
+		pr_err("%s() Unsupported Callback %d\n", __func__, payload[0]);
+		/* No reason: the work only acks */
+		zynqmp_pm_init_suspend_work->args[0] = 0;
 	}
+
+	/* The work acks the message: hard irq cannot on PREEMPT_RT */
+	queue_work(system_dfl_wq, &zynqmp_pm_init_suspend_work->callback_work);
 }
 
 /**
@@ -191,14 +192,28 @@ static void zynqmp_pm_init_suspend_work_fn(struct work_struct *work)
 {
 	struct zynqmp_pm_work_struct *pm_work =
 		container_of(work, struct zynqmp_pm_work_struct, callback_work);
+	u32 reason = pm_work->args[0];
+	int ret;
 
-	if (pm_work->args[0] == SUSPEND_SYSTEM_SHUTDOWN) {
+	/*
+	 * Send NULL message to mbox controller to ack the message. The next
+	 * one can arrive, and overwrite the arguments, as soon as that is done.
+	 */
+	scoped_guard(mutex, &rx_chan_lock) {
+		if (rx_chan) {
+			ret = mbox_send_message(rx_chan, NULL);
+			if (ret < 0)
+				pr_err("IPI ack failed. Error %d\n", ret);
+		}
+	}
+
+	if (reason == SUSPEND_SYSTEM_SHUTDOWN) {
 		orderly_poweroff(true);
-	} else if (pm_work->args[0] == SUSPEND_POWER_REQUEST) {
+	} else if (reason == SUSPEND_POWER_REQUEST) {
 		pm_suspend(PM_SUSPEND_MEM);
-	} else {
+	} else if (reason) {
 		pr_err("%s Unsupported InitSuspendCb reason code %d.\n",
-		       __func__, pm_work->args[0]);
+		       __func__, reason);
 	}
 }
 
@@ -246,6 +261,15 @@ static ssize_t suspend_mode_store(struct device *dev,
 
 static DEVICE_ATTR_RW(suspend_mode);
 
+static struct attribute *zynqmp_pm_attrs[] = {
+	&dev_attr_suspend_mode.attr,
+	NULL
+};
+
+static const struct attribute_group zynqmp_pm_group = {
+	.attrs = zynqmp_pm_attrs,
+};
+
 static void unregister_event(struct device *dev, void *res)
 {
 	struct zynqmp_pm_event_info *event_info = res;
@@ -287,6 +311,7 @@ static int zynqmp_pm_probe(struct platform_device *pdev)
 	int ret, irq;
 	u32 pm_api_version, pm_family_code, node_id;
 	struct mbox_client *client;
+	struct mbox_chan *chan;
 
 	ret = zynqmp_pm_get_api_version(&pm_api_version);
 	if (ret)
@@ -310,6 +335,11 @@ static int zynqmp_pm_probe(struct platform_device *pdev)
 
 	INIT_WORK(&zynqmp_pm_init_suspend_work->callback_work,
 		  zynqmp_pm_init_suspend_work_fn);
+
+	/* Before the channel is requested, so that nothing after it can fail */
+	ret = devm_device_add_group(&pdev->dev, &zynqmp_pm_group);
+	if (ret)
+		return ret;
 
 	ret = register_event(&pdev->dev, PM_INIT_SUSPEND_CB, 0, 0, false,
 			     suspend_event_callback);
@@ -351,10 +381,14 @@ static int zynqmp_pm_probe(struct platform_device *pdev)
 		client->dev = &pdev->dev;
 		client->rx_callback = ipi_receive_callback;
 
-		rx_chan = mbox_request_channel_byname(client, "rx");
-		if (IS_ERR(rx_chan)) {
+		scoped_guard(mutex, &rx_chan_lock) {
+			chan = mbox_request_channel_byname(client, "rx");
+			if (!IS_ERR(chan))
+				rx_chan = chan;
+		}
+		if (IS_ERR(chan)) {
 			dev_err(&pdev->dev, "Failed to request rx channel\n");
-			return PTR_ERR(rx_chan);
+			return PTR_ERR(chan);
 		}
 	} else if (of_property_present(pdev->dev.of_node, "interrupts")) {
 		irq = platform_get_irq(pdev, 0);
@@ -373,18 +407,14 @@ static int zynqmp_pm_probe(struct platform_device *pdev)
 		return -ENOENT;
 	}
 
-	ret = sysfs_create_file(&pdev->dev.kobj, &dev_attr_suspend_mode.attr);
-	if (ret)
-		return ret;
-
 	return 0;
 }
 
 static void zynqmp_pm_remove(struct platform_device *pdev)
 {
-	sysfs_remove_file(&pdev->dev.kobj, &dev_attr_suspend_mode.attr);
-
 	if (rx_chan) {
+		/* The work uses the channel, and the callback queues the work */
+		disable_work_sync(&zynqmp_pm_init_suspend_work->callback_work);
 		mbox_free_channel(rx_chan);
 		rx_chan = NULL;
 	}

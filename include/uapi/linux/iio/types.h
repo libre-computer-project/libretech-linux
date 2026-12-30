@@ -56,6 +56,7 @@ enum iio_chan_type {
 	IIO_COVERAGE,
 	IIO_VOLUMEFLOW,
 	IIO_FREQUENCY,
+	IIO_GENERIC_DATA,
 };
 
 enum iio_modifier {

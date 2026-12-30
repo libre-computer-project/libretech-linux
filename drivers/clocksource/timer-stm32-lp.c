@@ -9,6 +9,7 @@
 #include <linux/clk.h>
 #include <linux/clockchips.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/mfd/stm32-lptimer.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
@@ -22,7 +23,7 @@
 #define STM32_LP_MAX_PSC	7
 
 struct stm32_lp_private {
-	struct regmap *reg;
+	void __iomem *base;
 	struct clock_event_device clkevt;
 	unsigned long period;
 	u32 psc;
@@ -41,10 +42,10 @@ static int stm32_clkevent_lp_shutdown(struct clock_event_device *clkevt)
 {
 	struct stm32_lp_private *priv = to_priv(clkevt);
 
-	regmap_write(priv->reg, STM32_LPTIM_CR, 0);
-	regmap_write(priv->reg, STM32_LPTIM_IER, 0);
+	writel(0, priv->base + STM32_LPTIM_CR);
+	writel(0, priv->base + STM32_LPTIM_IER);
 	/* clear pending flags */
-	regmap_write(priv->reg, STM32_LPTIM_ICR, STM32_LPTIM_ARRMCF);
+	writel(STM32_LPTIM_ARRMCF, priv->base + STM32_LPTIM_ICR);
 
 	return 0;
 }
@@ -54,10 +55,10 @@ static int stm32mp25_clkevent_lp_set_evt(struct stm32_lp_private *priv, unsigned
 	int ret;
 	u32 val;
 
-	regmap_read(priv->reg, STM32_LPTIM_CR, &val);
+	val = readl(priv->base + STM32_LPTIM_CR);
 	if (!FIELD_GET(STM32_LPTIM_ENABLE, val)) {
 		/* Enable LPTIMER to be able to write into IER and ARR registers */
-		regmap_write(priv->reg, STM32_LPTIM_CR, STM32_LPTIM_ENABLE);
+		writel(STM32_LPTIM_ENABLE, priv->base + STM32_LPTIM_CR);
 		/*
 		 * After setting the ENABLE bit, a delay of two counter clock cycles is needed
 		 * before the LPTIM is actually enabled. For 32KHz rate, this makes approximately
@@ -66,23 +67,23 @@ static int stm32mp25_clkevent_lp_set_evt(struct stm32_lp_private *priv, unsigned
 		udelay(63);
 	}
 	/* set next event counter */
-	regmap_write(priv->reg, STM32_LPTIM_ARR, evt);
+	writel(evt, priv->base + STM32_LPTIM_ARR);
 	/* enable ARR interrupt */
-	regmap_write(priv->reg, STM32_LPTIM_IER, STM32_LPTIM_ARRMIE);
+	writel(STM32_LPTIM_ARRMIE, priv->base + STM32_LPTIM_IER);
 
 	/* Poll DIEROK and ARROK to ensure register access has completed */
-	ret = regmap_read_poll_timeout_atomic(priv->reg, STM32_LPTIM_ISR, val,
-					      (val & STM32_LPTIM_DIEROK_ARROK) ==
-					      STM32_LPTIM_DIEROK_ARROK,
-					      10, 500);
+	ret = readl_poll_timeout_atomic(priv->base + STM32_LPTIM_ISR, val,
+					(val & STM32_LPTIM_DIEROK_ARROK) ==
+					STM32_LPTIM_DIEROK_ARROK,
+					10, 500);
 	if (ret) {
 		dev_err(priv->dev, "access to LPTIM timed out\n");
 		/* Disable LPTIMER */
-		regmap_write(priv->reg, STM32_LPTIM_CR, 0);
+		writel(0, priv->base + STM32_LPTIM_CR);
 		return ret;
 	}
 	/* Clear DIEROK and ARROK flags */
-	regmap_write(priv->reg, STM32_LPTIM_ICR, STM32_LPTIM_DIEROKCF_ARROKCF);
+	writel(STM32_LPTIM_DIEROKCF_ARROKCF, priv->base + STM32_LPTIM_ICR);
 
 	return 0;
 }
@@ -90,13 +91,13 @@ static int stm32mp25_clkevent_lp_set_evt(struct stm32_lp_private *priv, unsigned
 static void stm32_clkevent_lp_set_evt(struct stm32_lp_private *priv, unsigned long evt)
 {
 	/* disable LPTIMER to be able to write into IER register*/
-	regmap_write(priv->reg, STM32_LPTIM_CR, 0);
+	writel(0, priv->base + STM32_LPTIM_CR);
 	/* enable ARR interrupt */
-	regmap_write(priv->reg, STM32_LPTIM_IER, STM32_LPTIM_ARRMIE);
+	writel(STM32_LPTIM_ARRMIE, priv->base + STM32_LPTIM_IER);
 	/* enable LPTIMER to be able to write into ARR register */
-	regmap_write(priv->reg, STM32_LPTIM_CR, STM32_LPTIM_ENABLE);
+	writel(STM32_LPTIM_ENABLE, priv->base + STM32_LPTIM_CR);
 	/* set next event counter */
-	regmap_write(priv->reg, STM32_LPTIM_ARR, evt);
+	writel(evt, priv->base + STM32_LPTIM_ARR);
 }
 
 static int stm32_clkevent_lp_set_timer(unsigned long evt,
@@ -116,11 +117,11 @@ static int stm32_clkevent_lp_set_timer(unsigned long evt,
 
 	/* start counter */
 	if (is_periodic)
-		regmap_write(priv->reg, STM32_LPTIM_CR,
-			     STM32_LPTIM_CNTSTRT | STM32_LPTIM_ENABLE);
+		writel(STM32_LPTIM_CNTSTRT | STM32_LPTIM_ENABLE,
+		       priv->base + STM32_LPTIM_CR);
 	else
-		regmap_write(priv->reg, STM32_LPTIM_CR,
-			     STM32_LPTIM_SNGSTRT | STM32_LPTIM_ENABLE);
+		writel(STM32_LPTIM_SNGSTRT | STM32_LPTIM_ENABLE,
+		       priv->base + STM32_LPTIM_CR);
 
 	return 0;
 }
@@ -151,7 +152,7 @@ static irqreturn_t stm32_clkevent_lp_irq_handler(int irq, void *dev_id)
 	struct clock_event_device *clkevt = (struct clock_event_device *)dev_id;
 	struct stm32_lp_private *priv = to_priv(clkevt);
 
-	regmap_write(priv->reg, STM32_LPTIM_ICR, STM32_LPTIM_ARRMCF);
+	writel(STM32_LPTIM_ARRMCF, priv->base + STM32_LPTIM_ICR);
 
 	if (clkevt->event_handler)
 		clkevt->event_handler(clkevt);
@@ -169,7 +170,7 @@ static void stm32_clkevent_lp_set_prescaler(struct stm32_lp_private *priv,
 			break;
 	}
 
-	regmap_write(priv->reg, STM32_LPTIM_CFGR, i << CFGR_PSC_OFFSET);
+	writel(i << CFGR_PSC_OFFSET, priv->base + STM32_LPTIM_CFGR);
 
 	/* Adjust rate and period given the prescaler value */
 	*rate = DIV_ROUND_CLOSEST(*rate, (1 << i));
@@ -194,7 +195,7 @@ static void stm32_clkevent_lp_resume(struct clock_event_device *clkevt)
 	clk_prepare_enable(priv->clk);
 
 	/* restore prescaler */
-	regmap_write(priv->reg, STM32_LPTIM_CFGR, priv->psc << CFGR_PSC_OFFSET);
+	writel(priv->psc << CFGR_PSC_OFFSET, priv->base + STM32_LPTIM_CFGR);
 }
 
 static void stm32_clkevent_lp_init(struct stm32_lp_private *priv,
@@ -228,7 +229,12 @@ static int stm32_clkevent_lp_probe(struct platform_device *pdev)
 	if (!priv)
 		return -ENOMEM;
 
-	priv->reg = ddata->regmap;
+	/*
+	 * The clockevent callbacks run in hard irq context, also on PREEMPT_RT,
+	 * where neither the regmap lock nor the clock it toggles on each access
+	 * can be used. The clock is on whenever the timer is in use.
+	 */
+	priv->base = ddata->base;
 	priv->version = ddata->version;
 	priv->clk = ddata->clk;
 	ret = clk_prepare_enable(priv->clk);

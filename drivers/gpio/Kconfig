@@ -2156,6 +2156,7 @@ config GPIO_VIRTIO
 	tristate "VirtIO GPIO support"
 	depends on VIRTIO
 	select GPIOLIB_IRQCHIP
+	select IRQ_WORK
 	help
 	  Say Y here to enable guest support for virtio-based GPIO controllers.
 

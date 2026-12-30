@@ -53,14 +53,47 @@ static bool lr_signals_eoi_mi(u32 lr_val)
 	       !(lr_val & GICH_LR_HW);
 }
 
-static void vgic_v2_fold_lr(struct kvm_vcpu *vcpu, u32 val)
+/* Requires the irq to be locked already */
+static void __vgic_v2_fold_lr(struct vgic_irq *irq, u32 val)
 {
-	u32 cpuid, intid = val & GICH_LR_VIRTUALID;
-	struct vgic_irq *irq;
+	u32 cpuid, intid = irq->intid;
 	bool deactivated;
 
 	/* Extract the source vCPU id from the LR */
 	cpuid = FIELD_GET(GICH_LR_PHYSID_CPUID, val) & 7;
+
+	/* Always preserve the active bit, note deactivation */
+	deactivated = irq->active && !(val & GICH_LR_ACTIVE_BIT);
+	irq->active = !!(val & GICH_LR_ACTIVE_BIT);
+
+	if (irq->active && vgic_irq_is_sgi(intid))
+		irq->active_source = cpuid;
+
+	/* Edge is the only case where we preserve the pending bit */
+	if (irq->config == VGIC_CONFIG_EDGE &&
+	    (val & GICH_LR_PENDING_BIT)) {
+		irq->pending_latch = true;
+
+		if (vgic_irq_is_sgi(intid))
+			irq->source |= (1 << cpuid);
+	}
+
+	/*
+	 * Clear soft pending state when level irqs have been acked.
+	 */
+	if (irq->config == VGIC_CONFIG_LEVEL && !(val & GICH_LR_STATE))
+		irq->pending_latch = false;
+
+	/* Handle resampling for mapped interrupts if required */
+	vgic_irq_handle_resampling(irq, deactivated, val & GICH_LR_PENDING_BIT);
+
+	irq->on_lr = false;
+}
+
+static void vgic_v2_fold_lr(struct kvm_vcpu *vcpu, u32 val)
+{
+	u32 intid = val & GICH_LR_VIRTUALID;
+	struct vgic_irq *irq;
 
 	/* Notify fds when the guest EOI'ed a level-triggered SPI */
 	if (lr_signals_eoi_mi(val) && vgic_valid_spi(vcpu->kvm, intid))
@@ -69,34 +102,8 @@ static void vgic_v2_fold_lr(struct kvm_vcpu *vcpu, u32 val)
 
 	irq = vgic_get_vcpu_irq(vcpu, intid);
 
-	scoped_guard(raw_spinlock, &irq->irq_lock) {
-		/* Always preserve the active bit, note deactivation */
-		deactivated = irq->active && !(val & GICH_LR_ACTIVE_BIT);
-		irq->active = !!(val & GICH_LR_ACTIVE_BIT);
-
-		if (irq->active && vgic_irq_is_sgi(intid))
-			irq->active_source = cpuid;
-
-		/* Edge is the only case where we preserve the pending bit */
-		if (irq->config == VGIC_CONFIG_EDGE &&
-		    (val & GICH_LR_PENDING_BIT)) {
-			irq->pending_latch = true;
-
-			if (vgic_irq_is_sgi(intid))
-				irq->source |= (1 << cpuid);
-		}
-
-		/*
-		 * Clear soft pending state when level irqs have been acked.
-		 */
-		if (irq->config == VGIC_CONFIG_LEVEL && !(val & GICH_LR_STATE))
-			irq->pending_latch = false;
-
-		/* Handle resampling for mapped interrupts if required */
-		vgic_irq_handle_resampling(irq, deactivated, val & GICH_LR_PENDING_BIT);
-
-		irq->on_lr = false;
-	}
+	scoped_guard(raw_spinlock, &irq->irq_lock)
+		__vgic_v2_fold_lr(irq, val);
 
 	vgic_put_irq(vcpu->kvm, irq);
 }
@@ -155,7 +162,7 @@ void vgic_v2_deactivate(struct kvm_vcpu *vcpu, u32 val)
 	struct vgic_cpu *vgic_cpu = &vcpu->arch.vgic_cpu;
 	struct vgic_v2_cpu_if *cpuif = &vgic_cpu->vgic_v2;
 	struct kvm_vcpu *target_vcpu = NULL;
-	bool mmio = false;
+	bool mmio = false, level = false;
 	struct vgic_irq *irq;
 	unsigned long flags;
 	u64 lr = 0;
@@ -169,13 +176,26 @@ void vgic_v2_deactivate(struct kvm_vcpu *vcpu, u32 val)
 	if (!(cpuif->vgic_vmcr & GICH_VMCR_EOI_MODE_MASK))
 		return;
 
-	/* Make sure we're in the same context as LR handling */
-	local_irq_save(flags);
-
 	/* Guest-supplied INTID: out of range yields no irq, so ignore it */
 	irq = vgic_get_vcpu_irq(vcpu, val);
 	if (!irq)
-		goto out;
+		return;
+
+	/*
+	 * A resampler has to hear that a level SPI ends, and its line has to go
+	 * down before that: with the line still high, a vCPU may take it again.
+	 * In an LR, the SPI may be active or not; if not, this does no harm, as
+	 * the device raises the line again.
+	 */
+	scoped_guard(raw_spinlock_irqsave, &irq->irq_lock)
+		level = irq->vcpu && (irq->on_lr || irq->active) &&
+			irq->config == VGIC_CONFIG_LEVEL &&
+			vgic_valid_spi(vcpu->kvm, val);
+	if (level)
+		kvm_notify_acked_irq(vcpu->kvm, 0, val - VGIC_NR_PRIVATE_IRQS);
+
+	/* Make sure we're in the same context as LR handling */
+	local_irq_save(flags);
 
 	/* See the corresponding v3 code for the rationale */
 	scoped_guard(raw_spinlock, &irq->irq_lock) {
@@ -200,28 +220,30 @@ void vgic_v2_deactivate(struct kvm_vcpu *vcpu, u32 val)
 			goto put;
 		}
 
-		/* (with a Dalek voice) DEACTIVATE!!!! */
+		/* (with a Dalek voice) DEACTIVATE!!!! Before target_vcpu loads it */
 		lr = vgic_v2_compute_lr(vcpu, irq) & ~GICH_LR_ACTIVE_BIT;
+
+		if (lr & GICH_LR_HW)
+			writel_relaxed(FIELD_GET(GICH_LR_PHYSID_CPUID, lr),
+				       kvm_vgic_global_state.gicc_base + GIC_CPU_DEACTIVATE);
+
+		__vgic_v2_fold_lr(irq, lr);
 	}
-
-	if (lr & GICH_LR_HW)
-		writel_relaxed(FIELD_GET(GICH_LR_PHYSID_CPUID, lr),
-			       kvm_vgic_global_state.gicc_base + GIC_CPU_DEACTIVATE);
-
-	vgic_v2_fold_lr(vcpu, lr);
 
 put:
 	vgic_put_irq(vcpu->kvm, irq);
 
-out:
 	local_irq_restore(flags);
 
 	if (mmio)
 		vgic_mmio_write_cactive(vcpu, (val / 32) * 4, 4, BIT(val % 32));
 
-	/* Force the ap_list to be pruned */
+	/*
+	 * Force the ap_list to be pruned, and wake the vCPU: if the SPI was
+	 * raised again while still active, that did not wake it.
+	 */
 	if (target_vcpu)
-		kvm_make_request(KVM_REQ_VGIC_PROCESS_UPDATE, target_vcpu);
+		kvm_make_request_and_kick(KVM_REQ_VGIC_PROCESS_UPDATE, target_vcpu);
 }
 
 static u32 vgic_v2_compute_lr(struct kvm_vcpu *vcpu, struct vgic_irq *irq)

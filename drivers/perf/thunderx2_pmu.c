@@ -622,7 +622,7 @@ static void tx2_uncore_event_start(struct perf_event *event, int flags)
 				tx2_pmu->max_counters) == 1) {
 		hrtimer_start(&tx2_pmu->hrtimer,
 			ns_to_ktime(tx2_pmu->hrtimer_interval),
-			HRTIMER_MODE_REL_PINNED);
+			HRTIMER_MODE_REL_PINNED_HARD);
 	}
 }
 
@@ -753,7 +753,7 @@ static int tx2_uncore_pmu_add_dev(struct tx2_uncore_pmu *tx2_pmu)
 
 	if (tx2_pmu->hrtimer_callback) {
 		hrtimer_setup(&tx2_pmu->hrtimer, tx2_pmu->hrtimer_callback, CLOCK_MONOTONIC,
-			      HRTIMER_MODE_REL);
+			      HRTIMER_MODE_REL_HARD);
 	}
 
 	ret = tx2_uncore_pmu_register(tx2_pmu);

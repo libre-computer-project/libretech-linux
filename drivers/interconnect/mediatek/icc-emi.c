@@ -18,6 +18,20 @@
 
 #include "icc-emi.h"
 
+/*
+ * mtk_emi_icc_set() sends the cached sum_avg/max_peak, and only
+ * mtk_emi_icc_aggregate() updates them, once per request. A node with no
+ * requests therefore kept the INT_MAX that icc_node_add() aggregated for
+ * the boot floor, and icc_sync_state() sent it again instead of 0.
+ */
+static void mtk_emi_icc_pre_aggregate(struct icc_node *node)
+{
+	struct mtk_icc_node *in = node->data;
+
+	in->sum_avg = 0;
+	in->max_peak = 0;
+}
+
 static int mtk_emi_icc_aggregate(struct icc_node *node, u32 tag, u32 avg_bw,
 				 u32 peak_bw, u32 *agg_avg, u32 *agg_peak)
 {
@@ -102,6 +116,7 @@ int mtk_emi_icc_probe(struct platform_device *pdev)
 
 	provider->dev = dev;
 	provider->set = mtk_emi_icc_set;
+	provider->pre_aggregate = mtk_emi_icc_pre_aggregate;
 	provider->aggregate = mtk_emi_icc_aggregate;
 	provider->xlate = of_icc_xlate_onecell;
 	INIT_LIST_HEAD(&provider->nodes);

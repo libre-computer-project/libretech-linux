@@ -312,8 +312,6 @@ static int nct6694_irq_set_type(struct irq_data *d, unsigned int type)
 	struct nct6694_gpio_data *data = gpiochip_get_data(gpio);
 	irq_hw_number_t hwirq = irqd_to_hwirq(d);
 
-	guard(mutex)(&data->lock);
-
 	switch (type) {
 	case IRQ_TYPE_EDGE_RISING:
 		data->irq_trig_rising |= BIT(hwirq);

@@ -15,6 +15,7 @@ description:
 properties:
   compatible:
     enum:
+      - rockchip,rk3328-vepu
       - rockchip,rk3568-vepu
       - rockchip,rk3588-vepu121
 
@@ -25,12 +26,16 @@ properties:
     maxItems: 1
 
   clocks:
-    maxItems: 2
+    minItems: 2
+    maxItems: 3
 
   clock-names:
+    minItems: 2
     items:
       - const: aclk
       - const: hclk
+      - const: core
+        description: the encoder core clock the RK3328 block needs to answer on the bus
 
   power-domains:
     maxItems: 1

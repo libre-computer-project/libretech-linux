@@ -340,10 +340,28 @@ static ssize_t wakeup_store(struct device *dev, struct device_attribute *attr,
 		device_set_wakeup_enable(dev, 0);
 	else
 		return -EINVAL;
+	/* any accepted write is the user's arm, an unchanged value included */
+	device_wakeup_mark_user(dev);
 	return n;
 }
 
 static DEVICE_ATTR_RW(wakeup);
+
+static ssize_t wakeup_origin_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%s\n", device_wakeup_user(dev) ? "user" : "kernel");
+}
+
+static DEVICE_ATTR_RO(wakeup_origin);
+
+static ssize_t wakeup_held_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%s\n", device_wakeup_held(dev) ? "firmware" : "none");
+}
+
+static DEVICE_ATTR_RO(wakeup_held);
 
 static ssize_t wakeup_count_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
@@ -624,6 +642,8 @@ static const struct attribute_group pm_attr_group = {
 static struct attribute *wakeup_attrs[] = {
 #ifdef CONFIG_PM_SLEEP
 	&dev_attr_wakeup.attr,
+	&dev_attr_wakeup_origin.attr,
+	&dev_attr_wakeup_held.attr,
 	&dev_attr_wakeup_count.attr,
 	&dev_attr_wakeup_active_count.attr,
 	&dev_attr_wakeup_abort_count.attr,

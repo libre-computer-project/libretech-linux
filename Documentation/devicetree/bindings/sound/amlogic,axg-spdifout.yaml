@@ -12,7 +12,9 @@ maintainers:
 properties:
   compatible:
     oneOf:
-      - const: amlogic,axg-spdifout
+      - enum:
+          - amlogic,a9-spdifout
+          - amlogic,axg-spdifout
       - items:
           - enum:
               - amlogic,g12a-spdifout
@@ -53,6 +55,7 @@ allOf:
         compatible:
           contains:
             enum:
+              - amlogic,a9-spdifout
               - amlogic,g12a-spdifout
               - amlogic,sm1-spdifout
     then:

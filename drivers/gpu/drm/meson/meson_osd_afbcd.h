@@ -11,6 +11,8 @@
 
 /* This is an internal address used to transfer pixel from AFBC to the VIU */
 #define MESON_G12A_AFBCD_OUT_ADDR	0x1000000
+#define MESON_G12A_AFBCD_OUT_ADDR_S1	0x2000000
+#define MESON_G12A_AFBCD_OUT_ADDR_S2	0x3000000
 
 struct meson_afbcd_ops {
 	int (*init)(struct meson_drm *priv);

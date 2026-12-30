@@ -13,21 +13,30 @@
 #include <linux/ioport.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/clk.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pwm.h>
 #include <linux/slab.h>
+#include <linux/sysfs.h>
 #include <linux/types.h>
 
 /* PWM registers and bits definitions */
 #define PWMCON			0x00
 #define PWMCON_CLKDIV			GENMASK(2, 0)
 #define PWMCON_CLKSEL			BIT(3)
+#define PWMCON_SRCSEL			BIT(5)
+#define PWMCON_MODE			BIT(6)
+#define PWMCON_IDLE_VALUE		BIT(7)
+#define PWMCON_GUARD_VALUE		BIT(8)
+#define PWMCON_STOP_BITPOS		GENMASK(14, 9)
 #define PWMCON_OLD_PWM_MODE		BIT(15)
 #define PWMHDUR			0x04
 #define PWMLDUR			0x08
 #define PWMGDUR			0x0c
+#define PWMSENDDATA0		0x20
+#define PWMSENDDATA1		0x24
 #define PWMWAVENUM		0x28
 #define PWMDWIDTH		0x2c
 #define PWMDWIDTH_PERIOD		GENMASK(12, 0)
@@ -60,6 +69,8 @@ struct pwm_mediatek_chip {
 	struct clk *clk_top;
 	struct clk *clk_main;
 	const struct pwm_mediatek_of_data *soc;
+	struct mutex fifo_lock;
+	unsigned long fifo_active;
 	struct {
 		struct clk *clk;
 		unsigned long rate;
@@ -287,6 +298,13 @@ static int pwm_mediatek_read_waveform(struct pwm_chip *chip,
 	u32 reg_width = PWMDWIDTH, reg_thres = PWMTHRES;
 	int ret;
 
+	if (test_bit(pwm->hwpwm, &pc->fifo_active)) {
+		*wfhw = (typeof(*wfhw)){
+			.enable = 0,
+		};
+		return 0;
+	}
+
 	ret = pwm_mediatek_clk_enable(pc, pwm->hwpwm);
 	if (ret < 0)
 		return ret;
@@ -331,6 +349,17 @@ static int pwm_mediatek_write_waveform(struct pwm_chip *chip,
 	struct pwm_mediatek_chip *pc = to_pwm_mediatek_chip(chip);
 	u32 ctrl;
 	int ret;
+
+	mutex_lock(&pc->fifo_lock);
+	if (test_and_clear_bit(pwm->hwpwm, &pc->fifo_active)) {
+		ctrl = readl(pc->regs);
+		if (ctrl & BIT(pwm->hwpwm)) {
+			ctrl &= ~BIT(pwm->hwpwm);
+			writel(ctrl, pc->regs);
+		}
+		pwm_mediatek_clk_disable(pc, pwm->hwpwm);
+	}
+	mutex_unlock(&pc->fifo_lock);
 
 	ret = pwm_mediatek_clk_enable(pc, pwm->hwpwm);
 	if (ret < 0)
@@ -441,6 +470,140 @@ err_enable_main:
 	return ret;
 }
 
+static ssize_t fifo_config_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct pwm_chip *chip = dev_get_drvdata(dev);
+	struct pwm_mediatek_chip *pc = to_pwm_mediatek_chip(chip);
+	int len = 0;
+	unsigned int i;
+
+	mutex_lock(&pc->fifo_lock);
+	for (i = 0; i < pc->soc->num_pwms; i++) {
+		u32 en = 0, con = 0, hdur = 0, ldur = 0, gdur = 0;
+		u32 d0 = 0, d1 = 0, wnum = 0;
+
+		if (pwm_mediatek_clk_enable(pc, i) == 0) {
+			en = !!(readl(pc->regs) & BIT(i));
+			con = pwm_mediatek_readl(pc, i, PWMCON);
+			hdur = pwm_mediatek_readl(pc, i, PWMHDUR);
+			ldur = pwm_mediatek_readl(pc, i, PWMLDUR);
+			gdur = pwm_mediatek_readl(pc, i, PWMGDUR);
+			d0 = pwm_mediatek_readl(pc, i, PWMSENDDATA0);
+			d1 = pwm_mediatek_readl(pc, i, PWMSENDDATA1);
+			wnum = pwm_mediatek_readl(pc, i, PWMWAVENUM);
+			pwm_mediatek_clk_disable(pc, i);
+		}
+		len += sysfs_emit_at(buf, len,
+				     "ch%u: en=%u fifo=%u con=0x%04x hdur=%u ldur=%u gdur=%u wnum=%u data=0x%08x%08x\n",
+				     i, en, !!test_bit(i, &pc->fifo_active),
+				     con, hdur, ldur, gdur, wnum, d1, d0);
+	}
+	mutex_unlock(&pc->fifo_lock);
+
+	return len;
+}
+
+/*
+ * Program 64-bit FIFO pulse sequence mode (MT8390 Table 3-193):
+ *   "<chan> off"
+ *   "<chan> <data64_hex> <stop_bitpos> <hdur> <ldur> <gdur> <wavenum> <clkdiv>"
+ */
+static ssize_t fifo_config_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct pwm_chip *chip = dev_get_drvdata(dev);
+	struct pwm_mediatek_chip *pc = to_pwm_mediatek_chip(chip);
+	unsigned int chan, stop_bitpos, hdur, ldur, gdur, wavenum, clkdiv;
+	char arg[16];
+	u64 data64;
+	u32 ctrl, con;
+	int ret;
+
+	if (sscanf(buf, "%u %15s", &chan, arg) == 2 && !strcmp(arg, "off")) {
+		if (chan >= pc->soc->num_pwms)
+			return -EINVAL;
+		mutex_lock(&pc->fifo_lock);
+		if (test_and_clear_bit(chan, &pc->fifo_active)) {
+			ctrl = readl(pc->regs) & ~BIT(chan);
+			writel(ctrl, pc->regs);
+			pwm_mediatek_clk_disable(pc, chan);
+		}
+		mutex_unlock(&pc->fifo_lock);
+		return count;
+	}
+
+	if (sscanf(buf, "%u %llx %u %u %u %u %u %u",
+		   &chan, &data64, &stop_bitpos, &hdur, &ldur, &gdur,
+		   &wavenum, &clkdiv) != 8)
+		return -EINVAL;
+
+	if (chan >= pc->soc->num_pwms || stop_bitpos > 63 ||
+	    hdur > 0xffff || ldur > 0xffff || gdur > 0xffff ||
+	    wavenum > 0xffff || clkdiv > FIELD_MAX(PWMCON_CLKDIV))
+		return -EINVAL;
+
+	mutex_lock(&pc->fifo_lock);
+	if (!test_bit(chan, &pc->fifo_active)) {
+		ret = pwm_mediatek_clk_enable(pc, chan);
+		if (ret) {
+			mutex_unlock(&pc->fifo_lock);
+			return ret;
+		}
+		set_bit(chan, &pc->fifo_active);
+	}
+
+	/* Step 1: disable channel before reprogramming */
+	ctrl = readl(pc->regs) & ~BIT(chan);
+	writel(ctrl, pc->regs);
+
+	if (pc->soc->pwm_ck_26m_sel_reg)
+		writel(0, pc->regs + pc->soc->pwm_ck_26m_sel_reg);
+
+	/* Steps 2-13: FIFO mode (OLD_PWM_MODE=0, MODE=0, SRCSEL=0) */
+	con = FIELD_PREP(PWMCON_CLKDIV, clkdiv) |
+	      FIELD_PREP(PWMCON_STOP_BITPOS, stop_bitpos);
+	if (pc->soc->clksel_fixup)
+		con |= PWMCON_CLKSEL;
+
+	pwm_mediatek_writel(pc, chan, PWMCON, con);
+	pwm_mediatek_writel(pc, chan, PWMWAVENUM, wavenum);
+	pwm_mediatek_writel(pc, chan, PWMGDUR, gdur);
+	pwm_mediatek_writel(pc, chan, PWMHDUR, hdur);
+	pwm_mediatek_writel(pc, chan, PWMLDUR, ldur);
+	pwm_mediatek_writel(pc, chan, PWMSENDDATA0, lower_32_bits(data64));
+	pwm_mediatek_writel(pc, chan, PWMSENDDATA1, upper_32_bits(data64));
+
+	/* Step 14: enable channel */
+	ctrl |= BIT(chan);
+	writel(ctrl, pc->regs);
+	mutex_unlock(&pc->fifo_lock);
+
+	return count;
+}
+static DEVICE_ATTR_RW(fifo_config);
+
+static void pwm_mediatek_fifo_cleanup(void *data)
+{
+	struct pwm_chip *chip = data;
+	struct pwm_mediatek_chip *pc = to_pwm_mediatek_chip(chip);
+	unsigned int i;
+
+	device_remove_file(chip->dev.parent, &dev_attr_fifo_config);
+
+	mutex_lock(&pc->fifo_lock);
+	for (i = 0; i < pc->soc->num_pwms; i++) {
+		if (test_and_clear_bit(i, &pc->fifo_active)) {
+			u32 ctrl = readl(pc->regs) & ~BIT(i);
+
+			writel(ctrl, pc->regs);
+			pwm_mediatek_clk_disable(pc, i);
+		}
+	}
+	mutex_unlock(&pc->fifo_lock);
+}
+
 static int pwm_mediatek_probe(struct platform_device *pdev)
 {
 	struct pwm_chip *chip;
@@ -458,6 +621,8 @@ static int pwm_mediatek_probe(struct platform_device *pdev)
 	pc = to_pwm_mediatek_chip(chip);
 
 	pc->soc = soc;
+	mutex_init(&pc->fifo_lock);
+	platform_set_drvdata(pdev, chip);
 
 	pc->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(pc->regs))
@@ -498,6 +663,15 @@ static int pwm_mediatek_probe(struct platform_device *pdev)
 	ret = devm_pwmchip_add(&pdev->dev, chip);
 	if (ret < 0)
 		return dev_err_probe(&pdev->dev, ret, "pwmchip_add() failed\n");
+
+	ret = device_create_file(&pdev->dev, &dev_attr_fifo_config);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret,
+				     "failed to create fifo_config sysfs\n");
+
+	ret = devm_add_action_or_reset(&pdev->dev, pwm_mediatek_fifo_cleanup, chip);
+	if (ret)
+		return ret;
 
 	return 0;
 }
@@ -586,6 +760,14 @@ static const struct pwm_mediatek_of_data mt8183_pwm_data = {
 	.chanreg_width = 0x40,
 };
 
+static const struct pwm_mediatek_of_data mt8188_pwm_data = {
+	.num_pwms = 4,
+	.pwm45_fixup = false,
+	.pwm_ck_26m_sel_reg = PWM_CK_26M_SEL,
+	.chanreg_base = 0x80,
+	.chanreg_width = 0x40,
+};
+
 static const struct pwm_mediatek_of_data mt8365_pwm_data = {
 	.num_pwms = 3,
 	.clksel_fixup = false,
@@ -625,6 +807,7 @@ static const struct of_device_id pwm_mediatek_of_match[] = {
 	{ .compatible = "mediatek,mt7986-pwm", .data = &mt7986_pwm_data },
 	{ .compatible = "mediatek,mt7988-pwm", .data = &mt7988_pwm_data },
 	{ .compatible = "mediatek,mt8183-pwm", .data = &mt8183_pwm_data },
+	{ .compatible = "mediatek,mt8188-pwm", .data = &mt8188_pwm_data },
 	{ .compatible = "mediatek,mt8365-pwm", .data = &mt8365_pwm_data },
 	{ .compatible = "mediatek,mt8516-pwm", .data = &mt8516_pwm_data },
 	{ }

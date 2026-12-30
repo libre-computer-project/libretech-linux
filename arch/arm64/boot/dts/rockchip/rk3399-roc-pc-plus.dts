@@ -21,6 +21,9 @@
 /delete-node/ &vcc_sys_en;
 /delete-node/ &vcc_vbus_typec0;
 /delete-node/ &yellow_led;
+/delete-node/ &tcphy1_typec_dp;
+/delete-node/ &tcphy1_typec_ss;
+/delete-node/ &u2phy1_typec_hs;
 
 / {
 	model = "Firefly ROC-RK3399-PC-PLUS Board";
@@ -33,6 +36,8 @@
 		regulator-boot-on;
 		regulator-min-microvolt = <12000000>;
 		regulator-max-microvolt = <12000000>;
+		/* the shared dtsi's VBUS_TYPEC0 input: the Plus takes 12 V in */
+		/delete-property/ vin-supply;
 	};
 
 	es8388-sound {
@@ -93,8 +98,23 @@
 	};
 };
 
+&cdn_dp {
+	phys = <&tcphy0_dp>;
+};
+
 &fusb0 {
 	vbus-supply = <&vcc_vbus_typec1>;
+};
+
+/*
+ * The shared dtsi names gpio0's lines from the ROC-RK3399-PC schematic. The
+ * Plus is a different board: GPIO0_A2 is the audio amplifier enable (not
+ * YELLOW_LED, which it deletes above) and GPIO0_A5 is the hym8563 interrupt
+ * (not PWR_KEY_L). No Plus schematic is in the tree, so carry no names rather
+ * than another board's.
+ */
+&gpio0 {
+	/delete-property/ gpio-line-names;
 };
 
 &i2c0 {

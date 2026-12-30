@@ -35,6 +35,7 @@ enum mtk_ddp_comp_type {
 	MTK_DISP_OVL,
 	MTK_DISP_OVL_2L,
 	MTK_DISP_OVL_ADAPTOR,
+	MTK_DISP_OVLSYS_ADAPTOR,
 	MTK_DISP_POSTMASK,
 	MTK_DISP_PWM,
 	MTK_DISP_RDMA,
@@ -43,6 +44,12 @@ enum mtk_ddp_comp_type {
 	MTK_DPI,
 	MTK_DP_INTF,
 	MTK_DSI,
+	MTK_DVO,
+	/*
+	 * An mmsys-internal async relay (MT8196 DLI/DLO): no device node, its
+	 * clock and frame size belong to the mmsys, which is its comp->dev.
+	 */
+	MTK_DISP_VIRTUAL,
 	MTK_DDP_COMP_TYPE_MAX,
 };
 
@@ -350,6 +357,8 @@ static inline void mtk_ddp_comp_encoder_index_set(struct mtk_ddp_comp *comp)
 int mtk_ddp_comp_get_id(struct device_node *node,
 			enum mtk_ddp_comp_type comp_type);
 int mtk_find_possible_crtcs(struct drm_device *drm, struct device *dev);
+bool mtk_ddp_comp_is_virtual(unsigned int comp_id);
+bool mtk_ddp_comp_has_node(unsigned int comp_id);
 int mtk_ddp_comp_init(struct device *dev, struct device_node *comp_node, struct mtk_ddp_comp *comp,
 		      unsigned int comp_id);
 enum mtk_ddp_comp_type mtk_ddp_comp_get_type(unsigned int comp_id);

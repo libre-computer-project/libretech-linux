@@ -28,6 +28,109 @@
 
 #define SUN8I_MIXER_GLOBAL_DBUFF_ENABLE		BIT(0)
 
+/*
+ * DE2 output colour matrix (DCSC) after the blender, in the mixer's own
+ * space: an enable word (SUN8I_MIXER_DCSC_EN below), then three rows of three
+ * 13-bit two's complement coefficients (0x400 = 1.0) and a 20-bit constant,
+ * rows and columns R, G, B. The writeback unit captures after it.
+ */
+#define SUN8I_MIXER_DCSC_COEF(row, col)		(0xb0010 + 0x10 * (row) + 4 * (col))
+#define SUN8I_MIXER_DCSC_EN_ENABLE		BIT(0)
+
+/*
+ * DE2 LTI (luma transient improvement): edge sharpening of VI channel 0,
+ * after its scaler and before the blender; UI channels never pass through
+ * it. A 5-tap high-pass FIR finds luma edges and the gain (0-15) scales the
+ * overshoot added at each. Layout from the Allwinner BSP (de_lti_type.h).
+ * The control word is SUN8I_MIXER_LTI_EN below.
+ */
+#define SUN8I_MIXER_LTI_EN_ENABLE		BIT(0)
+#define SUN8I_MIXER_LTI_SIZE			0xa400c
+#define SUN8I_MIXER_LTI_SIZE_VAL(w, h)		(((w) - 1) | (((h) - 1) << 16))
+#define SUN8I_MIXER_LTI_FIR_COEF0		0xa4010	/* c0 7:0, c1 23:16 */
+#define SUN8I_MIXER_LTI_FIR_COEF1		0xa4014	/* c2 7:0, c3 23:16 */
+#define SUN8I_MIXER_LTI_FIR_COEF2		0xa4018	/* c4 7:0 */
+#define SUN8I_MIXER_LTI_FIR_GAIN		0xa401c
+#define SUN8I_MIXER_LTI_FIR_GAIN_MAX		15
+#define SUN8I_MIXER_LTI_COR_TH			0xa4020
+#define SUN8I_MIXER_LTI_DIFF_CTL		0xa4024	/* offset 7:0, slope 20:16 */
+#define SUN8I_MIXER_LTI_EDGE_GAIN		0xa4028
+#define SUN8I_MIXER_LTI_OS_CON			0xa402c	/* core_x 7:0, clip 23:16, peak_limit 30:28 */
+#define SUN8I_MIXER_LTI_WIN_EXPANSION		0xa4030
+#define SUN8I_MIXER_LTI_EDGE_LEVEL_TH		0xa4034
+
+/*
+ * DE2 ASE (adaptive saturation enhancement) of VI channel 0, beside the LTI:
+ * raises chroma saturation by a 5-bit gain, grey untouched. Layout from the
+ * Allwinner BSP (de_ase_type.h). The control word is SUN8I_MIXER_ASE_EN.
+ */
+#define SUN8I_MIXER_ASE_EN_ENABLE		BIT(0)
+#define SUN8I_MIXER_ASE_SIZE			0xa8004
+#define SUN8I_MIXER_ASE_SIZE_VAL(w, h)		(((w) - 1) | (((h) - 1) << 16))
+#define SUN8I_MIXER_ASE_GAIN			0xa8010
+#define SUN8I_MIXER_ASE_GAIN_MAX		31
+
+/*
+ * DE2 FCE of VI channel 0: a 256-bin luma histogram of every frame (every
+ * other pixel counted) and a 256-entry luma curve (CE LUT), which the bus
+ * may write only while CE_STATUS hands it the table. Layout from the
+ * Allwinner BSP (de_fce_type.h). The control word is SUN8I_MIXER_FCE_EN.
+ */
+#define SUN8I_MIXER_FCE_EN_ENABLE		BIT(0)
+#define SUN8I_MIXER_FCE_HIST_EN			BIT(16)
+#define SUN8I_MIXER_FCE_CE_EN			BIT(17)
+#define SUN8I_MIXER_FCE_SIZE			0xa0004
+#define SUN8I_MIXER_FCE_SIZE_VAL(w, h)		(((w) - 1) | (((h) - 1) << 16))
+#define SUN8I_MIXER_FCE_HIST_SUM		0xa0020
+#define SUN8I_MIXER_FCE_CE_STATUS		0xa0028
+#define SUN8I_MIXER_FCE_CE_STATUS_BUS		BIT(0)
+#define SUN8I_MIXER_FCE_CE_LUT(i)		(0xa0100 + 4 * (i))	/* 4 entries each */
+#define SUN8I_MIXER_FCE_HIST(i)			(0xa0200 + 4 * (i))
+#define SUN8I_MIXER_FCE_HIST_MASK		GENMASK(21, 0)
+
+/*
+ * DE2 BWS (black/white stretch) of VI channel 0: a piecewise luma curve,
+ * identity between BLACK and WHITE, slope S1 down to MIN and S2 up to MAX
+ * (8.8 fixed point). Layout from the Allwinner BSP (de_bws_type.h). The
+ * control word is SUN8I_MIXER_BWS_EN.
+ */
+#define SUN8I_MIXER_BWS_EN_ENABLE		BIT(0)
+#define SUN8I_MIXER_BWS_SIZE			0xa2004
+#define SUN8I_MIXER_BWS_SIZE_VAL(w, h)		(((w) - 1) | (((h) - 1) << 16))
+#define SUN8I_MIXER_BWS_BLACK_THR		0xa2020	/* min 7:0, black 23:16 */
+#define SUN8I_MIXER_BWS_WHITE_THR		0xa2024	/* white 7:0, max 23:16 */
+#define SUN8I_MIXER_BWS_BLACK_SLOPE		0xa2028	/* s0 15:0, s1 31:16 */
+#define SUN8I_MIXER_BWS_WHITE_SLOPE		0xa202c	/* s2 15:0, s3 31:16 */
+#define SUN8I_MIXER_BWS_PAIR(lo, hi)		((lo) | ((hi) << 16))
+
+/*
+ * DE2 PEAK (luma peaking) of VI channel 0: adds a filtered high-pass of the
+ * luma back, overshooting edges. Layout from the Allwinner BSP
+ * (de_peak_type.h). The control word is SUN8I_MIXER_PEAK_EN.
+ */
+#define SUN8I_MIXER_PEAK_EN_ENABLE		BIT(0)
+#define SUN8I_MIXER_PEAK_SIZE			0xa6004
+#define SUN8I_MIXER_PEAK_SIZE_VAL(w, h)		(((w) - 1) | (((h) - 1) << 16))
+#define SUN8I_MIXER_PEAK_FILTER			0xa6010
+#define SUN8I_MIXER_PEAK_FILTER_VAL(hp, bp0)	(((hp) << 16) | ((bp0) << 8))
+#define SUN8I_MIXER_PEAK_GAIN			0xa6020
+#define SUN8I_MIXER_PEAK_GAINCTRL		0xa6024
+#define SUN8I_MIXER_PEAK_GAINCTRL_VAL(dif_up)	((dif_up) << 16)	/* beta 0 */
+#define SUN8I_MIXER_PEAK_SHOOTCTRL		0xa6028	/* neg_gain 5:0 */
+#define SUN8I_MIXER_PEAK_CORING			0xa602c	/* corthr 7:0 */
+
+/*
+ * DE2 FCC (fancy colour curvature) of VI channel 0: six hue ranges, each
+ * with a saturation and a hue gain. Layout from the Allwinner BSP
+ * (de_fcc_type.h). The control word is SUN8I_MIXER_FCC_EN; the global
+ * alpha register at +0x90 belongs to the VI plane's alpha where used.
+ */
+#define SUN8I_MIXER_FCC_EN_ENABLE		BIT(0)
+#define SUN8I_MIXER_FCC_SIZE			0xaa004
+#define SUN8I_MIXER_FCC_SIZE_VAL(w, h)		(((w) - 1) | (((h) - 1) << 16))
+#define SUN8I_MIXER_FCC_RANGE(i)		(0xaa010 + 4 * (i))	/* hmin 11:0, hmax 27:16 */
+#define SUN8I_MIXER_FCC_GAIN(i)			(0xaa030 + 4 * (i))	/* sgain 8:0, hgain 24:16 */
+
 #define DE2_MIXER_UNIT_SIZE			0x6000
 #define DE3_MIXER_UNIT_SIZE			0x3000
 
@@ -66,7 +169,13 @@
 
 /* colors are always in AARRGGBB format */
 #define SUN8I_MIXER_BLEND_COLOR_BLACK		0xff000000
-/* The following numbers are some still unknown magic numbers */
+/*
+ * Blend mode register N sets how pipe N + 1 is blended over pipes 0..N: byte 0
+ * the colour source factor, byte 1 the colour destination factor (0x01 one,
+ * 0x03 one minus source alpha), bytes 2 and 3 the same for alpha, so this is
+ * source over. The source is multiplied by its alpha first unless its pipe's
+ * bit is set in the premultiply register. Measured on the H5 through writeback.
+ */
 #define SUN8I_MIXER_BLEND_MODE_DEF		0x03010301
 
 #define SUN8I_MIXER_BLEND_ROUTE_PIPE_MSK(n)	(0xf << ((n) << 2))
@@ -126,8 +235,9 @@
 /* format 21 is packed YUV444 10-bit */
 
 /*
- * Sub-engines listed bellow are unused for now. The EN registers are here only
- * to be used to disable these sub-engines.
+ * Sub-engines listed bellow are disabled at bind; apart from the DCSC and the
+ * DE2 LTI (both described above), the EN registers are here only to be used to
+ * disable them.
  */
 #define SUN8I_MIXER_FCE_EN			0xa0000
 #define SUN8I_MIXER_BWS_EN			0xa2000
@@ -194,6 +304,16 @@ struct sun8i_layer_cfg {
  * @mod_rate: module clock rate that needs to be set in order to have
  *	a functional block.
  * @map: channel map for DE variants processing YUV separately (DE33)
+ * @has_wb: true if the DE has a writeback engine at DE_BASE + 0x010000.
+ * @has_lti: true if VI channel 0 has the DE2 LTI block at mixer + 0xa4000.
+ * @has_ase: true if VI channel 0 has the DE2 ASE block at mixer + 0xa8000.
+ * @has_fce: true if VI channel 0 has the DE2 FCE block at mixer + 0xa0000.
+ * @has_bws: true if VI channel 0 has the DE2 BWS block at mixer + 0xa2000.
+ * @has_peak: true if VI channel 0 has the DE2 PEAK block at mixer + 0xa6000.
+ * @has_fcc: true if VI channel 0 has the DE2 FCC block at mixer + 0xaa000.
+ * @has_tv_csc: true if the output matrix (DCSC) turns the blender's RGB into
+ *	YCbCr for a TV encoder on request (sunxi_engine color correction)
+ *	rather than carrying the CRTC's CTM.
  */
 
 struct sun8i_mixer_cfg {
@@ -203,7 +323,19 @@ struct sun8i_mixer_cfg {
 	unsigned int		de_type;
 	unsigned long		mod_rate;
 	unsigned int		map[6];
+	unsigned int		has_wb : 1;
+	unsigned int		has_dcsc : 1;
+	unsigned int		has_lti : 1;
+	unsigned int		has_ase : 1;
+	unsigned int		has_fce : 1;
+	unsigned int		has_bws : 1;
+	unsigned int		has_peak : 1;
+	unsigned int		has_fcc : 1;
+	unsigned int		has_tv_csc : 1;
 };
+
+struct sun8i_wb;
+struct sun8i_fce;
 
 struct sun8i_mixer {
 	struct sunxi_engine		engine;
@@ -217,6 +349,11 @@ struct sun8i_mixer {
 
 	struct regmap			*top_regs;
 	struct regmap			*disp_regs;
+
+	struct sun8i_wb			*wb;
+
+	/* AUTO_CONTRAST state, NULL without an FCE */
+	struct sun8i_fce		*fce;
 };
 
 enum {

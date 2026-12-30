@@ -183,6 +183,7 @@ config SERIAL_MESON
 	tristate "Meson serial port support"
 	depends on ARCH_MESON || COMPILE_TEST
 	select SERIAL_CORE
+	select IRQ_WORK
 	help
 	  This enables the driver for the on-chip UARTs of the Amlogic
 	  MesonX processors.

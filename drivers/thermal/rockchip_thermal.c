@@ -16,6 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
+#include <linux/suspend.h>
 #include <linux/thermal.h>
 #include <linux/mfd/syscon.h>
 #include <linux/pinctrl/consumer.h>
@@ -97,6 +98,18 @@ struct rockchip_tsadc_chip {
 	int tshut_temp;
 	enum tshut_mode tshut_mode;
 	enum tshut_polarity tshut_polarity;
+	/*
+	 * Two channels on one die read within this many codes of each other;
+	 * further apart, the hotter reads falsely and gets no tshut route.
+	 * 0: no check (the routes are set before the first conversion).
+	 */
+	u32 tshut_spread;
+	/*
+	 * With a spread check: a code below this one is no valid reading, and
+	 * that channel gets no route while the other one reads. 0: only a code
+	 * of 0 is no reading, and then both channels are routed.
+	 */
+	u32 tshut_min_code;
 
 	/* GRF availability */
 	bool grf_required;
@@ -112,6 +125,8 @@ struct rockchip_tsadc_chip {
 			int chn, void __iomem *reg, int *temp);
 	int (*set_alarm_temp)(const struct chip_tsadc_table *table,
 			      int chn, void __iomem *reg, int temp);
+	int (*set_low_temp)(const struct chip_tsadc_table *table,
+			    int chn, void __iomem *reg, int temp);
 	int (*set_tshut_temp)(const struct chip_tsadc_table *table,
 			      int chn, void __iomem *reg, int temp);
 	void (*set_tshut_mode)(int chn, void __iomem *reg, enum tshut_mode m);
@@ -155,6 +170,7 @@ struct rockchip_thermal_sensor {
  * @trim_temp: the fallback trim temperature for the whole sensor
  * @tshut_mode: the hardware-controlled shutdown mode (0:CRU 1:GPIO)
  * @tshut_polarity: the hardware-controlled active polarity (0:LOW 1:HIGH)
+ * @stopped: stopped for a system sleep, the clocks off
  */
 struct rockchip_thermal_data {
 	const struct rockchip_tsadc_chip *chip;
@@ -177,6 +193,7 @@ struct rockchip_thermal_data {
 	int trim_temp;
 	enum tshut_mode tshut_mode;
 	enum tshut_polarity tshut_polarity;
+	bool stopped;
 };
 
 /*
@@ -199,6 +216,7 @@ struct rockchip_thermal_data {
 #define TSADCV2_DATA(chn)			(0x20 + (chn) * 0x04)
 #define TSADCV2_COMP_INT(chn)		        (0x30 + (chn) * 0x04)
 #define TSADCV2_COMP_SHUT(chn)		        (0x40 + (chn) * 0x04)
+#define TSADCV2_COMP_LOW_INT(chn)		(0x80 + (chn) * 0x04)
 #define TSADCV3_DATA(chn)			(0x2c + (chn) * 0x04)
 #define TSADCV3_COMP_INT(chn)		        (0x6c + (chn) * 0x04)
 #define TSADCV3_COMP_SHUT(chn)		        (0x10c + (chn) * 0x04)
@@ -223,6 +241,8 @@ struct rockchip_thermal_data {
 
 #define TSADCV2_INT_SRC_EN(chn)			BIT(chn)
 #define TSADCV2_INT_SRC_EN_MASK(chn)		BIT(16 + (chn))
+#define TSADCV2_LT_INT_SRC_EN(chn)		BIT(12 + (chn))
+#define TSADCV2_AUTO_SRC_LT_EN(chn)		BIT(12 + (chn))
 #define TSADCV2_SHUT_2GPIO_SRC_EN(chn)		BIT(4 + (chn))
 #define TSADCV2_SHUT_2CRU_SRC_EN(chn)		BIT(8 + (chn))
 
@@ -917,10 +937,17 @@ static void rk_tsadcv3_control(void __iomem *regs, bool enable)
 	u32 val;
 
 	val = readl_relaxed(regs + TSADCV2_AUTO_CON);
-	if (enable)
+	if (enable) {
+		/*
+		 * The RK3568's converter hangs until its next reset if it is
+		 * started right after its sources are enabled, and on resume
+		 * nothing else lies in between.
+		 */
+		usleep_range(20, 40);
 		val |= TSADCV2_AUTO_EN | TSADCV3_AUTO_Q_SEL_EN;
-	else
+	} else {
 		val &= ~TSADCV2_AUTO_EN;
+	}
 
 	writel_relaxed(val, regs + TSADCV2_AUTO_CON);
 }
@@ -986,6 +1013,41 @@ static int rk_tsadcv2_alarm_temp(const struct chip_tsadc_table *table,
 
 	int_en = readl_relaxed(regs + TSADCV2_INT_EN);
 	int_en |= TSADCV2_INT_SRC_EN(chn);
+	writel_relaxed(int_en, regs + TSADCV2_INT_EN);
+
+	return 0;
+}
+
+static int rk_tsadcv2_low_temp(const struct chip_tsadc_table *table,
+			       int chn, void __iomem *regs, int temp)
+{
+	u32 low_value;
+	u32 auto_con, int_en;
+
+	if (temp == -INT_MAX) {
+		int_en = readl_relaxed(regs + TSADCV2_INT_EN);
+		int_en &= ~TSADCV2_LT_INT_SRC_EN(chn);
+		writel_relaxed(int_en, regs + TSADCV2_INT_EN);
+
+		auto_con = readl_relaxed(regs + TSADCV2_AUTO_CON);
+		auto_con &= ~TSADCV2_AUTO_SRC_LT_EN(chn);
+		writel_relaxed(auto_con, regs + TSADCV2_AUTO_CON);
+		return 0;
+	}
+
+	low_value = rk_tsadcv2_temp_to_code(table, temp);
+	if (low_value == table->data_mask)
+		return -ERANGE;
+
+	writel_relaxed(low_value & table->data_mask,
+		       regs + TSADCV2_COMP_LOW_INT(chn));
+
+	auto_con = readl_relaxed(regs + TSADCV2_AUTO_CON);
+	auto_con |= TSADCV2_AUTO_SRC_LT_EN(chn);
+	writel_relaxed(auto_con, regs + TSADCV2_AUTO_CON);
+
+	int_en = readl_relaxed(regs + TSADCV2_INT_EN);
+	int_en |= TSADCV2_LT_INT_SRC_EN(chn);
 	writel_relaxed(int_en, regs + TSADCV2_INT_EN);
 
 	return 0;
@@ -1201,6 +1263,7 @@ static const struct rockchip_tsadc_chip rk3328_tsadc_data = {
 	.control = rk_tsadcv3_control,
 	.get_temp = rk_tsadcv2_get_temp,
 	.set_alarm_temp = rk_tsadcv2_alarm_temp,
+	.set_low_temp = rk_tsadcv2_low_temp,
 	.set_tshut_temp = rk_tsadcv2_tshut_temp,
 	.set_tshut_mode = rk_tsadcv2_tshut_mode,
 	.table = {
@@ -1265,11 +1328,13 @@ static const struct rockchip_tsadc_chip rk3399_tsadc_data = {
 	.tshut_mode = TSHUT_MODE_GPIO, /* default TSHUT via GPIO give PMIC */
 	.tshut_polarity = TSHUT_LOW_ACTIVE, /* default TSHUT LOW ACTIVE */
 	.tshut_temp = 95000,
+	.tshut_spread = 64, /* healthy within 25 codes, measured under GPU load */
 	.initialize = rk_tsadcv3_initialize,
 	.irq_ack = rk_tsadcv3_irq_ack,
 	.control = rk_tsadcv3_control,
 	.get_temp = rk_tsadcv2_get_temp,
 	.set_alarm_temp = rk_tsadcv2_alarm_temp,
+	.set_low_temp = rk_tsadcv2_low_temp,
 	.set_tshut_temp = rk_tsadcv2_tshut_temp,
 	.set_tshut_mode = rk_tsadcv2_tshut_mode,
 	.table = {
@@ -1288,6 +1353,13 @@ static const struct rockchip_tsadc_chip rk3568_tsadc_data = {
 	.tshut_mode = TSHUT_MODE_GPIO, /* default TSHUT via GPIO give PMIC */
 	.tshut_polarity = TSHUT_LOW_ACTIVE, /* default TSHUT LOW ACTIVE */
 	.tshut_temp = 95000,
+	/*
+	 * 276 codes are the most that 40 C span anywhere in the table, so the
+	 * limit is never under 40 C. Chosen, not measured: the healthy spread
+	 * under load is not known on this chip. BL31 uses the same two values.
+	 */
+	.tshut_spread = 276,
+	.tshut_min_code = 1584, /* -40 C, the table's lowest */
 	.initialize = rk_tsadcv7_initialize,
 	.irq_ack = rk_tsadcv3_irq_ack,
 	.control = rk_tsadcv3_control,
@@ -1432,11 +1504,23 @@ static int rockchip_thermal_set_trips(struct thermal_zone_device *tz, int low, i
 	struct rockchip_thermal_data *thermal = sensor->thermal;
 	const struct rockchip_tsadc_chip *tsadc = thermal->chip;
 
+	int ret;
+
 	dev_dbg(&thermal->pdev->dev, "%s: sensor %d: low: %d, high %d\n",
 		__func__, sensor->id, low, high);
 
-	return tsadc->set_alarm_temp(&tsadc->table,
-				     sensor->id, thermal->regs, high + sensor->trim_temp);
+	ret = tsadc->set_alarm_temp(&tsadc->table,
+				    sensor->id, thermal->regs,
+				    high == INT_MAX ? INT_MAX : high + sensor->trim_temp);
+	if (ret)
+		return ret;
+
+	if (tsadc->set_low_temp)
+		return tsadc->set_low_temp(&tsadc->table,
+					   sensor->id, thermal->regs,
+					   low == -INT_MAX ? -INT_MAX : low + sensor->trim_temp);
+
+	return 0;
 }
 
 static int rockchip_thermal_get_temp(struct thermal_zone_device *tz, int *out_temp)
@@ -1619,6 +1703,83 @@ static int rockchip_configure_from_dt(struct device *dev,
 	return 0;
 }
 
+/*
+ * Read both channels' codes. True when both are valid and no further apart than
+ * the chip's spread.
+ */
+static bool rockchip_thermal_codes_agree(struct rockchip_thermal_data *thermal,
+					 u32 *code)
+{
+	const struct rockchip_tsadc_chip *tsadc = thermal->chip;
+	u32 min_code = max(tsadc->tshut_min_code, 1U);
+	int i;
+
+	for (i = 0; i < 2; i++)
+		code[i] = readl_relaxed(thermal->regs +
+					TSADCV2_DATA(tsadc->chn_offset + i)) &
+			  tsadc->table.data_mask;
+
+	return code[0] >= min_code && code[1] >= min_code &&
+	       abs_diff(code[0], code[1]) <= tsadc->tshut_spread;
+}
+
+/*
+ * For a chip with a spread check, route each channel's hardware shutdown
+ * once the controller has a first reading (one 2.5 ms period): both
+ * channels, unless they read more than tshut_spread codes apart. Two
+ * channels on one die do not: one of them reads falsely, and a false hot
+ * one at the shutdown temperature would reset the SoC at every arm, a loop
+ * that never boots. Then only the cooler one gets the route. A channel with
+ * no reading leaves both routed. Firmware on the ROC-RK3399-PC applies the
+ * same rule (rockchip B186 F31).
+ *
+ * With tshut_min_code (RK3568), the rule is that chip's BL31's: a channel with
+ * no valid reading gets no route while the other one reads, so that a dead one
+ * is not taken for the cooler one, and codes that do not agree are read again
+ * for up to 50 ms, so that one odd sample decides nothing.
+ */
+static void rockchip_thermal_route_tshut(struct device *dev,
+					 struct rockchip_thermal_data *thermal)
+{
+	const struct rockchip_tsadc_chip *tsadc = thermal->chip;
+	u32 code[2] = { 0, 0 };
+	int i, skip = -1;
+
+	if (!tsadc->tshut_spread)
+		return;
+
+	usleep_range(10000, 12000);
+	if (tsadc->chn_num == 2) {
+		bool agree = rockchip_thermal_codes_agree(thermal, code);
+		u32 min_code = tsadc->tshut_min_code;
+
+		for (i = 0; min_code && !agree && i < 40; i++) {
+			usleep_range(1000, 1200);
+			agree = rockchip_thermal_codes_agree(thermal, code);
+		}
+
+		if (min_code && (code[0] < min_code) != (code[1] < min_code))
+			skip = tsadc->chn_offset + (code[0] < min_code ? 0 : 1);
+		else if (!agree && code[0] && code[1] &&
+			 (code[0] >= min_code || code[1] >= min_code))
+			skip = tsadc->chn_offset + (code[0] > code[1] ? 0 : 1);
+		else if (!agree && min_code)
+			dev_warn(dev, "no valid reading, codes %u %u: hardware shutdown from both all the same\n",
+				 code[0], code[1]);
+	}
+
+	for (i = 0; i < tsadc->chn_num; i++) {
+		int id = thermal->sensors[i].id;
+
+		if (id == skip) {
+			dev_warn(dev, "sensor %d reads %u codes from the other: no hardware shutdown from it\n",
+				 id, abs_diff(code[0], code[1]));
+			continue;
+		}
+		tsadc->set_tshut_mode(id, thermal->regs, thermal->tshut_mode);
+	}
+}
+
 static int
 rockchip_thermal_register_sensor(struct platform_device *pdev,
 				 struct rockchip_thermal_data *thermal,
@@ -1656,7 +1817,9 @@ rockchip_thermal_register_sensor(struct platform_device *pdev,
 
 	tshut_temp = min(thermal->tshut_temp + sensor->trim_temp, RK_MAX_TEMP);
 
-	tsadc->set_tshut_mode(id, thermal->regs, thermal->tshut_mode);
+	/* with a spread check, routed once there is a reading */
+	if (!tsadc->tshut_spread)
+		tsadc->set_tshut_mode(id, thermal->regs, thermal->tshut_mode);
 
 	error = tsadc->set_tshut_temp(&tsadc->table, id, thermal->regs, tshut_temp);
 	if (error)
@@ -1736,6 +1899,18 @@ static int rockchip_thermal_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, PTR_ERR(thermal->pclk),
 				     "failed to get apb_pclk clock.\n");
 
+	/*
+	 * The firmware may hand over the TSADC still sampling in automatic
+	 * mode. The reset below does not clear the auto-enable bit, so the
+	 * converter starts again as soon as the reset is released and the
+	 * reprogramming that follows can wedge it mid-conversion: the data
+	 * register freezes and the hardware shutdown compares a stale
+	 * reading. Stop automatic sampling first and let a conversion in
+	 * flight finish, which is the state remove() leaves for a rebind.
+	 */
+	thermal->chip->control(thermal->regs, false);
+	usleep_range(2000, 2500);
+
 	rockchip_thermal_reset_controller(thermal->reset);
 
 	error = rockchip_configure_from_dt(&pdev->dev, np, thermal);
@@ -1775,6 +1950,7 @@ static int rockchip_thermal_probe(struct platform_device *pdev)
 		return error;
 
 	thermal->chip->control(thermal->regs, true);
+	rockchip_thermal_route_tshut(&pdev->dev, thermal);
 
 	for (i = 0; i < thermal->chip->chn_num; i++) {
 		rockchip_thermal_toggle_sensor(&thermal->sensors[i], true);
@@ -1805,7 +1981,7 @@ static void rockchip_thermal_remove(struct platform_device *pdev)
 	thermal->chip->control(thermal->regs, false);
 }
 
-static int __maybe_unused rockchip_thermal_suspend(struct device *dev)
+static int rockchip_thermal_suspend(struct device *dev)
 {
 	struct rockchip_thermal_data *thermal = dev_get_drvdata(dev);
 	int i;
@@ -1813,17 +1989,40 @@ static int __maybe_unused rockchip_thermal_suspend(struct device *dev)
 	for (i = 0; i < thermal->chip->chn_num; i++)
 		rockchip_thermal_toggle_sensor(&thermal->sensors[i], false);
 
+	return 0;
+}
+
+/*
+ * The thermal zones do nothing during a system sleep, so the hardware shutdown
+ * is the only over-temperature protection then, and other devices can compute
+ * until their own late suspend. Stop the TSADC only here, after all of those
+ * and with its alarm interrupt disabled by the PM core, and arm it again before
+ * any of them resumes.
+ */
+static int rockchip_thermal_suspend_noirq(struct device *dev)
+{
+	struct rockchip_thermal_data *thermal = dev_get_drvdata(dev);
+
+	/*
+	 * Suspend to idle keeps the SoC running: leave the controller
+	 * converting and armed, its clocks on. Deeper suspend powers the
+	 * TSADC's domain down anyway.
+	 */
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+		return 0;
+
 	thermal->chip->control(thermal->regs, false);
 
 	clk_disable(thermal->pclk);
 	clk_disable(thermal->clk);
 
 	pinctrl_pm_select_sleep_state(dev);
+	thermal->stopped = true;
 
 	return 0;
 }
 
-static int __maybe_unused rockchip_thermal_resume(struct device *dev)
+static int rockchip_thermal_resume_noirq(struct device *dev)
 {
 	struct rockchip_thermal_data *thermal = dev_get_drvdata(dev);
 	const struct rockchip_tsadc_chip *tsadc = thermal->chip;
@@ -1831,6 +2030,10 @@ static int __maybe_unused rockchip_thermal_resume(struct device *dev)
 	int tshut_temp;
 	int error;
 	int i;
+
+	/* left running through suspend to idle */
+	if (!thermal->stopped)
+		return 0;
 
 	error = clk_enable(thermal->clk);
 	if (error)
@@ -1842,6 +2045,15 @@ static int __maybe_unused rockchip_thermal_resume(struct device *dev)
 		return error;
 	}
 
+	thermal->stopped = false;
+
+	/*
+	 * The firmware may have armed the TSADC on the way back from a deep
+	 * sleep. Stop it before the reset, for the reason given in the probe.
+	 */
+	thermal->chip->control(thermal->regs, false);
+	usleep_range(2000, 2500);
+
 	rockchip_thermal_reset_controller(thermal->reset);
 
 	tsadc->initialize(thermal->grf, thermal->regs, thermal->tshut_polarity);
@@ -1852,7 +2064,8 @@ static int __maybe_unused rockchip_thermal_resume(struct device *dev)
 		tshut_temp = min(thermal->tshut_temp + sensor->trim_temp,
 				 RK_MAX_TEMP);
 
-		tsadc->set_tshut_mode(sensor->id, thermal->regs,
+		if (!tsadc->tshut_spread)
+			tsadc->set_tshut_mode(sensor->id, thermal->regs,
 					      thermal->tshut_mode);
 
 		error = tsadc->set_tshut_temp(&thermal->chip->table,
@@ -1864,22 +2077,38 @@ static int __maybe_unused rockchip_thermal_resume(struct device *dev)
 	}
 
 	thermal->chip->control(thermal->regs, true);
-
-	for (i = 0; i < thermal->chip->chn_num; i++)
-		rockchip_thermal_toggle_sensor(&thermal->sensors[i], true);
+	rockchip_thermal_route_tshut(dev, thermal);
 
 	pinctrl_pm_select_default_state(dev);
 
 	return 0;
 }
 
-static SIMPLE_DEV_PM_OPS(rockchip_thermal_pm_ops,
-			 rockchip_thermal_suspend, rockchip_thermal_resume);
+static int rockchip_thermal_resume(struct device *dev)
+{
+	struct rockchip_thermal_data *thermal = dev_get_drvdata(dev);
+	int i;
+
+	/* the clocks did not come back: keep the zones off the registers */
+	if (thermal->stopped)
+		return -EIO;
+
+	for (i = 0; i < thermal->chip->chn_num; i++)
+		rockchip_thermal_toggle_sensor(&thermal->sensors[i], true);
+
+	return 0;
+}
+
+static const struct dev_pm_ops rockchip_thermal_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(rockchip_thermal_suspend, rockchip_thermal_resume)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(rockchip_thermal_suspend_noirq,
+				  rockchip_thermal_resume_noirq)
+};
 
 static struct platform_driver rockchip_thermal_driver = {
 	.driver = {
 		.name = "rockchip-thermal",
-		.pm = &rockchip_thermal_pm_ops,
+		.pm = pm_sleep_ptr(&rockchip_thermal_pm_ops),
 		.of_match_table = of_rockchip_thermal_match,
 	},
 	.probe = rockchip_thermal_probe,

@@ -21,13 +21,7 @@
 #include "mtk_plane.h"
 
 
-#define DISP_REG_DITHER_EN			0x0000
-#define DITHER_EN				BIT(0)
-#define DISP_REG_DITHER_CFG			0x0020
-#define DITHER_RELAY_MODE			BIT(0)
-#define DITHER_ENGINE_EN			BIT(1)
 #define DISP_DITHERING				BIT(2)
-#define DISP_REG_DITHER_SIZE			0x0030
 #define DISP_REG_DITHER_5			0x0114
 #define DISP_REG_DITHER_7			0x011c
 #define DISP_REG_DITHER_15			0x013c
@@ -50,12 +44,6 @@
 #define DISP_REG_OD_CFG				0x0020
 #define OD_RELAYMODE				BIT(0)
 #define DISP_REG_OD_SIZE			0x0030
-
-#define DISP_REG_POSTMASK_EN			0x0000
-#define POSTMASK_EN					BIT(0)
-#define DISP_REG_POSTMASK_CFG			0x0020
-#define POSTMASK_RELAY_MODE				BIT(0)
-#define DISP_REG_POSTMASK_SIZE			0x0030
 
 #define DISP_REG_UFO_START			0x0000
 #define UFO_BYPASS				BIT(2)
@@ -151,33 +139,6 @@ void mtk_dither_set_common(void __iomem *regs, struct cmdq_client_reg *cmdq_reg,
 	}
 }
 
-static void mtk_dither_config(struct device *dev, unsigned int w,
-			      unsigned int h, unsigned int vrefresh,
-			      unsigned int bpc, struct cmdq_pkt *cmdq_pkt)
-{
-	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
-
-	mtk_ddp_write(cmdq_pkt, w << 16 | h, &priv->cmdq_reg, priv->regs, DISP_REG_DITHER_SIZE);
-	mtk_ddp_write(cmdq_pkt, DITHER_RELAY_MODE, &priv->cmdq_reg, priv->regs,
-		      DISP_REG_DITHER_CFG);
-	mtk_dither_set_common(priv->regs, &priv->cmdq_reg, bpc, DISP_REG_DITHER_CFG,
-			      DITHER_ENGINE_EN, cmdq_pkt);
-}
-
-static void mtk_dither_start(struct device *dev)
-{
-	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
-
-	writel(DITHER_EN, priv->regs + DISP_REG_DITHER_EN);
-}
-
-static void mtk_dither_stop(struct device *dev)
-{
-	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
-
-	writel_relaxed(0x0, priv->regs + DISP_REG_DITHER_EN);
-}
-
 static void mtk_dither_set(struct device *dev, unsigned int bpc,
 			   unsigned int cfg, struct cmdq_pkt *cmdq_pkt)
 {
@@ -235,32 +196,6 @@ static void mtk_od_start(struct device *dev)
 	writel(1, priv->regs + DISP_REG_OD_EN);
 }
 
-static void mtk_postmask_config(struct device *dev, unsigned int w,
-				unsigned int h, unsigned int vrefresh,
-				unsigned int bpc, struct cmdq_pkt *cmdq_pkt)
-{
-	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
-
-	mtk_ddp_write(cmdq_pkt, w << 16 | h, &priv->cmdq_reg, priv->regs,
-		      DISP_REG_POSTMASK_SIZE);
-	mtk_ddp_write(cmdq_pkt, POSTMASK_RELAY_MODE, &priv->cmdq_reg,
-		      priv->regs, DISP_REG_POSTMASK_CFG);
-}
-
-static void mtk_postmask_start(struct device *dev)
-{
-	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
-
-	writel(POSTMASK_EN, priv->regs + DISP_REG_POSTMASK_EN);
-}
-
-static void mtk_postmask_stop(struct device *dev)
-{
-	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
-
-	writel_relaxed(0x0, priv->regs + DISP_REG_POSTMASK_EN);
-}
-
 static void mtk_ufoe_start(struct device *dev)
 {
 	struct mtk_ddp_comp_dev *priv = dev_get_drvdata(dev);
@@ -295,8 +230,8 @@ static const struct mtk_ddp_comp_funcs ddp_color = {
 };
 
 static const struct mtk_ddp_comp_funcs ddp_dither = {
-	.clk_enable = mtk_ddp_clk_enable,
-	.clk_disable = mtk_ddp_clk_disable,
+	.clk_enable = mtk_dither_clk_enable,
+	.clk_disable = mtk_dither_clk_disable,
 	.config = mtk_dither_config,
 	.start = mtk_dither_start,
 	.stop = mtk_dither_stop,
@@ -306,6 +241,19 @@ static const struct mtk_ddp_comp_funcs ddp_dpi = {
 	.start = mtk_dpi_start,
 	.stop = mtk_dpi_stop,
 	.encoder_index = mtk_dpi_encoder_index,
+};
+
+/* MT8196 DP_INTF, its own driver (mtk_dp_intf_v2.c); see mtk_ddp_comp_init() */
+static const struct mtk_ddp_comp_funcs ddp_dp_intf_v2 = {
+	.start = mtk_dp_intf_v2_start,
+	.stop = mtk_dp_intf_v2_stop,
+	.encoder_index = mtk_dp_intf_v2_encoder_index,
+};
+
+static const struct mtk_ddp_comp_funcs ddp_dvo = {
+	.start = mtk_dvo_start,
+	.stop = mtk_dvo_stop,
+	.encoder_index = mtk_dvo_encoder_index,
 };
 
 static const struct mtk_ddp_comp_funcs ddp_dsc = {
@@ -370,8 +318,8 @@ static const struct mtk_ddp_comp_funcs ddp_ovl = {
 };
 
 static const struct mtk_ddp_comp_funcs ddp_postmask = {
-	.clk_enable = mtk_ddp_clk_enable,
-	.clk_disable = mtk_ddp_clk_disable,
+	.clk_enable = mtk_postmask_clk_enable,
+	.clk_disable = mtk_postmask_clk_disable,
 	.config = mtk_postmask_config,
 	.start = mtk_postmask_start,
 	.stop = mtk_postmask_stop,
@@ -391,6 +339,22 @@ static const struct mtk_ddp_comp_funcs ddp_rdma = {
 	.layer_config = mtk_rdma_layer_config,
 	.get_formats = mtk_rdma_get_formats,
 	.get_num_formats = mtk_rdma_get_num_formats,
+};
+
+static const struct mtk_ddp_comp_funcs ddp_wdma = {
+	.clk_enable = mtk_wdma_clk_enable,
+	.clk_disable = mtk_wdma_clk_disable,
+	.config = mtk_wdma_config,
+	.start = mtk_wdma_start,
+	.stop = mtk_wdma_stop,
+	.register_vblank_cb = mtk_wdma_register_vblank_cb,
+	.unregister_vblank_cb = mtk_wdma_unregister_vblank_cb,
+	.enable_vblank = mtk_wdma_enable_vblank,
+	.disable_vblank = mtk_wdma_disable_vblank,
+	.layer_nr = mtk_wdma_layer_nr,
+	.layer_config = mtk_wdma_layer_config,
+	.get_formats = mtk_wdma_get_formats,
+	.get_num_formats = mtk_wdma_get_num_formats,
 };
 
 static const struct mtk_ddp_comp_funcs ddp_ufoe = {
@@ -424,6 +388,28 @@ static const struct mtk_ddp_comp_funcs ddp_ovl_adaptor = {
 	.mode_valid = mtk_ovl_adaptor_mode_valid,
 };
 
+static const struct mtk_ddp_comp_funcs ddp_ovlsys_adaptor = {
+	.clk_enable = mtk_ovlsys_adaptor_clk_enable,
+	.clk_disable = mtk_ovlsys_adaptor_clk_disable,
+	.config = mtk_ovlsys_adaptor_config,
+	.start = mtk_ovlsys_adaptor_start,
+	.stop = mtk_ovlsys_adaptor_stop,
+	.layer_nr = mtk_ovlsys_adaptor_layer_nr,
+	.layer_config = mtk_ovlsys_adaptor_layer_config,
+	.register_vblank_cb = mtk_ovlsys_adaptor_register_vblank_cb,
+	.unregister_vblank_cb = mtk_ovlsys_adaptor_unregister_vblank_cb,
+	.enable_vblank = mtk_ovlsys_adaptor_enable_vblank,
+	.disable_vblank = mtk_ovlsys_adaptor_disable_vblank,
+	.dma_dev_get = mtk_ovlsys_adaptor_dma_dev_get,
+	.connect = mtk_ovlsys_adaptor_connect,
+	.disconnect = mtk_ovlsys_adaptor_disconnect,
+	.add = mtk_ovlsys_adaptor_add_comp,
+	.remove = mtk_ovlsys_adaptor_remove_comp,
+	.get_blend_modes = mtk_ovlsys_adaptor_get_blend_modes,
+	.get_formats = mtk_ovlsys_adaptor_get_formats,
+	.get_num_formats = mtk_ovlsys_adaptor_get_num_formats,
+};
+
 static const char * const mtk_ddp_comp_stem[MTK_DDP_COMP_TYPE_MAX] = {
 	[MTK_DISP_AAL] = "aal",
 	[MTK_DISP_BLS] = "bls",
@@ -438,6 +424,7 @@ static const char * const mtk_ddp_comp_stem[MTK_DDP_COMP_TYPE_MAX] = {
 	[MTK_DISP_OVL] = "ovl",
 	[MTK_DISP_OVL_2L] = "ovl-2l",
 	[MTK_DISP_OVL_ADAPTOR] = "ovl_adaptor",
+	[MTK_DISP_OVLSYS_ADAPTOR] = "ovlsys_adaptor",
 	[MTK_DISP_POSTMASK] = "postmask",
 	[MTK_DISP_PWM] = "pwm",
 	[MTK_DISP_RDMA] = "rdma",
@@ -446,6 +433,8 @@ static const char * const mtk_ddp_comp_stem[MTK_DDP_COMP_TYPE_MAX] = {
 	[MTK_DP_INTF] = "dp-intf",
 	[MTK_DPI] = "dpi",
 	[MTK_DSI] = "dsi",
+	[MTK_DVO] = "dvo",
+	[MTK_DISP_VIRTUAL] = "virtual",
 };
 
 struct mtk_ddp_comp_match {
@@ -459,6 +448,9 @@ static const struct mtk_ddp_comp_match mtk_ddp_matches[DDP_COMPONENT_DRM_ID_MAX]
 	[DDP_COMPONENT_AAL1]		= { MTK_DISP_AAL,		1, &ddp_aal },
 	[DDP_COMPONENT_BLS]		= { MTK_DISP_BLS,		0, NULL },
 	[DDP_COMPONENT_CCORR]		= { MTK_DISP_CCORR,		0, &ddp_ccorr },
+	[DDP_COMPONENT_CCORR1]		= { MTK_DISP_CCORR,		1, &ddp_ccorr },
+	[DDP_COMPONENT_CCORR2]		= { MTK_DISP_CCORR,		2, &ddp_ccorr },
+	[DDP_COMPONENT_CCORR3]		= { MTK_DISP_CCORR,		3, &ddp_ccorr },
 	[DDP_COMPONENT_COLOR0]		= { MTK_DISP_COLOR,		0, &ddp_color },
 	[DDP_COMPONENT_COLOR1]		= { MTK_DISP_COLOR,		1, &ddp_color },
 	[DDP_COMPONENT_DITHER0]		= { MTK_DISP_DITHER,		0, &ddp_dither },
@@ -466,6 +458,8 @@ static const struct mtk_ddp_comp_match mtk_ddp_matches[DDP_COMPONENT_DRM_ID_MAX]
 	[DDP_COMPONENT_DP_INTF1]	= { MTK_DP_INTF,		1, &ddp_dpi },
 	[DDP_COMPONENT_DPI0]		= { MTK_DPI,			0, &ddp_dpi },
 	[DDP_COMPONENT_DPI1]		= { MTK_DPI,			1, &ddp_dpi },
+	[DDP_COMPONENT_DVO0]		= { MTK_DVO,			0, &ddp_dvo },
+	[DDP_COMPONENT_DVO1]		= { MTK_DVO,			1, &ddp_dvo },
 	[DDP_COMPONENT_DRM_OVL_ADAPTOR]	= { MTK_DISP_OVL_ADAPTOR,	0, &ddp_ovl_adaptor },
 	[DDP_COMPONENT_DSC0]		= { MTK_DISP_DSC,		0, &ddp_dsc },
 	[DDP_COMPONENT_DSC1]		= { MTK_DISP_DSC,		1, &ddp_dsc },
@@ -474,6 +468,7 @@ static const struct mtk_ddp_comp_match mtk_ddp_matches[DDP_COMPONENT_DRM_ID_MAX]
 	[DDP_COMPONENT_DSI2]		= { MTK_DSI,			2, &ddp_dsi },
 	[DDP_COMPONENT_DSI3]		= { MTK_DSI,			3, &ddp_dsi },
 	[DDP_COMPONENT_GAMMA]		= { MTK_DISP_GAMMA,		0, &ddp_gamma },
+	[DDP_COMPONENT_GAMMA1]		= { MTK_DISP_GAMMA,		1, &ddp_gamma },
 	[DDP_COMPONENT_MERGE0]		= { MTK_DISP_MERGE,		0, &ddp_merge },
 	[DDP_COMPONENT_MERGE1]		= { MTK_DISP_MERGE,		1, &ddp_merge },
 	[DDP_COMPONENT_MERGE2]		= { MTK_DISP_MERGE,		2, &ddp_merge },
@@ -496,9 +491,34 @@ static const struct mtk_ddp_comp_match mtk_ddp_matches[DDP_COMPONENT_DRM_ID_MAX]
 	[DDP_COMPONENT_RDMA2]		= { MTK_DISP_RDMA,		2, &ddp_rdma },
 	[DDP_COMPONENT_RDMA4]		= { MTK_DISP_RDMA,		4, &ddp_rdma },
 	[DDP_COMPONENT_UFOE]		= { MTK_DISP_UFOE,		0, &ddp_ufoe },
-	[DDP_COMPONENT_WDMA0]		= { MTK_DISP_WDMA,		0, NULL },
-	[DDP_COMPONENT_WDMA1]		= { MTK_DISP_WDMA,		1, NULL },
+	[DDP_COMPONENT_WDMA0]		= { MTK_DISP_WDMA,		0, &ddp_wdma },
+	[DDP_COMPONENT_WDMA1]		= { MTK_DISP_WDMA,		1, &ddp_wdma },
+	[DDP_COMPONENT_DRM_OVLSYS_ADAPTOR0] = { MTK_DISP_OVLSYS_ADAPTOR, 0, &ddp_ovlsys_adaptor },
+	[DDP_COMPONENT_DRM_OVLSYS_ADAPTOR1] = { MTK_DISP_OVLSYS_ADAPTOR, 1, &ddp_ovlsys_adaptor },
+	[DDP_COMPONENT_OVL0_DLO_ASYNC5]	= { MTK_DISP_VIRTUAL,		-1, NULL },
+	[DDP_COMPONENT_DLI_ASYNC0]	= { MTK_DISP_VIRTUAL,		-1, NULL },
+	[DDP_COMPONENT_DLO_ASYNC1]	= { MTK_DISP_VIRTUAL,		-1, NULL },
+	[DDP_COMPONENT_DLI_ASYNC21]	= { MTK_DISP_VIRTUAL,		-1, NULL },
+	[DDP_COMPONENT_OVL0_DLO_ASYNC6]	= { MTK_DISP_VIRTUAL,		-1, NULL },
+	[DDP_COMPONENT_DLI_ASYNC1]	= { MTK_DISP_VIRTUAL,		-1, NULL },
+	[DDP_COMPONENT_DLO_ASYNC2]	= { MTK_DISP_VIRTUAL,		-1, NULL },
+	[DDP_COMPONENT_DLI_ASYNC22]	= { MTK_DISP_VIRTUAL,		-1, NULL },
 };
+
+bool mtk_ddp_comp_is_virtual(unsigned int comp_id)
+{
+	return comp_id < DDP_COMPONENT_DRM_ID_MAX &&
+	       mtk_ddp_matches[comp_id].type == MTK_DISP_VIRTUAL;
+}
+
+/* The adaptors and the async relays are components with no DT node */
+bool mtk_ddp_comp_has_node(unsigned int comp_id)
+{
+	return comp_id != DDP_COMPONENT_DRM_OVL_ADAPTOR &&
+	       comp_id != DDP_COMPONENT_DRM_OVLSYS_ADAPTOR0 &&
+	       comp_id != DDP_COMPONENT_DRM_OVLSYS_ADAPTOR1 &&
+	       !mtk_ddp_comp_is_virtual(comp_id);
+}
 
 static bool mtk_ddp_comp_find(struct device *dev,
 			      const unsigned int *path,
@@ -544,8 +564,8 @@ static bool mtk_ddp_path_available(const unsigned int *path,
 		return false;
 
 	for (i = 0U; i < path_len; i++) {
-		/* OVL_ADAPTOR doesn't have a device node */
-		if (path[i] == DDP_COMPONENT_DRM_OVL_ADAPTOR)
+		/* the adaptors and the async relays don't have a device node */
+		if (!mtk_ddp_comp_has_node(path[i]))
 			continue;
 
 		if (!comp_node[path[i]])
@@ -570,13 +590,75 @@ int mtk_ddp_comp_get_id(struct device_node *node,
 	return -EINVAL;
 }
 
+static bool mtk_ddp_path_has(const unsigned int *path, unsigned int path_len,
+			     unsigned int id)
+{
+	unsigned int i;
+
+	for (i = 0; path && i < path_len; i++)
+		if (path[i] == id)
+			return true;
+
+	return false;
+}
+
 int mtk_find_possible_crtcs(struct drm_device *drm, struct device *dev)
 {
 	struct mtk_drm_private *private = drm->dev_private;
 	const struct mtk_mmsys_driver_data *data;
 	struct mtk_drm_private *priv_n;
-	int i = 0, j;
+	int i = 0, j, wb_mask = 0;
+	bool cross = false;
+	unsigned int cross_src = 0;
 	int ret;
+
+	/*
+	 * A tap that also copies another mmsys' CRTC over the cross-system
+	 * link: the component that marks that CRTC's path.
+	 */
+	for (j = 0; j < private->data->mmsys_dev_num; j++) {
+		priv_n = private->all_drm_private[j];
+		data = priv_n->data;
+		if (data->wb_cross &&
+		    mtk_ddp_comp_find(dev, data->wb_path, data->wb_len,
+				      priv_n->ddp_comp)) {
+			cross = true;
+			cross_src = data->wb_cross_src;
+		}
+	}
+
+	/*
+	 * A joined main path is one CRTC, the first. A joined ext path is the
+	 * next one: CRTC 1, or CRTC 0 when the main path is not created
+	 * because a component of it is disabled (mtk_crtc_create_joined()).
+	 */
+	if (private->data->join_main_path) {
+		bool main_ok = true;
+
+		for (j = 0; j < private->data->mmsys_dev_num; j++) {
+			priv_n = private->all_drm_private[j];
+			data = priv_n->data;
+
+			if (mtk_ddp_comp_find(dev, data->main_path, data->main_len,
+					      priv_n->ddp_comp))
+				return BIT(0);
+			if (data->main_len &&
+			    !mtk_ddp_path_available(data->main_path, data->main_len,
+						    priv_n->comp_node))
+				main_ok = false;
+		}
+
+		for (j = 0; j < private->data->mmsys_dev_num; j++) {
+			priv_n = private->all_drm_private[j];
+			data = priv_n->data;
+
+			if (mtk_ddp_comp_find(dev, data->ext_path, data->ext_len,
+					      priv_n->ddp_comp))
+				return main_ok ? BIT(1) : BIT(0);
+		}
+
+		return -ENODEV;
+	}
 
 	for (j = 0; j < private->data->mmsys_dev_num; j++) {
 		priv_n = private->all_drm_private[j];
@@ -588,6 +670,18 @@ int mtk_find_possible_crtcs(struct drm_device *drm, struct device *dev)
 					      data->main_len,
 					      priv_n->ddp_comp))
 				return BIT(i);
+			if (cross && mtk_ddp_path_has(data->main_path,
+						      data->main_len, cross_src))
+				wb_mask |= BIT(i);
+			/*
+			 * Writeback tap components (WDMA) are not in the display
+			 * pipe but their writeback connector attaches to this
+			 * main-path CRTC (they fan out from its OVL).
+			 */
+			if (mtk_ddp_comp_find(dev, data->wb_path,
+					      data->wb_len,
+					      priv_n->ddp_comp))
+				wb_mask |= BIT(i);
 			i++;
 		}
 
@@ -597,6 +691,15 @@ int mtk_find_possible_crtcs(struct drm_device *drm, struct device *dev)
 					      data->ext_len,
 					      priv_n->ddp_comp))
 				return BIT(i);
+			/* ... and to the ext-path CRTC where the SoC routes it */
+			if (data->wb_on_ext &&
+			    mtk_ddp_comp_find(dev, data->wb_path,
+					      data->wb_len,
+					      priv_n->ddp_comp))
+				wb_mask |= BIT(i);
+			if (cross && mtk_ddp_path_has(data->ext_path,
+						      data->ext_len, cross_src))
+				wb_mask |= BIT(i);
 			i++;
 		}
 
@@ -606,9 +709,16 @@ int mtk_find_possible_crtcs(struct drm_device *drm, struct device *dev)
 					      data->third_len,
 					      priv_n->ddp_comp))
 				return BIT(i);
+			if (cross && mtk_ddp_path_has(data->third_path,
+						      data->third_len, cross_src))
+				wb_mask |= BIT(i);
 			i++;
 		}
 	}
+
+	/* A writeback tap: every CRTC that can carry it */
+	if (wb_mask)
+		return wb_mask;
 
 	ret = mtk_ddp_comp_find_in_route(dev,
 					 private->data->conn_routes,
@@ -656,6 +766,10 @@ int mtk_ddp_comp_init(struct device *dev, struct device_node *node, struct mtk_d
 	if (!node)
 		return 0;
 
+	/* DP_INTF0 is the mt8195 IP (mtk_dpi.c) or the MT8196 one */
+	if (type == MTK_DP_INTF && of_device_is_compatible(node, "mediatek,mt8196-dp-intf"))
+		comp->funcs = &ddp_dp_intf_v2;
+
 	comp_pdev = of_find_device_by_node(node);
 	if (!comp_pdev) {
 		DRM_INFO("Waiting for device %s\n", node->full_name);
@@ -671,15 +785,19 @@ int mtk_ddp_comp_init(struct device *dev, struct device_node *node, struct mtk_d
 	    type == MTK_DISP_BLS ||
 	    type == MTK_DISP_CCORR ||
 	    type == MTK_DISP_COLOR ||
+	    type == MTK_DISP_DITHER ||
 	    type == MTK_DISP_GAMMA ||
 	    type == MTK_DISP_MERGE ||
 	    type == MTK_DISP_OVL ||
 	    type == MTK_DISP_OVL_2L ||
+	    type == MTK_DISP_POSTMASK ||
 	    type == MTK_DISP_PWM ||
 	    type == MTK_DISP_RDMA ||
+	    type == MTK_DISP_WDMA ||
 	    type == MTK_DPI ||
 	    type == MTK_DP_INTF ||
-	    type == MTK_DSI)
+	    type == MTK_DSI ||
+	    type == MTK_DVO)
 		return 0;
 
 	priv = devm_kzalloc_obj(dev, *priv);

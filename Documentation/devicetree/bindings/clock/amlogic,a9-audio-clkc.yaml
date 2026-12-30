@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/clock/amlogic,a9-audio-clkc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic A9 Audio Clock Controllers
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description:
+  The A9 audio subsystem has two clock controllers. The main one clocks the
+  FIFOs, the TDM and S/PDIF formatters and the master clocks. A smaller one,
+  in the always-on part, clocks the memory arbiter and the PDM input. Both
+  take the same source clocks and share one reset line. The smaller one also
+  has the gate that all registers of the main audio block need.
+
+properties:
+  compatible:
+    enum:
+      - amlogic,a9-audio-clkc
+      - amlogic,a9-audio-ao-clkc
+
+  reg:
+    minItems: 1
+    items:
+      - description: clock gates, dividers and block resets
+      - description: clock pads (main controller only)
+
+  '#clock-cells':
+    const: 1
+
+  '#reset-cells':
+    const: 1
+
+  clocks:
+    minItems: 6
+    maxItems: 11
+
+  clock-names:
+    minItems: 6
+    maxItems: 11
+
+  resets:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - '#clock-cells'
+  - '#reset-cells'
+  - clocks
+  - clock-names
+  - resets
+  - power-domains
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: amlogic,a9-audio-clkc
+    then:
+      properties:
+        reg:
+          minItems: 2
+        clocks:
+          minItems: 7
+          items:
+            - description: audio bus clock
+            - description: register clock, from the always-on controller
+            - description: input oscillator
+            - description: input fclk div 3
+            - description: input fclk div 4
+            - description: input fclk div 5
+            - description: input 32kHz RTC clock
+            - description: input HIFI PLL 0 (optional)
+            - description: input HIFI PLL 1 (optional)
+            - description: bit clock of slave 5, the HDMI receiver (optional)
+            - description: sample clock of slave 5, the HDMI receiver (optional)
+        clock-names:
+          minItems: 7
+          items:
+            - const: pclk
+            - const: regs
+            - const: xtal
+            - const: fdiv3
+            - const: fdiv4
+            - const: fdiv5
+            - const: rtc
+            - const: hifi0
+            - const: hifi1
+            - const: slv_sclk5
+            - const: slv_lrclk5
+    else:
+      properties:
+        reg:
+          maxItems: 1
+        clocks:
+          minItems: 6
+          items:
+            - description: audio bus clock
+            - description: input oscillator
+            - description: input fclk div 3
+            - description: input fclk div 4
+            - description: input fclk div 5
+            - description: input 32kHz RTC clock
+            - description: input HIFI PLL 0 (optional)
+            - description: input HIFI PLL 1 (optional)
+        clock-names:
+          minItems: 6
+          items:
+            - const: pclk
+            - const: xtal
+            - const: fdiv3
+            - const: fdiv4
+            - const: fdiv5
+            - const: rtc
+            - const: hifi0
+            - const: hifi1
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/amlogic,a9-audio-clkc.h>
+    #include <dt-bindings/clock/amlogic,a9-peripherals-clkc.h>
+    #include <dt-bindings/clock/amlogic,a9-scmi-clkc.h>
+    #include <dt-bindings/power/amlogic,a9-pwrc.h>
+
+    bus {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        clock-controller@0 {
+            compatible = "amlogic,a9-audio-clkc";
+            reg = <0x0 0x0 0x0 0xf4>,
+                  <0x0 0xe80 0x0 0x10>;
+            #clock-cells = <1>;
+            #reset-cells = <1>;
+            clocks = <&clkc_periphs CLKID_SYS_AUDIO>,
+                     <&clkc_audio_ao CLKID_AUD_AO_IRQFIFOCNT2>,
+                     <&xtal>,
+                     <&scmi_clk CLKID_FCLK_DIV3>,
+                     <&scmi_clk CLKID_FCLK_DIV4>,
+                     <&scmi_clk CLKID_FCLK_DIV5>,
+                     <&scmi_clk CLKID_RTC>;
+            clock-names = "pclk",
+                          "regs",
+                          "xtal",
+                          "fdiv3",
+                          "fdiv4",
+                          "fdiv5",
+                          "rtc";
+            resets = <&reset 32>;
+            power-domains = <&pwrc PWRC_A9_AUDIO_ID>;
+        };
+    };

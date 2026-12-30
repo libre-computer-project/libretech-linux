@@ -11,10 +11,13 @@
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/irqdomain.h>
 #include <linux/regmap.h>
+
+#define HISI_IRQ_BANK_SIZE		2
 
 struct hi6421v600_irq {
 	struct device		*dev;
@@ -24,7 +27,9 @@ struct hi6421v600_irq {
 	struct regmap		*regmap;
 
 	/* Protect IRQ mask changes */
-	spinlock_t		lock;
+	struct mutex		lock;
+	u8			mask[HISI_IRQ_BANK_SIZE];
+	u8			mask_cur[HISI_IRQ_BANK_SIZE];	/* as in the device */
 };
 
 enum hi6421v600_irq_list {
@@ -46,7 +51,6 @@ enum hi6421v600_irq_list {
 	PMIC_IRQ_LIST_MAX
 };
 
-#define HISI_IRQ_BANK_SIZE		2
 
 /*
  * IRQ number for the power key button and mask for both UP and DOWN IRQs
@@ -90,8 +94,7 @@ enum hi6421v600_irq_list {
  * Each mask register contains 8 bits. The ancillary macros below
  * convert a number from 0 to 14 into a register address and a bit mask
  */
-#define HISI_IRQ_MASK_REG(irq_data)	(SOC_PMIC_IRQ_MASK_0_ADDR + \
-					 (irqd_to_hwirq(irq_data) / BITS_PER_BYTE))
+#define HISI_IRQ_MASK_BANK(irq_data)	(irqd_to_hwirq(irq_data) / BITS_PER_BYTE)
 #define HISI_IRQ_MASK_BIT(irq_data)	BIT(irqd_to_hwirq(irq_data) & (BITS_PER_BYTE - 1))
 #define HISI_8BITS_MASK			0xff
 
@@ -135,36 +138,34 @@ static irqreturn_t hi6421v600_irq_handler(int irq, void *__priv)
 static void hi6421v600_irq_mask(struct irq_data *d)
 {
 	struct hi6421v600_irq *priv = irq_data_get_irq_chip_data(d);
-	unsigned long flags;
-	unsigned int data;
-	u32 offset;
 
-	offset = HISI_IRQ_MASK_REG(d);
-
-	spin_lock_irqsave(&priv->lock, flags);
-
-	regmap_read(priv->regmap, offset, &data);
-	data |= HISI_IRQ_MASK_BIT(d);
-	regmap_write(priv->regmap, offset, data);
-
-	spin_unlock_irqrestore(&priv->lock, flags);
+	priv->mask[HISI_IRQ_MASK_BANK(d)] |= HISI_IRQ_MASK_BIT(d);
 }
 
 static void hi6421v600_irq_unmask(struct irq_data *d)
 {
 	struct hi6421v600_irq *priv = irq_data_get_irq_chip_data(d);
-	u32 data, offset;
-	unsigned long flags;
 
-	offset = HISI_IRQ_MASK_REG(d);
+	priv->mask[HISI_IRQ_MASK_BANK(d)] &= ~HISI_IRQ_MASK_BIT(d);
+}
 
-	spin_lock_irqsave(&priv->lock, flags);
+static void hi6421v600_irq_bus_lock(struct irq_data *d)
+{
+	struct hi6421v600_irq *priv = irq_data_get_irq_chip_data(d);
 
-	regmap_read(priv->regmap, offset, &data);
-	data &= ~HISI_IRQ_MASK_BIT(d);
-	regmap_write(priv->regmap, offset, data);
+	mutex_lock(&priv->lock);
+}
 
-	spin_unlock_irqrestore(&priv->lock, flags);
+static void hi6421v600_irq_bus_sync_unlock(struct irq_data *d)
+{
+	struct hi6421v600_irq *priv = irq_data_get_irq_chip_data(d);
+	int bank = HISI_IRQ_MASK_BANK(d);
+
+	if (priv->mask[bank] != priv->mask_cur[bank] &&
+	    !regmap_write(priv->regmap, SOC_PMIC_IRQ_MASK_0_ADDR + bank, priv->mask[bank]))
+		priv->mask_cur[bank] = priv->mask[bank];
+
+	mutex_unlock(&priv->lock);
 }
 
 static struct irq_chip hi6421v600_pmu_irqchip = {
@@ -173,6 +174,8 @@ static struct irq_chip hi6421v600_pmu_irqchip = {
 	.irq_unmask	= hi6421v600_irq_unmask,
 	.irq_disable	= hi6421v600_irq_mask,
 	.irq_enable	= hi6421v600_irq_unmask,
+	.irq_bus_lock	= hi6421v600_irq_bus_lock,
+	.irq_bus_sync_unlock = hi6421v600_irq_bus_sync_unlock,
 };
 
 static int hi6421v600_irq_map(struct irq_domain *d, unsigned int virq,
@@ -180,9 +183,10 @@ static int hi6421v600_irq_map(struct irq_domain *d, unsigned int virq,
 {
 	struct hi6421v600_irq *priv = d->host_data;
 
+	/* Setting the handler calls irq_bus_lock(), which needs the chip data */
+	irq_set_chip_data(virq, priv);
 	irq_set_chip_and_handler_name(virq, &hi6421v600_pmu_irqchip,
 				      handle_simple_irq, "hi6421v600");
-	irq_set_chip_data(virq, priv);
 	irq_set_irq_type(virq, IRQ_TYPE_NONE);
 
 	return 0;
@@ -199,9 +203,12 @@ static void hi6421v600_irq_init(struct hi6421v600_irq *priv)
 	unsigned int pending;
 
 	/* Mask all IRQs */
-	for (i = 0; i < HISI_IRQ_BANK_SIZE; i++)
+	for (i = 0; i < HISI_IRQ_BANK_SIZE; i++) {
 		regmap_write(priv->regmap, SOC_PMIC_IRQ_MASK_0_ADDR + i,
 			     HISI_8BITS_MASK);
+		priv->mask[i] = HISI_8BITS_MASK;
+		priv->mask_cur[i] = HISI_8BITS_MASK;
+	}
 
 	/* Mark all IRQs as handled */
 	for (i = 0; i < HISI_IRQ_BANK_SIZE; i++) {
@@ -237,7 +244,9 @@ static int hi6421v600_irq_probe(struct platform_device *pdev)
 	priv->dev = dev;
 	priv->regmap = regmap;
 
-	spin_lock_init(&priv->lock);
+	ret = devm_mutex_init(dev, &priv->lock);
+	if (ret)
+		return ret;
 
 	pmic_pdev = container_of(pmic_dev, struct platform_device, dev);
 

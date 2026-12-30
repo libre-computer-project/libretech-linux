@@ -7,6 +7,7 @@
 
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
+#include <linux/kfifo.h>
 #include <linux/module.h>
 #include <linux/serio.h>
 #include <linux/slab.h>
@@ -68,6 +69,11 @@
 #define PS2_IRQ_MIN_INTERVAL_US		(PS2_CLK_MIN_INTERVAL_US - 20)
 #define PS2_IRQ_MAX_INTERVAL_US		(PS2_CLK_MAX_INTERVAL_US + 20)
 
+struct ps2_gpio_rx_event {
+	unsigned char byte;
+	unsigned char flags;
+};
+
 struct ps2_gpio_data {
 	struct device *dev;
 	struct serio *serio;
@@ -81,6 +87,8 @@ struct ps2_gpio_data {
 	struct {
 		unsigned char cnt;
 		unsigned char byte;
+		DECLARE_KFIFO(fifo, struct ps2_gpio_rx_event, 16);
+		struct work_struct work;
 	} rx;
 	struct {
 		unsigned char cnt;
@@ -108,8 +116,15 @@ static void ps2_gpio_close(struct serio *serio)
 {
 	struct ps2_gpio_data *drvdata = serio->port_data;
 
-	flush_delayed_work(&drvdata->tx.work);
+	/*
+	 * Stop the interrupt first: it queues both works. The rx work may
+	 * write and so queue the tx work, and the tx work balances the
+	 * disable_irq_nosync() of the write that queued it.
+	 */
 	disable_irq(drvdata->irq);
+	cancel_work_sync(&drvdata->rx.work);
+	flush_delayed_work(&drvdata->tx.work);
+	kfifo_reset(&drvdata->rx.fifo);
 }
 
 static int __ps2_gpio_write(struct serio *serio, unsigned char val)
@@ -117,12 +132,23 @@ static int __ps2_gpio_write(struct serio *serio, unsigned char val)
 	struct ps2_gpio_data *drvdata = serio->port_data;
 
 	disable_irq_nosync(drvdata->irq);
-	gpiod_direction_output(drvdata->gpio_clk, 0);
+	/*
+	 * Called from the hard interrupt handler. On an open drain line
+	 * gpiod_set_value() also sets the direction, but unlike
+	 * gpiod_direction_*() it leaves the pin configuration alone, which
+	 * takes a mutex.
+	 */
+	gpiod_set_value(drvdata->gpio_clk, 0);
 
 	drvdata->mode = PS2_MODE_TX;
 	drvdata->tx.byte = val;
 
-	schedule_delayed_work(&drvdata->tx.work, usecs_to_jiffies(200));
+	/*
+	 * The handler and the rx work can both get here before the tx work
+	 * runs. That enables the interrupt once, so undo the second disable.
+	 */
+	if (!schedule_delayed_work(&drvdata->tx.work, usecs_to_jiffies(200)))
+		enable_irq(drvdata->irq);
 
 	return 0;
 }
@@ -159,8 +185,27 @@ static void ps2_gpio_tx_work_fn(struct work_struct *work)
 	gpiod_direction_input(drvdata->gpio_clk);
 }
 
+/*
+ * Pass the received bytes on in softirq context: serio_interrupt() takes
+ * sleeping locks on PREEMPT_RT, and the hard interrupt handler cannot be
+ * threaded because it has to sample the data line in time.
+ */
+static void ps2_gpio_rx_work_fn(struct work_struct *work)
+{
+	struct ps2_gpio_data *drvdata = container_of(work,
+						     struct ps2_gpio_data,
+						     rx.work);
+	struct ps2_gpio_rx_event ev;
+
+	while (kfifo_get(&drvdata->rx.fifo, &ev)) {
+		serio_interrupt(drvdata->serio, ev.byte, ev.flags);
+		dev_dbg(drvdata->dev, "RX: sending byte 0x%x\n", ev.byte);
+	}
+}
+
 static irqreturn_t ps2_gpio_irq_rx(struct ps2_gpio_data *drvdata)
 {
+	struct ps2_gpio_rx_event ev;
 	unsigned char byte, cnt;
 	int data;
 	int rxflags = 0;
@@ -244,8 +289,11 @@ static irqreturn_t ps2_gpio_irq_rx(struct ps2_gpio_data *drvdata)
 				break;
 		}
 
-		serio_interrupt(drvdata->serio, byte, rxflags);
-		dev_dbg(drvdata->dev, "RX: sending byte 0x%x\n", byte);
+		ev.byte = byte;
+		ev.flags = rxflags;
+		if (!kfifo_put(&drvdata->rx.fifo, ev))
+			dev_err(drvdata->dev, "RX: fifo full, byte lost\n");
+		queue_work(system_bh_wq, &drvdata->rx.work);
 
 		cnt = byte = 0;
 
@@ -324,7 +372,7 @@ static irqreturn_t ps2_gpio_irq_tx(struct ps2_gpio_data *drvdata)
 		break;
 	case PS2_STOP_BIT:
 		/* release data line to generate stop bit */
-		gpiod_direction_input(drvdata->gpio_data);
+		gpiod_set_value(drvdata->gpio_data, 1);
 		break;
 	case PS2_ACK_BIT:
 		data = gpiod_get_value(drvdata->gpio_data);
@@ -344,7 +392,7 @@ static irqreturn_t ps2_gpio_irq_tx(struct ps2_gpio_data *drvdata)
 		 * Probably we missed the stop bit. Therefore we release data
 		 * line and try again.
 		 */
-		gpiod_direction_input(drvdata->gpio_data);
+		gpiod_set_value(drvdata->gpio_data, 1);
 		dev_err(drvdata->dev, "TX: got out of sync with the device\n");
 		goto err;
 	}
@@ -354,7 +402,7 @@ static irqreturn_t ps2_gpio_irq_tx(struct ps2_gpio_data *drvdata)
 
 err:
 	cnt = 1;
-	gpiod_direction_input(drvdata->gpio_data);
+	gpiod_set_value(drvdata->gpio_data, 1);
 	__ps2_gpio_write(drvdata->serio, drvdata->tx.byte);
 end:
 	drvdata->tx.cnt = cnt;
@@ -460,6 +508,8 @@ static int ps2_gpio_probe(struct platform_device *pdev)
 	 */
 	drvdata->tx.cnt = 1;
 
+	INIT_KFIFO(drvdata->rx.fifo);
+	INIT_WORK(&drvdata->rx.work, ps2_gpio_rx_work_fn);
 	INIT_DELAYED_WORK(&drvdata->tx.work, ps2_gpio_tx_work_fn);
 	init_completion(&drvdata->tx.complete);
 	mutex_init(&drvdata->tx.mutex);

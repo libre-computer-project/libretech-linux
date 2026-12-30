@@ -430,7 +430,8 @@ static void dln2_gpio_event(struct platform_device *pdev, u16 echo,
 		break;
 	}
 
-	ret = generic_handle_domain_irq(dln2->gpio.irq.domain, pin);
+	/* On PREEMPT_RT, dln2_rx() gets here with interrupts on */
+	ret = generic_handle_domain_irq_safe(dln2->gpio.irq.domain, pin);
 	if (unlikely(ret))
 		dev_err(dln2->gpio.parent, "pin %d not mapped to IRQ\n", pin);
 }

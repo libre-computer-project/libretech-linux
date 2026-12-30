@@ -128,6 +128,19 @@ static void mtk_cg_hwv_disable(struct clk_hw *hw)
 	mtk_cg_hwv_set_en(hw, false);
 }
 
+/*
+ * Clearing a vote the AP never set changes nothing: vote first, so that
+ * the clear takes the clock down unless another voter holds it.
+ */
+static void mtk_cg_hwv_disable_unused(struct clk_hw *hw)
+{
+	if (mtk_clk_hwv_disable_unused() && mtk_cg_hwv_set_en(hw, true))
+		pr_warn("%s: vote before the unused clear timed out\n",
+			clk_hw_get_name(hw));
+
+	mtk_cg_hwv_set_en(hw, false);
+}
+
 static int mtk_cg_enable_no_setclr(struct clk_hw *hw)
 {
 	mtk_cg_clr_bit_no_setclr(hw);
@@ -179,6 +192,7 @@ const struct clk_ops mtk_clk_gate_hwv_ops_setclr = {
 	.is_enabled	= mtk_cg_bit_is_cleared,
 	.enable		= mtk_cg_hwv_enable,
 	.disable	= mtk_cg_hwv_disable,
+	.disable_unused	= mtk_cg_hwv_disable_unused,
 };
 EXPORT_SYMBOL_GPL(mtk_clk_gate_hwv_ops_setclr);
 
@@ -186,6 +200,7 @@ const struct clk_ops mtk_clk_gate_hwv_ops_setclr_inv = {
 	.is_enabled	= mtk_cg_bit_is_set,
 	.enable		= mtk_cg_hwv_enable,
 	.disable	= mtk_cg_hwv_disable,
+	.disable_unused	= mtk_cg_hwv_disable_unused,
 };
 EXPORT_SYMBOL_GPL(mtk_clk_gate_hwv_ops_setclr_inv);
 

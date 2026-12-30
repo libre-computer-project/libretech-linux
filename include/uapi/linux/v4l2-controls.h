@@ -255,6 +255,20 @@ enum v4l2_colorfx {
  */
 #define V4L2_CID_USER_IT6625_BASE		(V4L2_CID_USER_BASE + 0x1250)
 
+/*
+ * Bases for driver controls this kernel adds beyond upstream. They start at
+ * 0x1f00, far above the range upstream hands out next (it counts up from
+ * 0x1000 in steps of 0x10), so a base upstream assigns never lands on one of
+ * ours and none of ours lands on an upstream driver's. 16 controls each.
+ * 0x1fd0 is the MediaTek AIE base, in <linux/mtk_aie_v4l2_controls.h>.
+ */
+#define V4L2_CID_USER_MESON_VDEC_BASE		(V4L2_CID_USER_BASE + 0x1f00)
+#define V4L2_CID_USER_MESON_VENC_BASE		(V4L2_CID_USER_BASE + 0x1f10)
+#define V4L2_CID_USER_MESON_GE2D_BASE		(V4L2_CID_USER_BASE + 0x1f20)
+#define V4L2_CID_USER_WAVE420L_BASE		(V4L2_CID_USER_BASE + 0x1f30)
+#define V4L2_CID_USER_MTK_MDP_BASE		(V4L2_CID_USER_BASE + 0x1f40)
+#define V4L2_CID_USER_MESON_WB_BASE		(V4L2_CID_USER_BASE + 0x1f50)
+
 /* MPEG-class control IDs */
 /* The MPEG controls are applicable to all codec controls
  * and the 'MPEG' part of the define is historical */
@@ -1232,6 +1246,7 @@ enum v4l2_jpeg_chroma_subsampling {
 	V4L2_JPEG_CHROMA_SUBSAMPLING_411	= 3,
 	V4L2_JPEG_CHROMA_SUBSAMPLING_410	= 4,
 	V4L2_JPEG_CHROMA_SUBSAMPLING_GRAY	= 5,
+	V4L2_JPEG_CHROMA_SUBSAMPLING_440	= 6,
 };
 #define V4L2_CID_JPEG_RESTART_INTERVAL		(V4L2_CID_JPEG_CLASS_BASE + 2)
 #define V4L2_CID_JPEG_COMPRESSION_QUALITY	(V4L2_CID_JPEG_CLASS_BASE + 3)
@@ -1599,6 +1614,7 @@ struct v4l2_h264_reference {
 
 #define V4L2_H264_SLICE_FLAG_DIRECT_SPATIAL_MV_PRED		0x01
 #define V4L2_H264_SLICE_FLAG_SP_FOR_SWITCH			0x02
+#define V4L2_H264_SLICE_FLAG_NUM_REF_IDX_ACTIVE_OVERRIDE	0x04
 
 #define V4L2_CID_STATELESS_H264_SLICE_PARAMS	(V4L2_CID_CODEC_STATELESS_BASE + 6)
 /**
@@ -1736,6 +1752,38 @@ struct v4l2_ctrl_h264_decode_params {
 
 	__u32 reserved;
 	__u32 flags;
+};
+
+#define V4L2_H264_ENCODE_FLAG_IDR_PIC				0x01
+#define V4L2_H264_ENCODE_FLAG_FIELD_PIC				0x02
+#define V4L2_H264_ENCODE_FLAG_BOTTOM_FIELD			0x04
+#define V4L2_H264_ENCODE_FLAG_DIRECT_SPATIAL_MV_PRED		0x08
+#define V4L2_H264_ENCODE_FLAG_NUM_REF_IDX_ACTIVE_OVERRIDE	0x10
+#define V4L2_H264_ENCODE_FLAG_NO_OUTPUT_OF_PRIOR_PICS		0x20
+#define V4L2_H264_ENCODE_FLAG_LONG_TERM_REFERENCE		0x40
+
+#define V4L2_CID_STATELESS_H264_ENCODE_PARAMS	(V4L2_CID_CODEC_STATELESS_BASE + 8)
+struct v4l2_ctrl_h264_encode_params {
+	__u8 nal_ref_idc;
+	__u8 slice_type;
+	__u8 pic_parameter_set_id;
+	__u8 colour_plane_id;
+	__u16 frame_num;
+	__u16 idr_pic_id;
+	__u16 pic_order_cnt_lsb;
+	__u8 reserved0[2];
+	__s32 delta_pic_order_cnt_bottom;
+	__s32 delta_pic_order_cnt0;
+	__s32 delta_pic_order_cnt1;
+	__u8 num_ref_idx_l0_active_minus1;
+	__u8 num_ref_idx_l1_active_minus1;
+	__u8 cabac_init_idc;
+	__s8 slice_qp_delta;
+	__u8 disable_deblocking_filter_idc;
+	__s8 slice_alpha_c0_offset_div2;
+	__s8 slice_beta_offset_div2;
+	__u8 reserved1[6];
+	__u32 flags; /* V4L2_H264_ENCODE_FLAG_ */
 };
 
 /* Stateless FWHT control, used by the vicodec driver */
@@ -2055,6 +2103,19 @@ struct v4l2_ctrl_mpeg2_sequence {
 #define V4L2_MPEG2_PIC_FLAG_ALT_SCAN			0x0020
 #define V4L2_MPEG2_PIC_FLAG_REPEAT_FIRST		0x0040
 #define V4L2_MPEG2_PIC_FLAG_PROGRESSIVE			0x0080
+/*
+ * MPEG-1, Libre Computer's kernel, on a node that lists V4L2_PIX_FMT_MPEG1_SLICE:
+ * MPEG1 marks an MPEG-1 picture on either OUTPUT format (on MPEG1_SLICE every
+ * picture is MPEG-1), and FULL_PEL_* are its picture header's
+ * full_pel_forward_vector and full_pel_backward_vector. An MPEG-1 picture has
+ * one f_code per direction, carried in both f_code[i][0] and f_code[i][1]; it
+ * has no picture coding extension, so picture_structure is
+ * V4L2_MPEG2_PIC_FRAME, intra_dc_precision 0 and FRAME_PRED_DCT set. High
+ * bits, so that a future upstream MPEG-2 flag cannot collide.
+ */
+#define V4L2_MPEG2_PIC_FLAG_MPEG1			0x20000000
+#define V4L2_MPEG2_PIC_FLAG_FULL_PEL_FORWARD		0x40000000
+#define V4L2_MPEG2_PIC_FLAG_FULL_PEL_BACKWARD		0x80000000
 
 #define V4L2_CID_STATELESS_MPEG2_PICTURE (V4L2_CID_CODEC_STATELESS_BASE+221)
 /**
@@ -2116,6 +2177,136 @@ struct v4l2_ctrl_mpeg2_quantisation {
 	__u8	chroma_non_intra_quantiser_matrix[64];
 };
 
+/*
+ * Stateless MPEG-4 Part 2 (Simple and Advanced Simple) controls.
+ *
+ * Not an upstream interface: Libre Computer's kernel only. The
+ * control and type numbers sit far from upstream's ranges so a future
+ * upstream codec cannot collide with them. Frame-based: one OUTPUT buffer
+ * holds one VOP's macroblock data, which may be preceded by the VOP header
+ * (from its vop_start_code) or by the part of a byte the header ends in;
+ * vop_header_size_bits says where the macroblocks start. Field names
+ * follow ISO/IEC 14496-2 and VA-API's VAPictureParameterBufferMPEG4.
+ */
+
+#define V4L2_MPEG4_SEQ_FLAG_SHORT_VIDEO_HEADER		0x0001
+#define V4L2_MPEG4_SEQ_FLAG_INTERLACED			0x0002
+#define V4L2_MPEG4_SEQ_FLAG_OBMC_DISABLE		0x0004
+#define V4L2_MPEG4_SEQ_FLAG_QUANT_TYPE			0x0008
+#define V4L2_MPEG4_SEQ_FLAG_QUARTER_SAMPLE		0x0010
+#define V4L2_MPEG4_SEQ_FLAG_RESYNC_MARKER_DISABLE	0x0020
+#define V4L2_MPEG4_SEQ_FLAG_DATA_PARTITIONED		0x0040
+#define V4L2_MPEG4_SEQ_FLAG_REVERSIBLE_VLC		0x0080
+
+#define V4L2_MPEG4_SPRITE_NONE				0
+#define V4L2_MPEG4_SPRITE_STATIC			1
+#define V4L2_MPEG4_SPRITE_GMC				2
+
+#define V4L2_CID_STATELESS_MPEG4_SEQUENCE (V4L2_CID_CODEC_STATELESS_BASE + 950)
+/**
+ * struct v4l2_ctrl_mpeg4_sequence - MPEG-4 Part 2 video object layer (VOL)
+ *
+ * @video_object_layer_width: VOL width in pixels.
+ * @video_object_layer_height: VOL height in pixels.
+ * @vop_time_increment_resolution: VOL.
+ * @video_object_layer_verid: VOL (1 or 2).
+ * @quant_precision: VOL; 5 unless not_8_bit.
+ * @sprite_enable: see V4L2_MPEG4_SPRITE_{}.
+ * @no_of_sprite_warping_points: VOL, 0 to 3.
+ * @sprite_warping_accuracy: VOL.
+ * @reserved: padding, must be zero.
+ * @flags: see V4L2_MPEG4_SEQ_FLAG_{}.
+ */
+struct v4l2_ctrl_mpeg4_sequence {
+	__u16	video_object_layer_width;
+	__u16	video_object_layer_height;
+	__u16	vop_time_increment_resolution;
+	__u8	video_object_layer_verid;
+	__u8	quant_precision;
+	__u8	sprite_enable;
+	__u8	no_of_sprite_warping_points;
+	__u8	sprite_warping_accuracy;
+	__u8	reserved;
+	__u32	flags;
+};
+
+#define V4L2_MPEG4_VOP_CODING_TYPE_I			0
+#define V4L2_MPEG4_VOP_CODING_TYPE_P			1
+#define V4L2_MPEG4_VOP_CODING_TYPE_B			2
+#define V4L2_MPEG4_VOP_CODING_TYPE_S			3
+
+#define V4L2_MPEG4_PIC_FLAG_ROUNDING_TYPE		0x0001
+#define V4L2_MPEG4_PIC_FLAG_TOP_FIELD_FIRST		0x0002
+#define V4L2_MPEG4_PIC_FLAG_ALTERNATE_VERTICAL_SCAN	0x0004
+
+#define V4L2_CID_STATELESS_MPEG4_PICTURE (V4L2_CID_CODEC_STATELESS_BASE + 951)
+/**
+ * struct v4l2_ctrl_mpeg4_picture - MPEG-4 Part 2 video object plane (VOP)
+ *
+ * @forward_ref_ts: timestamp of the CAPTURE buffer holding the forward
+ * reference (struct v4l2_buffer timestamp, v4l2_timeval_to_ns()).
+ * @backward_ref_ts: the same for the backward reference (B-VOPs).
+ * @flags: see V4L2_MPEG4_PIC_FLAG_{}.
+ * @vop_header_size_bits: bits from the start of the buffer to the first
+ * macroblock of the VOP. With the whole header in the buffer this is the
+ * header's length; with the buffer starting at the byte the header ends in
+ * (VA-API's slice data and macroblock_offset) it is 0 to 7.
+ * @trb: B-VOP direct mode temporal distance from the past reference.
+ * @trd: B-VOP direct mode temporal distance between the references.
+ * @sprite_trajectory_du: S-VOP warping point x displacements (GMC).
+ * @sprite_trajectory_dv: S-VOP warping point y displacements (GMC).
+ * @num_macroblocks_in_gob: short video header.
+ * @num_gobs_in_vop: short video header.
+ * @vop_coding_type: see V4L2_MPEG4_VOP_CODING_TYPE_{}.
+ * @vop_quant: VOP quantiser, 1 to 2^quant_precision - 1.
+ * @vop_fcode_forward: VOP, 1 to 7.
+ * @vop_fcode_backward: VOP, 1 to 7.
+ * @intra_dc_vlc_thr: VOP, 0 to 7.
+ * @backward_ref_vop_coding_type: coding type of the backward reference
+ * VOP, see V4L2_MPEG4_VOP_CODING_TYPE_{} (B-VOP direct mode depends on it).
+ * @reserved: padding, must be zero.
+ */
+struct v4l2_ctrl_mpeg4_picture {
+	__u64	forward_ref_ts;
+	__u64	backward_ref_ts;
+	__u32	flags;
+	__u32	vop_header_size_bits;
+	__u16	trb;
+	__u16	trd;
+	__s16	sprite_trajectory_du[3];
+	__s16	sprite_trajectory_dv[3];
+	__u16	num_macroblocks_in_gob;
+	__u8	num_gobs_in_vop;
+	__u8	vop_coding_type;
+	__u8	vop_quant;
+	__u8	vop_fcode_forward;
+	__u8	vop_fcode_backward;
+	__u8	intra_dc_vlc_thr;
+	__u8	backward_ref_vop_coding_type;
+	__u8	reserved[7];
+};
+
+#define V4L2_MPEG4_QUANT_FLAG_LOAD_INTRA		0x0001
+#define V4L2_MPEG4_QUANT_FLAG_LOAD_NON_INTRA		0x0002
+
+#define V4L2_CID_STATELESS_MPEG4_QUANTISATION (V4L2_CID_CODEC_STATELESS_BASE + 952)
+/**
+ * struct v4l2_ctrl_mpeg4_quantisation - MPEG-4 Part 2 quantisation matrices
+ *
+ * Used when the VOL's quant_type is set (MPEG quantisation).
+ *
+ * @intra_quantiser_matrix: intra matrix, zigzag scanning order.
+ * @non_intra_quantiser_matrix: non-intra matrix, zigzag scanning order.
+ * @flags: see V4L2_MPEG4_QUANT_FLAG_{}.
+ * @reserved: padding, must be zero.
+ */
+struct v4l2_ctrl_mpeg4_quantisation {
+	__u8	intra_quantiser_matrix[64];
+	__u8	non_intra_quantiser_matrix[64];
+	__u32	flags;
+	__u8	reserved[4];
+};
+
 #define V4L2_CID_STATELESS_HEVC_SPS		(V4L2_CID_CODEC_STATELESS_BASE + 400)
 #define V4L2_CID_STATELESS_HEVC_PPS		(V4L2_CID_CODEC_STATELESS_BASE + 401)
 #define V4L2_CID_STATELESS_HEVC_SLICE_PARAMS	(V4L2_CID_CODEC_STATELESS_BASE + 402)
@@ -2126,6 +2317,8 @@ struct v4l2_ctrl_mpeg2_quantisation {
 #define V4L2_CID_STATELESS_HEVC_ENTRY_POINT_OFFSETS (V4L2_CID_CODEC_STATELESS_BASE + 407)
 #define V4L2_CID_STATELESS_HEVC_EXT_SPS_ST_RPS  (V4L2_CID_CODEC_STATELESS_BASE + 408)
 #define V4L2_CID_STATELESS_HEVC_EXT_SPS_LT_RPS  (V4L2_CID_CODEC_STATELESS_BASE + 409)
+#define V4L2_CID_STATELESS_HEVC_ENCODE_PARAMS	(V4L2_CID_CODEC_STATELESS_BASE + 410)
+#define V4L2_CID_STATELESS_HEVC_ENCODE_FEEDBACK	(V4L2_CID_CODEC_STATELESS_BASE + 411)
 
 enum v4l2_stateless_hevc_decode_mode {
 	V4L2_STATELESS_HEVC_DECODE_MODE_SLICE_BASED,
@@ -2638,6 +2831,192 @@ struct v4l2_ctrl_hevc_ext_sps_st_rps {
 struct v4l2_ctrl_hevc_ext_sps_lt_rps {
 	__u16	lt_ref_pic_poc_lsb_sps;
 	__u16	flags;
+};
+
+#define V4L2_STATELESS_ENCODE_STATS_FLAG_QP		0x00000001
+#define V4L2_STATELESS_ENCODE_STATS_FLAG_SSE_LUMA	0x00000002
+#define V4L2_STATELESS_ENCODE_STATS_FLAG_BLOCKS		0x00000004
+#define V4L2_STATELESS_ENCODE_STATS_FLAG_SKIP_BLOCKS	0x00000008
+
+/**
+ * struct v4l2_stateless_encode_stats - stateless encoder per-frame statistics
+ *
+ * Statistics measured by the hardware while encoding one frame. Only the
+ * fields whose V4L2_STATELESS_ENCODE_STATS_FLAG_{} bit is set in @flags are
+ * valid, the others are zero. This structure does not depend on the codec.
+ *
+ * @flags: see V4L2_STATELESS_ENCODE_STATS_FLAG_{}
+ * @header_size: number of bytes the kernel wrote at the start of the
+ *		 CAPTURE buffer (parameter sets, access unit delimiter, slice
+ *		 header) before the hardware-produced data
+ * @qp_sum: sum of the luma quantisation parameters of all blocks counted in
+ *	    @qp_count. Valid with V4L2_STATELESS_ENCODE_STATS_FLAG_QP.
+ * @qp_count: number of blocks summed in @qp_sum. @qp_sum / @qp_count is the
+ *	      average QP of the frame.
+ * @qp_min: smallest luma quantisation parameter used in the frame
+ * @qp_max: largest luma quantisation parameter used in the frame
+ * @reserved0: padding field. Should be zeroed by applications.
+ * @sse_luma: sum of squared errors between the source and the reconstructed
+ *	      luma samples of the frame. Valid with
+ *	      V4L2_STATELESS_ENCODE_STATS_FLAG_SSE_LUMA.
+ * @num_intra_blocks: number of 8x8 luma blocks coded with intra prediction.
+ *		      Valid with V4L2_STATELESS_ENCODE_STATS_FLAG_BLOCKS, like
+ *		      @num_inter_blocks.
+ * @num_inter_blocks: number of 8x8 luma blocks coded with inter prediction,
+ *		      including skipped blocks
+ * @num_skip_blocks: number of 8x8 luma blocks coded in skip mode, part of
+ *		     @num_inter_blocks. Valid with
+ *		     V4L2_STATELESS_ENCODE_STATS_FLAG_SKIP_BLOCKS.
+ * @reserved1: padding field. Should be zeroed by applications.
+ */
+struct v4l2_stateless_encode_stats {
+	__u32	flags;
+	__u32	header_size;
+	__u32	qp_sum;
+	__u32	qp_count;
+	__s8	qp_min;
+	__s8	qp_max;
+	__u8	reserved0[6];
+	__u64	sse_luma;
+	__u32	num_intra_blocks;
+	__u32	num_inter_blocks;
+	__u32	num_skip_blocks;
+	__u32	reserved1;
+};
+
+#define V4L2_HEVC_ENCODE_REF_FLAG_USED_BY_CURR_PIC	0x01
+#define V4L2_HEVC_ENCODE_REF_FLAG_LONG_TERM		0x02
+
+/**
+ * struct v4l2_hevc_encode_ref - HEVC encoder reference picture set entry
+ *
+ * @timestamp: timestamp of the OUTPUT (source) buffer from which the
+ *	       reference picture was encoded. Use v4l2_timeval_to_ns() to
+ *	       convert the struct timeval to a __u64.
+ * @flags: see V4L2_HEVC_ENCODE_REF_FLAG_{}
+ * @reserved: padding field. Should be zeroed by applications.
+ */
+struct v4l2_hevc_encode_ref {
+	__u64	timestamp;
+	__u8	flags;
+	__u8	reserved[7];
+};
+
+/*
+ * The first flags have the same values as the V4L2_HEVC_SLICE_PARAMS_FLAG_{}
+ * flags that carry the same slice header syntax element.
+ */
+#define V4L2_HEVC_ENCODE_FLAG_SLICE_SAO_LUMA			(1ULL << 0)
+#define V4L2_HEVC_ENCODE_FLAG_SLICE_SAO_CHROMA			(1ULL << 1)
+#define V4L2_HEVC_ENCODE_FLAG_SLICE_TEMPORAL_MVP_ENABLED	(1ULL << 2)
+#define V4L2_HEVC_ENCODE_FLAG_MVD_L1_ZERO			(1ULL << 3)
+#define V4L2_HEVC_ENCODE_FLAG_CABAC_INIT			(1ULL << 4)
+#define V4L2_HEVC_ENCODE_FLAG_COLLOCATED_FROM_L0		(1ULL << 5)
+#define V4L2_HEVC_ENCODE_FLAG_SLICE_DEBLOCKING_FILTER_DISABLED	(1ULL << 7)
+#define V4L2_HEVC_ENCODE_FLAG_SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED (1ULL << 8)
+#define V4L2_HEVC_ENCODE_FLAG_REFERENCE				(1ULL << 16)
+#define V4L2_HEVC_ENCODE_FLAG_NO_OUTPUT_OF_PRIOR_PICS		(1ULL << 17)
+#define V4L2_HEVC_ENCODE_FLAG_NO_PIC_OUTPUT			(1ULL << 18)
+#define V4L2_HEVC_ENCODE_FLAG_NUM_REF_IDX_ACTIVE_OVERRIDE	(1ULL << 19)
+#define V4L2_HEVC_ENCODE_FLAG_DEBLOCKING_FILTER_OVERRIDE	(1ULL << 20)
+
+/**
+ * struct v4l2_ctrl_hevc_encode_params - HEVC stateless encode parameters
+ *
+ * Per-picture parameters of a stateless HEVC encode run. The kernel writes
+ * the NAL unit header and the slice segment header(s) from these values,
+ * or has the hardware write them.
+ *
+ * @nal_unit_type: NAL unit type of the coded slice segments (ITU-T Rec.
+ *		   H.265 Table 7-1, VCL types 0 to 9 and 16 to 21)
+ * @nuh_temporal_id_plus1: TemporalId of the picture plus 1
+ * @slice_type: slice type of the picture, see V4L2_HEVC_SLICE_TYPE_{}
+ * @pic_parameter_set_id: identifies the PPS in use
+ * @pic_order_cnt_val: picture order count of the picture (PicOrderCntVal).
+ *		       The kernel derives slice_pic_order_cnt_lsb from it.
+ * @num_ref_idx_l0_active_minus1: maximum reference index for reference
+ *				  picture list 0, used with
+ *				  V4L2_HEVC_ENCODE_FLAG_NUM_REF_IDX_ACTIVE_OVERRIDE
+ * @num_ref_idx_l1_active_minus1: maximum reference index for reference
+ *				  picture list 1, used with
+ *				  V4L2_HEVC_ENCODE_FLAG_NUM_REF_IDX_ACTIVE_OVERRIDE
+ * @collocated_ref_idx: reference index of the collocated picture used for
+ *			temporal motion vector prediction
+ * @five_minus_max_num_merge_cand: maximum number of merging motion vector
+ *				   prediction candidates subtracted from 5
+ * @slice_cb_qp_offset: difference to be added to pps_cb_qp_offset
+ * @slice_cr_qp_offset: difference to be added to pps_cr_qp_offset
+ * @slice_beta_offset_div2: deblocking parameter offset for beta divided by 2
+ * @slice_tc_offset_div2: deblocking parameter offset for tC divided by 2
+ * @num_refs: number of valid entries in @refs
+ * @reserved: padding field. Should be zeroed by applications.
+ * @refs: reference picture set of the picture: every previously encoded
+ *	  picture that the current picture or a following picture uses for
+ *	  inter prediction. Pictures that are not listed are removed from the
+ *	  decoded picture buffer.
+ * @flags: see V4L2_HEVC_ENCODE_FLAG_{}
+ */
+struct v4l2_ctrl_hevc_encode_params {
+	__u8	nal_unit_type;
+	__u8	nuh_temporal_id_plus1;
+	__u8	slice_type;
+	__u8	pic_parameter_set_id;
+	__s32	pic_order_cnt_val;
+	__u8	num_ref_idx_l0_active_minus1;
+	__u8	num_ref_idx_l1_active_minus1;
+	__u8	collocated_ref_idx;
+	__u8	five_minus_max_num_merge_cand;
+	__s8	slice_cb_qp_offset;
+	__s8	slice_cr_qp_offset;
+	__s8	slice_beta_offset_div2;
+	__s8	slice_tc_offset_div2;
+	__u8	num_refs;
+	__u8	reserved[7];
+	struct v4l2_hevc_encode_ref refs[V4L2_HEVC_DPB_ENTRIES_NUM_MAX];
+	__u64	flags;
+};
+
+#define V4L2_HEVC_ENCODE_FEEDBACK_FLAG_REFERENCE		0x01
+
+/**
+ * struct v4l2_ctrl_hevc_encode_feedback - HEVC stateless encode feedback
+ *
+ * Read-only description of how a picture was actually encoded. The kernel
+ * sets it when the encode run completes, so applications read it from the
+ * completed request.
+ *
+ * @timestamp: timestamp of the OUTPUT (source) buffer that was encoded
+ * @pic_order_cnt_val: picture order count of the picture
+ * @nal_unit_type: NAL unit type that was used
+ * @nuh_temporal_id_plus1: TemporalId that was used, plus 1
+ * @slice_type: slice type that was used, see V4L2_HEVC_SLICE_TYPE_{}
+ * @slice_qp: luma quantisation parameter of the first slice (SliceQpY)
+ * @num_ref_idx_l0_active: number of entries in reference picture list 0
+ * @num_ref_idx_l1_active: number of entries in reference picture list 1
+ * @reserved0: padding field. Should be zeroed by applications.
+ * @ref_idx_l0: index in &v4l2_ctrl_hevc_encode_params.refs of each entry of
+ *		reference picture list 0
+ * @ref_idx_l1: index in &v4l2_ctrl_hevc_encode_params.refs of each entry of
+ *		reference picture list 1
+ * @reserved1: padding field. Should be zeroed by applications.
+ * @stats: statistics measured while encoding the picture
+ * @flags: see V4L2_HEVC_ENCODE_FEEDBACK_FLAG_{}
+ */
+struct v4l2_ctrl_hevc_encode_feedback {
+	__u64	timestamp;
+	__s32	pic_order_cnt_val;
+	__u8	nal_unit_type;
+	__u8	nuh_temporal_id_plus1;
+	__u8	slice_type;
+	__s8	slice_qp;
+	__u8	num_ref_idx_l0_active;
+	__u8	num_ref_idx_l1_active;
+	__u8	reserved0[2];
+	__u8	ref_idx_l0[V4L2_HEVC_DPB_ENTRIES_NUM_MAX];
+	__u8	ref_idx_l1[V4L2_HEVC_DPB_ENTRIES_NUM_MAX];
+	__u8	reserved1[4];
+	struct v4l2_stateless_encode_stats stats;
+	__u64	flags;
 };
 
 /* Stateless VP9 controls */

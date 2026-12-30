@@ -867,14 +867,17 @@ void *dpaa2_eth_sgt_get(struct dpaa2_eth_priv *priv)
 	void *sgt_buf = NULL;
 	int sgt_buf_size;
 
-	sgt_cache = this_cpu_ptr(priv->sgt_cache);
 	sgt_buf_size = priv->tx_data_offset +
 		DPAA2_ETH_SG_ENTRIES_MAX * sizeof(struct dpaa2_sg_entry);
 
-	if (sgt_cache->count == 0)
-		sgt_buf = napi_alloc_frag_align(sgt_buf_size, DPAA2_ETH_TX_BUF_ALIGN);
-	else
+	local_lock_nested_bh(&priv->sgt_cache->bh_lock);
+	sgt_cache = this_cpu_ptr(priv->sgt_cache);
+	if (sgt_cache->count)
 		sgt_buf = sgt_cache->buf[--sgt_cache->count];
+	local_unlock_nested_bh(&priv->sgt_cache->bh_lock);
+
+	if (!sgt_buf)
+		sgt_buf = napi_alloc_frag_align(sgt_buf_size, DPAA2_ETH_TX_BUF_ALIGN);
 	if (!sgt_buf)
 		return NULL;
 
@@ -887,11 +890,16 @@ void dpaa2_eth_sgt_recycle(struct dpaa2_eth_priv *priv, void *sgt_buf)
 {
 	struct dpaa2_eth_sgt_cache *sgt_cache;
 
+	local_lock_nested_bh(&priv->sgt_cache->bh_lock);
 	sgt_cache = this_cpu_ptr(priv->sgt_cache);
-	if (sgt_cache->count >= DPAA2_ETH_SGT_CACHE_SIZE)
-		skb_free_frag(sgt_buf);
-	else
+	if (sgt_cache->count < DPAA2_ETH_SGT_CACHE_SIZE) {
 		sgt_cache->buf[sgt_cache->count++] = sgt_buf;
+		sgt_buf = NULL;
+	}
+	local_unlock_nested_bh(&priv->sgt_cache->bh_lock);
+
+	if (sgt_buf)
+		skb_free_frag(sgt_buf);
 }
 
 /* Create a frame descriptor based on a fragmented skb */
@@ -1411,7 +1419,6 @@ static netdev_tx_t __dpaa2_eth_tx(struct sk_buff *skb,
 
 	percpu_stats = this_cpu_ptr(priv->percpu_stats);
 	percpu_extras = this_cpu_ptr(priv->percpu_extras);
-	fd = (this_cpu_ptr(priv->fd))->array;
 
 	needed_headroom = dpaa2_eth_needed_headroom(skb);
 
@@ -1424,6 +1431,10 @@ static netdev_tx_t __dpaa2_eth_tx(struct sk_buff *skb,
 		percpu_stats->tx_dropped++;
 		return NETDEV_TX_OK;
 	}
+
+	/* The Tx queues of this CPU share the FDs */
+	local_lock_nested_bh(&priv->fd->bh_lock);
+	fd = (this_cpu_ptr(priv->fd))->array;
 
 	/* Setup the FD fields */
 
@@ -1510,10 +1521,12 @@ static netdev_tx_t __dpaa2_eth_tx(struct sk_buff *skb,
 		percpu_stats->tx_packets += total_enqueued;
 		percpu_stats->tx_bytes += fd_len;
 	}
+	local_unlock_nested_bh(&priv->fd->bh_lock);
 
 	return NETDEV_TX_OK;
 
 err_build_fd:
+	local_unlock_nested_bh(&priv->fd->bh_lock);
 	dev_kfree_skb(skb);
 
 	return NETDEV_TX_OK;
@@ -1536,7 +1549,9 @@ static void dpaa2_eth_tx_onestep_tstamp(struct work_struct *work)
 		 * when clean up during transmit failure.
 		 */
 		mutex_lock(&priv->onestep_tstamp_lock);
+		local_bh_disable();
 		__dpaa2_eth_tx(skb, priv->net_dev);
+		local_bh_enable();
 	}
 }
 
@@ -4859,6 +4874,7 @@ static int dpaa2_eth_probe(struct fsl_mc_device *dpni_dev)
 	struct net_device *net_dev = NULL;
 	struct dpaa2_eth_priv *priv = NULL;
 	int err = 0;
+	int cpu;
 
 	dev = &dpni_dev->dev;
 
@@ -4956,6 +4972,11 @@ static int dpaa2_eth_probe(struct fsl_mc_device *dpni_dev)
 		dev_err(dev, "alloc_percpu(fds) failed\n");
 		err = -ENOMEM;
 		goto err_alloc_fds;
+	}
+
+	for_each_possible_cpu(cpu) {
+		local_lock_init(&per_cpu_ptr(priv->sgt_cache, cpu)->bh_lock);
+		local_lock_init(&per_cpu_ptr(priv->fd, cpu)->bh_lock);
 	}
 
 	err = dpaa2_eth_netdev_init(net_dev);

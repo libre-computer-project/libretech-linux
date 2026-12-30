@@ -54,6 +54,10 @@ description: |
   The ENCI is connected to a single VDAC for Composite Output.
   The ENCI and ENCP are connected to an on-chip HDMI Transceiver.
 
+  The A9 VPU reads memory by address instead of through the "Canvas" memory,
+  has no ENCI and no VDAC, and gets all its clocks from the peripherals clock
+  controller, so it has no HHI registers.
+
 properties:
   compatible:
     oneOf:
@@ -65,17 +69,47 @@ properties:
           - const: amlogic,meson-gx-vpu
       - enum:
           - amlogic,meson-g12a-vpu # G12A (S905X2, S905Y2, S905D2)
+          - amlogic,a9-vpu # A9 (A311Y3)
 
   reg:
+    minItems: 1
     maxItems: 2
 
   reg-names:
+    minItems: 1
     items:
       - const: vpu
       - const: hhi
 
   interrupts:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: VIU1 vsync
+      - description: VDIN0 vsync (go field)
+      - description: VDIN0 write done
+
+  interrupt-names:
+    minItems: 1
+    items:
+      - const: vsync
+      - const: vdin0-vsync
+      - const: vdin0-wr
+
+  clocks:
+    items:
+      - description: VPU core clock
+      - description: VPU register bus clock
+      - description: VPU interrupt clock
+      - description: Video clock, from which the encoder clock is derived
+      - description: Encoder 0 pixel clock
+
+  clock-names:
+    items:
+      - const: vpu
+      - const: vapb
+      - const: intr
+      - const: vclk
+      - const: enc
 
   amlogic,canvas:
     description: should point to a canvas provider node
@@ -100,6 +134,22 @@ properties:
     description:
       A port node pointing to the DPI port node (e.g. DSI or LVDS transceiver).
 
+  video-capture:
+    type: object
+    description:
+      The capture engine VDIN0. Its registers are inside the register window of
+      the VPU, and it shares the VPU's reset register, power domain and bus
+      clock. So it is a child node without registers of its own.
+    additionalProperties: true
+
+    properties:
+      compatible:
+        contains:
+          const: amlogic,a9-vdin
+
+    required:
+      - compatible
+
   "#address-cells":
     const: 1
 
@@ -110,11 +160,46 @@ required:
   - compatible
   - reg
   - interrupts
-  - port@0
   - port@1
   - "#address-cells"
   - "#size-cells"
-  - amlogic,canvas
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: amlogic,a9-vpu
+    then:
+      properties:
+        reg:
+          maxItems: 1
+        reg-names:
+          maxItems: 1
+        interrupts:
+          maxItems: 1
+        interrupt-names:
+          maxItems: 1
+        amlogic,canvas: false
+        port@0: false
+        port@2: false
+      required:
+        - reg-names
+        - clocks
+        - clock-names
+        - power-domains
+    else:
+      properties:
+        reg:
+          minItems: 2
+        reg-names:
+          minItems: 2
+        clocks: false
+        clock-names: false
+        video-capture: false
+      required:
+        - port@0
+        - amlogic,canvas
 
 additionalProperties: false
 
@@ -144,6 +229,37 @@ examples:
 
             hdmi_tx_out: endpoint {
                 remote-endpoint = <&hdmi_tx_in>;
+            };
+        };
+    };
+
+  - |
+    #include <dt-bindings/clock/amlogic,a9-peripherals-clkc.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/power/amlogic,a9-pwrc.h>
+
+    display-controller@ff500000 {
+        compatible = "amlogic,a9-vpu";
+        reg = <0xff500000 0x40000>;
+        reg-names = "vpu";
+        interrupts = <GIC_SPI 197 IRQ_TYPE_EDGE_RISING>;
+        clocks = <&clkc_periphs CLKID_VPU>,
+                 <&clkc_periphs CLKID_VAPB>,
+                 <&clkc_periphs CLKID_SYS_VPU_INTR>,
+                 <&clkc_periphs CLKID_VCLK0>,
+                 <&clkc_periphs CLKID_ENCODER0>;
+        clock-names = "vpu", "vapb", "intr", "vclk", "enc";
+        power-domains = <&pwrc PWRC_A9_VPU_HDMI_ID>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        /* HDMI TX output port */
+        port@1 {
+            reg = <1>;
+
+            a9_hdmi_tx_out: endpoint {
+                remote-endpoint = <&a9_hdmi_tx_in>;
             };
         };
     };

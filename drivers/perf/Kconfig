@@ -14,7 +14,7 @@ config ARM_CCI_PMU
 	  Support for PMU events monitoring on the ARM CCI (Cache Coherent
 	  Interconnect) family of products.
 
-	  If compiled as a module, it will be called arm-cci.
+	  If compiled as a module, it will be called arm-cci-pmu.
 
 config ARM_CCI400_PMU
 	bool "support CCI-400"

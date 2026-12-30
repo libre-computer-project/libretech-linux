@@ -16,6 +16,7 @@
 #include <linux/regmap.h>
 #include <linux/spi/spi.h>
 
+#define RK806_CS_INACTIVE_US		100
 #define RK806_ADDR_SIZE 2
 #define RK806_CMD_WITH_SIZE(CMD, VALUE_BYTES) \
 	(RK806_CMD_##CMD | RK806_CMD_CRC_DIS | (VALUE_BYTES - 1))
@@ -87,6 +88,17 @@ static const struct regmap_bus rk806_regmap_bus_spi = {
 static int rk8xx_spi_probe(struct spi_device *spi)
 {
 	struct regmap *regmap;
+
+	/*
+	 * Commands that follow each other within a few microseconds can upset
+	 * the RK806 badly enough to cut the power. The datasheet gives no
+	 * minimum. On an RK3588 board 2 us between commands still failed and
+	 * 20 us did not.
+	 */
+	if (!spi->cs_inactive.value) {
+		spi->cs_inactive.value = RK806_CS_INACTIVE_US;
+		spi->cs_inactive.unit = SPI_DELAY_UNIT_USECS;
+	}
 
 	regmap = devm_regmap_init(&spi->dev, &rk806_regmap_bus_spi,
 				  &spi->dev, &rk806_regmap_config_spi);

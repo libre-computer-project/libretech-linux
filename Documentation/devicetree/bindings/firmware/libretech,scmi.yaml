@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/firmware/libretech,scmi.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Libre Computer System Control and Management Interface (SCMI) Vendor Protocols Extension
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description: |
+  Vendor protocols served by Libre Computer SCMI platforms: the open System
+  Controller firmware of the Amlogic GXL, G12A, G12B and SM1 boards and the
+  RK3399 Cortex-M0 server. Protocol ids 0x80-0xff are allocated by each
+  vendor, so the operating system binds a node below only when the
+  platform's BASE discovery reports a Libre Computer vendor identifier; on
+  other firmware the same reg value is another vendor's protocol. A node
+  without its own transport properties shares the BASE protocol's channel.
+  The protocol numbers, names, owners and versions, and which firmware
+  implements and which drivers consume each, are kept in one registry, the
+  Libre Computer SCMI vendor
+  protocol registry.
+
+properties:
+  protocol@80:
+    description:
+      Type-C port ownership (lc-typec). The platform owns a USB Type-C power
+      port and carries its UCSI register file. Each child connector node is
+      one port the platform serves, in UCSI connector order.
+    $ref: '/schemas/firmware/arm,scmi.yaml#/$defs/protocol-node'
+    unevaluatedProperties: false
+
+    properties:
+      reg:
+        const: 0x80
+
+      '#address-cells':
+        const: 1
+
+      '#size-cells':
+        const: 0
+
+    patternProperties:
+      '^connector@[0-9a-f]+$':
+        $ref: /schemas/connector/usb-connector.yaml#
+        unevaluatedProperties: false
+
+        required:
+          - reg
+
+  protocol@81:
+    description:
+      Wake configuration (lc-wake-cfg). The run-time wake sources the
+      platform arms while the application processor sleeps or is powered
+      off -- the IR remote wake list, the HDMI-CEC wake and the Ethernet
+      wake, as far as the platform's PROTOCOL_ATTRIBUTES lists them.
+    $ref: '/schemas/firmware/arm,scmi.yaml#/$defs/protocol-node'
+    unevaluatedProperties: false
+
+    properties:
+      reg:
+        const: 0x81
+
+  protocol@82:
+    description:
+      DDR PHY (PUB) telemetry (lc-pubmon). The platform samples the DDR PHY's
+      VT tracking delay lines itself and reports whether its sampler runs and
+      where its statistics block is. A platform without the sampler does not
+      list the protocol.
+    $ref: '/schemas/firmware/arm,scmi.yaml#/$defs/protocol-node'
+    unevaluatedProperties: false
+
+    properties:
+      reg:
+        const: 0x82
+
+  protocol@83:
+    description:
+      AP kernel heartbeat (lc-heartbeat). The platform watches a heartbeat
+      word the operating system advances and resets the system through its
+      own watchdog when the word stops changing; it reports the word's
+      location in the protocol. A platform that does not run the rule does
+      not list the protocol.
+    $ref: '/schemas/firmware/arm,scmi.yaml#/$defs/protocol-node'
+    unevaluatedProperties: false
+
+    properties:
+      reg:
+        const: 0x83
+
+  protocol@84:
+    description:
+      Virtual RTC kept time (lc-vrtc). The platform reports where the record
+      is that the operating system's virtual RTC writes and reads back after
+      a warm reset, in memory the platform keeps readable for the whole boot.
+      A platform that cannot promise that does not list the protocol.
+    $ref: '/schemas/firmware/arm,scmi.yaml#/$defs/protocol-node'
+    unevaluatedProperties: false
+
+    properties:
+      reg:
+        const: 0x84
+
+  protocol@85:
+    description:
+      Power events (lc-power-event). The platform records what woke or started
+      the system and reports it, and takes the request that limits the next
+      power-off to the power key.
+    $ref: '/schemas/firmware/arm,scmi.yaml#/$defs/protocol-node'
+    unevaluatedProperties: false
+
+    properties:
+      reg:
+        const: 0x85
+
+  protocol@86:
+    description:
+      DRAM hold (lc-dram-hold). An operating system driver whose DMA cannot
+      survive a DRAM stop asks the platform to make no stop of its own, such
+      as a refresh-interval change or a mode-register read, until it drops
+      the hold. A platform that would not honour a hold does not list the
+      protocol.
+    $ref: '/schemas/firmware/arm,scmi.yaml#/$defs/protocol-node'
+    unevaluatedProperties: false
+
+    properties:
+      reg:
+        const: 0x86
+
+additionalProperties: true
+
+examples:
+  - |
+    firmware {
+        scmi {
+            compatible = "arm,scmi";
+            mboxes = <&mailbox 2>;
+            shmem = <&cpu_scp_hpri>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            protocol@14 {
+                reg = <0x14>;
+                #clock-cells = <1>;
+            };
+
+            protocol@81 {
+                reg = <0x81>;
+            };
+        };
+    };

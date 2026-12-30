@@ -3144,6 +3144,45 @@ next:
 	return mt76_connac_mcu_start_firmware(dev, override, option);
 }
 
+#define MT76_FW_VENDOR_SUFFIX "-libre-computer"
+
+/*
+ * Request @name, preferring the vendor package's copy beside it:
+ * mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin is looked up first as
+ * mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1-libre-computer.bin, quietly, and
+ * the distribution's name is the fallback. A package can then ship newer
+ * firmware without overwriting the distribution's files.
+ */
+int mt76_connac_request_firmware(const struct firmware **fw, const char *name,
+				 struct device *dev)
+{
+	const char *dot = strrchr(name, '.');
+	const char *slash = strrchr(name, '/');
+	size_t stem;
+	char *ours;
+	int ret;
+
+	/* An extension is a dot in the last path component. */
+	if (!dot || (slash && dot < slash))
+		dot = name + strlen(name);
+	stem = dot - name;
+
+	ours = kasprintf(GFP_KERNEL, "%.*s" MT76_FW_VENDOR_SUFFIX "%s",
+			 (int)stem, name, dot);
+	if (ours) {
+		ret = firmware_request_nowarn(fw, ours, dev);
+		if (!ret) {
+			dev_info(dev, "firmware: %s (instead of %s)\n", ours, name);
+			kfree(ours);
+			return 0;
+		}
+		kfree(ours);
+	}
+
+	return request_firmware(fw, name, dev);
+}
+EXPORT_SYMBOL_GPL(mt76_connac_request_firmware);
+
 int mt76_connac2_load_ram(struct mt76_dev *dev, const char *fw_wm,
 			  const char *fw_wa)
 {
@@ -3151,7 +3190,7 @@ int mt76_connac2_load_ram(struct mt76_dev *dev, const char *fw_wm,
 	const struct firmware *fw;
 	int ret;
 
-	ret = request_firmware(&fw, fw_wm, dev->dev);
+	ret = mt76_connac_request_firmware(&fw,fw_wm, dev->dev);
 	if (ret)
 		return ret;
 
@@ -3180,7 +3219,7 @@ int mt76_connac2_load_ram(struct mt76_dev *dev, const char *fw_wm,
 	if (!fw_wa)
 		return 0;
 
-	ret = request_firmware(&fw, fw_wa, dev->dev);
+	ret = mt76_connac_request_firmware(&fw,fw_wa, dev->dev);
 	if (ret)
 		return ret;
 
@@ -3217,7 +3256,7 @@ int mt76_connac3_load_phy_ram(struct mt76_dev *dev, const char *fw_name)
 	const struct firmware *fw;
 	int ret;
 
-	ret = request_firmware(&fw, fw_name, dev->dev);
+	ret = mt76_connac_request_firmware(&fw,fw_name, dev->dev);
 	if (ret)
 		return ret;
 
@@ -3289,7 +3328,7 @@ int mt76_connac2_load_patch(struct mt76_dev *dev, const char *fw_name)
 		return -EAGAIN;
 	}
 
-	ret = request_firmware(&fw, fw_name, dev->dev);
+	ret = mt76_connac_request_firmware(&fw,fw_name, dev->dev);
 	if (ret)
 		goto out;
 
@@ -3377,7 +3416,7 @@ int mt76_connac3_load_cb_patch(struct mt76_dev *dev, const char *fw_name)
 		return -EAGAIN;
 	}
 
-	ret = request_firmware(&fw, fw_name, dev->dev);
+	ret = mt76_connac_request_firmware(&fw,fw_name, dev->dev);
 	if (ret)
 		goto out;
 

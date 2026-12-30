@@ -45,6 +45,14 @@ config GENERIC_ADC_BATTERY
 	  Say Y here to enable support for the generic battery driver
 	  which uses IIO framework to read adc.
 
+config BATTERY_MT6358
+	tristate "MediaTek MT6358 fuel gauge"
+	depends on MFD_MT6397
+	depends on IIO
+	help
+	  Say Y here to enable support for the MT6358 coulomb counter.
+	  It reports battery voltage, current and charge counter.
+
 config IP5XXX_POWER
 	tristate "Injoinic IP5xxx power bank IC driver"
 	depends on I2C
@@ -1202,5 +1210,13 @@ config MACSMC_POWER
 	  power supply framework.
 
 	  Say Y or M here if you have an Apple Silicon based Mac.
+
+config CHARGER_RK818
+	bool "RK818 Charger driver"
+	depends on MFD_RK8XX
+	default n
+	help
+	  If you say yes here you will get support for the charger of RK818 PMIC.
+	  This driver can give support for Rk818 Charger Interface.
 
 endif # POWER_SUPPLY

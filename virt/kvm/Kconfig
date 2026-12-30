@@ -13,6 +13,7 @@ config HAVE_KVM_PFNCACHE
 
 config HAVE_KVM_IRQCHIP
        bool
+       select IRQ_WORK if PREEMPT_RT
 
 config HAVE_KVM_IRQ_ROUTING
        bool

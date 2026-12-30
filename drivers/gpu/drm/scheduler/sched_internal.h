@@ -13,7 +13,10 @@
  * @lock: lock guarding the @runtime updates.
  * @runtime: time entity spent on the GPU.
  * @prev_runtime: previous @runtime used to get the runtime delta.
+ * @inflight: expected GPU time of the jobs which are in the hardware.
  * @vruntime: virtual runtime as accumulated by the fair algorithm.
+ * @rq: run queue whose clock @vruntime belongs to. Only compared.
+ * @rq_min_vruntime: clock of @rq when the entity left it.
  * @avg_job_us: average job duration.
  *
  * Because jobs and entities have decoupled lifetimes, ie. we cannot access the
@@ -26,14 +29,16 @@ struct drm_sched_entity_stats {
 	spinlock_t	lock; /* Protects the below fields. */
 	ktime_t		runtime;
 	ktime_t		prev_runtime;
+	ktime_t		inflight;
 	ktime_t		vruntime;
+	struct drm_sched_rq *rq;
+	ktime_t		rq_min_vruntime;
 
 	struct ewma_drm_sched_avgtime   avg_job_us;
 };
 
-/* Used to choose between FIFO and RR job-scheduling */
-extern int drm_sched_policy;
-
+/* Values of the sched_policy module parameter and drm_gpu_scheduler.policy */
+#define DRM_SCHED_POLICY_AUTO  -1
 #define DRM_SCHED_POLICY_RR    0
 #define DRM_SCHED_POLICY_FIFO  1
 #define DRM_SCHED_POLICY_FAIR  2
@@ -148,6 +153,8 @@ drm_sched_entity_stats_put(struct drm_sched_entity_stats *stats)
 	kref_put(&stats->kref, drm_sched_entity_stats_release);
 }
 
+void drm_sched_entity_stats_job_start(struct drm_sched_job *job);
+void drm_sched_entity_stats_job_end(struct drm_sched_job *job);
 ktime_t drm_sched_entity_stats_job_add_gpu_time(struct drm_sched_job *job);
 
 #endif

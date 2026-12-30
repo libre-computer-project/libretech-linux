@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/phy/amlogic,a9-usb2-phy.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic A9 USB 2.0 PHY
+
+maintainers:
+  - Neil Armstrong <neil.armstrong@linaro.org>
+
+properties:
+  compatible:
+    const: amlogic,a9-usb2-phy
+
+  reg:
+    items:
+      - description: Mode and status registers
+      - description: Analog and PLL registers
+      - description: Fused termination trim, one word shared by the PHYs
+
+  reg-names:
+    items:
+      - const: ctrl
+      - const: phy
+      - const: trim
+
+  clocks:
+    minItems: 3
+    items:
+      - description: USB controller bus clock
+      - description: Register bus clock
+      - description: PLL reference
+      - description:
+          Ping-pong bridge clock, or the 250 MHz clock that a USB 3.0 capable
+          controller gets as its PIPE clock while no USB 3.0 PHY drives it
+
+  clock-names:
+    minItems: 3
+    items:
+      - const: usb
+      - const: apb
+      - const: xtal
+      - enum: [pp, usb_250m]
+
+  resets:
+    maxItems: 3
+
+  reset-names:
+    items:
+      - const: phy
+      - const: comb
+      - const: apb
+
+  "#phy-cells":
+    const: 0
+
+  phy-supply:
+    description: VBUS supply of a port that is always a host
+
+  vbus-supply:
+    description:
+      VBUS supply of a dual role port, on only while the port is a host
+
+  interrupts:
+    items:
+      - description: Change of the ID pin
+
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+    description:
+      Link to the USB controller, for a port whose ID pin is wired to the PHY
+      and decides the role. The controller has the usb-role-switch property.
+
+  power-domains:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - clocks
+  - clock-names
+  - resets
+  - reset-names
+  - "#phy-cells"
+
+dependentRequired:
+  port: [interrupts]
+
+additionalProperties: false
+
+examples:
+  - |
+    phy@fe4ac000 {
+        compatible = "amlogic,a9-usb2-phy";
+        reg = <0xfe4ac000 0x100>, <0xfe4ae000 0x64>, <0xfe010330 0x4>;
+        reg-names = "ctrl", "phy", "trim";
+        clocks = <&clkc 43>, <&clkc 49>, <&xtal>, <&clkc 161>;
+        clock-names = "usb", "apb", "xtal", "pp";
+        resets = <&reset 84>, <&reset 78>, <&reset 79>;
+        reset-names = "phy", "comb", "apb";
+        #phy-cells = <0>;
+    };

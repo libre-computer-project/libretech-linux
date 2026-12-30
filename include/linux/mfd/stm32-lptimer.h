@@ -84,6 +84,7 @@
  * struct stm32_lptimer - STM32 Low-Power Timer data assigned by parent device
  * @clk: clock reference for this instance
  * @regmap: register map reference for this instance
+ * @base: registers, for a child that cannot take the regmap lock; @clk must be on
  * @has_encoder: indicates this Low-Power Timer supports encoder mode
  * @num_cc_chans: indicates the number of capture/compare channels
  * @version: indicates the major and minor revision of the controller
@@ -91,6 +92,7 @@
 struct stm32_lptimer {
 	struct clk *clk;
 	struct regmap *regmap;
+	void __iomem *base;
 	bool has_encoder;
 	unsigned int num_cc_chans;
 	u32 version;

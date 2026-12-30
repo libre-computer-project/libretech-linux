@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/amlogic,a9-hdmirx.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic A9 HDMI receiver
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+allOf:
+  - $ref: /schemas/sound/dai-common.yaml#
+
+description:
+  HDMI input of the Amlogic A9 family. One register window holds the receiver
+  core, Amlogic's wrapper with the EDID memory, the 5 V and hot-plug control,
+  and the PHY.
+
+properties:
+  compatible:
+    const: amlogic,a9-hdmirx
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    items:
+      - description: Register bus clock
+      - description: Peripheral bus clock
+      - description: Configuration clock of the receiver core
+      - description: 2 MHz clock
+      - description: 5 MHz clock
+      - description: Reference clock of the frequency meters
+      - description: Reference clock for audio clock recovery
+      - description: HDCP 2.x engine clock
+
+  clock-names:
+    items:
+      - const: apb
+      - const: pclk
+      - const: cfg
+      - const: 2m
+      - const: 5m
+      - const: meter
+      - const: acr-ref
+      - const: hdcp2x
+
+  power-domains:
+    maxItems: 1
+
+  resets:
+    maxItems: 2
+
+  reset-names:
+    items:
+      - const: apb
+      - const: core
+
+  secure-monitor:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The secure monitor, which opens the registers of the receiver core.
+
+  '#clock-cells':
+    const: 1
+    description:
+      The I2S clocks that the receiver recovers from the source, 0 for the bit
+      clock and 1 for the sample clock.
+
+  '#sound-dai-cells':
+    const: 0
+
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+    description:
+      Video to the capture engine, see amlogic,a9-vdin.yaml. Without it, the
+      receiver only handles the EDID, hot-plug and the timings.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - power-domains
+  - resets
+  - reset-names
+  - secure-monitor
+
+dependencies:
+  '#clock-cells': [ '#sound-dai-cells' ]
+  '#sound-dai-cells': [ '#clock-cells' ]
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/amlogic,a9-peripherals-clkc.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/power/amlogic,a9-pwrc.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        hdmi-receiver@fe400000 {
+            compatible = "amlogic,a9-hdmirx";
+            reg = <0x0 0xfe400000 0x0 0x18000>;
+            interrupts = <GIC_SPI 284 IRQ_TYPE_LEVEL_HIGH>;
+            clocks = <&clkc_periphs CLKID_SYS_HDMIRX_APB>,
+                     <&clkc_periphs CLKID_SYS_HDMIRX_PCLK>,
+                     <&clkc_periphs CLKID_HDMIRX_CFG>,
+                     <&clkc_periphs CLKID_HDMIRX_2M>,
+                     <&clkc_periphs CLKID_HDMIRX_5M>,
+                     <&clkc_periphs CLKID_HDMIRX_METER>,
+                     <&clkc_periphs CLKID_HDMIRX_ACR_REF>,
+                     <&clkc_periphs CLKID_HDMIRX_HDCP2X>;
+            clock-names = "apb", "pclk", "cfg", "2m", "5m", "meter",
+                          "acr-ref", "hdcp2x";
+            power-domains = <&pwrc PWRC_A9_HDMIRX_ID>;
+            resets = <&reset 97>, <&reset 98>;
+            reset-names = "apb", "core";
+            secure-monitor = <&sm>;
+            pinctrl-0 = <&hdmirx_pins>;
+            pinctrl-names = "default";
+            #clock-cells = <1>;
+            #sound-dai-cells = <0>;
+
+            port {
+                hdmirx_out: endpoint {
+                    remote-endpoint = <&vdin_in_hdmirx>;
+                };
+            };
+        };
+    };
+...

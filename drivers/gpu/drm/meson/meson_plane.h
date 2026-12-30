@@ -13,6 +13,14 @@
 
 #include "meson_drv.h"
 
+struct drm_atomic_commit;
+struct drm_plane_state;
+
 int meson_plane_create(struct meson_drm *priv);
+
+int meson_a9_osd_atomic_check(struct drm_plane *plane,
+			      struct drm_atomic_commit *state, bool can_position);
+void meson_a9_osd_prepare(const struct drm_plane_state *state,
+			  struct meson_a9_osd *osd);
 
 #endif /* __MESON_PLANE_H */

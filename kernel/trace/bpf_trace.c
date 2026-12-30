@@ -1624,29 +1624,32 @@ pe_prog_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
  * inside bpf_*_event_output, bpf_get_stackid and/or bpf_get_stack.
  *
  * Since raw tracepoints run despite bpf_prog_active, support concurrent usage
- * in normal, irq, and nmi context.
+ * in normal, irq, and nmi context. The program can also be preempted by a task
+ * that runs one as well, and go on before that is done. So the last one to come is
+ * not always the first to leave: each user claims a slot and frees just that one.
  */
 struct bpf_raw_tp_regs {
 	struct pt_regs regs[3];
+	unsigned long used;
 };
 static DEFINE_PER_CPU(struct bpf_raw_tp_regs, bpf_raw_tp_regs);
-static DEFINE_PER_CPU(int, bpf_raw_tp_nest_level);
 static struct pt_regs *get_bpf_raw_tp_regs(void)
 {
 	struct bpf_raw_tp_regs *tp_regs = this_cpu_ptr(&bpf_raw_tp_regs);
-	int nest_level = this_cpu_inc_return(bpf_raw_tp_nest_level);
+	int i;
 
-	if (nest_level > ARRAY_SIZE(tp_regs->regs)) {
-		this_cpu_dec(bpf_raw_tp_nest_level);
-		return ERR_PTR(-EBUSY);
-	}
+	for (i = 0; i < ARRAY_SIZE(tp_regs->regs); i++)
+		if (!test_and_set_bit(i, &tp_regs->used))
+			return &tp_regs->regs[i];
 
-	return &tp_regs->regs[nest_level - 1];
+	return ERR_PTR(-EBUSY);
 }
 
-static void put_bpf_raw_tp_regs(void)
+static void put_bpf_raw_tp_regs(struct pt_regs *regs)
 {
-	this_cpu_dec(bpf_raw_tp_nest_level);
+	struct bpf_raw_tp_regs *tp_regs = this_cpu_ptr(&bpf_raw_tp_regs);
+
+	clear_bit_unlock(regs - tp_regs->regs, &tp_regs->used);
 }
 
 BPF_CALL_5(bpf_perf_event_output_raw_tp, struct bpf_raw_tracepoint_args *, args,
@@ -1661,7 +1664,7 @@ BPF_CALL_5(bpf_perf_event_output_raw_tp, struct bpf_raw_tracepoint_args *, args,
 	perf_fetch_caller_regs(regs);
 	ret = ____bpf_perf_event_output(regs, map, flags, data, size);
 
-	put_bpf_raw_tp_regs();
+	put_bpf_raw_tp_regs(regs);
 	return ret;
 }
 
@@ -1693,7 +1696,7 @@ BPF_CALL_3(bpf_get_stackid_raw_tp, struct bpf_raw_tracepoint_args *, args,
 	/* similar to bpf_perf_event_output_tp, but pt_regs fetched differently */
 	ret = bpf_get_stackid((unsigned long) regs, (unsigned long) map,
 			      flags, 0, 0);
-	put_bpf_raw_tp_regs();
+	put_bpf_raw_tp_regs(regs);
 	return ret;
 }
 
@@ -1718,7 +1721,7 @@ BPF_CALL_4(bpf_get_stack_raw_tp, struct bpf_raw_tracepoint_args *, args,
 	perf_fetch_caller_regs(regs);
 	ret = bpf_get_stack((unsigned long) regs, (unsigned long) buf,
 			    (unsigned long) size, flags, 0);
-	put_bpf_raw_tp_regs();
+	put_bpf_raw_tp_regs(regs);
 	return ret;
 }
 

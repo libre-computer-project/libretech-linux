@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
+/*
+ * The MED-MT88-MX-G5 ISP bring-up device tree plus the camera input: SENINF,
+ * CAMSYS and their local arbiters. No sensor is described.
+ */
+#include "mt8370-med-mt88-mx-g5-isp.dts"
+
+/ {
+	model = "Libre Computer MED-MT88-MX-G5 (ISP and camera bring-up)";
+};
+
+&vdo_iommu {
+	mediatek,larbs = <&larb0 &larb2 &larb5 &larb9 &larb10
+			  &larb11a &larb11c &larb13 &larb16b &larb17b
+			  &larb19 &larb21>;
+};
+
+&vpp_iommu {
+	mediatek,larbs = <&larb1 &larb3 &larb4 &larb6 &larb7 &larb11b
+			  &larb12 &larb14 &larb15 &larb16a &larb17a
+			  &larb23>;
+};
+
+#include "mt8188-camsys.dtsi"

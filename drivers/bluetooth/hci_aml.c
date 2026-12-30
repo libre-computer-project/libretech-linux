@@ -90,6 +90,7 @@ struct aml_device_data {
 	int iccm_offset;
 	int dccm_offset;
 	bool is_coex;
+	bool broken_pairing_opts;
 };
 
 struct aml_serdev {
@@ -598,6 +599,10 @@ static int aml_setup(struct hci_uart *hu)
 	/* Setup bdaddr */
 	hdev->set_bdaddr = aml_set_bdaddr;
 
+	/* The firmware lists the command and answers "unknown command" */
+	if (amldev->aml_dev_data->broken_pairing_opts)
+		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_READ_LOCAL_PAIRING_OPTS);
+
 	err = aml_power_on(amldev);
 	if (err)
 		return err;
@@ -702,14 +707,13 @@ static int aml_serdev_probe(struct serdev_device *serdev)
 
 	amldev->serdev_hu.serdev = serdev;
 	amldev->dev = &serdev->dev;
+	amldev->aml_dev_data = device_get_match_data(&serdev->dev);
 	serdev_device_set_drvdata(serdev, amldev);
 
 	err = hci_uart_register_device(&amldev->serdev_hu, &aml_hci_proto);
 	if (err)
 		return dev_err_probe(amldev->dev, err,
 			      "Failed to register hci uart device");
-
-	amldev->aml_dev_data = device_get_match_data(&serdev->dev);
 
 	return 0;
 }
@@ -734,6 +738,7 @@ static const struct aml_device_data data_w155s2 = {
 
 static const struct aml_device_data data_w265s2 = {
 	.iccm_offset = 384 * 1024,
+	.broken_pairing_opts = true,
 };
 
 static const struct of_device_id aml_bluetooth_of_match[] = {

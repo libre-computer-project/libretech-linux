@@ -9,6 +9,7 @@
 #include <linux/gpio/driver.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/pinctrl/machine.h>
@@ -860,7 +861,16 @@ static int mtk_gpio_get(struct gpio_chip *chip, unsigned offset)
 		pctl->devdata->din_offset;
 
 	bit = BIT(offset & pctl->devdata->mode_mask);
-	regmap_read(pctl->regmap1, reg_addr, &read_val);
+
+	/*
+	 * mtk-eint gets here with the irq descriptor lock held, where the
+	 * syscon regmap's lock must not be taken on PREEMPT_RT. The data input
+	 * register is read-only and needs no lock.
+	 */
+	if (pctl->base1)
+		read_val = readl(pctl->base1 + reg_addr);
+	else
+		regmap_read(pctl->regmap1, reg_addr, &read_val);
 	return !!(read_val & bit);
 }
 
@@ -1063,6 +1073,7 @@ int mtk_pctrl_init(struct platform_device *pdev,
 		struct regmap *regmap)
 {
 	struct device *dev = &pdev->dev;
+	struct resource res;
 	struct pinctrl_pin_desc *pins;
 	struct mtk_pinctrl *pctl;
 	struct device_node *np = pdev->dev.of_node, *node;
@@ -1077,9 +1088,17 @@ int mtk_pctrl_init(struct platform_device *pdev,
 	node = of_parse_phandle(np, "mediatek,pctl-regmap", 0);
 	if (node) {
 		pctl->regmap1 = syscon_node_to_regmap(node);
+		ret = of_address_to_resource(node, 0, &res);
 		of_node_put(node);
 		if (IS_ERR(pctl->regmap1))
 			return PTR_ERR(pctl->regmap1);
+		if (ret)
+			return ret;
+
+		/* Not requested: the syscon and other users share the range */
+		pctl->base1 = devm_ioremap(dev, res.start, resource_size(&res));
+		if (!pctl->base1)
+			return -ENOMEM;
 	} else if (regmap) {
 		pctl->regmap1  = regmap;
 	} else {

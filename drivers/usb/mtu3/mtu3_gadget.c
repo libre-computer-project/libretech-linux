@@ -265,7 +265,7 @@ static int mtu3_gadget_queue(struct usb_ep *ep,
 	unsigned long flags;
 	int ret = 0;
 
-	if (!req->buf)
+	if (!req->buf && !req->num_sgs)
 		return -ENODATA;
 
 	if (mreq->mep != mep)
@@ -275,8 +275,7 @@ static int mtu3_gadget_queue(struct usb_ep *ep,
 		__func__, mep->is_in ? "TX" : "RX", mreq->epnum, ep->name,
 		mreq, ep->maxpacket, mreq->request.length);
 
-	if (req->length > GPD_BUF_SIZE ||
-	    (mtu->gen2cp && req->length > GPD_BUF_SIZE_EL)) {
+	if (req->length > (mtu->gen2cp ? GPD_BUF_SIZE_EL : GPD_BUF_SIZE)) {
 		dev_warn(mtu->dev,
 			"req length > supported MAX:%d requested:%d\n",
 			mtu->gen2cp ? GPD_BUF_SIZE_EL : GPD_BUF_SIZE,
@@ -294,6 +293,7 @@ static int mtu3_gadget_queue(struct usb_ep *ep,
 	mreq->mtu = mtu;
 	mreq->request.actual = 0;
 	mreq->request.status = -EINPROGRESS;
+	mreq->gpds_left = 1;
 
 	ret = usb_gadget_map_request(&mtu->g, req, mep->is_in);
 	if (ret) {
@@ -301,9 +301,26 @@ static int mtu3_gadget_queue(struct usb_ep *ep,
 		return ret;
 	}
 
+	/*
+	 * A scatterlist comes only from a DMABUF transfer: the gadget sets
+	 * dmabuf_supported, not sg_supported, so functions keep their linear
+	 * buffers. It is carried as it is or refused, never copied: an importer
+	 * may not touch a DMABUF's pages.
+	 */
+	if (req->num_mapped_sgs) {
+		mreq->gpds_left = mtu3_sg_gpds(mep, req);
+		if (!mreq->gpds_left) {
+			dev_warn_ratelimited(mtu->dev,
+				"%s: %d-segment request of %u bytes fits no GPD chain\n",
+				ep->name, req->num_mapped_sgs, req->length);
+			usb_gadget_unmap_request(&mtu->g, req, mep->is_in);
+			return -EINVAL;
+		}
+	}
+
 	spin_lock_irqsave(&mtu->lock, flags);
 
-	if (mtu3_prepare_transfer(mep)) {
+	if (mtu3_free_gpds(mep) < mreq->gpds_left) {
 		ret = -EAGAIN;
 		usb_gadget_unmap_request(&mtu->g, req, mep->is_in);
 		goto error;
@@ -710,7 +727,13 @@ int mtu3_gadget_setup(struct mtu3 *mtu)
 	mtu->g.ops = &mtu3_gadget_ops;
 	mtu->g.max_speed = mtu->max_speed;
 	mtu->g.speed = USB_SPEED_UNKNOWN;
+	/*
+	 * No general scatter-gather: QMU has no buffer descriptors, so f_fs,
+	 * uvc and tcm keep their linear buffers. A DMABUF transfer takes one
+	 * GPD per segment where that is exact (mtu3_sg_gpds()).
+	 */
 	mtu->g.sg_supported = 0;
+	mtu->g.dmabuf_supported = 1;
 	mtu->g.name = MTU3_DRIVER_NAME;
 	mtu->g.irq = mtu->irq;
 	mtu->is_active = 0;

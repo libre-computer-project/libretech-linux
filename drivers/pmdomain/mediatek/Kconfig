@@ -43,6 +43,35 @@ config MTK_MFG_PM_DOMAIN
 	  This driver is required for the Mali GPU to work at all on MT8196 and
 	  MT6991.
 
+config MTK_MT8195_APU_PM_DOMAIN
+	bool "MediaTek MT8195 APU top power domain"
+	default ARCH_MEDIATEK
+	depends on ARM64 || COMPILE_TEST
+	depends on PM && OF
+	depends on REGULATOR
+	select PM_GENERIC_DOMAINS
+	select MFD_SYSCON
+	select REGMAP
+	help
+	  Say y here to power the MT8195 APU (APUSYS) top domain: its rails,
+	  APU PLLs and the SPM/RPC wake and sleep sequence. The APU IOMMUs and
+	  the APUSYS drivers are consumers of this domain. It is built in so
+	  the APU IOMMUs find their domain at boot.
+
+config MTK_MT8188_APU_PM_DOMAIN
+	bool "MediaTek MT8188 APU top power domain"
+	default ARCH_MEDIATEK
+	depends on ARM64 || COMPILE_TEST
+	depends on PM && OF && HAVE_ARM_SMCCC
+	depends on REGULATOR
+	select PM_GENERIC_DOMAINS
+	help
+	  Say y here to power the MT8188 APU (APUSYS) top domain: the RCX RPC
+	  wake and sleep through the BL31 APUSYS SiP calls and the infra bus
+	  slaves towards the APU. The APU IOMMUs and the APUSYS drivers are
+	  consumers of this domain. It is built in so the APU IOMMUs find
+	  their domain at boot.
+
 endmenu
 
 config AIROHA_CPU_PM_DOMAIN

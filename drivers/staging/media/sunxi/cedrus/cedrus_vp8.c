@@ -647,8 +647,13 @@ static void cedrus_vp8_irq_disable(struct cedrus_ctx *ctx)
 	struct cedrus_dev *dev = ctx->dev;
 	u32 reg = cedrus_read(dev, VE_H264_CTRL);
 
+	/*
+	 * Leave the shared H.264/VP8 engine out of VP8 mode when the job
+	 * ends: the next H.264 job's first picture decodes wrong otherwise,
+	 * even if that job clears the bit itself.
+	 */
 	cedrus_write(dev, VE_H264_CTRL,
-		     reg & ~VE_H264_CTRL_INT_MASK);
+		     reg & ~(VE_H264_CTRL_INT_MASK | VE_H264_CTRL_VP8));
 }
 
 static int cedrus_vp8_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
@@ -661,6 +666,9 @@ static int cedrus_vp8_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
 	dma_addr_t src_buf_addr;
 	int header_size;
 	u32 reg;
+
+	if (!cedrus_dst_fits(ctx, slice->width, slice->height))
+		return -EINVAL;
 
 	cedrus_engine_enable(ctx);
 
@@ -856,8 +864,10 @@ static void cedrus_vp8_stop(struct cedrus_ctx *ctx)
 {
 	struct cedrus_dev *dev = ctx->dev;
 
-	cedrus_engine_disable(dev);
-
+	/*
+	 * Leave the engine on: this stream's jobs are done, but another
+	 * stream's may be running.
+	 */
 	dma_free_coherent(dev->dev, CEDRUS_ENTROPY_PROBS_SIZE,
 			  ctx->codec.vp8.entropy_probs_buf,
 			  ctx->codec.vp8.entropy_probs_buf_dma);

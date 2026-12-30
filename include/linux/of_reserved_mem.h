@@ -49,6 +49,9 @@ int of_reserved_mem_region_to_resource_byname(const struct device_node *np,
 					      const char *name, struct resource *res);
 int of_reserved_mem_region_count(const struct device_node *np);
 
+void __init of_reserved_mem_warn_bad_dram(phys_addr_t base, phys_addr_t size,
+					  bool from_efi);
+
 #else
 
 #define RESERVEDMEM_OF_DECLARE(name, compat, ops)			\
@@ -98,6 +101,10 @@ static inline int of_reserved_mem_region_count(const struct device_node *np)
 {
 	return 0;
 }
+
+static inline void of_reserved_mem_warn_bad_dram(phys_addr_t base,
+						 phys_addr_t size,
+						 bool from_efi) { }
 #endif
 
 /**

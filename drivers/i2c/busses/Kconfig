@@ -164,6 +164,7 @@ config I2C_I801
 	    Meteor Lake (SOC and PCH)
 	    Birch Stream (SOC)
 	    Arrow Lake (SOC)
+	    Lunar Lake (SOC)
 	    Panther Lake (SOC)
 	    Wildcat Lake (SOC)
 	    Diamond Rapids (SOC)
@@ -876,6 +877,19 @@ config I2C_MLXBF
 
           This driver implements an I2C SMBus host controller and enables both
           master and slave functions.
+
+config I2C_AMLOGIC_A9
+	tristate "Amlogic A9 I2C controller"
+	depends on ARCH_MESON || COMPILE_TEST
+	depends on COMMON_CLK
+	default ARCH_MESON
+	help
+	  If you say yes to this option, support will be included for the
+	  I2C controllers of Amlogic A9 SoCs. Earlier Amlogic SoCs use
+	  the I2C_MESON driver.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called i2c-amlogic-a9.
 
 config I2C_MESON
 	tristate "Amlogic Meson I2C controller"

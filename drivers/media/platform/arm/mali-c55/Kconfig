@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config VIDEO_MALI_C55
 	tristate "ARM Mali-C55 Image Signal Processor driver"
-	depends on ARCH_VEXPRESS || ARCH_RENESAS || COMPILE_TEST
+	depends on ARCH_VEXPRESS || ARCH_RENESAS || ARCH_MESON || COMPILE_TEST
 	depends on V4L_PLATFORM_DRIVERS
 	depends on VIDEO_DEV && OF
 	select GENERIC_PHY_MIPI_DPHY

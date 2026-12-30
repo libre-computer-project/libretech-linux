@@ -11,14 +11,18 @@
 #include <linux/cleanup.h>
 #include <linux/clk.h>
 #include <linux/err.h>
+#include <linux/gpio/consumer.h>
 #include <linux/io.h>
 #include <linux/delay.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/sysfs.h>
 
 #include <linux/iio/backend.h>
 #include <linux/iio/buffer-dmaengine.h>
@@ -26,6 +30,7 @@
 #include <linux/iio/iio.h>
 
 #include "ad7606_bus_iface.h"
+#include "adi-axi-ad9361.h"
 /*
  * Register definitions:
  *   https://wiki.analog.com/resources/fpga/docs/axi_adc_ip#register_map
@@ -115,10 +120,16 @@
 #define ADI_AXI_REG_ADDRESS_MASK		0xff00
 #define ADI_AXI_REG_VALUE_MASK			0x00ff
 
+struct adi_axi_adc_state;
+
 struct axi_adc_info {
 	unsigned int version;
 	const struct iio_backend_info *backend_info;
 	bool has_child_nodes;
+	/* cores the old cf_axi_adc bound without a bus clock in the DT */
+	bool clk_optional;
+	/* per-core probe step, run before the backend is registered */
+	int (*setup)(struct adi_axi_adc_state *st);
 	const void *pdata;
 	unsigned int pdata_sz;
 };
@@ -129,6 +140,11 @@ struct adi_axi_adc_state {
 	struct device *dev;
 	/* lock to protect multiple accesses to the device registers */
 	struct mutex lock;
+	/* AXI AD9361: the decimation stage behind GP_CONTROL bit 0 */
+	struct gpio_desc *dec_gpio;
+	bool dec_avail;
+	/* AXI AD9361: the core has the external-sync arm/disarm controls */
+	bool ext_sync;
 };
 
 static int axi_adc_enable(struct iio_backend *back)
@@ -615,6 +631,477 @@ static int axi_adc_crc_disable(struct iio_backend *back)
 				 ADI_AXI_ADC_CNTRL_3_CRC_EN_MASK);
 }
 
+/*
+ * AXI AD9361 ("adi,axi-ad9361-6.00.a"): the RX half of the ADI AD9361/AD9364
+ * interface core, https://wiki.analog.com/resources/fpga/docs/axi_ad9361.
+ * Over the generic AXI ADC registers it carries, per channel, an IQ-correction
+ * and DC-offset stage; ADC-wide, a 1PPS sample counter, the external-sync
+ * controls, the R1 (single channel pair) framing bit and an interface status
+ * bit; and, on images built with a decimation stage, its decimate-by-8 select
+ * on GP_CONTROL[0]. The TX half (ADI_AXI_AD9361_TX_OFFSET) is not ours.
+ */
+#define AXI_AD9361_CONFIG_PPS_RX_EN		BIT(8)
+#define AXI_AD9361_CONFIG_EXT_SYNC		BIT(12)
+#define AXI_AD9361_CTRL_R1_MODE			BIT(2)
+#define AXI_AD9361_REG_CTRL_2			0x0048
+#define   AXI_AD9361_CTRL_2_EXT_SYNC_ARM	BIT(1)
+#define   AXI_AD9361_CTRL_2_EXT_SYNC_DISARM	BIT(2)
+#define   AXI_AD9361_CTRL_2_MANUAL_SYNC_REQ	BIT(8)
+#define AXI_AD9361_REG_CLK_FREQ			0x0054
+#define AXI_AD9361_REG_CLK_RATIO		0x0058
+#define AXI_AD9361_REG_STATUS			0x005c
+#define   AXI_AD9361_STATUS_OK			BIT(0)
+#define AXI_AD9361_REG_GP_CONTROL		0x00bc
+#define   AXI_AD9361_GP_CONTROL_DEC8		BIT(0)
+#define AXI_AD9361_REG_CLOCKS_PER_PPS		0x00c0
+#define AXI_AD9361_REG_CLOCKS_PER_PPS_STATUS	0x00c4
+#define   AXI_AD9361_CLOCKS_PER_PPS_INVAL	BIT(0)
+#define AXI_AD9361_REG_CHAN_CTRL_1(c)		(0x0410 + (c) * 0x40)
+#define   AXI_AD9361_DCFILT_OFFSET_MSK		GENMASK(31, 16)
+#define AXI_AD9361_REG_CHAN_CTRL_2(c)		(0x0414 + (c) * 0x40)
+#define   AXI_AD9361_IQCOR_COEFF_1_MSK		GENMASK(31, 16)
+#define   AXI_AD9361_IQCOR_COEFF_2_MSK		GENMASK(15, 0)
+#define AXI_AD9361_PN_SEL_CUSTOM		9
+/* IQ-correction coefficients are 1.1.14 (sign, integer, fraction) */
+#define AXI_AD9361_COEFF_ONE			0x4000
+#define AXI_AD9361_COEFF_SIGN			0x8000
+
+static const char * const axi_ad9361_sync_ctrls[] = {
+	"arm", "disarm", "trigger_manual",
+};
+
+static int axi_ad9361_enable(struct iio_backend *back)
+{
+	struct adi_axi_adc_state *st = iio_backend_get_priv(back);
+	unsigned int val;
+	int ret;
+
+	guard(mutex)(&st->lock);
+	ret = regmap_read(st->regmap, ADI_AXI_REG_RSTN, &val);
+	if (ret)
+		return ret;
+
+	/* bring the MMCM out of reset first, unless only the datapath was held */
+	if (!(val & ADI_AXI_REG_RSTN_MMCM_RSTN)) {
+		ret = regmap_write(st->regmap, ADI_AXI_REG_RSTN,
+				   ADI_AXI_REG_RSTN_MMCM_RSTN);
+		if (ret)
+			return ret;
+		fsleep(10000);
+	}
+
+	return regmap_write(st->regmap, ADI_AXI_REG_RSTN,
+			    ADI_AXI_REG_RSTN_RSTN | ADI_AXI_REG_RSTN_MMCM_RSTN);
+}
+
+/*
+ * Hold the datapath in reset and keep the MMCM running, so a disable followed
+ * by an enable is the datapath re-sync the AD9361 digital-interface tune ends
+ * with.
+ */
+static void axi_ad9361_disable(struct iio_backend *back)
+{
+	struct adi_axi_adc_state *st = iio_backend_get_priv(back);
+
+	guard(mutex)(&st->lock);
+	regmap_write(st->regmap, ADI_AXI_REG_RSTN, ADI_AXI_REG_RSTN_MMCM_RSTN);
+}
+
+static int axi_ad9361_test_pattern_set(struct iio_backend *back,
+				       unsigned int chan,
+				       enum iio_backend_test_pattern pattern)
+{
+	struct adi_axi_adc_state *st = iio_backend_get_priv(back);
+	unsigned int sel;
+
+	switch (pattern) {
+	case IIO_BACKEND_NO_TEST_PATTERN:
+		return 0;
+	case IIO_BACKEND_ADI_PRBS_9A:
+		sel = 0;
+		break;
+	case IIO_BACKEND_ADI_PRBS_23A:
+		sel = 1;
+		break;
+	case IIO_BACKEND_ADI_PN_CUSTOM:
+		sel = AXI_AD9361_PN_SEL_CUSTOM;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return regmap_update_bits(st->regmap, ADI_AXI_ADC_REG_CHAN_CTRL_3(chan),
+				  ADI_AXI_ADC_CHAN_PN_SEL_MASK,
+				  FIELD_PREP(ADI_AXI_ADC_CHAN_PN_SEL_MASK, sel));
+}
+
+/*
+ * Unlike the generic op this one does not wait. It reports what the channel's
+ * status latched since the previous call -- any status bit, or the ADC-wide
+ * interface status low -- and re-arms the PN latches. A caller arms every
+ * channel with one call each, dwells, and reads with a second call: one dwell
+ * per sweep point for all channels, as the AD9361 tune has always done.
+ */
+static int axi_ad9361_chan_status(struct iio_backend *back, unsigned int chan,
+				  bool *error)
+{
+	struct adi_axi_adc_state *st = iio_backend_get_priv(back);
+	unsigned int stat, val;
+	int ret;
+
+	guard(mutex)(&st->lock);
+	ret = regmap_read(st->regmap, AXI_AD9361_REG_STATUS, &stat);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(st->regmap, ADI_AXI_ADC_REG_CHAN_STATUS(chan), &val);
+	if (ret)
+		return ret;
+
+	ret = regmap_write(st->regmap, ADI_AXI_ADC_REG_CHAN_STATUS(chan),
+			   ADI_AXI_ADC_CHAN_STAT_PN_MASK);
+	if (ret)
+		return ret;
+
+	*error = !(stat & AXI_AD9361_STATUS_OK) || val;
+
+	return 0;
+}
+
+/* the decimation stage: a ratio of 1 or 8, ADC-wide (@chan is ignored) */
+static int axi_ad9361_decimation_set(struct iio_backend *back,
+				     unsigned int chan, unsigned int ratio)
+{
+	struct adi_axi_adc_state *st = iio_backend_get_priv(back);
+
+	if (!st->dec_avail)
+		return -EOPNOTSUPP;
+	if (ratio != 1 && ratio != 8)
+		return -EINVAL;
+
+	guard(mutex)(&st->lock);
+	if (st->dec_gpio) {
+		gpiod_set_value_cansleep(st->dec_gpio, ratio == 8);
+		return 0;
+	}
+
+	return regmap_assign_bits(st->regmap, AXI_AD9361_REG_GP_CONTROL,
+				  AXI_AD9361_GP_CONTROL_DEC8, ratio == 8);
+}
+
+static int axi_ad9361_r1_mode_set(struct iio_backend *back, bool enable)
+{
+	struct adi_axi_adc_state *st = iio_backend_get_priv(back);
+
+	return regmap_assign_bits(st->regmap, ADI_AXI_ADC_REG_CTRL,
+				  AXI_AD9361_CTRL_R1_MODE, enable);
+}
+
+/* the interface clock as the core measures it, for a front-end with no clock */
+static int axi_ad9361_read_raw(struct iio_backend *back,
+			       struct iio_chan_spec const *chan, int *val,
+			       int *val2, long mask)
+{
+	struct adi_axi_adc_state *st = iio_backend_get_priv(back);
+	unsigned int freq, ratio;
+	u64 rate;
+	int ret;
+
+	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
+		return -EOPNOTSUPP;
+
+	ret = regmap_read(st->regmap, AXI_AD9361_REG_CLK_FREQ, &freq);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(st->regmap, AXI_AD9361_REG_CLK_RATIO, &ratio);
+	if (ret)
+		return ret;
+
+	/* CLK_FREQ is in units of 100 MHz / 2^16 */
+	rate = ((u64)freq * 100000000ULL * ratio) >> 16;
+	*val = lower_32_bits(rate);
+	*val2 = upper_32_bits(rate);
+
+	return IIO_VAL_INT_64;
+}
+
+/*
+ * @phase selects which of the channel's two coefficients: the I channel's
+ * scale and the Q channel's phase sit in COEFF_1, the other two in COEFF_2.
+ */
+static int axi_ad9361_coeff_get(struct adi_axi_adc_state *st,
+				const struct iio_chan_spec *chan,
+				unsigned int phase, char *buf)
+{
+	unsigned int c = chan->channel, tmp;
+	int vals[2], sign, ret;
+	u64 llval;
+
+	ret = regmap_read(st->regmap, AXI_AD9361_REG_CHAN_CTRL_2(c), &tmp);
+	if (ret)
+		return ret;
+
+	if (!((phase + c) % 2))
+		tmp = FIELD_GET(AXI_AD9361_IQCOR_COEFF_1_MSK, tmp);
+	else
+		tmp = FIELD_GET(AXI_AD9361_IQCOR_COEFF_2_MSK, tmp);
+
+	sign = (tmp & AXI_AD9361_COEFF_SIGN) ? -1 : 1;
+	vals[0] = (tmp & AXI_AD9361_COEFF_ONE) ? sign : 0;
+	tmp &= ~(AXI_AD9361_COEFF_SIGN | AXI_AD9361_COEFF_ONE);
+	llval = tmp * 1000000ULL + (AXI_AD9361_COEFF_ONE / 2);
+	do_div(llval, AXI_AD9361_COEFF_ONE);
+	vals[1] = vals[0] ? (int)llval : (int)llval * sign;
+
+	return iio_format_value(buf, IIO_VAL_INT_PLUS_MICRO, 2, vals);
+}
+
+static int axi_ad9361_coeff_set(struct adi_axi_adc_state *st,
+				const struct iio_chan_spec *chan,
+				unsigned int phase, const char *buf, size_t len)
+{
+	unsigned int c = chan->channel, fract;
+	int val, val2, ret;
+	u64 llval;
+
+	ret = iio_str_to_fixpoint(buf, 100000, &val, &val2);
+	if (ret)
+		return ret;
+
+	switch (val) {
+	case 1:
+		fract = AXI_AD9361_COEFF_ONE;
+		break;
+	case -1:
+		fract = AXI_AD9361_COEFF_SIGN | AXI_AD9361_COEFF_ONE;
+		break;
+	case 0:
+		fract = 0;
+		if (val2 < 0) {
+			fract = AXI_AD9361_COEFF_SIGN;
+			val2 *= -1;
+		}
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	llval = (u64)val2 * AXI_AD9361_COEFF_ONE + (1000000UL / 2);
+	do_div(llval, 1000000UL);
+	fract |= llval;
+
+	guard(mutex)(&st->lock);
+	if (!((phase + c) % 2))
+		ret = regmap_update_bits(st->regmap, AXI_AD9361_REG_CHAN_CTRL_2(c),
+					 AXI_AD9361_IQCOR_COEFF_1_MSK,
+					 FIELD_PREP(AXI_AD9361_IQCOR_COEFF_1_MSK, fract));
+	else
+		ret = regmap_update_bits(st->regmap, AXI_AD9361_REG_CHAN_CTRL_2(c),
+					 AXI_AD9361_IQCOR_COEFF_2_MSK,
+					 FIELD_PREP(AXI_AD9361_IQCOR_COEFF_2_MSK, fract));
+
+	return ret ? ret : len;
+}
+
+static int axi_ad9361_samples_pps_get(struct adi_axi_adc_state *st, char *buf)
+{
+	unsigned int config, val, mode;
+	int ret;
+
+	ret = regmap_read(st->regmap, ADI_AXI_ADC_REG_CONFIG, &config);
+	if (ret)
+		return ret;
+
+	if (!(config & AXI_AD9361_CONFIG_PPS_RX_EN))
+		return -ENODEV;
+
+	ret = regmap_read(st->regmap, AXI_AD9361_REG_CLOCKS_PER_PPS_STATUS, &val);
+	if (ret)
+		return ret;
+
+	if (val & AXI_AD9361_CLOCKS_PER_PPS_INVAL)
+		return -ETIMEDOUT;
+
+	ret = regmap_read(st->regmap, ADI_AXI_ADC_REG_CTRL, &mode);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(st->regmap, AXI_AD9361_REG_CLOCKS_PER_PPS, &val);
+	if (ret)
+		return ret;
+
+	/* the counter runs on DATA_CLK: correct for 2R2T and for LVDS */
+	if (!(mode & AXI_AD9361_CTRL_R1_MODE))
+		val /= 2;
+	if (!(config & ADI_AXI_ADC_REG_CONFIG_CMOS_OR_LVDS_N))
+		val /= 2;
+
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static int axi_ad9361_ext_info_get(struct iio_backend *back, uintptr_t private,
+				   const struct iio_chan_spec *chan, char *buf)
+{
+	struct adi_axi_adc_state *st = iio_backend_get_priv(back);
+	unsigned int val;
+	int ret;
+
+	switch (private) {
+	case ADI_AXI_AD9361_CALIBSCALE:
+		return axi_ad9361_coeff_get(st, chan, 0, buf);
+	case ADI_AXI_AD9361_CALIBPHASE:
+		return axi_ad9361_coeff_get(st, chan, 1, buf);
+	case ADI_AXI_AD9361_CALIBBIAS:
+		ret = regmap_read(st->regmap,
+				  AXI_AD9361_REG_CHAN_CTRL_1(chan->channel), &val);
+		if (ret)
+			return ret;
+		return sysfs_emit(buf, "%d\n",
+				  (short)FIELD_GET(AXI_AD9361_DCFILT_OFFSET_MSK, val));
+	case ADI_AXI_AD9361_SAMPLES_PPS:
+		return axi_ad9361_samples_pps_get(st, buf);
+	case ADI_AXI_AD9361_SYNC_START:
+		ret = regmap_read(st->regmap, ADI_AXI_ADC_REG_SYNC_STATUS, &val);
+		if (ret)
+			return ret;
+		return sysfs_emit(buf, "%s\n",
+				  axi_ad9361_sync_ctrls[(val & ADI_AXI_ADC_SYNC_STATUS_ADC_SYNC_MSK) ? 0 : 1]);
+	case ADI_AXI_AD9361_SYNC_START_AVAIL:
+		return sysfs_emit(buf, "%s\n", st->ext_sync ?
+				  "arm disarm trigger_manual" : "arm");
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static int axi_ad9361_sync_start_set(struct adi_axi_adc_state *st,
+				     const char *buf, size_t len)
+{
+	static const unsigned int ext_sync_ctrl[] = {
+		AXI_AD9361_CTRL_2_EXT_SYNC_ARM,
+		AXI_AD9361_CTRL_2_EXT_SYNC_DISARM,
+		AXI_AD9361_CTRL_2_MANUAL_SYNC_REQ,
+	};
+	int ret, sel;
+
+	sel = sysfs_match_string(axi_ad9361_sync_ctrls, buf);
+	if (sel < 0)
+		return sel;
+
+	guard(mutex)(&st->lock);
+	if (st->ext_sync)
+		ret = regmap_write(st->regmap, AXI_AD9361_REG_CTRL_2,
+				   ext_sync_ctrl[sel]);
+	else if (sel == 0)
+		ret = regmap_set_bits(st->regmap, ADI_AXI_ADC_REG_CTRL,
+				      ADI_AXI_ADC_CTRL_SYNC_MSK);
+	else
+		ret = 0;
+
+	return ret ? ret : len;
+}
+
+static int axi_ad9361_ext_info_set(struct iio_backend *back, uintptr_t private,
+				   const struct iio_chan_spec *chan,
+				   const char *buf, size_t len)
+{
+	struct adi_axi_adc_state *st = iio_backend_get_priv(back);
+	int val, val2, ret;
+
+	switch (private) {
+	case ADI_AXI_AD9361_CALIBSCALE:
+		return axi_ad9361_coeff_set(st, chan, 0, buf, len);
+	case ADI_AXI_AD9361_CALIBPHASE:
+		return axi_ad9361_coeff_set(st, chan, 1, buf, len);
+	case ADI_AXI_AD9361_CALIBBIAS: {
+		ret = iio_str_to_fixpoint(buf, 100000, &val, &val2);
+		if (ret)
+			return ret;
+		guard(mutex)(&st->lock);
+		ret = regmap_update_bits(st->regmap,
+					 AXI_AD9361_REG_CHAN_CTRL_1(chan->channel),
+					 AXI_AD9361_DCFILT_OFFSET_MSK,
+					 FIELD_PREP(AXI_AD9361_DCFILT_OFFSET_MSK,
+						    (u16)(short)val));
+		return ret ? ret : len;
+	}
+	case ADI_AXI_AD9361_SYNC_START:
+		return axi_ad9361_sync_start_set(st, buf, len);
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static const struct iio_chan_spec_ext_info axi_ad9361_ext_info[] = {
+	IIO_BACKEND_EX_INFO("calibscale", IIO_SEPARATE, ADI_AXI_AD9361_CALIBSCALE),
+	IIO_BACKEND_EX_INFO("calibbias", IIO_SEPARATE, ADI_AXI_AD9361_CALIBBIAS),
+	IIO_BACKEND_EX_INFO("calibphase", IIO_SEPARATE, ADI_AXI_AD9361_CALIBPHASE),
+	{ }
+};
+
+/*
+ * Adds the channel's correction controls and starts them where the AD9361
+ * driver always has: unity I/Q coefficients, zero DC offset, the DC filter
+ * off and the IQ-correction stage on. The front-end's data_format_set and
+ * chan_enable then complete CHAN_CTRL.
+ */
+static int axi_ad9361_extend_chan_spec(struct iio_backend *back,
+				       struct iio_chan_spec *chan)
+{
+	struct adi_axi_adc_state *st = iio_backend_get_priv(back);
+	unsigned int c = chan->channel;
+	int ret;
+
+	if (chan->type != IIO_VOLTAGE || chan->output)
+		return -EINVAL;
+
+	guard(mutex)(&st->lock);
+	ret = regmap_write(st->regmap, AXI_AD9361_REG_CHAN_CTRL_1(c), 0);
+	if (ret)
+		return ret;
+
+	ret = regmap_write(st->regmap, AXI_AD9361_REG_CHAN_CTRL_2(c),
+			   (c & 1) ?
+			   FIELD_PREP(AXI_AD9361_IQCOR_COEFF_2_MSK, AXI_AD9361_COEFF_ONE) :
+			   FIELD_PREP(AXI_AD9361_IQCOR_COEFF_1_MSK, AXI_AD9361_COEFF_ONE));
+	if (ret)
+		return ret;
+
+	ret = regmap_write(st->regmap, ADI_AXI_REG_CHAN_CTRL(c),
+			   ADI_AXI_REG_CHAN_CTRL_IQCOR_EN);
+	if (ret)
+		return ret;
+
+	chan->ext_info = axi_ad9361_ext_info;
+
+	return 0;
+}
+
+static int axi_ad9361_setup(struct adi_axi_adc_state *st)
+{
+	unsigned int config;
+	int ret;
+
+	ret = regmap_read(st->regmap, ADI_AXI_ADC_REG_CONFIG, &config);
+	if (ret)
+		return ret;
+
+	st->ext_sync = !!(config & AXI_AD9361_CONFIG_EXT_SYNC);
+	st->dec_avail = device_property_read_bool(st->dev,
+						  "adi,axi-decimation-core-available");
+	if (!st->dec_avail)
+		return 0;
+
+	st->dec_gpio = devm_gpiod_get_optional(st->dev, "decimation",
+					       GPIOD_OUT_LOW);
+	if (IS_ERR(st->dec_gpio))
+		return dev_err_probe(st->dev, PTR_ERR(st->dec_gpio),
+				     "decimation gpio error\n");
+
+	return 0;
+}
+
 static const struct regmap_config axi_adc_regmap_config = {
 	.val_bits = 32,
 	.reg_bits = 32,
@@ -722,6 +1209,35 @@ static const struct iio_backend_info axi_ad408x = {
 	.caps = IIO_BACKEND_CAP_BUFFER | IIO_BACKEND_CAP_ENABLE,
 };
 
+static const struct iio_backend_ops adi_axi_ad9361_ops = {
+	.enable = axi_ad9361_enable,
+	.disable = axi_ad9361_disable,
+	.data_format_set = axi_adc_data_format_set,
+	.chan_enable = axi_adc_chan_enable,
+	.chan_disable = axi_adc_chan_disable,
+	.request_buffer = axi_adc_request_buffer,
+	.free_buffer = axi_adc_free_buffer,
+	.iodelay_set = axi_adc_iodelays_set,
+	.test_pattern_set = axi_ad9361_test_pattern_set,
+	.chan_status = axi_ad9361_chan_status,
+	.interface_type_get = axi_adc_interface_type_get,
+	.oversampling_ratio_set = axi_ad9361_decimation_set,
+	.read_raw = axi_ad9361_read_raw,
+	.extend_chan_spec = axi_ad9361_extend_chan_spec,
+	.ext_info_get = axi_ad9361_ext_info_get,
+	.ext_info_set = axi_ad9361_ext_info_set,
+	.r1_mode_set = axi_ad9361_r1_mode_set,
+	.debugfs_reg_access = iio_backend_debugfs_ptr(axi_adc_reg_access),
+	.debugfs_print_chan_status = iio_backend_debugfs_ptr(axi_adc_debugfs_print_chan_status),
+};
+
+static const struct iio_backend_info axi_ad9361 = {
+	.name = "axi-ad9361",
+	.ops = &adi_axi_ad9361_ops,
+	.caps = IIO_BACKEND_CAP_CALIBRATION | IIO_BACKEND_CAP_BUFFER |
+		IIO_BACKEND_CAP_ENABLE,
+};
+
 static int adi_axi_adc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -753,7 +1269,10 @@ static int adi_axi_adc_probe(struct platform_device *pdev)
 	if (!st->info)
 		return -ENODEV;
 
-	clk = devm_clk_get_enabled(dev, NULL);
+	if (st->info->clk_optional)
+		clk = devm_clk_get_optional_enabled(dev, NULL);
+	else
+		clk = devm_clk_get_enabled(dev, NULL);
 	if (IS_ERR(clk))
 		return dev_err_probe(dev, PTR_ERR(clk),
 				     "failed to get clock\n");
@@ -779,6 +1298,12 @@ static int adi_axi_adc_probe(struct platform_device *pdev)
 				     ADI_AXI_PCORE_VER_MAJOR(ver),
 				     ADI_AXI_PCORE_VER_MINOR(ver),
 				     ADI_AXI_PCORE_VER_PATCH(ver));
+
+	if (st->info->setup) {
+		ret = st->info->setup(st);
+		if (ret)
+			return ret;
+	}
 
 	ret = devm_iio_backend_register(dev, st->info->backend_info, st);
 	if (ret)
@@ -841,10 +1366,18 @@ static const struct axi_adc_info adi_axi_ad408x = {
 	.backend_info = &axi_ad408x,
 };
 
+static const struct axi_adc_info adi_axi_ad9361 = {
+	.version = ADI_AXI_PCORE_VER(10, 0, 'a'),
+	.backend_info = &axi_ad9361,
+	.clk_optional = true,
+	.setup = axi_ad9361_setup,
+};
+
 /* Match table for of_platform binding */
 static const struct of_device_id adi_axi_adc_of_match[] = {
 	{ .compatible = "adi,axi-adc-10.0.a", .data = &adc_generic },
 	{ .compatible = "adi,axi-ad408x", .data = &adi_axi_ad408x },
+	{ .compatible = "adi,axi-ad9361-6.00.a", .data = &adi_axi_ad9361 },
 	{ .compatible = "adi,axi-ad485x", .data = &adi_axi_ad485x },
 	{ .compatible = "adi,axi-ad7606x", .data = &adc_ad7606 },
 	{ }

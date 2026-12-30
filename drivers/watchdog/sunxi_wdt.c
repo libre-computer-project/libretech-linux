@@ -13,12 +13,15 @@
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/init.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
+#include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/stringify.h>
 #include <linux/watchdog.h>
@@ -48,6 +51,9 @@ struct sunxi_wdt_reg {
 	u8 wdt_timeout_shift;
 	u8 wdt_reset_mask;
 	u8 wdt_reset_val;
+	u8 wdt_irq_en;
+	u8 wdt_irq_sta;
+	u8 wdt_irq_val;
 	u32 wdt_key_val;
 };
 
@@ -55,6 +61,8 @@ struct sunxi_wdt_dev {
 	struct watchdog_device wdt_dev;
 	void __iomem *wdt_base;
 	const struct sunxi_wdt_reg *wdt_regs;
+	spinlock_t lock;
+	int irq;
 };
 
 /*
@@ -118,13 +126,60 @@ static int sunxi_wdt_restart(struct watchdog_device *wdt_dev,
 	return 0;
 }
 
+static void sunxi_wdt_arm_locked(struct sunxi_wdt_dev *sunxi_wdt,
+				 unsigned int secs, bool irq_only)
+{
+	void __iomem *wdt_base = sunxi_wdt->wdt_base;
+	const struct sunxi_wdt_reg *regs = sunxi_wdt->wdt_regs;
+	u32 reg;
+
+	if (secs < WDT_MIN_TIMEOUT)
+		secs = WDT_MIN_TIMEOUT;
+	if (secs > WDT_MAX_TIMEOUT)
+		secs = WDT_MAX_TIMEOUT;
+	if (wdt_timeout_map[secs] == 0)
+		secs++;
+
+	if (regs->wdt_irq_val)
+		writel(0, wdt_base + regs->wdt_irq_en);
+
+	reg = readl(wdt_base + regs->wdt_cfg);
+	reg &= ~(regs->wdt_reset_mask);
+	reg |= irq_only ? regs->wdt_irq_val : regs->wdt_reset_val;
+	reg |= regs->wdt_key_val;
+	writel(reg, wdt_base + regs->wdt_cfg);
+
+	reg = readl(wdt_base + regs->wdt_mode);
+	reg &= ~(WDT_TIMEOUT_MASK << regs->wdt_timeout_shift);
+	reg |= wdt_timeout_map[secs] << regs->wdt_timeout_shift;
+	reg |= WDT_MODE_EN;
+	reg |= regs->wdt_key_val;
+	writel(reg, wdt_base + regs->wdt_mode);
+
+	writel(WDT_CTRL_RELOAD, wdt_base + regs->wdt_ctrl);
+
+	if (regs->wdt_irq_val) {
+		writel(1, wdt_base + regs->wdt_irq_sta);
+		if (irq_only)
+			writel(1, wdt_base + regs->wdt_irq_en);
+	}
+}
+
 static int sunxi_wdt_ping(struct watchdog_device *wdt_dev)
 {
 	struct sunxi_wdt_dev *sunxi_wdt = watchdog_get_drvdata(wdt_dev);
-	void __iomem *wdt_base = sunxi_wdt->wdt_base;
 	const struct sunxi_wdt_reg *regs = sunxi_wdt->wdt_regs;
+	unsigned long flags;
 
-	writel(WDT_CTRL_RELOAD, wdt_base + regs->wdt_ctrl);
+	spin_lock_irqsave(&sunxi_wdt->lock, flags);
+	if (regs->wdt_irq_val && sunxi_wdt->irq > 0 &&
+	    wdt_dev->pretimeout > 0 && wdt_dev->pretimeout < wdt_dev->timeout)
+		sunxi_wdt_arm_locked(sunxi_wdt,
+				     wdt_dev->timeout - wdt_dev->pretimeout,
+				     true);
+	else
+		writel(WDT_CTRL_RELOAD, sunxi_wdt->wdt_base + regs->wdt_ctrl);
+	spin_unlock_irqrestore(&sunxi_wdt->lock, flags);
 
 	return 0;
 }
@@ -167,6 +222,7 @@ static int sunxi_wdt_set_timeout(struct watchdog_device *wdt_dev,
 	struct sunxi_wdt_dev *sunxi_wdt = watchdog_get_drvdata(wdt_dev);
 	void __iomem *wdt_base = sunxi_wdt->wdt_base;
 	const struct sunxi_wdt_reg *regs = sunxi_wdt->wdt_regs;
+	unsigned long flags;
 	u32 reg;
 
 	if (wdt_timeout_map[timeout] == 0)
@@ -174,15 +230,85 @@ static int sunxi_wdt_set_timeout(struct watchdog_device *wdt_dev,
 
 	sunxi_wdt->wdt_dev.timeout = timeout;
 
+	spin_lock_irqsave(&sunxi_wdt->lock, flags);
+	if (regs->wdt_irq_val && sunxi_wdt->irq > 0 &&
+	    wdt_dev->pretimeout > 0 && wdt_dev->pretimeout < timeout) {
+		if (watchdog_active(wdt_dev))
+			sunxi_wdt_arm_locked(sunxi_wdt,
+					     timeout - wdt_dev->pretimeout,
+					     true);
+		spin_unlock_irqrestore(&sunxi_wdt->lock, flags);
+		return 0;
+	}
+
 	reg = readl(wdt_base + regs->wdt_mode);
 	reg &= ~(WDT_TIMEOUT_MASK << regs->wdt_timeout_shift);
 	reg |= wdt_timeout_map[timeout] << regs->wdt_timeout_shift;
 	reg |= regs->wdt_key_val;
 	writel(reg, wdt_base + regs->wdt_mode);
-
-	sunxi_wdt_ping(wdt_dev);
+	writel(WDT_CTRL_RELOAD, wdt_base + regs->wdt_ctrl);
+	spin_unlock_irqrestore(&sunxi_wdt->lock, flags);
 
 	return 0;
+}
+
+static int sunxi_wdt_set_pretimeout(struct watchdog_device *wdt_dev,
+				    unsigned int pretimeout)
+{
+	struct sunxi_wdt_dev *sunxi_wdt = watchdog_get_drvdata(wdt_dev);
+	unsigned long flags;
+
+	wdt_dev->pretimeout = pretimeout;
+
+	if (watchdog_active(wdt_dev)) {
+		spin_lock_irqsave(&sunxi_wdt->lock, flags);
+		if (pretimeout > 0 && pretimeout < wdt_dev->timeout)
+			sunxi_wdt_arm_locked(sunxi_wdt,
+					     wdt_dev->timeout - pretimeout,
+					     true);
+		else
+			sunxi_wdt_arm_locked(sunxi_wdt, wdt_dev->timeout,
+					     false);
+		spin_unlock_irqrestore(&sunxi_wdt->lock, flags);
+	}
+
+	return 0;
+}
+
+static irqreturn_t sunxi_wdt_isr(int irq, void *dev_id)
+{
+	struct sunxi_wdt_dev *sunxi_wdt = dev_id;
+	void __iomem *wdt_base = sunxi_wdt->wdt_base;
+	const struct sunxi_wdt_reg *regs = sunxi_wdt->wdt_regs;
+	unsigned long flags;
+	u32 sta;
+
+	spin_lock_irqsave(&sunxi_wdt->lock, flags);
+	sta = readl(wdt_base + regs->wdt_irq_sta);
+	if (!(sta & 1)) {
+		spin_unlock_irqrestore(&sunxi_wdt->lock, flags);
+		return IRQ_NONE;
+	}
+
+	/* Clear IRQ and arm Stage-2 hardware system reset for pretimeout secs */
+	sunxi_wdt_arm_locked(sunxi_wdt,
+			     sunxi_wdt->wdt_dev.pretimeout ?: WDT_MIN_TIMEOUT,
+			     false);
+
+	/*
+	 * WDOG0 runs in the 32.768 kHz LOSC domain (~30.5 us/tick); wait for
+	 * WDT_IRQ_STA to deassert before returning so the level-triggered GIC
+	 * line does not re-enter the ISR across the LOSC sync window.
+	 */
+	for (int i = 0; i < 40 && (readl(wdt_base + regs->wdt_irq_sta) & 1); i++) {
+		writel(1, wdt_base + regs->wdt_irq_sta);
+		udelay(5);
+	}
+	spin_unlock_irqrestore(&sunxi_wdt->lock, flags);
+
+	watchdog_notify_pretimeout(&sunxi_wdt->wdt_dev);
+
+	return IRQ_HANDLED;
 }
 
 static int sunxi_wdt_stop(struct watchdog_device *wdt_dev)
@@ -190,37 +316,37 @@ static int sunxi_wdt_stop(struct watchdog_device *wdt_dev)
 	struct sunxi_wdt_dev *sunxi_wdt = watchdog_get_drvdata(wdt_dev);
 	void __iomem *wdt_base = sunxi_wdt->wdt_base;
 	const struct sunxi_wdt_reg *regs = sunxi_wdt->wdt_regs;
+	unsigned long flags;
 
+	spin_lock_irqsave(&sunxi_wdt->lock, flags);
+	if (regs->wdt_irq_val) {
+		writel(0, wdt_base + regs->wdt_irq_en);
+		writel(1, wdt_base + regs->wdt_irq_sta);
+	}
 	writel(regs->wdt_key_val, wdt_base + regs->wdt_mode);
+	spin_unlock_irqrestore(&sunxi_wdt->lock, flags);
 
 	return 0;
 }
 
 static int sunxi_wdt_start(struct watchdog_device *wdt_dev)
 {
-	u32 reg;
 	struct sunxi_wdt_dev *sunxi_wdt = watchdog_get_drvdata(wdt_dev);
-	void __iomem *wdt_base = sunxi_wdt->wdt_base;
 	const struct sunxi_wdt_reg *regs = sunxi_wdt->wdt_regs;
-	int ret;
+	unsigned long flags;
+	bool use_pretimeout;
 
-	ret = sunxi_wdt_set_timeout(&sunxi_wdt->wdt_dev,
-			sunxi_wdt->wdt_dev.timeout);
-	if (ret < 0)
-		return ret;
-
-	/* Set system reset function */
-	reg = readl(wdt_base + regs->wdt_cfg);
-	reg &= ~(regs->wdt_reset_mask);
-	reg |= regs->wdt_reset_val;
-	reg |= regs->wdt_key_val;
-	writel(reg, wdt_base + regs->wdt_cfg);
-
-	/* Enable watchdog */
-	reg = readl(wdt_base + regs->wdt_mode);
-	reg |= WDT_MODE_EN;
-	reg |= regs->wdt_key_val;
-	writel(reg, wdt_base + regs->wdt_mode);
+	spin_lock_irqsave(&sunxi_wdt->lock, flags);
+	use_pretimeout = regs->wdt_irq_val && sunxi_wdt->irq > 0 &&
+			 wdt_dev->pretimeout > 0 &&
+			 wdt_dev->pretimeout < wdt_dev->timeout;
+	if (use_pretimeout)
+		sunxi_wdt_arm_locked(sunxi_wdt,
+				     wdt_dev->timeout - wdt_dev->pretimeout,
+				     true);
+	else
+		sunxi_wdt_arm_locked(sunxi_wdt, wdt_dev->timeout, false);
+	spin_unlock_irqrestore(&sunxi_wdt->lock, flags);
 
 	return 0;
 }
@@ -232,12 +358,21 @@ static const struct watchdog_info sunxi_wdt_info = {
 			  WDIOF_MAGICCLOSE,
 };
 
+static const struct watchdog_info sunxi_wdt_info_pretimeout = {
+	.identity	= DRV_NAME,
+	.options	= WDIOF_SETTIMEOUT |
+			  WDIOF_KEEPALIVEPING |
+			  WDIOF_MAGICCLOSE |
+			  WDIOF_PRETIMEOUT,
+};
+
 static const struct watchdog_ops sunxi_wdt_ops = {
 	.owner		= THIS_MODULE,
 	.start		= sunxi_wdt_start,
 	.stop		= sunxi_wdt_stop,
 	.ping		= sunxi_wdt_ping,
 	.set_timeout	= sunxi_wdt_set_timeout,
+	.set_pretimeout	= sunxi_wdt_set_pretimeout,
 	.restart	= sunxi_wdt_restart,
 };
 
@@ -257,6 +392,9 @@ static const struct sunxi_wdt_reg sun6i_wdt_reg = {
 	.wdt_timeout_shift = 4,
 	.wdt_reset_mask = 0x03,
 	.wdt_reset_val = 0x01,
+	.wdt_irq_en = 0x00,
+	.wdt_irq_sta = 0x04,
+	.wdt_irq_val = 0x02,
 };
 
 static const struct sunxi_wdt_reg sun20i_wdt_reg = {
@@ -307,7 +445,23 @@ static int sunxi_wdt_probe(struct platform_device *pdev)
 	if (IS_ERR(sunxi_wdt->wdt_base))
 		return PTR_ERR(sunxi_wdt->wdt_base);
 
+	spin_lock_init(&sunxi_wdt->lock);
+	sunxi_wdt->irq = -ENXIO;
 	sunxi_wdt->wdt_dev.info = &sunxi_wdt_info;
+	if (sunxi_wdt->wdt_regs->wdt_irq_val) {
+		int irq = platform_get_irq_optional(pdev, 0);
+
+		if (irq > 0) {
+			err = devm_request_irq(dev, irq, sunxi_wdt_isr, 0,
+					       DRV_NAME, sunxi_wdt);
+			if (!err) {
+				sunxi_wdt->irq = irq;
+				sunxi_wdt->wdt_dev.info =
+					&sunxi_wdt_info_pretimeout;
+			}
+		}
+	}
+
 	sunxi_wdt->wdt_dev.ops = &sunxi_wdt_ops;
 	sunxi_wdt->wdt_dev.timeout = WDT_MAX_TIMEOUT;
 	sunxi_wdt->wdt_dev.max_timeout = WDT_MAX_TIMEOUT;
@@ -319,6 +473,7 @@ static int sunxi_wdt_probe(struct platform_device *pdev)
 	watchdog_set_restart_priority(&sunxi_wdt->wdt_dev, 128);
 
 	watchdog_set_drvdata(&sunxi_wdt->wdt_dev, sunxi_wdt);
+	platform_set_drvdata(pdev, sunxi_wdt);
 
 	if (sunxi_wdt_is_running(&sunxi_wdt->wdt_dev)) {
 		running_timeout = sunxi_wdt_get_timeout(&sunxi_wdt->wdt_dev);
@@ -343,11 +498,47 @@ static int sunxi_wdt_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * The counter keeps running while the system sleeps and nobody pings it,
+ * so a running watchdog resets the board partway into a suspend. Stop it
+ * on the way down and restart it (which also reloads the counter) on the
+ * way up.
+ */
+static bool sunxi_wdt_needs_pm(struct sunxi_wdt_dev *sunxi_wdt)
+{
+	return watchdog_active(&sunxi_wdt->wdt_dev) ||
+	       watchdog_hw_running(&sunxi_wdt->wdt_dev);
+}
+
+static int sunxi_wdt_suspend(struct device *dev)
+{
+	struct sunxi_wdt_dev *sunxi_wdt = dev_get_drvdata(dev);
+
+	if (sunxi_wdt_needs_pm(sunxi_wdt))
+		return sunxi_wdt_stop(&sunxi_wdt->wdt_dev);
+
+	return 0;
+}
+
+static int sunxi_wdt_resume(struct device *dev)
+{
+	struct sunxi_wdt_dev *sunxi_wdt = dev_get_drvdata(dev);
+
+	if (sunxi_wdt_needs_pm(sunxi_wdt))
+		return sunxi_wdt_start(&sunxi_wdt->wdt_dev);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(sunxi_wdt_pm_ops, sunxi_wdt_suspend,
+				sunxi_wdt_resume);
+
 static struct platform_driver sunxi_wdt_driver = {
 	.probe		= sunxi_wdt_probe,
 	.driver		= {
 		.name		= DRV_NAME,
 		.of_match_table	= sunxi_wdt_dt_ids,
+		.pm		= pm_sleep_ptr(&sunxi_wdt_pm_ops),
 	},
 };
 

@@ -32,7 +32,7 @@
 
 struct visconti_gpio {
 	void __iomem *base;
-	spinlock_t lock; /* protect gpio register */
+	raw_spinlock_t lock; /* protect gpio register */
 	struct gpio_generic_chip chip;
 	struct device *dev;
 };
@@ -48,7 +48,7 @@ static int visconti_gpio_irq_set_type(struct irq_data *d, unsigned int type)
 	int ret = 0;
 	unsigned long flags;
 
-	spin_lock_irqsave(&priv->lock, flags);
+	raw_spin_lock_irqsave(&priv->lock, flags);
 
 	odata = readl(priv->base + GPIO_ODATA);
 	intmode = readl(priv->base + GPIO_INTMODE);
@@ -86,7 +86,7 @@ static int visconti_gpio_irq_set_type(struct irq_data *d, unsigned int type)
 
 	ret = irq_chip_set_type_parent(d, type);
 err:
-	spin_unlock_irqrestore(&priv->lock, flags);
+	raw_spin_unlock_irqrestore(&priv->lock, flags);
 	return ret;
 }
 
@@ -171,7 +171,7 @@ static int visconti_gpio_probe(struct platform_device *pdev)
 	if (!priv)
 		return -ENOMEM;
 
-	spin_lock_init(&priv->lock);
+	raw_spin_lock_init(&priv->lock);
 	priv->dev = dev;
 
 	priv->base = devm_platform_ioremap_resource(pdev, 0);

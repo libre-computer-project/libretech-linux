@@ -7,6 +7,9 @@
 #ifndef __MESON_ENCODER_DSI_H
 #define __MESON_ENCODER_DSI_H
 
+struct device_node;
+
+bool meson_encoder_dsi_pending(struct device_node *vpu);
 int meson_encoder_dsi_probe(struct meson_drm *priv);
 void meson_encoder_dsi_remove(struct meson_drm *priv);
 

@@ -2432,6 +2432,49 @@ void amdgpu_gfx_pipe_reset_prepare(struct amdgpu_device *adev,
 	}
 }
 
+/**
+ * amdgpu_gfx_hqd_owned_by_kernel - is an HQD slot one of the kernel's own rings?
+ * @adev: amdgpu device
+ * @queue_type: AMDGPU_RING_TYPE_GFX or AMDGPU_RING_TYPE_COMPUTE
+ * @me: micro engine (MEC1 = 1 for compute)
+ * @pipe: pipe index
+ * @queue: queue index
+ *
+ * A reset issued on behalf of a user/KFD queue must never land on a kernel
+ * gfx ring, KCQ or KIQ: those rings carry the kernel's own submissions, and an
+ * MMIO dequeue of one of them while the MES is hung leaves the kernel ring in
+ * an undefined state for the rest of the boot. Callers that derive HQD
+ * coordinates from a guess (firmware HQD info that came back zeroed, or KFD
+ * queue fields that MES never filled in) use this to refuse the reset.
+ */
+bool amdgpu_gfx_hqd_owned_by_kernel(struct amdgpu_device *adev, int queue_type,
+				    u32 me, u32 pipe, u32 queue)
+{
+	struct amdgpu_ring *ring;
+	int i;
+
+	if (queue_type == AMDGPU_RING_TYPE_GFX) {
+		for (i = 0; i < adev->gfx.num_gfx_rings; i++) {
+			ring = &adev->gfx.gfx_ring[i];
+			if (ring->me == me && ring->pipe == pipe && ring->queue == queue)
+				return true;
+		}
+		return false;
+	}
+
+	for (i = 0; i < adev->gfx.num_compute_rings; i++) {
+		ring = &adev->gfx.compute_ring[i];
+		if (ring->me == me && ring->pipe == pipe && ring->queue == queue)
+			return true;
+	}
+	ring = &adev->gfx.kiq[0].ring;
+	if (ring->sched.ready || ring->ring_obj) {
+		if (ring->me == me && ring->pipe == pipe && ring->queue == queue)
+			return true;
+	}
+	return false;
+}
+
 /*
  * Match the MES-reported hung doorbell against a compute ring and run
  * the reset. On hit, the matched ring and its guilty fence are returned
@@ -2526,10 +2569,38 @@ fence_reset:
 	for (i = 0; i < num_hung; i++) {
 		struct amdgpu_ring *hr = NULL;
 		struct amdgpu_fence *hf = NULL;
+		/*
+		 * The HQD word for hung doorbell i lives at
+		 * mes_hung_db_array[hung_queue_hqd_info_offset + i] (hqd_info
+		 * aliases it). Past the end of the array there is no word at
+		 * all, and a word of zero means the firmware did not report
+		 * where the queue lives -- observed on gfx1201 (R9700), where it
+		 * decoded as gfx pipe 0 queue 0 and the MMIO path then dequeued
+		 * the kernel's own rings. Coordinates are only passed on when
+		 * the firmware gave them and they do not name a kernel ring;
+		 * otherwise consumers get AMDGPU_GFX_HQD_UNKNOWN and must not
+		 * MMIO-reset.
+		 */
+		bool hqd_known = adev->mes.hung_queue_hqd_info_offset + i <
+				 amdgpu_mes_get_hung_queue_db_array_size(adev);
 
-		pipe = hqd_info[i].pipe_index;
-		queue = hqd_info[i].queue_index;
-		queue_type = hqd_info[i].queue_type;
+		if (hqd_known) {
+			pipe = hqd_info[i].pipe_index;
+			queue = hqd_info[i].queue_index;
+			queue_type = hqd_info[i].queue_type;
+			if (!hqd_info[i].bit0_31 ||
+			    amdgpu_gfx_hqd_owned_by_kernel(adev, queue_type, 1,
+							   pipe, queue))
+				hqd_known = false;
+		}
+		if (!hqd_known) {
+			pipe = AMDGPU_GFX_HQD_UNKNOWN;
+			queue = AMDGPU_GFX_HQD_UNKNOWN;
+			queue_type = AMDGPU_RING_TYPE_COMPUTE;
+			dev_warn_ratelimited(adev->dev,
+					     "MES hang: no usable HQD info for doorbell 0x%x; not resetting by HQD coordinates\n",
+					     adev->gfx.mec.mes_hung_db_array[i]);
+		}
 
 		/* reset any KCQs */
 		r = amdgpu_gfx_reset_mes_kcq(adev, ring,

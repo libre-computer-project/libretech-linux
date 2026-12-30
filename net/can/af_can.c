@@ -47,6 +47,7 @@
 #include <linux/slab.h>
 #include <linux/list.h>
 #include <linux/spinlock.h>
+#include <linux/local_lock.h>
 #include <linux/rcupdate.h>
 #include <linux/uaccess.h>
 #include <linux/net.h>
@@ -83,6 +84,12 @@ static const struct can_proto __rcu *proto_tab[CAN_NPROTO] __read_mostly;
 static DEFINE_MUTEX(proto_tab_lock);
 
 static atomic_t skbcounter = ATOMIC_INIT(0);
+
+/* A receiver may keep per-CPU state from one matching filter of a frame to the
+ * next, as raw_rcv() does. Disabled bottom halves keep other frames out of the
+ * CPU meanwhile, except on PREEMPT_RT.
+ */
+static DEFINE_PER_CPU(local_lock_t, can_rcv_lock) = INIT_LOCAL_LOCK(can_rcv_lock);
 
 /* af_can socket functions */
 
@@ -670,6 +677,7 @@ static void can_receive(struct sk_buff *skb, struct net_device *dev)
 	atomic_long_inc(&pkg_stats->rx_frames_delta);
 
 	rcu_read_lock();
+	local_lock_nested_bh(&can_rcv_lock);
 
 	/* deliver the packet to sockets listening on all devices */
 	matches = can_rcv_filter(net->can.rx_alldev_list, skb);
@@ -678,6 +686,7 @@ static void can_receive(struct sk_buff *skb, struct net_device *dev)
 	dev_rcv_lists = can_dev_rcv_lists_find(net, dev);
 	matches += can_rcv_filter(dev_rcv_lists, skb);
 
+	local_unlock_nested_bh(&can_rcv_lock);
 	rcu_read_unlock();
 
 	/* consume the skbuff allocated by the netdevice driver */

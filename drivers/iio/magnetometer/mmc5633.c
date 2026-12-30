@@ -49,6 +49,11 @@
 #define MMC5633_REG_CTRL2	0x1d
 
 #define MMC5633_REG_ID		0x39
+/*
+ * MMC5603 and MMC5633 both reset register 0x39 to 0x10 (product id).
+ * A read that fails is "nothing there"; any other value is a different part.
+ */
+#define MMC5633_PRODUCT_ID	0x10
 
 #define MMC5633_STATUS1_MEAS_T_DONE_BIT	BIT(7)
 #define MMC5633_STATUS1_MEAS_M_DONE_BIT	BIT(6)
@@ -81,6 +86,21 @@ struct mmc5633_data {
 	struct regmap *regmap;
 	struct i3c_device *i3cdev;
 	struct mutex mutex; /* protect to finish one whole measurement */
+	struct iio_mount_matrix orientation;
+};
+
+static const struct iio_mount_matrix *
+mmc5633_get_mount_matrix(const struct iio_dev *indio_dev,
+			 const struct iio_chan_spec *chan)
+{
+	struct mmc5633_data *data = iio_priv(indio_dev);
+
+	return &data->orientation;
+}
+
+static const struct iio_chan_spec_ext_info mmc5633_ext_info[] = {
+	IIO_MOUNT_MATRIX(IIO_SHARED_BY_TYPE, mmc5633_get_mount_matrix),
+	{ }
 };
 
 static int mmc5633_samp_freq[][2] = {
@@ -97,7 +117,9 @@ static int mmc5633_samp_freq[][2] = {
 	.address = MMC5633_AXIS_ ## _axis, \
 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW), \
 	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SAMP_FREQ) | \
-				    BIT(IIO_CHAN_INFO_SCALE), \
+				    BIT(IIO_CHAN_INFO_SCALE) | \
+				    BIT(IIO_CHAN_INFO_OFFSET), \
+	.ext_info = mmc5633_ext_info, \
 }
 
 static const struct iio_chan_spec mmc5633_channels[] = {
@@ -134,6 +156,9 @@ static int mmc5633_init(struct mmc5633_data *data)
 	if (ret)
 		return dev_err_probe(regmap_get_device(data->regmap), ret,
 				     "Error reading product id\n");
+	if (reg_id != MMC5633_PRODUCT_ID)
+		return dev_err_probe(regmap_get_device(data->regmap), -ENODEV,
+				     "product id 0x%x is not 0x10\n", reg_id);
 
 	/*
 	 * Make sure we restore sensor characteristics, by doing
@@ -165,7 +190,9 @@ static int mmc5633_take_measurement(struct mmc5633_data *data, int address)
 	unsigned int reg_status, val;
 	int ret;
 
-	val = (address == MMC5633_TEMPERATURE) ? MMC5633_CTRL0_MEAS_T : MMC5633_CTRL0_MEAS_M;
+	val = (address == MMC5633_TEMPERATURE) ?
+	      MMC5633_CTRL0_MEAS_T :
+	      (MMC5633_CTRL0_AUTO_SR_EN | MMC5633_CTRL0_MEAS_M);
 	ret = regmap_write(data->regmap, MMC5633_REG_CTRL0, val);
 	if (ret < 0)
 		return ret;
@@ -320,7 +347,13 @@ static int mmc5633_read_raw(struct iio_dev *indio_dev,
 			*val = -75;
 			return IIO_VAL_INT;
 		}
-		return -EINVAL;
+		/*
+		 * The field output is an unsigned 20-bit count with zero field
+		 * at mid-scale (mmc5633_get_raw), so (raw + offset) * scale is
+		 * the signed field only with the mid-scale subtracted.
+		 */
+		*val = -(1 << 19);
+		return IIO_VAL_INT;
 	case IIO_CHAN_INFO_SAMP_FREQ:
 		scoped_guard(mutex, &data->mutex) {
 			ret = regmap_read(data->regmap, MMC5633_REG_CTRL1, &reg);
@@ -481,6 +514,10 @@ static int mmc5633_common_probe(struct regmap *regmap, char *name,
 	ret = mmc5633_init(data);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "mmc5633 chip init failed\n");
+
+	ret = iio_read_mount_matrix(dev, &data->orientation);
+	if (ret)
+		return ret;
 
 	return devm_iio_device_register(dev, indio_dev);
 }

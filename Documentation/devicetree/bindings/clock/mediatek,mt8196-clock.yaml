@@ -53,6 +53,13 @@ properties:
     description:
       Reset lines for PEXTP0/1 and UFS blocks.
 
+  power-domains:
+    maxItems: 1
+    description:
+      The power domain the controller's own registers sit in, for a
+      controller inside one (vencsys in VEN0). The clock core then powers
+      the domain while it reads the gates' status.
+
   mediatek,hardware-voter:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: |

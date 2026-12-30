@@ -375,6 +375,15 @@ enum {
 	 */
 	HCI_QUIRK_BROKEN_READ_PAGE_SCAN_TYPE,
 
+	/* When this quirk is set, the HCI_OP_READ_LOCAL_PAIRING_OPTS command
+	 * is skipped. This is required for controllers which erroneously
+	 * claim to support it, such as the Amlogic W265S2.
+	 *
+	 * This quirk can be set before hci_register_dev is called or
+	 * during the hdev->setup vendor callback.
+	 */
+	HCI_QUIRK_BROKEN_READ_LOCAL_PAIRING_OPTS,
+
 	__HCI_NUM_QUIRKS,
 };
 

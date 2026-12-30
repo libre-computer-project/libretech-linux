@@ -586,6 +586,7 @@ static int mali_c55_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 	struct mali_c55 *mali_c55 = cap_dev->mali_c55;
 	struct mali_c55_resizer *rsz = cap_dev->rsz;
 	struct mali_c55_isp *isp = &mali_c55->isp;
+	unsigned int node = MALI_C55_NODE_CAP(cap_dev - mali_c55->cap_devs);
 	int ret;
 
 	guard(mutex)(&isp->capture_lock);
@@ -609,6 +610,7 @@ static int mali_c55_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto err_disable_cap_dev;
 
+	isp->nodes_streaming |= node;
 	if (mali_c55_pipeline_ready(mali_c55)) {
 		ret = v4l2_subdev_enable_streams(&mali_c55->isp.sd,
 						 MALI_C55_ISP_PAD_SOURCE_VIDEO,
@@ -620,6 +622,7 @@ static int mali_c55_vb2_start_streaming(struct vb2_queue *q, unsigned int count)
 	return 0;
 
 err_disable_rsz:
+	isp->nodes_streaming &= ~node;
 	v4l2_subdev_disable_streams(&rsz->sd, MALI_C55_RSZ_SOURCE_PAD, BIT(0));
 err_disable_cap_dev:
 	mali_c55_cap_dev_stream_disable(cap_dev);
@@ -647,6 +650,7 @@ static void mali_c55_vb2_stop_streaming(struct vb2_queue *q)
 						    MALI_C55_ISP_PAD_SOURCE_VIDEO,
 						    BIT(0));
 	}
+	isp->nodes_streaming &= ~MALI_C55_NODE_CAP(cap_dev - mali_c55->cap_devs);
 
 	v4l2_subdev_disable_streams(&rsz->sd, MALI_C55_RSZ_SOURCE_PAD, BIT(0));
 	mali_c55_cap_dev_stream_disable(cap_dev);
@@ -672,8 +676,12 @@ static const struct v4l2_file_operations mali_c55_v4l2_fops = {
 	.mmap = vb2_fop_mmap,
 };
 
-static void mali_c55_try_fmt(struct v4l2_pix_format_mplane *pix_mp)
+static void mali_c55_try_fmt(struct mali_c55_cap_dev *cap_dev,
+			     struct v4l2_pix_format_mplane *pix_mp)
 {
+	/* The DS pipe's scaler goes under the ISP's smallest input */
+	unsigned int ratio = cap_dev->reg_offset == MALI_C55_CAP_DEV_DS_REG_OFFSET ?
+			     MALI_C55_RSZ_MAX_RATIO : 1;
 	const struct mali_c55_format_info *capture_format;
 	const struct v4l2_format_info *info;
 	struct v4l2_plane_pix_format *plane, *y_plane;
@@ -683,9 +691,9 @@ static void mali_c55_try_fmt(struct v4l2_pix_format_mplane *pix_mp)
 	capture_format = mali_c55_format_from_pix(pix_mp->pixelformat);
 	pix_mp->pixelformat = capture_format->fourcc;
 
-	pix_mp->width = clamp(pix_mp->width, MALI_C55_MIN_WIDTH,
+	pix_mp->width = clamp(pix_mp->width, MALI_C55_MIN_WIDTH / ratio,
 			      MALI_C55_MAX_WIDTH);
-	pix_mp->height = clamp(pix_mp->height, MALI_C55_MIN_HEIGHT,
+	pix_mp->height = clamp(pix_mp->height, MALI_C55_MIN_HEIGHT / ratio,
 			       MALI_C55_MAX_HEIGHT);
 
 	pix_mp->field = V4L2_FIELD_NONE;
@@ -730,7 +738,7 @@ static void mali_c55_try_fmt(struct v4l2_pix_format_mplane *pix_mp)
 static int mali_c55_try_fmt_vid_cap_mplane(struct file *file, void *fh,
 					   struct v4l2_format *f)
 {
-	mali_c55_try_fmt(&f->fmt.pix_mp);
+	mali_c55_try_fmt(video_drvdata(file), &f->fmt.pix_mp);
 
 	return 0;
 }
@@ -738,7 +746,7 @@ static int mali_c55_try_fmt_vid_cap_mplane(struct file *file, void *fh,
 static void mali_c55_set_format(struct mali_c55_cap_dev *cap_dev,
 				struct v4l2_pix_format_mplane *pix_mp)
 {
-	mali_c55_try_fmt(pix_mp);
+	mali_c55_try_fmt(cap_dev, pix_mp);
 
 	cap_dev->format.format = *pix_mp;
 	cap_dev->format.info = mali_c55_format_from_pix(pix_mp->pixelformat);

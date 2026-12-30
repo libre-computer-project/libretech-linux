@@ -52,7 +52,8 @@ static void msg_submit(struct mbox_chan *chan)
 	int err = -EBUSY;
 
 	scoped_guard(spinlock_irqsave, &chan->lock) {
-		if (!chan->msg_count || chan->active_req != MBOX_NO_MSG)
+		/* A channel being freed has no client to prepare a message for */
+		if (!chan->cl || !chan->msg_count || chan->active_req != MBOX_NO_MSG)
 			break;
 
 		count = chan->msg_count;
@@ -83,9 +84,15 @@ static void msg_submit(struct mbox_chan *chan)
 
 static void tx_tick(struct mbox_chan *chan, int r)
 {
+	struct mbox_client *cl;
 	void *mssg;
 
+	/*
+	 * The poll timer calls this without the client's knowledge, so the
+	 * channel can be freed under it: read the client with the message.
+	 */
 	scoped_guard(spinlock_irqsave, &chan->lock) {
+		cl = chan->cl;
 		mssg = chan->active_req;
 		chan->active_req = MBOX_NO_MSG;
 	}
@@ -93,14 +100,14 @@ static void tx_tick(struct mbox_chan *chan, int r)
 	/* Submit next message */
 	msg_submit(chan);
 
-	if (mssg == MBOX_NO_MSG)
+	if (mssg == MBOX_NO_MSG || !cl)
 		return;
 
 	/* Notify the client */
-	if (chan->cl->tx_done)
-		chan->cl->tx_done(chan->cl, mssg, r);
+	if (cl->tx_done)
+		cl->tx_done(cl, mssg, r);
 
-	if (r != -ETIME && chan->cl->tx_block) {
+	if (r != -ETIME && cl->tx_block) {
 		chan->tx_status = r;
 		complete(&chan->tx_complete);
 	}
@@ -153,6 +160,22 @@ void mbox_chan_received_data(struct mbox_chan *chan, void *mssg)
 		chan->cl->rx_callback(chan->cl, mssg);
 }
 EXPORT_SYMBOL_GPL(mbox_chan_received_data);
+
+/**
+ * mbox_chan_received_data_bh - A way for controller driver to push data
+ *				received from remote to the upper layer.
+ * @chan: Pointer to the mailbox channel on which RX happened.
+ * @mssg: Client specific message typecasted as void *
+ *
+ * For the operations which is not atomic can be called from
+ * mbox_chan_received_data_bh().
+ */
+void mbox_chan_received_data_bh(struct mbox_chan *chan, void *mssg)
+{
+	if (chan->cl->rx_callback_bh)
+		chan->cl->rx_callback_bh(chan->cl, mssg);
+}
+EXPORT_SYMBOL_GPL(mbox_chan_received_data_bh);
 
 /**
  * mbox_chan_txdone - A way for controller driver to notify the
@@ -513,6 +536,15 @@ void mbox_free_channel(struct mbox_chan *chan)
 {
 	if (!chan || !chan->cl)
 		return;
+
+	/*
+	 * The queued TX requests are simply aborted, no callbacks are made.
+	 * Drop them before the shutdown: a controller's shutdown can make the
+	 * last TX read as done, and a TX-done poll tick racing it must find
+	 * nothing left to send.
+	 */
+	scoped_guard(spinlock_irqsave, &chan->lock)
+		chan->msg_count = 0;
 
 	if (chan->mbox->ops->shutdown)
 		chan->mbox->ops->shutdown(chan);

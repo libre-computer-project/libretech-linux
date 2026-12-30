@@ -8,6 +8,7 @@
 #ifndef __LINUX_KVM_IRQFD_H
 #define __LINUX_KVM_IRQFD_H
 
+#include <linux/irq_work.h>
 #include <linux/kvm_host.h>
 #include <linux/poll.h>
 
@@ -34,6 +35,8 @@ struct kvm_kernel_irqfd_resampler {
 	 * RCU list modified under kvm->irqfds.resampler_lock
 	 */
 	struct list_head link;
+	/* PREEMPT_RT only: signals the eventfds from a thread */
+	struct irq_work notify_work;
 };
 
 struct kvm_kernel_irqfd {

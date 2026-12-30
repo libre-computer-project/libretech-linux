@@ -1173,7 +1173,7 @@ EXPORT_SYMBOL(mem_cgroup_from_task);
 static __always_inline struct mem_cgroup *active_memcg(void)
 {
 	if (!in_task())
-		return this_cpu_read(int_active_memcg);
+		return int_active_memcg_read();
 	else
 		return current->active_memcg;
 }
@@ -3141,7 +3141,7 @@ __always_inline struct obj_cgroup *current_obj_cgroup(void)
 		return objcg ? : rcu_dereference_check(root_mem_cgroup->nodeinfo[nid]->objcg, 1);
 	}
 
-	memcg = this_cpu_read(int_active_memcg);
+	memcg = int_active_memcg_read();
 	if (unlikely(memcg))
 		goto from_memcg;
 

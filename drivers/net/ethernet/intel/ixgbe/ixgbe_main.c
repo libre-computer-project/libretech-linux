@@ -7067,8 +7067,10 @@ static int ixgbe_sw_init(struct ixgbe_adapter *adapter,
 	set_bit(0, adapter->fwd_bitmask);
 	set_bit(__IXGBE_DOWN, &adapter->state);
 
-	/* enable locking for XDP_TX if we have more CPUs than queues */
-	if (nr_cpu_ids > IXGBE_MAX_XDP_QS)
+	/* enable locking for XDP_TX if we have more CPUs than queues, or if
+	 * two tasks of one CPU can be in the middle of a transmit
+	 */
+	if (nr_cpu_ids > IXGBE_MAX_XDP_QS || IS_ENABLED(CONFIG_PREEMPT_RT))
 		static_branch_enable(&ixgbe_xdp_locking_key);
 
 	return 0;

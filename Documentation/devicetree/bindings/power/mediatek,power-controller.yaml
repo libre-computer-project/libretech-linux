@@ -59,6 +59,24 @@ properties:
     minItems: 1
     maxItems: 6
 
+  power-domains:
+    description:
+      Parent domains in another power controller, one entry per child
+      domain named in power-domains-child-ids. Parents within this
+      controller are given by nesting the domain nodes instead.
+    minItems: 1
+    maxItems: 8
+
+  power-domains-child-ids:
+    description:
+      The domain of this controller, by index, that goes under the
+      parent at the same position in power-domains.
+    minItems: 1
+    maxItems: 8
+
+dependencies:
+  power-domains-child-ids: [ power-domains ]
+
 patternProperties:
   "^power-domain@[0-9a-f]+$":
     $ref: "#/$defs/power-domain-node"
@@ -199,6 +217,16 @@ allOf:
         access-controllers:
           minItems: 3
           maxItems: 3
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt8196-hwv-hfrp-power-controller
+    else:
+      properties:
+        power-domains: false
+        power-domains-child-ids: false
 
 additionalProperties: false
 

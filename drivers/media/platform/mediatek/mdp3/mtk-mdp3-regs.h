@@ -178,6 +178,9 @@ enum mdp_color {
 	MDP_COLOR_YUYV_10L	= MDP_COLOR(0, 0, 1, 0, 1, 1, 0, 20,  1, 0, 5),
 	MDP_COLOR_YVYU_10L	= MDP_COLOR(0, 0, 1, 0, 1, 1, 0, 20,  1, 1, 5),
 	MDP_COLOR_NV12_10L	= MDP_COLOR(0, 0, 1, 0, 2, 1, 1, 10,  1, 0, 12),
+	/* P010: NV12_10L with BITS = 16, the bytes a loose sample takes in
+	 * memory, so the stride math (bytesperline * BITS / row_depth) holds */
+	MDP_COLOR_P010		= MDP_COLOR(0, 0, 1, 0, 2, 1, 1, 16,  1, 0, 12),
 	MDP_COLOR_NV21_10L	= MDP_COLOR(0, 0, 1, 0, 2, 1, 1, 10,  1, 1, 12),
 	MDP_COLOR_NV16_10L	= MDP_COLOR(0, 0, 1, 0, 2, 1, 0, 10,  1, 0, 13),
 	MDP_COLOR_NV61_10L	= MDP_COLOR(0, 0, 1, 0, 2, 1, 0, 10,  1, 1, 13),
@@ -250,6 +253,10 @@ enum mdp_ycbcr_profile {
 
 #define MDP_FMT_FLAG_OUTPUT	BIT(0)
 #define MDP_FMT_FLAG_CAPTURE	BIT(1)
+/* Correct only through the kernel-direct path; the SCP firmware gets it wrong. */
+#define MDP_FMT_FLAG_KD_ONLY	BIT(2)
+/* 10-bit read or write: only on a platform whose WROT writes P010 */
+#define MDP_FMT_FLAG_10BIT	BIT(3)
 
 struct mdp_format {
 	u32	pixelformat;
@@ -317,6 +324,8 @@ struct mdp_frame {
 	u32			dre:1;
 	u32			sharpness:1;
 	u32			dither:1;
+	u32			crop_set:1;	/* client set CROP via S_SELECTION */
+	u32			compose_set:1;	/* client set COMPOSE via S_SELECTION */
 };
 
 static inline bool mdp_target_is_crop(u32 target)
@@ -355,6 +364,7 @@ struct mdp_frameparam {
 };
 
 struct mdp_dev;
+struct mdp_platform_config;
 
 int mdp_enum_fmt_mplane(struct mdp_dev *mdp, struct v4l2_fmtdesc *f);
 const struct mdp_format *mdp_try_fmt_mplane(struct mdp_dev *mdp,
@@ -365,14 +375,23 @@ enum mdp_ycbcr_profile mdp_map_ycbcr_prof_mplane(struct v4l2_format *f,
 						 u32 mdp_color);
 int mdp_try_crop(struct mdp_m2m_ctx *ctx, struct v4l2_rect *r,
 		 const struct v4l2_selection *s, struct mdp_frame *frame);
+int mdp_compose_within_capture(const struct mdp_frame *frame,
+			       const struct v4l2_rect *compose);
 int mdp_check_scaling_ratio(const struct v4l2_rect *crop,
 			    const struct v4l2_rect *compose, s32 rotation,
 	const struct mdp_limit *limit);
+int mdp_check_scp_scale_width(const struct mdp_platform_config *cfg,
+			      u32 src_color, const struct v4l2_rect *crop,
+			      const struct v4l2_rect *compose, s32 rotation);
 bool mdp_check_pp_enable(struct mdp_dev *mdp, struct mdp_frame *frame);
 void mdp_set_src_config(struct img_input *in,
 			struct mdp_frame *frame, struct vb2_buffer *vb);
-void mdp_set_dst_config(struct img_output *out,
-			struct mdp_frame *frame, struct vb2_buffer *vb);
+int mdp_set_dst_config(struct img_output *out,
+		       struct mdp_frame *frame, struct vb2_buffer *vb);
+void mdp_set_src_config_iova(struct img_input *in, struct mdp_frame *frame,
+			     const dma_addr_t *iova);
+int mdp_set_dst_config_iova(struct img_output *out, struct mdp_frame *frame,
+			    const dma_addr_t *iova, const u32 *plane_len);
 int mdp_frameparam_init(struct mdp_dev *mdp, struct mdp_frameparam *param);
 
 #endif  /* __MTK_MDP3_REGS_H__ */

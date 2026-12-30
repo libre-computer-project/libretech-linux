@@ -100,6 +100,14 @@ static phys_addr_t  size_cmdline __initdata = -1;
 static phys_addr_t base_cmdline __initdata;
 static phys_addr_t limit_cmdline __initdata;
 
+/*
+ * Set by rmem_cma_fixup() when the reserved_mem framework has reserved a
+ * static ("reg") linux,cma-default pool. That pool becomes the default area
+ * only in rmem_cma_setup(), which on some architectures (arm) runs after
+ * dma_contiguous_reserve(), so this keeps a second default area out.
+ */
+static bool dt_default_reserved __initdata;
+
 static int __init early_cma(char *p)
 {
 	if (!p) {
@@ -275,6 +283,13 @@ void __init dma_contiguous_reserve(phys_addr_t limit)
 #elif defined(CONFIG_CMA_SIZE_SEL_MAX)
 		selected_size = max(size_bytes, cma_early_percent_memory());
 #endif
+	}
+
+	if (selected_size && !dma_contiguous_default_area &&
+	    dt_default_reserved && size_cmdline == -1) {
+		pr_info("%s: the device tree's linux,cma-default pool is the global area\n",
+			__func__);
+		selected_size = 0;
 	}
 
 	if (selected_size && !dma_contiguous_default_area) {
@@ -539,6 +554,11 @@ static int __init rmem_cma_fixup(unsigned long node, phys_addr_t base,
 
 	/* Architecture specific contiguous memory fixup. */
 	dma_contiguous_early_fixup(base, size);
+
+	/* A region rmem_cma_setup() would refuse is not the default area. */
+	if (of_get_flat_dt_prop(node, "linux,cma-default", NULL) &&
+	    IS_ALIGNED(base | size, CMA_MIN_ALIGNMENT_BYTES))
+		dt_default_reserved = true;
 	return 0;
 }
 

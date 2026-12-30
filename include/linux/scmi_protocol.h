@@ -952,6 +952,8 @@ struct scmi_device {
 	const char *name;
 	struct device dev;
 	struct scmi_handle *handle;
+	/* The SCMI instance's BASE discovery, for vendor matching */
+	const struct scmi_base_info *version;
 };
 
 #define to_scmi_dev(d) container_of_const(d, struct scmi_device, dev)

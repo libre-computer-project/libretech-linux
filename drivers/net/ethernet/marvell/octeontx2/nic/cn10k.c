@@ -160,7 +160,8 @@ void cn10k_sqe_flush(void *dev, struct otx2_snd_queue *sq, int size, int qidx)
 	struct otx2_nic *pfvf = dev;
 	u64 val = 0, tar_addr = 0;
 
-	lmt_info = per_cpu_ptr(pfvf->hw.lmt_info, smp_processor_id());
+	/* The LMT line is per CPU: nobody else may fill it before the flush */
+	lmt_info = get_cpu_ptr(pfvf->hw.lmt_info);
 	/* FIXME: val[0:10] LMT_ID.
 	 * [12:15] no of LMTST - 1 in the burst.
 	 * [19:63] data size of each LMTST in the burst except first.
@@ -174,6 +175,7 @@ void cn10k_sqe_flush(void *dev, struct otx2_snd_queue *sq, int size, int qidx)
 	dma_wmb();
 	memcpy((u64 *)lmt_info->lmt_addr, sq->sqe_base, size);
 	cn10k_lmt_flush(val, tar_addr);
+	put_cpu_ptr(pfvf->hw.lmt_info);
 
 	sq->head++;
 	sq->head &= (sq->sqe_cnt - 1);

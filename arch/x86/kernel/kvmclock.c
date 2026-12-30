@@ -27,7 +27,8 @@ static int kvmclock __initdata = 1;
 static int kvmclock_vsyscall __initdata = 1;
 static int msr_kvm_system_time __ro_after_init;
 static int msr_kvm_wall_clock __ro_after_init;
-static u64 kvm_sched_clock_offset __ro_after_init;
+static u64 kvm_sched_clock_offset;
+static u64 kvm_sched_clock_suspend;
 
 static int __init parse_no_kvmclock(char *arg)
 {
@@ -202,11 +203,20 @@ static void kvm_register_clock(char *txt)
 
 static void kvm_save_sched_clock_state(void)
 {
+	kvm_sched_clock_suspend = kvm_sched_clock_read();
 }
 
 static void kvm_restore_sched_clock_state(void)
 {
 	kvm_register_clock("primary cpu clock, resume");
+
+	/*
+	 * A hibernation image continues in a new guest, whose kvmclock started
+	 * from zero. Let sched_clock() go on from where it was at suspend:
+	 * the scheduler ignores a clock that went back, so rq->clock would
+	 * stand still, and no task be preempted, until it has caught up.
+	 */
+	kvm_sched_clock_offset = kvm_clock_read() - kvm_sched_clock_suspend;
 }
 
 #ifdef CONFIG_X86_LOCAL_APIC

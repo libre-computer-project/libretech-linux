@@ -479,7 +479,6 @@ void xfrm_dev_resume(struct sk_buff *skb)
 	int ret = NETDEV_TX_BUSY;
 	struct netdev_queue *txq;
 	struct softnet_data *sd;
-	unsigned long flags;
 
 	rcu_read_lock();
 	txq = netdev_core_pick_tx(dev, skb, NULL);
@@ -490,11 +489,12 @@ void xfrm_dev_resume(struct sk_buff *skb)
 	HARD_TX_UNLOCK(dev, txq);
 
 	if (!dev_xmit_complete(ret)) {
-		local_irq_save(flags);
+		/* Stay on this CPU: its own softirq drains the backlog. */
+		migrate_disable();
 		sd = this_cpu_ptr(&softnet_data);
 		skb_queue_tail(&sd->xfrm_backlog, skb);
-		raise_softirq_irqoff(NET_TX_SOFTIRQ);
-		local_irq_restore(flags);
+		raise_softirq(NET_TX_SOFTIRQ);
+		migrate_enable();
 	}
 	rcu_read_unlock();
 }

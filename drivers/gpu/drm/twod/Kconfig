@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_TWOD
+	tristate
+	select DMA_SHARED_BUFFER
+	select AUXILIARY_BUS
+	help
+	  The core of the 2D engine stack: the engine and its job slot,
+	  shared by an engine's clients (its V4L2 m2m device, in-kernel
+	  callers). Selected by the engine drivers that use it and by the
+	  in-kernel callers (the meson DRM writeback).
+
+config DRM_TWOD_DRM
+	tristate "twod DRM render-node client"
+	depends on DRM && DRM_TWOD
+	default DRM_TWOD
+	help
+	  DRM render-node auxiliary client driver for twod 2D engines. Exposes
+	  /dev/dri/renderD* with GET_CAPS, QUEUE_CREATE/DESTROY/ACK_ERROR,
+	  STATE_CREATE/DESTROY, SUBMIT, and WAIT ioctls backed by twod_core.
+
+config DRM_TWOD_NULL
+	tristate "twod null2d: a software 2D engine with fault injection (test only)"
+	depends on DRM_TWOD && OF && DEBUG_FS
+	select IRQ_SIM
+	default n
+	help
+	  A 2D engine backend with no hardware behind it: it completes each
+	  job from an hrtimer, and debugfs faults make it lose a completion,
+	  hang, never start a job, fail its clock enable or fail its reset,
+	  so the core's timeout, reset and power paths can be tested without
+	  a board. It binds to "libre,twod-null" device-tree nodes; its
+	  in-kernel test caller binds to "libre,twod-null-client" nodes and
+	  runs the arms written to /sys/kernel/debug/null2d/run.
+
+	  For testing only; say N.

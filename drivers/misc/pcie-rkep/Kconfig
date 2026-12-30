@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0
+config PCIE_RKEP
+	tristate "Rockchip PCIe endpoint function driver (RK1820, RK1828)"
+	depends on PCI && HAS_IOMEM
+	help
+	  Host driver for Rockchip chips that run as a PCIe endpoint, among
+	  them the RK1820 and RK1828 accelerator cards. Each card gets a
+	  /dev/pcie-rkep-<address> node, which the vendor's runtime uses to
+	  load firmware and to exchange buffers.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called pcie-rkep.
+
+	  If unsure, say N.

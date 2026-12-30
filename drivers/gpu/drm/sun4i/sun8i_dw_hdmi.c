@@ -209,6 +209,7 @@ static int sun8i_dw_hdmi_bind(struct device *dev, struct device *master,
 
 cleanup_encoder:
 	drm_encoder_cleanup(encoder);
+	sun8i_hdmi_phy_deinit(hdmi->phy);
 err_disable_clk_tmds:
 	clk_disable_unprepare(hdmi->clk_tmds);
 err_assert_ctrl_reset:
@@ -262,6 +263,10 @@ static const struct of_device_id sun8i_dw_hdmi_dt_ids[] = {
 	},
 	{
 		.compatible = "allwinner,sun50i-h6-dw-hdmi",
+		.data = &sun50i_h6_quirks,
+	},
+	{
+		.compatible = "allwinner,sun50i-h616-dw-hdmi",
 		.data = &sun50i_h6_quirks,
 	},
 	{ /* sentinel */ },

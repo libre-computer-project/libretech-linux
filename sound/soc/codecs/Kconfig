@@ -22,6 +22,7 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_AD193X_I2C
 	imply SND_SOC_AD1980
 	imply SND_SOC_AD73311
+	imply SND_SOC_AD82120B
 	imply SND_SOC_ADAU1372_I2C
 	imply SND_SOC_ADAU1372_SPI
 	imply SND_SOC_ADAU1373
@@ -57,6 +58,7 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_AW87390
 	imply SND_SOC_AW88395
 	imply SND_SOC_AW88081
+	imply SND_SOC_AW881XX
 	imply SND_SOC_AW88166
 	imply SND_SOC_AW88261
 	imply SND_SOC_AW88399
@@ -457,6 +459,16 @@ config SND_SOC_AD1980
 config SND_SOC_AD73311
 	tristate
 
+config SND_SOC_AD82120B
+	tristate "ESMT AD82120B speaker amplifier"
+	depends on I2C
+	depends on GPIOLIB || COMPILE_TEST
+	select REGMAP_I2C
+	help
+	  Select Y or M for the ESMT AD82120B stereo class-D speaker amplifier,
+	  controlled over I2C. The amplifier is powered down unless a stream
+	  plays. The driver limits the volume to -20 dB.
+
 config SND_SOC_ADAU_UTILS
 	tristate
 
@@ -658,6 +670,20 @@ config SND_SOC_AUDIO_IIO_AUX
 	  To compile this driver as a module, choose M here: the module
 	  will be called snd-soc-audio-iio-aux.
 
+config SND_SOC_AW87339
+	tristate "Awinic AW87339 speaker amplifier"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Enable support for the Awinic AW87339, a monaural analog-input
+	  Class-K speaker amplifier with an I2C control port. It is the
+	  speaker amplifier of the UMIDIGI F3 phone (MT8183), where it is
+	  fed from the MT6358 codec's line output and reset by a GPIO; the
+	  sound card binds it as an auxiliary device. The register table it writes at
+	  power-up, and the mode register's per-mode values, are the ones
+	  that phone's stock firmware uses; no datasheet for this part is
+	  in the tree.
+
 config SND_SOC_AW8738
 	tristate "Awinic AW8738 Audio Amplifier"
 	select GPIOLIB
@@ -719,6 +745,16 @@ config SND_SOC_AW88081
 	  The awinic AW88081 is an I2S/TDM input, high efficiency
 	  digital Smart K audio amplifier. Due to its 9uV noise
 	  floor and ultra-low distortion, clean listening is guaranteed.
+
+config SND_SOC_AW881XX
+	tristate "Soc Audio for awinic aw881xx"
+	depends on I2C
+	select REGMAP_I2C
+	select SND_SOC_AW88395_LIB
+	help
+	  This option enables support for the awinic AW881xx (chip ID
+	  0x1806) Smart PA with its speaker-protection DSP, configured
+	  from an ACF file (aw881xx_acf.bin).
 
 config SND_SOC_AW87390
 	tristate "Soc Audio for awinic aw87390"

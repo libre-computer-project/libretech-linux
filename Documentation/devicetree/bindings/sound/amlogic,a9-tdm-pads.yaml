@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/amlogic,a9-tdm-pads.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic A9 TDM data pads
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description:
+  On A9 any of the 32 TDM data pads can feed any lane of the TDM inputs. After
+  reset every pad is an output. A pad that a codec drives must be turned into
+  an input before its pin gets the TDM function, or both ends drive the wire.
+  So the pins of these pads have no default state. The driver selects "input"
+  once the pads are inputs, and "idle" whenever they may not be.
+
+properties:
+  compatible:
+    const: amlogic,a9-tdm-pads
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+    description:
+      Bus clock of a TDM input that the pads feed. Its provider resets the
+      whole audio block, pads included, when it starts.
+
+  amlogic,tdmin-pads:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    description: The data pads used as inputs, with the lane each one feeds
+    minItems: 1
+    maxItems: 24
+    items:
+      items:
+        - description: TDM input lane, 8 per input (0 is lane 0 of input A)
+          maximum: 23
+        - description: data pad (6 is TDM_D6)
+          maximum: 31
+
+  pinctrl-0:
+    description: Pins of the input pads without the TDM function
+
+  pinctrl-1:
+    description: Pins of the input pads with the TDM function
+
+  pinctrl-names:
+    items:
+      - const: idle
+      - const: input
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - amlogic,tdmin-pads
+  - pinctrl-0
+  - pinctrl-1
+  - pinctrl-names
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/amlogic,a9-audio-clkc.h>
+
+    audio-pads@e40 {
+        compatible = "amlogic,a9-tdm-pads";
+        reg = <0xe40 0x40>;
+        clocks = <&clkc_audio CLKID_AUD_TDMIN_A>;
+        amlogic,tdmin-pads = <0 6>;
+        pinctrl-0 = <&tdm_d6_idle_pins>;
+        pinctrl-1 = <&tdm_d6_pins>;
+        pinctrl-names = "idle", "input";
+    };

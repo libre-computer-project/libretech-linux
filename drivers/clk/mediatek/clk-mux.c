@@ -157,6 +157,19 @@ static void mtk_clk_mux_hwv_disable(struct clk_hw *hw)
 					0, MTK_WAIT_HWV_DONE_US);
 }
 
+/*
+ * Clearing a vote the AP never set changes nothing: vote first, so that
+ * the clear takes the mux gate down unless another voter holds it.
+ */
+static void mtk_clk_mux_hwv_disable_unused(struct clk_hw *hw)
+{
+	if (mtk_clk_hwv_disable_unused() && mtk_clk_mux_hwv_fenc_enable(hw))
+		pr_warn("%s: vote before the unused clear timed out\n",
+			clk_hw_get_name(hw));
+
+	mtk_clk_mux_hwv_disable(hw);
+}
+
 static u8 mtk_clk_mux_get_parent(struct clk_hw *hw)
 {
 	struct mtk_clk_mux *mux = to_mtk_clk_mux(hw);
@@ -264,6 +277,7 @@ EXPORT_SYMBOL_GPL(mtk_mux_gate_fenc_clr_set_upd_ops);
 const struct clk_ops mtk_mux_gate_hwv_fenc_clr_set_upd_ops = {
 	.enable = mtk_clk_mux_hwv_fenc_enable,
 	.disable = mtk_clk_mux_hwv_disable,
+	.disable_unused = mtk_clk_mux_hwv_disable_unused,
 	.is_enabled = mtk_clk_mux_fenc_is_enabled,
 	.get_parent = mtk_clk_mux_get_parent,
 	.set_parent = mtk_clk_mux_set_parent_setclr_lock,

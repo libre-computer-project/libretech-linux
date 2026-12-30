@@ -12,4 +12,6 @@ panfrost-y := \
 	panfrost_perfcnt.o \
 	panfrost_dump.o
 
+CFLAGS_panfrost_job.o := -I$(src)
+
 obj-$(CONFIG_DRM_PANFROST) += panfrost.o

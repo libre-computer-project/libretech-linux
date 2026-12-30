@@ -744,6 +744,15 @@ static int of_platform_notify(struct notifier_block *nb,
 		if (of_node_check_flag(rd->dn, OF_POPULATED))
 			return NOTIFY_OK;
 
+		/*
+		 * Like of_platform_populate() at boot (strict), a node with no
+		 * compatible is not a device: a pinctrl group an overlay adds
+		 * under a populated pinctrl node, say. A device for it never
+		 * binds, and fw_devlink then holds its consumers forever.
+		 */
+		if (!of_property_present(rd->dn, "compatible"))
+			return NOTIFY_OK;
+
 		/* pdev_parent may be NULL when no bus platform device */
 		pdev_parent = of_find_device_by_node(parent);
 		pdev = of_platform_device_create(rd->dn, NULL,

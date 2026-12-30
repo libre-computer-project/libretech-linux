@@ -8,6 +8,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/soc/mediatek/mtk-mutex.h>
@@ -150,6 +151,11 @@
 #define MT8188_MUTEX_MOD_DISP_VPP_MERGE		20
 #define MT8188_MUTEX_MOD_DISP_DP_INTF0		21
 #define MT8188_MUTEX_MOD_DISP_POSTMASK0		24
+/*
+ * The vdosys1 -> vdosys0 relay: VDO1_DL_RELAY2 in vdosys0's mutex and
+ * VDO1_OUT_DL_RELAY in vdosys1's, the same module number in both.
+ */
+#define MT8188_MUTEX_MOD_VDO1_TO_VDO0_RELAY	29
 #define MT8188_MUTEX_MOD2_DISP_PWM0		33
 
 #define MT8188_MUTEX_MOD_DISP1_MDP_RDMA0	0
@@ -323,12 +329,113 @@
 #define MT8188_MUTEX_EOF_DP_INTF0		(MT8188_MUTEX_SOF_DP_INTF0 << 7)
 #define MT8188_MUTEX_EOF_DP_INTF1		(MT8188_MUTEX_SOF_DP_INTF1 << 7)
 #define MT8188_MUTEX_EOF_DPI1			(MT8188_MUTEX_SOF_DPI1 << 7)
+
+/* MT8189 module bits and SOF sources (ChromeOS chromeos-6.6 mtk-mutex.c) */
+#define MT8189_MUTEX_MOD_DISP_OVL0		0
+#define MT8189_MUTEX_MOD_DISP_OVL1		1
+#define MT8189_MUTEX_MOD_DISP_RDMA0		4
+#define MT8189_MUTEX_MOD_DISP_RDMA1		5
+#define MT8189_MUTEX_MOD_DISP_COLOR0		6
+#define MT8189_MUTEX_MOD_DISP_COLOR1		7
+#define MT8189_MUTEX_MOD_DISP_CCORR0		8
+#define MT8189_MUTEX_MOD_DISP_CCORR1		9
+#define MT8189_MUTEX_MOD_DISP_CCORR2		10
+#define MT8189_MUTEX_MOD_DISP_CCORR3		11
+#define MT8189_MUTEX_MOD_DISP_AAL0		12
+#define MT8189_MUTEX_MOD_DISP_AAL1		13
+#define MT8189_MUTEX_MOD_DISP_GAMMA0		14
+#define MT8189_MUTEX_MOD_DISP_GAMMA1		15
+#define MT8189_MUTEX_MOD_DISP_DITHER0		16
+#define MT8189_MUTEX_MOD_DISP_DITHER1		17
+#define MT8189_MUTEX_MOD_DISP_VPP_MERGE0	18
+#define MT8189_MUTEX_MOD_DISP_DSC_WRAP0_CORE0	19
+#define MT8189_MUTEX_MOD_DISP_DVO0		21
+#define MT8189_MUTEX_MOD_DISP_DSI0		22
+#define MT8189_MUTEX_MOD_DISP_DVO1		23
+#define MT8189_MUTEX_MOD_DISP_DPI0		24
+#define MT8189_MUTEX_MOD_DISP_WDMA0		25
+#define MT8189_MUTEX_MOD_DISP_PWM0		27
+
+/* MT8189 MDP mutex module bits (MediaTek AIoT mtk-v6.6 mtk-mutex.c) */
+#define MT8189_MUTEX_MOD_MDP_RDMA0		0
+#define MT8189_MUTEX_MOD_MDP_RDMA1		1
+#define MT8189_MUTEX_MOD_MDP_HDR0		2
+#define MT8189_MUTEX_MOD_MDP_HDR1		3
+#define MT8189_MUTEX_MOD_MDP_AAL0		4
+#define MT8189_MUTEX_MOD_MDP_AAL1		5
+#define MT8189_MUTEX_MOD_MDP_RSZ0		6
+#define MT8189_MUTEX_MOD_MDP_RSZ1		7
+#define MT8189_MUTEX_MOD_MDP_TDSHP0		8
+#define MT8189_MUTEX_MOD_MDP_TDSHP1		9
+#define MT8189_MUTEX_MOD_MDP_COLOR0		10
+#define MT8189_MUTEX_MOD_MDP_COLOR1		11
+#define MT8189_MUTEX_MOD_MDP_WROT0		12
+#define MT8189_MUTEX_MOD_MDP_WROT1		13
+#define MT8189_MUTEX_MOD_MDP_RDMA2		14
+#define MT8189_MUTEX_MOD_MDP_RDMA3		15
+#define MT8189_MUTEX_MOD_MDP_RSZ2		20
+#define MT8189_MUTEX_MOD_MDP_RSZ3		21
+#define MT8189_MUTEX_MOD_MDP_WROT2		22
+#define MT8189_MUTEX_MOD_MDP_WROT3		23
+
+#define MT8189_MUTEX_SOF_DSI0			1
+#define MT8189_MUTEX_SOF_DVO			5
+#define MT8189_MUTEX_SOF_DPTX			6
+#define MT8189_MUTEX_EOF_DSI0			(MT8189_MUTEX_SOF_DSI0 << 7)
+#define MT8189_MUTEX_EOF_DVO			(MT8189_MUTEX_SOF_DVO << 7)
+#define MT8189_MUTEX_EOF_DPTX			(MT8189_MUTEX_SOF_DPTX << 7)
 #define MT8195_MUTEX_EOF_DSI0			(MT8195_MUTEX_SOF_DSI0 << 7)
 #define MT8195_MUTEX_EOF_DSI1			(MT8195_MUTEX_SOF_DSI1 << 7)
 #define MT8195_MUTEX_EOF_DP_INTF0		(MT8195_MUTEX_SOF_DP_INTF0 << 7)
 #define MT8195_MUTEX_EOF_DP_INTF1		(MT8195_MUTEX_SOF_DP_INTF1 << 7)
 #define MT8195_MUTEX_EOF_DPI0			(MT8195_MUTEX_SOF_DPI0 << 7)
 #define MT8195_MUTEX_EOF_DPI1			(MT8195_MUTEX_SOF_DPI1 << 7)
+
+/*
+ * MT8196: each of OVLSYS0, DISPSYS0 and DISPSYS1 has its own mutex block;
+ * the module numbers below are per block (ChromeOS chromeos-6.6 mtk-mutex.c).
+ */
+#define MT8196_MUTEX0_SOF0			0x30
+#define MT8196_MUTEX0_MOD0			0x34
+#define MT8196_MUTEX0_MOD1			0x38
+
+/* OVLSYS0 */
+#define MT8196_MUTEX_MOD0_OVL_EXDMA2		2
+#define MT8196_MUTEX_MOD0_OVL_EXDMA3		3
+#define MT8196_MUTEX_MOD0_OVL_EXDMA4		4
+#define MT8196_MUTEX_MOD0_OVL_EXDMA5		5
+#define MT8196_MUTEX_MOD0_OVL_EXDMA6		6
+#define MT8196_MUTEX_MOD0_OVL_EXDMA7		7
+#define MT8196_MUTEX_MOD0_OVL_EXDMA8		8
+#define MT8196_MUTEX_MOD0_OVL_EXDMA9		9
+#define MT8196_MUTEX_MOD0_OVL_BLENDER1		11
+#define MT8196_MUTEX_MOD0_OVL_BLENDER2		12
+#define MT8196_MUTEX_MOD0_OVL_BLENDER3		13
+#define MT8196_MUTEX_MOD0_OVL_BLENDER4		14
+#define MT8196_MUTEX_MOD0_OVL_BLENDER5		15
+#define MT8196_MUTEX_MOD0_OVL_BLENDER6		16
+#define MT8196_MUTEX_MOD0_OVL_BLENDER7		17
+#define MT8196_MUTEX_MOD0_OVL_BLENDER8		18
+#define MT8196_MUTEX_MOD0_OVL_OUTPROC0		20
+#define MT8196_MUTEX_MOD0_OVL_OUTPROC1		21
+#define MT8196_MUTEX_MOD1_OVL_DLO_ASYNC5	(32 + 16)
+#define MT8196_MUTEX_MOD1_OVL_DLO_ASYNC6	(32 + 17)
+/* DISPSYS0 */
+#define MT8196_MUTEX_MOD0_DISP_DLI_ASYNC0	16
+#define MT8196_MUTEX_MOD0_DISP_DLI_ASYNC1	17
+#define MT8196_MUTEX_MOD1_DISP_DLO_ASYNC1	(32 + 1)
+#define MT8196_MUTEX_MOD1_DISP_DLO_ASYNC2	(32 + 2)
+/* DISPSYS1 */
+#define MT8196_MUTEX_MOD0_DISP1_DLI_ASYNC21	1
+#define MT8196_MUTEX_MOD0_DISP1_DLI_ASYNC22	2
+#define MT8196_MUTEX_MOD0_DISP1_DP_INTF0	13
+#define MT8196_MUTEX_MOD0_DISP1_DVO		29
+
+/* DP_INTF0 starts the mutex through the DPI0 SOF/EOF source */
+#define MT8196_MUTEX_SOF_DPI0			5
+#define MT8196_MUTEX_SOF_DVO0			7
+#define MT8196_MUTEX_EOF_DPI0			(MT8196_MUTEX_SOF_DPI0 << 7)
+#define MT8196_MUTEX_EOF_DVO0			(MT8196_MUTEX_SOF_DVO0 << 7)
 
 struct mtk_mutex {
 	u8 id;
@@ -345,6 +452,8 @@ enum mtk_mutex_sof_id {
 	MUTEX_SOF_DSI3,
 	MUTEX_SOF_DP_INTF0,
 	MUTEX_SOF_DP_INTF1,
+	MUTEX_SOF_DVO0,
+	MUTEX_SOF_DVO1,
 	DDP_MUTEX_SOF_MAX,
 };
 
@@ -356,6 +465,18 @@ struct mtk_mutex_data {
 	const u16 mutex_mod1_reg;
 	const u16 mutex_sof_reg;
 	const bool no_clk;
+	/* the output (SOF) component also needs its module bit */
+	const bool need_sof_mod;
+	/* no GCE subsys covers the block: GCE writes it by physical address */
+	const bool cmdq_by_pa;
+	/*
+	 * power the block only between mtk_mutex_prepare() and _unprepare():
+	 * without runtime PM the device keeps its power domain on for good
+	 */
+	const bool runtime_pm;
+	/* a cross-system relay module, see mtk_mutex_add_cross_sys() */
+	const bool has_cross_sys_mod;
+	const u8 cross_sys_mod;
 };
 
 struct mtk_mutex_ctx {
@@ -718,6 +839,44 @@ static const u16 mt8188_mutex_sof[DDP_MUTEX_SOF_MAX] = {
 		MT8188_MUTEX_SOF_DP_INTF1 | MT8188_MUTEX_EOF_DP_INTF1,
 };
 
+static const u8 mt8189_mutex_mod[DDP_COMPONENT_ID_MAX] = {
+	[DDP_COMPONENT_OVL0] = MT8189_MUTEX_MOD_DISP_OVL0,
+	[DDP_COMPONENT_OVL1] = MT8189_MUTEX_MOD_DISP_OVL1,
+	[DDP_COMPONENT_RDMA0] = MT8189_MUTEX_MOD_DISP_RDMA0,
+	[DDP_COMPONENT_RDMA1] = MT8189_MUTEX_MOD_DISP_RDMA1,
+	[DDP_COMPONENT_COLOR0] = MT8189_MUTEX_MOD_DISP_COLOR0,
+	[DDP_COMPONENT_COLOR1] = MT8189_MUTEX_MOD_DISP_COLOR1,
+	[DDP_COMPONENT_CCORR] = MT8189_MUTEX_MOD_DISP_CCORR0,
+	[DDP_COMPONENT_CCORR1] = MT8189_MUTEX_MOD_DISP_CCORR1,
+	[DDP_COMPONENT_CCORR2] = MT8189_MUTEX_MOD_DISP_CCORR2,
+	[DDP_COMPONENT_CCORR3] = MT8189_MUTEX_MOD_DISP_CCORR3,
+	[DDP_COMPONENT_AAL0] = MT8189_MUTEX_MOD_DISP_AAL0,
+	[DDP_COMPONENT_AAL1] = MT8189_MUTEX_MOD_DISP_AAL1,
+	[DDP_COMPONENT_GAMMA] = MT8189_MUTEX_MOD_DISP_GAMMA0,
+	[DDP_COMPONENT_GAMMA1] = MT8189_MUTEX_MOD_DISP_GAMMA1,
+	[DDP_COMPONENT_DITHER0] = MT8189_MUTEX_MOD_DISP_DITHER0,
+	[DDP_COMPONENT_DITHER1] = MT8189_MUTEX_MOD_DISP_DITHER1,
+	[DDP_COMPONENT_MERGE0] = MT8189_MUTEX_MOD_DISP_VPP_MERGE0,
+	[DDP_COMPONENT_DSC0] = MT8189_MUTEX_MOD_DISP_DSC_WRAP0_CORE0,
+	[DDP_COMPONENT_DVO0] = MT8189_MUTEX_MOD_DISP_DVO0,
+	[DDP_COMPONENT_DSI0] = MT8189_MUTEX_MOD_DISP_DSI0,
+	[DDP_COMPONENT_DVO1] = MT8189_MUTEX_MOD_DISP_DVO1,
+	[DDP_COMPONENT_DPI0] = MT8189_MUTEX_MOD_DISP_DPI0,
+	[DDP_COMPONENT_WDMA0] = MT8189_MUTEX_MOD_DISP_WDMA0,
+	[DDP_COMPONENT_PWM0] = MT8189_MUTEX_MOD_DISP_PWM0,
+};
+
+static const u16 mt8189_mutex_sof[DDP_MUTEX_SOF_MAX] = {
+	[MUTEX_SOF_SINGLE_MODE] = MUTEX_SOF_SINGLE_MODE,
+	[MUTEX_SOF_DSI0] =
+		MT8189_MUTEX_SOF_DSI0 | MT8189_MUTEX_EOF_DSI0,
+	[MUTEX_SOF_DVO0] =
+		MT8189_MUTEX_SOF_DVO | MT8189_MUTEX_EOF_DVO,
+	/* DVO1 feeds the DP transmitter and starts on its SOF */
+	[MUTEX_SOF_DVO1] =
+		MT8189_MUTEX_SOF_DPTX | MT8189_MUTEX_EOF_DPTX,
+};
+
 static const u16 mt8195_mutex_sof[DDP_MUTEX_SOF_MAX] = {
 	[MUTEX_SOF_SINGLE_MODE] = MUTEX_SOF_SINGLE_MODE,
 	[MUTEX_SOF_DSI0] = MT8195_MUTEX_SOF_DSI0 | MT8195_MUTEX_EOF_DSI0,
@@ -728,6 +887,44 @@ static const u16 mt8195_mutex_sof[DDP_MUTEX_SOF_MAX] = {
 		MT8195_MUTEX_SOF_DP_INTF0 | MT8195_MUTEX_EOF_DP_INTF0,
 	[MUTEX_SOF_DP_INTF1] =
 		MT8195_MUTEX_SOF_DP_INTF1 | MT8195_MUTEX_EOF_DP_INTF1,
+};
+
+static const u8 mt8196_mutex_mod[DDP_COMPONENT_ID_MAX] = {
+	[DDP_COMPONENT_OVL0_EXDMA2] = MT8196_MUTEX_MOD0_OVL_EXDMA2,
+	[DDP_COMPONENT_OVL0_EXDMA3] = MT8196_MUTEX_MOD0_OVL_EXDMA3,
+	[DDP_COMPONENT_OVL0_EXDMA4] = MT8196_MUTEX_MOD0_OVL_EXDMA4,
+	[DDP_COMPONENT_OVL0_EXDMA5] = MT8196_MUTEX_MOD0_OVL_EXDMA5,
+	[DDP_COMPONENT_OVL0_BLENDER1] = MT8196_MUTEX_MOD0_OVL_BLENDER1,
+	[DDP_COMPONENT_OVL0_BLENDER2] = MT8196_MUTEX_MOD0_OVL_BLENDER2,
+	[DDP_COMPONENT_OVL0_BLENDER3] = MT8196_MUTEX_MOD0_OVL_BLENDER3,
+	[DDP_COMPONENT_OVL0_BLENDER4] = MT8196_MUTEX_MOD0_OVL_BLENDER4,
+	[DDP_COMPONENT_OVL0_OUTPROC0] = MT8196_MUTEX_MOD0_OVL_OUTPROC0,
+	[DDP_COMPONENT_OVL0_DLO_ASYNC5] = MT8196_MUTEX_MOD1_OVL_DLO_ASYNC5,
+	[DDP_COMPONENT_DLI_ASYNC0] = MT8196_MUTEX_MOD0_DISP_DLI_ASYNC0,
+	[DDP_COMPONENT_DLO_ASYNC1] = MT8196_MUTEX_MOD1_DISP_DLO_ASYNC1,
+	[DDP_COMPONENT_DLI_ASYNC21] = MT8196_MUTEX_MOD0_DISP1_DLI_ASYNC21,
+	[DDP_COMPONENT_DVO0] = MT8196_MUTEX_MOD0_DISP1_DVO,
+	/* ext path, on its own mutex in each block */
+	[DDP_COMPONENT_OVL0_EXDMA6] = MT8196_MUTEX_MOD0_OVL_EXDMA6,
+	[DDP_COMPONENT_OVL0_EXDMA7] = MT8196_MUTEX_MOD0_OVL_EXDMA7,
+	[DDP_COMPONENT_OVL0_EXDMA8] = MT8196_MUTEX_MOD0_OVL_EXDMA8,
+	[DDP_COMPONENT_OVL0_EXDMA9] = MT8196_MUTEX_MOD0_OVL_EXDMA9,
+	[DDP_COMPONENT_OVL0_BLENDER5] = MT8196_MUTEX_MOD0_OVL_BLENDER5,
+	[DDP_COMPONENT_OVL0_BLENDER6] = MT8196_MUTEX_MOD0_OVL_BLENDER6,
+	[DDP_COMPONENT_OVL0_BLENDER7] = MT8196_MUTEX_MOD0_OVL_BLENDER7,
+	[DDP_COMPONENT_OVL0_BLENDER8] = MT8196_MUTEX_MOD0_OVL_BLENDER8,
+	[DDP_COMPONENT_OVL0_OUTPROC1] = MT8196_MUTEX_MOD0_OVL_OUTPROC1,
+	[DDP_COMPONENT_OVL0_DLO_ASYNC6] = MT8196_MUTEX_MOD1_OVL_DLO_ASYNC6,
+	[DDP_COMPONENT_DLI_ASYNC1] = MT8196_MUTEX_MOD0_DISP_DLI_ASYNC1,
+	[DDP_COMPONENT_DLO_ASYNC2] = MT8196_MUTEX_MOD1_DISP_DLO_ASYNC2,
+	[DDP_COMPONENT_DLI_ASYNC22] = MT8196_MUTEX_MOD0_DISP1_DLI_ASYNC22,
+	[DDP_COMPONENT_DP_INTF0] = MT8196_MUTEX_MOD0_DISP1_DP_INTF0,
+};
+
+static const u16 mt8196_mutex_sof[DDP_MUTEX_SOF_MAX] = {
+	[MUTEX_SOF_SINGLE_MODE] = MUTEX_SOF_SINGLE_MODE,
+	[MUTEX_SOF_DP_INTF0] = MT8196_MUTEX_SOF_DPI0 | MT8196_MUTEX_EOF_DPI0,
+	[MUTEX_SOF_DVO0] = MT8196_MUTEX_SOF_DVO0 | MT8196_MUTEX_EOF_DVO0,
 };
 
 static const struct mtk_mutex_data mt2701_mutex_driver_data = {
@@ -801,7 +998,52 @@ static const struct mtk_mutex_data mt8188_mutex_driver_data = {
 	.mutex_sof = mt8188_mutex_sof,
 	.mutex_mod_reg = MT8183_MUTEX0_MOD0,
 	.mutex_mod1_reg = MT8183_MUTEX0_MOD1,
+	.mutex_sof_reg = MT8183_MUTEX0_SOF0,	.has_cross_sys_mod = true,
+	.cross_sys_mod = MT8188_MUTEX_MOD_VDO1_TO_VDO0_RELAY,
+};
+
+/* MT8189 MDP mutex (mdpsys), the MediaTek AIoT mtk-v6.6 table */
+static const u8 mt8189_mdp_mutex_table_mod[MUTEX_MOD_IDX_MAX] = {
+	[MUTEX_MOD_IDX_MDP_RDMA0] = MT8189_MUTEX_MOD_MDP_RDMA0,
+	[MUTEX_MOD_IDX_MDP_RDMA1] = MT8189_MUTEX_MOD_MDP_RDMA1,
+	[MUTEX_MOD_IDX_MDP_RDMA2] = MT8189_MUTEX_MOD_MDP_RSZ2,
+	[MUTEX_MOD_IDX_MDP_RDMA3] = MT8189_MUTEX_MOD_MDP_RSZ3,
+	[MUTEX_MOD_IDX_MDP_HDR0] = MT8189_MUTEX_MOD_MDP_HDR0,
+	[MUTEX_MOD_IDX_MDP_HDR1] = MT8189_MUTEX_MOD_MDP_HDR1,
+	[MUTEX_MOD_IDX_MDP_AAL0] = MT8189_MUTEX_MOD_MDP_AAL0,
+	[MUTEX_MOD_IDX_MDP_AAL1] = MT8189_MUTEX_MOD_MDP_AAL1,
+	[MUTEX_MOD_IDX_MDP_RSZ0] = MT8189_MUTEX_MOD_MDP_RSZ0,
+	[MUTEX_MOD_IDX_MDP_RSZ1] = MT8189_MUTEX_MOD_MDP_RSZ1,
+	[MUTEX_MOD_IDX_MDP_RSZ2] = MT8189_MUTEX_MOD_MDP_RSZ2,
+	[MUTEX_MOD_IDX_MDP_RSZ3] = MT8189_MUTEX_MOD_MDP_RSZ3,
+	[MUTEX_MOD_IDX_MDP_TDSHP0] = MT8189_MUTEX_MOD_MDP_TDSHP0,
+	[MUTEX_MOD_IDX_MDP_TDSHP1] = MT8189_MUTEX_MOD_MDP_TDSHP1,
+	[MUTEX_MOD_IDX_MDP_COLOR0] = MT8189_MUTEX_MOD_MDP_COLOR0,
+	[MUTEX_MOD_IDX_MDP_COLOR1] = MT8189_MUTEX_MOD_MDP_COLOR1,
+	[MUTEX_MOD_IDX_MDP_WROT0] = MT8189_MUTEX_MOD_MDP_WROT0,
+	[MUTEX_MOD_IDX_MDP_WROT1] = MT8189_MUTEX_MOD_MDP_WROT1,
+	[MUTEX_MOD_IDX_MDP_WROT2] = MT8189_MUTEX_MOD_MDP_WROT2,
+	[MUTEX_MOD_IDX_MDP_WROT3] = MT8189_MUTEX_MOD_MDP_WROT3,
+};
+
+static const struct mtk_mutex_data mt8189_mdp_mutex_driver_data = {
+	.mutex_sof = mt8189_mutex_sof,
+	.mutex_mod_reg = MT8183_MUTEX0_MOD0,
+	.mutex_mod1_reg = MT8183_MUTEX0_MOD1,
 	.mutex_sof_reg = MT8183_MUTEX0_SOF0,
+	.mutex_table_mod = mt8189_mdp_mutex_table_mod,
+	.cmdq_by_pa = true,
+	.runtime_pm = true,
+};
+
+/* MT8189 uses the MT8183 register offsets (MOD0 0x30, MOD1 0x34, SOF 0x2c) */
+static const struct mtk_mutex_data mt8189_mutex_driver_data = {
+	.mutex_mod = mt8189_mutex_mod,
+	.mutex_sof = mt8189_mutex_sof,
+	.mutex_mod_reg = MT8183_MUTEX0_MOD0,
+	.mutex_mod1_reg = MT8183_MUTEX0_MOD1,
+	.mutex_sof_reg = MT8183_MUTEX0_SOF0,
+	.need_sof_mod = true,
 };
 
 static const struct mtk_mutex_data mt8188_vpp_mutex_driver_data = {
@@ -836,6 +1078,16 @@ static const struct mtk_mutex_data mt8195_vpp_mutex_driver_data = {
 	.mutex_table_mod = mt8195_mutex_table_mod,
 };
 
+/* The output component also needs its module bit (ChromeOS need_sof_mod) */
+static const struct mtk_mutex_data mt8196_mutex_driver_data = {
+	.mutex_mod = mt8196_mutex_mod,
+	.mutex_sof = mt8196_mutex_sof,
+	.mutex_mod_reg = MT8196_MUTEX0_MOD0,
+	.mutex_mod1_reg = MT8196_MUTEX0_MOD1,
+	.mutex_sof_reg = MT8196_MUTEX0_SOF0,
+	.need_sof_mod = true,
+};
+
 static const struct mtk_mutex_data mt8365_mutex_driver_data = {
 	.mutex_mod = mt8365_mutex_mod,
 	.mutex_sof = mt8183_mutex_sof,
@@ -845,12 +1097,17 @@ static const struct mtk_mutex_data mt8365_mutex_driver_data = {
 	.no_clk = true,
 };
 
+/*
+ * Any free mutex, taken from the top: the low ids belong to the display
+ * crtcs, whose CMDQ events are tied to the mutex id (mtk_mutex_get_id()),
+ * so a caller that does not care must not take them first.
+ */
 struct mtk_mutex *mtk_mutex_get(struct device *dev)
 {
 	struct mtk_mutex_ctx *mtx = dev_get_drvdata(dev);
 	int i;
 
-	for (i = 0; i < MTK_MUTEX_MAX_HANDLES; i++)
+	for (i = MTK_MUTEX_MAX_HANDLES - 1; i >= 0; i--)
 		if (!mtx->mutex[i].claimed) {
 			mtx->mutex[i].claimed = true;
 			return &mtx->mutex[i];
@@ -859,6 +1116,19 @@ struct mtk_mutex *mtk_mutex_get(struct device *dev)
 	return ERR_PTR(-EBUSY);
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_get);
+
+/* One particular mutex, for a caller whose hardware events name it. */
+struct mtk_mutex *mtk_mutex_get_id(struct device *dev, unsigned int id)
+{
+	struct mtk_mutex_ctx *mtx = dev_get_drvdata(dev);
+
+	if (id >= MTK_MUTEX_MAX_HANDLES || mtx->mutex[id].claimed)
+		return ERR_PTR(-EBUSY);
+
+	mtx->mutex[id].claimed = true;
+	return &mtx->mutex[id];
+}
+EXPORT_SYMBOL_GPL(mtk_mutex_get_id);
 
 void mtk_mutex_put(struct mtk_mutex *mutex)
 {
@@ -875,7 +1145,19 @@ int mtk_mutex_prepare(struct mtk_mutex *mutex)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
-	return clk_prepare_enable(mtx->clk);
+	int ret;
+
+	if (mtx->data->runtime_pm) {
+		ret = pm_runtime_resume_and_get(mtx->dev);
+		if (ret < 0)
+			return ret;
+	}
+
+	ret = clk_prepare_enable(mtx->clk);
+	if (ret && mtx->data->runtime_pm)
+		pm_runtime_put(mtx->dev);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_prepare);
 
@@ -884,8 +1166,59 @@ void mtk_mutex_unprepare(struct mtk_mutex *mutex)
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
 						 mutex[mutex->id]);
 	clk_disable_unprepare(mtx->clk);
+	if (mtx->data->runtime_pm)
+		pm_runtime_put(mtx->dev);
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_unprepare);
+
+/* The SOF source an output component drives, DDP_MUTEX_SOF_MAX for others */
+static unsigned int mtk_mutex_comp_sof_id(enum mtk_ddp_comp_id id)
+{
+	switch (id) {
+	case DDP_COMPONENT_DSI0:
+		return MUTEX_SOF_DSI0;
+	case DDP_COMPONENT_DSI1:
+		return MUTEX_SOF_DSI0;
+	case DDP_COMPONENT_DSI2:
+		return MUTEX_SOF_DSI2;
+	case DDP_COMPONENT_DSI3:
+		return MUTEX_SOF_DSI3;
+	case DDP_COMPONENT_DPI0:
+		return MUTEX_SOF_DPI0;
+	case DDP_COMPONENT_DPI1:
+		return MUTEX_SOF_DPI1;
+	case DDP_COMPONENT_DP_INTF0:
+		return MUTEX_SOF_DP_INTF0;
+	case DDP_COMPONENT_DP_INTF1:
+		return MUTEX_SOF_DP_INTF1;
+	case DDP_COMPONENT_DVO0:
+		return MUTEX_SOF_DVO0;
+	case DDP_COMPONENT_DVO1:
+		return MUTEX_SOF_DVO1;
+	default:
+		return DDP_MUTEX_SOF_MAX;
+	}
+}
+
+/*
+ * Start this mutex on the SOF of output component @id without adding @id to
+ * it: for a path that spans several mutex blocks (MT8196), the blocks
+ * upstream of the output all follow its SOF. Any other @id selects single
+ * mode.
+ */
+void mtk_mutex_write_comp_sof(struct mtk_mutex *mutex, enum mtk_ddp_comp_id id)
+{
+	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+						 mutex[mutex->id]);
+	unsigned int sof_id = mtk_mutex_comp_sof_id(id);
+
+	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+
+	writel_relaxed(sof_id == DDP_MUTEX_SOF_MAX ? MUTEX_SOF_SINGLE_MODE :
+		       mtx->data->mutex_sof[sof_id],
+		       mtx->regs + DISP_REG_MUTEX_SOF(mtx->data->mutex_sof_reg, mutex->id));
+}
+EXPORT_SYMBOL_GPL(mtk_mutex_write_comp_sof);
 
 void mtk_mutex_add_comp(struct mtk_mutex *mutex,
 			enum mtk_ddp_comp_id id)
@@ -898,39 +1231,18 @@ void mtk_mutex_add_comp(struct mtk_mutex *mutex,
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
 
-	switch (id) {
-	case DDP_COMPONENT_DSI0:
-		sof_id = MUTEX_SOF_DSI0;
-		break;
-	case DDP_COMPONENT_DSI1:
-		sof_id = MUTEX_SOF_DSI0;
-		break;
-	case DDP_COMPONENT_DSI2:
-		sof_id = MUTEX_SOF_DSI2;
-		break;
-	case DDP_COMPONENT_DSI3:
-		sof_id = MUTEX_SOF_DSI3;
-		break;
-	case DDP_COMPONENT_DPI0:
-		sof_id = MUTEX_SOF_DPI0;
-		break;
-	case DDP_COMPONENT_DPI1:
-		sof_id = MUTEX_SOF_DPI1;
-		break;
-	case DDP_COMPONENT_DP_INTF0:
-		sof_id = MUTEX_SOF_DP_INTF0;
-		break;
-	case DDP_COMPONENT_DP_INTF1:
-		sof_id = MUTEX_SOF_DP_INTF1;
-		break;
-	default:
+	sof_id = mtk_mutex_comp_sof_id(id);
+
+	if (sof_id == DDP_MUTEX_SOF_MAX || mtx->data->need_sof_mod) {
 		offset = DISP_REG_MUTEX_MOD(mtx, mtx->data->mutex_mod[id], mutex->id);
 		mod_id = mtx->data->mutex_mod[id] % 32;
 		reg = readl_relaxed(mtx->regs + offset);
 		reg |= BIT(mod_id);
 		writel_relaxed(reg, mtx->regs + offset);
-		return;
 	}
+
+	if (sof_id == DDP_MUTEX_SOF_MAX)
+		return;
 
 	writel_relaxed(mtx->data->mutex_sof[sof_id],
 		       mtx->regs +
@@ -958,10 +1270,19 @@ void mtk_mutex_remove_comp(struct mtk_mutex *mutex,
 	case DDP_COMPONENT_DPI1:
 	case DDP_COMPONENT_DP_INTF0:
 	case DDP_COMPONENT_DP_INTF1:
+	case DDP_COMPONENT_DVO0:
+	case DDP_COMPONENT_DVO1:
 		writel_relaxed(MUTEX_SOF_SINGLE_MODE,
 			       mtx->regs +
 			       DISP_REG_MUTEX_SOF(mtx->data->mutex_sof_reg,
 						  mutex->id));
+		if (!mtx->data->need_sof_mod)
+			break;
+		offset = DISP_REG_MUTEX_MOD(mtx, mtx->data->mutex_mod[id], mutex->id);
+		mod_id = mtx->data->mutex_mod[id] % 32;
+		reg = readl_relaxed(mtx->regs + offset);
+		reg &= ~BIT(mod_id);
+		writel_relaxed(reg, mtx->regs + offset);
 		break;
 	default:
 		offset = DISP_REG_MUTEX_MOD(mtx, mtx->data->mutex_mod[id], mutex->id);
@@ -973,6 +1294,43 @@ void mtk_mutex_remove_comp(struct mtk_mutex *mutex,
 	}
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_remove_comp);
+
+static int mtk_mutex_update_cross_sys(struct mtk_mutex *mutex, bool add)
+{
+	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
+						 mutex[mutex->id]);
+	unsigned int offset, reg;
+
+	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+
+	if (!mtx->data->has_cross_sys_mod)
+		return -EOPNOTSUPP;
+	offset = DISP_REG_MUTEX_MOD(mtx, mtx->data->cross_sys_mod, mutex->id);
+	reg = readl_relaxed(mtx->regs + offset);
+	if (add)
+		reg |= BIT(mtx->data->cross_sys_mod % 32);
+	else
+		reg &= ~BIT(mtx->data->cross_sys_mod % 32);
+	writel_relaxed(reg, mtx->regs + offset);
+	return 0;
+}
+
+/*
+ * Put the relay of a path from one display system into another in @mutex:
+ * both systems' mutexes carry it, each on its own side of the path. It has
+ * no DDP component, so mtk_mutex_add_comp() cannot name it.
+ */
+int mtk_mutex_add_cross_sys(struct mtk_mutex *mutex)
+{
+	return mtk_mutex_update_cross_sys(mutex, true);
+}
+EXPORT_SYMBOL_GPL(mtk_mutex_add_cross_sys);
+
+int mtk_mutex_remove_cross_sys(struct mtk_mutex *mutex)
+{
+	return mtk_mutex_update_cross_sys(mutex, false);
+}
+EXPORT_SYMBOL_GPL(mtk_mutex_remove_cross_sys);
 
 void mtk_mutex_enable(struct mtk_mutex *mutex)
 {
@@ -993,6 +1351,11 @@ int mtk_mutex_enable_by_cmdq(struct mtk_mutex *mutex, void *pkt)
 	dma_addr_t en_addr = mtx->addr + DISP_REG_MUTEX_EN(mutex->id);
 
 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+
+	if (mtx->data->cmdq_by_pa)
+		/* the low half comes from the offset argument: pass the full address */
+		return cmdq_pkt_write_pa(cmdq_pkt, CMDQ_SUBSYS_INVALID, mtx->addr,
+					 mtx->addr + DISP_REG_MUTEX_EN(mutex->id), 1);
 
 	if (!mtx->cmdq_reg.size) {
 		dev_err(mtx->dev, "mediatek,gce-client-reg hasn't been set");
@@ -1101,6 +1464,7 @@ static int mtk_mutex_probe(struct platform_device *pdev)
 	mtx = devm_kzalloc_obj(dev, *mtx);
 	if (!mtx)
 		return -ENOMEM;
+	mtx->dev = dev;
 
 	for (i = 0; i < MTK_MUTEX_MAX_HANDLES; i++)
 		mtx->mutex[i].id = i;
@@ -1127,6 +1491,12 @@ static int mtk_mutex_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, mtx);
 
+	if (mtx->data->runtime_pm) {
+		ret = devm_pm_runtime_enable(dev);
+		if (ret)
+			return ret;
+	}
+
 	return 0;
 }
 
@@ -1140,9 +1510,12 @@ static const struct of_device_id mutex_driver_dt_match[] = {
 	{ .compatible = "mediatek,mt8186-disp-mutex", .data = &mt8186_mutex_driver_data },
 	{ .compatible = "mediatek,mt8186-mdp3-mutex", .data = &mt8186_mdp_mutex_driver_data },
 	{ .compatible = "mediatek,mt8188-disp-mutex", .data = &mt8188_mutex_driver_data },
+	{ .compatible = "mediatek,mt8189-disp-mutex", .data = &mt8189_mutex_driver_data },
+	{ .compatible = "mediatek,mt8189-mdp-mutex",  .data = &mt8189_mdp_mutex_driver_data },
 	{ .compatible = "mediatek,mt8188-vpp-mutex",  .data = &mt8188_vpp_mutex_driver_data },
 	{ .compatible = "mediatek,mt8192-disp-mutex", .data = &mt8192_mutex_driver_data },
 	{ .compatible = "mediatek,mt8195-disp-mutex", .data = &mt8195_mutex_driver_data },
+	{ .compatible = "mediatek,mt8196-disp-mutex", .data = &mt8196_mutex_driver_data },
 	{ .compatible = "mediatek,mt8195-vpp-mutex",  .data = &mt8195_vpp_mutex_driver_data },
 	{ .compatible = "mediatek,mt8365-disp-mutex", .data = &mt8365_mutex_driver_data },
 	{ /* sentinel */ },

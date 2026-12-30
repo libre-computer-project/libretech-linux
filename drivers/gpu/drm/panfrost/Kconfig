@@ -9,6 +9,7 @@ config DRM_PANFROST
 	select DRM_SCHED
 	select IOMMU_SUPPORT
 	select IOMMU_IO_PGTABLE_LPAE
+	select ARM64_PMEM if ARM64	# CPU cache maintenance on a coherent GPU
 	select DRM_GEM_SHMEM_HELPER
 	select PM_DEVFREQ
 	select DEVFREQ_GOV_SIMPLE_ONDEMAND

@@ -111,7 +111,12 @@ static irqreturn_t adctm5_gen3_isr_thread(int irq, void *dev_id)
 {
 	struct adc_tm5_gen3_chip *adc_tm5 = dev_id;
 	u8 tm_status[2];
+	irqreturn_t irqret;
 	int sdam_index;
+
+	irqret = adctm5_gen3_isr(irq, dev_id);
+	if (irqret != IRQ_WAKE_THREAD)
+		return irqret;
 
 	sdam_index = get_sdam_from_irq(adc_tm5, irq);
 	if (sdam_index < 0)
@@ -405,7 +410,7 @@ static int adc_tm5_probe(struct auxiliary_device *aux_dev,
 
 		ret = devm_request_threaded_irq(dev,
 						adc_tm5->dev_data->base[i].irq,
-						adctm5_gen3_isr,
+						NULL,
 						adctm5_gen3_isr_thread,
 						irq_flags,
 						adc_tm5->dev_data->base[i].irq_name,

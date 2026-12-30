@@ -73,8 +73,8 @@ static bool iio_dmaengine_buffer_has_active_cyclic(struct dmaengine_buffer *dmae
 	return false;
 }
 
-static int iio_dmaengine_buffer_submit_block(struct iio_dma_buffer_queue *queue,
-					     struct iio_dma_buffer_block *block)
+int iio_dmaengine_buffer_submit_block(struct iio_dma_buffer_queue *queue,
+				      struct iio_dma_buffer_block *block)
 {
 	struct dmaengine_buffer *dmaengine_buffer =
 		iio_buffer_to_dmaengine_buffer(&queue->buffer);
@@ -175,8 +175,9 @@ static int iio_dmaengine_buffer_submit_block(struct iio_dma_buffer_queue *queue,
 
 	return 0;
 }
+EXPORT_SYMBOL_NS_GPL(iio_dmaengine_buffer_submit_block, "IIO_DMAENGINE_BUFFER");
 
-static void iio_dmaengine_buffer_abort(struct iio_dma_buffer_queue *queue)
+void iio_dmaengine_buffer_abort(struct iio_dma_buffer_queue *queue)
 {
 	struct dmaengine_buffer *dmaengine_buffer =
 		iio_buffer_to_dmaengine_buffer(&queue->buffer);
@@ -184,6 +185,7 @@ static void iio_dmaengine_buffer_abort(struct iio_dma_buffer_queue *queue)
 	dmaengine_terminate_sync(dmaengine_buffer->chan);
 	iio_dma_buffer_block_list_abort(queue, &dmaengine_buffer->active);
 }
+EXPORT_SYMBOL_NS_GPL(iio_dmaengine_buffer_abort, "IIO_DMAENGINE_BUFFER");
 
 static void iio_dmaengine_buffer_release(struct iio_buffer *buf)
 {
@@ -455,6 +457,74 @@ int devm_iio_dmaengine_buffer_setup_with_handle(struct device *dev,
 					buffer);
 }
 EXPORT_SYMBOL_NS_GPL(devm_iio_dmaengine_buffer_setup_with_handle,
+		     "IIO_DMAENGINE_BUFFER");
+
+/**
+ * iio_dmaengine_buffer_setup_with_ops() - Setup a DMA buffer with custom ops
+ * @dev: DMA channel consumer device
+ * @indio_dev: IIO device to which to attach this buffer.
+ * @channel: DMA channel name, typically "rx" or "tx".
+ * @dir: Direction of buffer (in or out)
+ * @ops: custom DMA buffer callbacks, or NULL for the default ops
+ * @driver_data: opaque pointer stored on the queue for use by @ops callbacks
+ *
+ * Like iio_dmaengine_buffer_setup_ext() but lets the caller override the
+ * DMA buffer submit/abort callbacks and attach private data (used e.g. by
+ * the AXI-DDS DAC path to program the PL DDR FIFO before each transfer).
+ *
+ * Once done using the buffer iio_dmaengine_buffer_teardown() should be used to
+ * release it.
+ */
+struct iio_buffer *
+iio_dmaengine_buffer_setup_with_ops(struct device *dev,
+				    struct iio_dev *indio_dev,
+				    const char *channel,
+				    enum iio_buffer_direction dir,
+				    const struct iio_dma_buffer_ops *ops,
+				    void *driver_data)
+{
+	struct dmaengine_buffer *dmaengine_buffer;
+	struct dma_chan *chan;
+	struct iio_buffer *buffer;
+
+	chan = dma_request_chan(dev, channel);
+	if (IS_ERR(chan))
+		return ERR_CAST(chan);
+
+	buffer = __iio_dmaengine_buffer_setup_ext(indio_dev, chan, dir);
+	if (IS_ERR(buffer)) {
+		dma_release_channel(chan);
+		return buffer;
+	}
+
+	if (ops) {
+		dmaengine_buffer = iio_buffer_to_dmaengine_buffer(buffer);
+		dmaengine_buffer->queue.ops = ops;
+		dmaengine_buffer->queue.driver_data = driver_data;
+	}
+
+	return buffer;
+}
+EXPORT_SYMBOL_NS_GPL(iio_dmaengine_buffer_setup_with_ops, "IIO_DMAENGINE_BUFFER");
+
+int devm_iio_dmaengine_buffer_setup_with_ops(struct device *dev,
+					     struct iio_dev *indio_dev,
+					     const char *channel,
+					     enum iio_buffer_direction dir,
+					     const struct iio_dma_buffer_ops *ops,
+					     void *driver_data)
+{
+	struct iio_buffer *buffer;
+
+	buffer = iio_dmaengine_buffer_setup_with_ops(dev, indio_dev, channel,
+						     dir, ops, driver_data);
+	if (IS_ERR(buffer))
+		return PTR_ERR(buffer);
+
+	return devm_add_action_or_reset(dev, devm_iio_dmaengine_buffer_teardown,
+					buffer);
+}
+EXPORT_SYMBOL_NS_GPL(devm_iio_dmaengine_buffer_setup_with_ops,
 		     "IIO_DMAENGINE_BUFFER");
 
 MODULE_AUTHOR("Lars-Peter Clausen <lars@metafoo.de>");

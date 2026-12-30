@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config VIDEO_MESON_A9_TAHOETEST
+	tristate "Amlogic A9 encoder unit tests (debug only)"
+	depends on ARCH_MESON && HAS_DMA && HAS_IOMEM && OF && PM
+	depends on m
+	help
+	  One-time tests for board bring-up. When the module is loaded, the
+	  input unit of the Tahoe video encoder (A311Y3) scales three small
+	  pictures from memory to memory, and the intra search gets a fourth.
+	  The module compares what they write with what is right. No firmware
+	  runs and nothing is encoded. It is not a video driver.
+
+	  The module will be called a9-tahoetest. If unsure, say N.

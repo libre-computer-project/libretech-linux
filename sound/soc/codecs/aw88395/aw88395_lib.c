@@ -680,6 +680,13 @@ static int aw_dev_load_cfg_by_hdr(struct aw_device *aw_dev,
 	}
 
 	switch (aw_dev->prof_data_type) {
+	/*
+	 * A profile in separate raw REG / DSP_CFG / DSP_FW sections fills
+	 * the same three descriptors a MULTIPLE_BIN section does.
+	 */
+	case ACF_SEC_TYPE_REG:
+	case ACF_SEC_TYPE_DSP_CFG:
+	case ACF_SEC_TYPE_DSP_FW:
 	case ACF_SEC_TYPE_MULTIPLE_BIN:
 		ret = aw_dev_cfg_get_multiple_valid_prof(aw_dev, all_prof_info);
 		break;

@@ -1382,6 +1382,16 @@ S:	Maintained
 F:	arch/arm64/boot/dts/amd/amd-seattle-xgbe*.dtsi
 F:	drivers/net/ethernet/amd/xgbe/
 
+AMLOGIC ADLA NPU DRIVER
+M:	Da Xue <da@libre.computer>
+L:	dri-devel@lists.freedesktop.org
+L:	linux-amlogic@lists.infradead.org
+S:	Maintained
+F:	Documentation/accel/adla/
+F:	Documentation/devicetree/bindings/npu/amlogic,a9-adla.yaml
+F:	drivers/accel/adla/
+F:	include/uapi/drm/adla_accel.h
+
 AMLOGIC BLUETOOTH DRIVER
 M:	Yang Li <yang.li@amlogic.com>
 L:	linux-bluetooth@vger.kernel.org
@@ -2660,6 +2670,7 @@ L:	linux-amlogic@lists.infradead.org
 S:	Maintained
 W:	http://linux-meson.com/
 F:	Documentation/devicetree/bindings/phy/amlogic*
+F:	Documentation/devicetree/bindings/soc/amlogic/amlogic,gxl-ddr-pub-mon.yaml
 F:	arch/arm/boot/dts/amlogic/
 F:	arch/arm/mach-meson/
 F:	arch/arm64/boot/dts/amlogic/
@@ -13459,6 +13470,13 @@ S:	Supported
 F:	drivers/infiniband/hw/irdma/
 F:	include/uapi/rdma/irdma-abi.h
 
+INTEL GAUSSIAN & NEURAL ACCELERATOR (GNA)
+M:	Maciej Kwapulinski <maciej.kwapulinski@linux.intel.com>
+S:	Maintained
+F:	Documentation/accel/gna.rst
+F:	drivers/accel/gna/
+F:	include/uapi/drm/gna_drm.h
+
 INTEL GPIO DRIVERS
 M:	Andy Shevchenko <andy@kernel.org>
 L:	linux-gpio@vger.kernel.org
@@ -17221,6 +17239,16 @@ S:	Maintained
 F:	Documentation/devicetree/bindings/i2c/mediatek,mt7621-i2c.yaml
 F:	drivers/i2c/busses/i2c-mt7621.c
 
+MEDIATEK MT8188 AIE DRIVER
+M:	Fish Wu <fish.wu@mediatek.com>
+M:	Bo Kong <bo.kong@mediatek.com>
+L:	linux-media@vger.kernel.org
+L:	linux-mediatek@lists.infradead.org (moderated for non-subscribers)
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/mediatek,mt8188-aie.yaml
+F:	drivers/media/platform/mediatek/aie/
+F:	include/uapi/linux/mtk_aie_v4l2_controls.h
+
 MEDIATEK MTMIPS CLOCK DRIVER
 M:	Sergio Paracuellos <sergio.paracuellos@gmail.com>
 S:	Maintained
@@ -18055,6 +18083,13 @@ F:	Documentation/devicetree/bindings/mtd/
 F:	drivers/mtd/
 F:	include/linux/mtd/
 F:	include/uapi/mtd/
+
+MEMSIC MMC5633 MAGNETOMETER DRIVER
+M:	Frank Li <Frank.li@nxp.com>
+L:	linux-iio@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/iio/magnetometer/memsic,mmc5633.yaml
+F:	drivers/iio/magnetometer/mmc5633.c
 
 MEMSIC MMC5983 MAGNETOMETER DRIVER
 M:	Vladislav Kulikov <vlad.kulikov.c@gmail.com>
@@ -24369,9 +24404,11 @@ F:	drivers/media/platform/rockchip/rkcif/
 
 ROCKCHIP CRYPTO DRIVERS
 M:	Corentin Labbe <clabbe@baylibre.com>
+M:	Dawid Olesinski <dawidro@gmail.com>
 L:	linux-crypto@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/crypto/rockchip,rk3288-crypto.yaml
+F:	Documentation/devicetree/bindings/crypto/rockchip,rk3588-crypto.yaml
 F:	drivers/crypto/rockchip/
 
 ROCKCHIP I2S TDM DRIVER

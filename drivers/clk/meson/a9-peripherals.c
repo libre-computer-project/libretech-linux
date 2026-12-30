@@ -86,8 +86,14 @@
 
 static const struct clk_parent_data a9_sys_pclk_parents = { .fw_name = "sys" };
 
+/*
+ * Some of these gates feed shared logic (sys_am_axi, sys_periph, sys_pio) and
+ * most have no consumer described yet. Leave what the bootloader enabled
+ * alone instead of gating it at late_initcall.
+ */
 #define A9_SYS_PCLK(_name, _reg, _bit) \
-	MESON_PCLK(a9_##_name, _reg, _bit, &a9_sys_pclk_parents, 0)
+	MESON_PCLK(a9_##_name, _reg, _bit, &a9_sys_pclk_parents, \
+		   CLK_IGNORE_UNUSED)
 
 static A9_SYS_PCLK(sys_am_axi,		SYS_CLK_EN0_REG0, 0);
 static A9_SYS_PCLK(sys_dos,		SYS_CLK_EN0_REG0, 1);
@@ -106,8 +112,8 @@ static A9_SYS_PCLK(sys_combo_dphy_apb,	SYS_CLK_EN0_REG0, 17);
 static A9_SYS_PCLK(sys_hdmirx_apb,	SYS_CLK_EN0_REG0, 18);
 static A9_SYS_PCLK(sys_hdmirx_pclk,	SYS_CLK_EN0_REG0, 19);
 static A9_SYS_PCLK(sys_mipi_dsi0_phy,	SYS_CLK_EN0_REG0, 20);
-static A9_SYS_PCLK(sys_can0,		SYS_CLK_EN0_REG0, 21);
-static A9_SYS_PCLK(sys_can1,		SYS_CLK_EN0_REG0, 22);
+static A9_SYS_PCLK(sys_can1,		SYS_CLK_EN0_REG0, 21);
+static A9_SYS_PCLK(sys_can0,		SYS_CLK_EN0_REG0, 22);
 static A9_SYS_PCLK(sys_sd_emmc_a,	SYS_CLK_EN0_REG0, 24);
 static A9_SYS_PCLK(sys_sd_emmc_b,	SYS_CLK_EN0_REG0, 25);
 static A9_SYS_PCLK(sys_sd_emmc_c,	SYS_CLK_EN0_REG0, 26);
@@ -132,6 +138,7 @@ static A9_SYS_PCLK(sys_csi_dig_clkin,	SYS_CLK_EN0_REG1, 18);
 static A9_SYS_PCLK(sys_cve,		SYS_CLK_EN0_REG1, 19);
 static A9_SYS_PCLK(sys_ge2d,		SYS_CLK_EN0_REG1, 20);
 static A9_SYS_PCLK(sys_spisg,		SYS_CLK_EN0_REG1, 21);
+static A9_SYS_PCLK(sys_u3drd_1,		SYS_CLK_EN0_REG1, 22);
 static A9_SYS_PCLK(sys_u2h,		SYS_CLK_EN0_REG1, 23);
 static A9_SYS_PCLK(sys_pcie_mac_a,	SYS_CLK_EN0_REG1, 24);
 static A9_SYS_PCLK(sys_u3drd_a,		SYS_CLK_EN0_REG1, 25);
@@ -198,31 +205,31 @@ static const struct clk_parent_data a9_pwm_parents[] = {
 	{ .fw_name = "fdiv3", }
 };
 
-static A9_COMP_SEL(pwm_h, PWM_CLK_H_CTRL, 9, 0x7, a9_pwm_parents, NULL);
+static A9_COMP_SEL(pwm_h, PWM_CLK_H_CTRL, 9, 0x3, a9_pwm_parents, NULL);
 static A9_COMP_DIV(pwm_h, PWM_CLK_H_CTRL, 0, 8);
 static A9_COMP_GATE(pwm_h, PWM_CLK_H_CTRL, 8, 0);
 
-static A9_COMP_SEL(pwm_i, PWM_CLK_I_CTRL, 9, 0x7, a9_pwm_parents, NULL);
+static A9_COMP_SEL(pwm_i, PWM_CLK_I_CTRL, 9, 0x3, a9_pwm_parents, NULL);
 static A9_COMP_DIV(pwm_i, PWM_CLK_I_CTRL, 0, 8);
 static A9_COMP_GATE(pwm_i, PWM_CLK_I_CTRL, 8, 0);
 
-static A9_COMP_SEL(pwm_j, PWM_CLK_J_CTRL, 9, 0x7, a9_pwm_parents, NULL);
+static A9_COMP_SEL(pwm_j, PWM_CLK_J_CTRL, 9, 0x3, a9_pwm_parents, NULL);
 static A9_COMP_DIV(pwm_j, PWM_CLK_J_CTRL, 0, 8);
 static A9_COMP_GATE(pwm_j, PWM_CLK_J_CTRL, 8, 0);
 
-static A9_COMP_SEL(pwm_k, PWM_CLK_K_CTRL, 9, 0x7, a9_pwm_parents, NULL);
+static A9_COMP_SEL(pwm_k, PWM_CLK_K_CTRL, 9, 0x3, a9_pwm_parents, NULL);
 static A9_COMP_DIV(pwm_k, PWM_CLK_K_CTRL, 0, 8);
 static A9_COMP_GATE(pwm_k, PWM_CLK_K_CTRL, 8, 0);
 
-static A9_COMP_SEL(pwm_l, PWM_CLK_L_CTRL, 9, 0x7, a9_pwm_parents, NULL);
+static A9_COMP_SEL(pwm_l, PWM_CLK_L_CTRL, 9, 0x3, a9_pwm_parents, NULL);
 static A9_COMP_DIV(pwm_l, PWM_CLK_L_CTRL, 0, 8);
 static A9_COMP_GATE(pwm_l, PWM_CLK_L_CTRL, 8, 0);
 
-static A9_COMP_SEL(pwm_m, PWM_CLK_M_CTRL, 9, 0x7, a9_pwm_parents, NULL);
+static A9_COMP_SEL(pwm_m, PWM_CLK_M_CTRL, 9, 0x3, a9_pwm_parents, NULL);
 static A9_COMP_DIV(pwm_m, PWM_CLK_M_CTRL, 0, 8);
 static A9_COMP_GATE(pwm_m, PWM_CLK_M_CTRL, 8, 0);
 
-static A9_COMP_SEL(pwm_n, PWM_CLK_N_CTRL, 9, 0x7, a9_pwm_parents, NULL);
+static A9_COMP_SEL(pwm_n, PWM_CLK_N_CTRL, 9, 0x3, a9_pwm_parents, NULL);
 static A9_COMP_DIV(pwm_n, PWM_CLK_N_CTRL, 0, 8);
 static A9_COMP_GATE(pwm_n, PWM_CLK_N_CTRL, 8, 0);
 
@@ -254,7 +261,7 @@ static const struct clk_parent_data a9_saradc_parents[] = {
 	{ .fw_name = "sys", }
 };
 
-static A9_COMP_SEL(saradc, SAR_CLK_CTRL, 9, 0x7, a9_saradc_parents, NULL);
+static A9_COMP_SEL(saradc, SAR_CLK_CTRL, 9, 0x3, a9_saradc_parents, NULL);
 static A9_COMP_DIV(saradc, SAR_CLK_CTRL, 0, 8);
 static A9_COMP_GATE(saradc, SAR_CLK_CTRL, 8, 0);
 
@@ -371,7 +378,7 @@ static const struct clk_parent_data a9_sc_parents[] = {
 	{ .fw_name = "xtal", }
 };
 
-static A9_COMP_SEL(sc_pre, SC_CLK_CTRL, 9, 0x7, a9_sc_parents, NULL);
+static A9_COMP_SEL(sc_pre, SC_CLK_CTRL, 9, 0x3, a9_sc_parents, NULL);
 static A9_COMP_DIV(sc_pre, SC_CLK_CTRL, 0, 8);
 static A9_COMP_GATE(sc_pre, SC_CLK_CTRL, 8, 0);
 
@@ -399,7 +406,7 @@ static const struct clk_parent_data a9_dptx_apb2_parents[] = {
 	{ .fw_name = "fdiv5", }
 };
 
-static A9_COMP_SEL(dptx_apb2, DPTX_CLK_CTRL, 9, 0x7, a9_dptx_apb2_parents, NULL);
+static A9_COMP_SEL(dptx_apb2, DPTX_CLK_CTRL, 9, 0x3, a9_dptx_apb2_parents, NULL);
 static A9_COMP_DIV(dptx_apb2, DPTX_CLK_CTRL, 0, 7);
 static A9_COMP_GATE(dptx_apb2, DPTX_CLK_CTRL, 8, 0);
 
@@ -410,7 +417,7 @@ static const struct clk_parent_data a9_dptx_aud_parents[] = {
 	{ .fw_name = "fdiv4", }
 };
 
-static A9_COMP_SEL(dptx_aud, DPTX_CLK_CTRL, 25, 0x7, a9_dptx_aud_parents, NULL);
+static A9_COMP_SEL(dptx_aud, DPTX_CLK_CTRL, 25, 0x3, a9_dptx_aud_parents, NULL);
 static A9_COMP_DIV(dptx_aud, DPTX_CLK_CTRL, 16, 7);
 static A9_COMP_GATE(dptx_aud, DPTX_CLK_CTRL, 24, 0);
 
@@ -518,7 +525,7 @@ static A9_COMP_GATE(glb, GLB_CLK_CTRL, 8, 0);
 
 static struct clk_regmap a9_usb_48m_dualdiv_in = {
 	.data = &(struct clk_regmap_gate_data) {
-		.offset = USB_CLK_CTRL,
+		.offset = USB_CLK_CTRL0,
 		.bit_idx = 31,
 	},
 	.hw.init = &(struct clk_init_data) {
@@ -561,7 +568,7 @@ static struct clk_regmap a9_usb_48m_dualdiv_div = {
 		.dual = {
 			.reg_off = USB_CLK_CTRL0,
 			.shift   = 28,
-			.width   = 1,
+			.width   = 2,
 		},
 		.table = a9_usb_48m_dualdiv_div_table,
 	},
@@ -585,8 +592,8 @@ static struct clk_regmap a9_usb_48m_dualdiv_sel = {
 		.name = "usb_48m_dualdiv_sel",
 		.ops = &clk_regmap_mux_ops,
 		.parent_hws = (const struct clk_hw *[]) {
-			&a9_usb_48m_dualdiv_in.hw,
 			&a9_usb_48m_dualdiv_div.hw,
+			&a9_usb_48m_dualdiv_in.hw,
 		},
 		.num_parents = 2,
 		.flags = CLK_SET_RATE_PARENT,
@@ -635,12 +642,12 @@ static const struct clk_parent_data a9_can_pe_parents[] = {
 	{ .fw_name = "fdiv5", }
 };
 
-static A9_COMP_SEL(can0_pe, CAN_CLK_CTRL, 9, 0x7, a9_can_pe_parents, a9_can_pe_parents_val_table);
-static A9_COMP_DIV(can0_pe, CAN_CLK_CTRL, 0, 7);
+static A9_COMP_SEL(can0_pe, CAN_CLK_CTRL, 9, 0x3, a9_can_pe_parents, a9_can_pe_parents_val_table);
+static A9_COMP_DIV(can0_pe, CAN_CLK_CTRL, 0, 8);
 static A9_COMP_GATE(can0_pe, CAN_CLK_CTRL, 8, 0);
 
-static A9_COMP_SEL(can1_pe, CAN_CLK_CTRL, 25, 0x7, a9_can_pe_parents, a9_can_pe_parents_val_table);
-static A9_COMP_DIV(can1_pe, CAN_CLK_CTRL, 16, 7);
+static A9_COMP_SEL(can1_pe, CAN_CLK_CTRL, 25, 0x3, a9_can_pe_parents, a9_can_pe_parents_val_table);
+static A9_COMP_DIV(can1_pe, CAN_CLK_CTRL, 16, 8);
 static A9_COMP_GATE(can1_pe, CAN_CLK_CTRL, 24, 0);
 
 static const struct clk_parent_data a9_can_filter_parents[] = {
@@ -651,11 +658,11 @@ static const struct clk_parent_data a9_can_filter_parents[] = {
 };
 
 static A9_COMP_SEL(can0_filter, CAN_CLK_CTRL1, 9, 0x7, a9_can_filter_parents, NULL);
-static A9_COMP_DIV(can0_filter, CAN_CLK_CTRL1, 0, 7);
+static A9_COMP_DIV(can0_filter, CAN_CLK_CTRL1, 0, 8);
 static A9_COMP_GATE(can0_filter, CAN_CLK_CTRL1, 8, 0);
 
-static A9_COMP_SEL(can1_filter, CAN_CLK_CTRL1, 25, 0x7, a9_can_filter_parents, NULL);
-static A9_COMP_DIV(can1_filter, CAN_CLK_CTRL1, 16, 7);
+static A9_COMP_SEL(can1_filter, CAN_CLK_CTRL1, 25, 0x3, a9_can_filter_parents, NULL);
+static A9_COMP_DIV(can1_filter, CAN_CLK_CTRL1, 16, 8);
 static A9_COMP_GATE(can1_filter, CAN_CLK_CTRL1, 24, 0);
 
 static const struct clk_parent_data a9_i3c_parents[] = {
@@ -1188,43 +1195,43 @@ static const struct clk_parent_data a9_hdmi_parents[] = {
 	{ .fw_name = "fdiv5", }
 };
 
-static A9_COMP_SEL(hdmitx_sys, HDMI_CLK_CTRL, 9, 0x7, a9_hdmi_parents, NULL);
+static A9_COMP_SEL(hdmitx_sys, HDMI_CLK_CTRL, 9, 0x3, a9_hdmi_parents, NULL);
 static A9_COMP_DIV(hdmitx_sys, HDMI_CLK_CTRL, 0, 7);
 static A9_COMP_GATE(hdmitx_sys, HDMI_CLK_CTRL, 8, 0);
 
-static A9_COMP_SEL(hdmitx_prif, HTX_CLK_CTRL, 9, 0x7, a9_hdmi_parents, NULL);
+static A9_COMP_SEL(hdmitx_prif, HTX_CLK_CTRL, 9, 0x3, a9_hdmi_parents, NULL);
 static A9_COMP_DIV(hdmitx_prif, HTX_CLK_CTRL, 0, 7);
 static A9_COMP_GATE(hdmitx_prif, HTX_CLK_CTRL, 8, 0);
 
-static A9_COMP_SEL(hdmitx_200m, HTX_CLK_CTRL, 25, 0x7, a9_hdmi_parents, NULL);
+static A9_COMP_SEL(hdmitx_200m, HTX_CLK_CTRL, 25, 0x3, a9_hdmi_parents, NULL);
 static A9_COMP_DIV(hdmitx_200m, HTX_CLK_CTRL, 16, 7);
 static A9_COMP_GATE(hdmitx_200m, HTX_CLK_CTRL, 24, 0);
 
-static A9_COMP_SEL(hdmitx_aud, HTX_CLK_CTRL1, 9, 0x7, a9_hdmi_parents, NULL);
+static A9_COMP_SEL(hdmitx_aud, HTX_CLK_CTRL1, 9, 0x3, a9_hdmi_parents, NULL);
 static A9_COMP_DIV(hdmitx_aud, HTX_CLK_CTRL1, 0, 7);
 static A9_COMP_GATE(hdmitx_aud, HTX_CLK_CTRL1, 8, 0);
 
-static A9_COMP_SEL(hdmirx_5m, HRX_CLK_CTRL, 9, 0x7, a9_hdmi_parents, NULL);
+static A9_COMP_SEL(hdmirx_5m, HRX_CLK_CTRL, 9, 0x3, a9_hdmi_parents, NULL);
 static A9_COMP_DIV(hdmirx_5m, HRX_CLK_CTRL, 0, 7);
 static A9_COMP_GATE(hdmirx_5m, HRX_CLK_CTRL, 8, 0);
 
-static A9_COMP_SEL(hdmirx_2m, HRX_CLK_CTRL, 25, 0x7, a9_hdmi_parents, NULL);
+static A9_COMP_SEL(hdmirx_2m, HRX_CLK_CTRL, 25, 0x3, a9_hdmi_parents, NULL);
 static A9_COMP_DIV(hdmirx_2m, HRX_CLK_CTRL, 16, 7);
 static A9_COMP_GATE(hdmirx_2m, HRX_CLK_CTRL, 24, 0);
 
-static A9_COMP_SEL(hdmirx_cfg, HRX_CLK_CTRL1, 9, 0x7, a9_hdmi_parents, NULL);
+static A9_COMP_SEL(hdmirx_cfg, HRX_CLK_CTRL1, 9, 0x3, a9_hdmi_parents, NULL);
 static A9_COMP_DIV(hdmirx_cfg, HRX_CLK_CTRL1, 0, 7);
 static A9_COMP_GATE(hdmirx_cfg, HRX_CLK_CTRL1, 8, 0);
 
-static A9_COMP_SEL(hdmirx_hdcp2x, HRX_CLK_CTRL1, 25, 0x7, a9_hdmi_parents, NULL);
+static A9_COMP_SEL(hdmirx_hdcp2x, HRX_CLK_CTRL1, 25, 0x3, a9_hdmi_parents, NULL);
 static A9_COMP_DIV(hdmirx_hdcp2x, HRX_CLK_CTRL1, 16, 7);
 static A9_COMP_GATE(hdmirx_hdcp2x, HRX_CLK_CTRL1, 24, 0);
 
-static A9_COMP_SEL(hdmirx_acr_ref, HRX_CLK_CTRL2, 25, 0x7, a9_hdmi_parents, NULL);
+static A9_COMP_SEL(hdmirx_acr_ref, HRX_CLK_CTRL2, 25, 0x3, a9_hdmi_parents, NULL);
 static A9_COMP_DIV(hdmirx_acr_ref, HRX_CLK_CTRL2, 16, 7);
 static A9_COMP_GATE(hdmirx_acr_ref, HRX_CLK_CTRL2, 24, 0);
 
-static A9_COMP_SEL(hdmirx_meter, HRX_CLK_CTRL3, 9, 0x7, a9_hdmi_parents, NULL);
+static A9_COMP_SEL(hdmirx_meter, HRX_CLK_CTRL3, 9, 0x3, a9_hdmi_parents, NULL);
 static A9_COMP_DIV(hdmirx_meter, HRX_CLK_CTRL3, 0, 7);
 static A9_COMP_GATE(hdmirx_meter, HRX_CLK_CTRL3, 8, 0);
 
@@ -1256,6 +1263,11 @@ static const struct clk_parent_data a9_vclk_parents[] = {
 	{ .fw_name = "vid2", }
 };
 
+/*
+ * The pixel clock must come from the PLL that also drives the output, so the source
+ * is chosen by the device tree, not by the rate. The PLLs can be 1 Hz above the rate
+ * of a mode. Rounding down would then divide by two, or take another source.
+ */
 static struct clk_regmap a9_vclk0_sel = {
 	.data = &(struct clk_regmap_mux_data){
 		.offset = VID_CLK_CTRL,
@@ -1267,6 +1279,7 @@ static struct clk_regmap a9_vclk0_sel = {
 		.ops = &clk_regmap_mux_ops,
 		.parent_data = a9_vclk_parents,
 		.num_parents = ARRAY_SIZE(a9_vclk_parents),
+		.flags = CLK_SET_RATE_NO_REPARENT,
 	},
 };
 
@@ -1289,6 +1302,7 @@ static struct clk_regmap a9_vclk0_div = {
 		.offset = VID_CLK_DIV,
 		.shift = 0,
 		.width = 8,
+		.flags = CLK_DIVIDER_ROUND_CLOSEST,
 	},
 	.hw.init = &(struct clk_init_data){
 		.name = "vclk0_div",
@@ -1368,6 +1382,7 @@ static struct clk_regmap a9_vclk1_sel = {
 		.ops = &clk_regmap_mux_ops,
 		.parent_data = a9_vclk_parents,
 		.num_parents = ARRAY_SIZE(a9_vclk_parents),
+		.flags = CLK_SET_RATE_NO_REPARENT,
 	},
 };
 
@@ -1390,6 +1405,7 @@ static struct clk_regmap a9_vclk1_div = {
 		.offset = VIID_CLK_DIV,
 		.shift = 0,
 		.width = 8,
+		.flags = CLK_DIVIDER_ROUND_CLOSEST,
 	},
 	.hw.init = &(struct clk_init_data){
 		.name = "vclk1_div",
@@ -1426,6 +1442,45 @@ static A9_VCLK_DIV(vclk1_div6, 6);
 static A9_VCLK_GATE(vclk1_div12, VIID_CLK_CTRL, 4, a9_vclk1);
 static A9_VCLK_DIV(vclk1_div12, 12);
 
+static struct clk_regmap a9_lcd_an_sel = {
+	.data = &(struct clk_regmap_mux_data){
+		.offset = VID_CLK_CTRL,
+		.mask = 0x1,
+		.shift = 13,
+	},
+	.hw.init = &(struct clk_init_data){
+		.name = "lcd_an_sel",
+		.ops = &clk_regmap_mux_ops,
+		.parent_hws = (const struct clk_hw *[]) {
+			&a9_vclk0_div6.hw,
+			&a9_vclk0_div12.hw
+		},
+		.num_parents = 2,
+	},
+};
+
+/* No driver uses these yet, and two of them are on after reset: leave them as they are */
+#define A9_LCD_AN_GATE(_name, _reg, _bit, _parent)			\
+struct clk_regmap a9_##_name = {					\
+	.data = &(struct clk_regmap_gate_data) {			\
+		.offset = (_reg),					\
+		.bit_idx = (_bit),					\
+	},								\
+	.hw.init = &(struct clk_init_data) {				\
+		.name = #_name,						\
+		.ops = &clk_regmap_gate_ops,				\
+		.parent_hws = (const struct clk_hw *[]) {		\
+			&a9_##_parent.hw				\
+		},							\
+		.num_parents = 1,					\
+		.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,	\
+	},								\
+}
+
+static A9_LCD_AN_GATE(lcd_an, VID_CLK_CTRL, 14, lcd_an_sel);
+static A9_LCD_AN_GATE(lcd_an_ph2, VID_CLK_CTRL2, 7, lcd_an);
+static A9_LCD_AN_GATE(lcd_an_ph3, VID_CLK_CTRL2, 6, lcd_an);
+
 /* Channel 5, 6 and 7 are unconnected */
 static u32 a9_vid_parents_val_table[] = { 0, 1, 2, 3, 4, 8, 9, 10, 11, 12 };
 static const struct clk_hw *a9_vid_parents[] = {
@@ -1447,6 +1502,7 @@ static struct clk_regmap a9_encoder0_sel = {
 		.mask = 0xf,
 		.shift = 12,
 		.table = a9_vid_parents_val_table,
+		.flags = CLK_MUX_ROUND_CLOSEST,
 	},
 	.hw.init = &(struct clk_init_data){
 		.name = "encoder0_sel",
@@ -1478,6 +1534,7 @@ static struct clk_regmap a9_encoder1_sel = {
 		.mask = 0xf,
 		.shift = 8,
 		.table = a9_vid_parents_val_table,
+		.flags = CLK_MUX_ROUND_CLOSEST,
 	},
 	.hw.init = &(struct clk_init_data){
 		.name = "encoder1_sel",
@@ -2055,6 +2112,11 @@ static struct clk_hw *a9_peripherals_hw_clks[] = {
 	[CLKID_DSI1_MEAS_SEL]		= &a9_dsi1_meas_sel.hw,
 	[CLKID_DSI1_MEAS_DIV]		= &a9_dsi1_meas_div.hw,
 	[CLKID_DSI1_MEAS]		= &a9_dsi1_meas.hw,
+	[CLKID_SYS_U3DRD_1]		= &a9_sys_u3drd_1.hw,
+	[CLKID_LCD_AN_SEL]		= &a9_lcd_an_sel.hw,
+	[CLKID_LCD_AN]			= &a9_lcd_an.hw,
+	[CLKID_LCD_AN_PH2]		= &a9_lcd_an_ph2.hw,
+	[CLKID_LCD_AN_PH3]		= &a9_lcd_an_ph3.hw,
 };
 
 static const struct meson_clkc_data a9_peripherals_clkc_data = {

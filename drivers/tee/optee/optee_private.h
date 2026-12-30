@@ -79,7 +79,7 @@ struct optee_call_queue {
 struct optee_notif {
 	u_int max_key;
 	/* Serializes access to the elements below in this struct */
-	spinlock_t lock;
+	raw_spinlock_t lock;
 	struct list_head db;
 	u_long *bitmap;
 };

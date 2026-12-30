@@ -18,6 +18,7 @@
 #include "mt8196-afe-common.h"
 
 #include "../../codecs/nau8825.h"
+#include "../../codecs/rt5645.h"
 #include "../../codecs/rt5682s.h"
 
 #include "../common/mtk-soc-card.h"
@@ -102,8 +103,6 @@ static const struct snd_kcontrol_new mt8196_nau8825_controls[] = {
 	SOC_DAPM_PIN_SWITCH("Headset Mic"),
 };
 
-#define EXT_SPK_AMP_W_NAME "Ext_Speaker_Amp"
-
 static const struct snd_soc_dapm_widget mt8196_nau8825_card_widgets[] = {
 	/* SOF Uplink */
 	SND_SOC_DAPM_MIXER("SOF_DMA_UL0", SND_SOC_NOPM, 0, 0, NULL, 0),
@@ -128,10 +127,6 @@ static const struct snd_soc_dapm_route mt8196_nau8825_card_routes[] = {
 	/* SOF Uplink */
 	{"SOF_DMA_UL2", NULL, "UL2_CH1"},
 	{"SOF_DMA_UL2", NULL, "UL2_CH2"},
-};
-
-static const struct snd_kcontrol_new mt8196_nau8825_card_controls[] = {
-	SOC_DAPM_PIN_SWITCH(EXT_SPK_AMP_W_NAME),
 };
 
 /*
@@ -181,6 +176,21 @@ static int mt8196_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 			     0, SNDRV_PCM_FORMAT_LAST);
 
 	params_set_format(params, SNDRV_PCM_FORMAT_S32_LE);
+	return 0;
+}
+
+/*
+ * The RT5650 DAI takes no 32-bit format (RT5645_FORMATS), and its
+ * hw_params returns -EINVAL for a 32-bit width. Give its back ends 24-bit
+ * samples, which the ETDM still carries in 32-bit slots (BCLK = 64 fs).
+ */
+static int mt8196_rt5650_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+					 struct snd_pcm_hw_params *params)
+{
+	snd_mask_reset_range(hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT),
+			     0, SNDRV_PCM_FORMAT_LAST);
+
+	params_set_format(params, SNDRV_PCM_FORMAT_S24_LE);
 	return 0;
 }
 
@@ -734,6 +744,47 @@ static const struct snd_soc_ops mt8196_rt5682s_i2s_ops = {
 	.hw_params = mt8196_rt5682s_i2s_hw_params,
 };
 
+/*
+ * The AFE drives the codec MCLK from I2S_MCK0 (MT8196_I2SIN0_MCK, the
+ * mclk_id of both I2SIN6 and I2SOUT6) at 256 fs. The codec PLL takes it
+ * up to 512 fs for the system clock, as mt8173-rt5650 does.
+ */
+static int mt8196_rt5650_i2s_hw_params(struct snd_pcm_substream *substream,
+				       struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_card *card = rtd->card;
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+	unsigned int rate = params_rate(params);
+	unsigned int mclk = rate * 256;
+	int ret;
+
+	ret = snd_soc_dai_set_sysclk(cpu_dai, 0, mclk, SND_SOC_CLOCK_OUT);
+	if (ret) {
+		dev_err(card->dev, "failed to set mclk %u: %d\n", mclk, ret);
+		return ret;
+	}
+
+	ret = snd_soc_dai_set_pll(codec_dai, 0, RT5645_PLL1_S_MCLK,
+				  mclk, rate * 512);
+	if (ret) {
+		dev_err(card->dev, "failed to set codec pll: %d\n", ret);
+		return ret;
+	}
+
+	ret = snd_soc_dai_set_sysclk(codec_dai, RT5645_SCLK_S_PLL1,
+				     rate * 512, SND_SOC_CLOCK_IN);
+	if (ret)
+		dev_err(card->dev, "failed to set codec sysclk: %d\n", ret);
+
+	return ret;
+}
+
+static const struct snd_soc_ops mt8196_rt5650_i2s_ops = {
+	.hw_params = mt8196_rt5650_i2s_hw_params,
+};
+
 static int mt8196_nau8825_soc_card_probe(struct mtk_soc_card_data *soc_card_data, bool legacy)
 {
 	struct snd_soc_card *card = soc_card_data->card_data->card;
@@ -772,7 +823,9 @@ static int mt8196_nau8825_soc_card_probe(struct mtk_soc_card_data *soc_card_data
 					init_rt5682s = true;
 				}
 			} else if (!strcmp(dai_link->codecs->dai_name, RT5650_CODEC_DAI)) {
-				dai_link->ops = &mt8196_rt5682s_i2s_ops;
+				dai_link->ops = &mt8196_rt5650_i2s_ops;
+				dai_link->be_hw_params_fixup =
+					mt8196_rt5650_hw_params_fixup;
 				if (!init_rt5650) {
 					dai_link->init = mt8196_headset_codec_init;
 					dai_link->exit = mt8196_headset_codec_exit;
@@ -805,8 +858,6 @@ static struct snd_soc_card mt8196_nau8825_soc_card = {
 	.num_dapm_widgets = ARRAY_SIZE(mt8196_nau8825_card_widgets),
 	.dapm_routes = mt8196_nau8825_card_routes,
 	.num_dapm_routes = ARRAY_SIZE(mt8196_nau8825_card_routes),
-	.controls = mt8196_nau8825_card_controls,
-	.num_controls = ARRAY_SIZE(mt8196_nau8825_card_controls),
 };
 
 static const struct mtk_soundcard_pdata mt8196_nau8825_card = {

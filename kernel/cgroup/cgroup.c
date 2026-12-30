@@ -989,10 +989,10 @@ void put_css_set_locked(struct css_set *cset)
 
 	list_for_each_entry_safe(link, tmp_link, &cset->cgrp_links, cgrp_link) {
 		list_del(&link->cset_link);
-		list_del(&link->cgrp_link);
+		list_del_rcu(&link->cgrp_link);
 		if (cgroup_parent(link->cgrp))
 			cgroup_put(link->cgrp);
-		kfree(link);
+		kfree_rcu(link, rcu_head);
 	}
 
 	if (css_set_threaded(cset)) {
@@ -1205,7 +1205,7 @@ static void link_css_set(struct list_head *tmp_links, struct css_set *cset,
 	 * in chronological order.
 	 */
 	list_move_tail(&link->cset_link, &cgrp->cset_links);
-	list_add_tail(&link->cgrp_link, &cset->cgrp_links);
+	list_add_tail_rcu(&link->cgrp_link, &cset->cgrp_links);
 
 	if (cgroup_parent(cgrp))
 		cgroup_get_live(cgrp);
@@ -1381,9 +1381,17 @@ static void cgroup_exit_root_id(struct cgroup_root *root)
 	idr_remove(&cgroup_hierarchy_idr, root->hierarchy_id);
 }
 
+static void cgroup_free_root_rcu(struct rcu_head *rcu)
+{
+	struct cgroup_root *root = container_of(rcu, struct cgroup_root, rcu);
+
+	percpu_ref_exit(&root->cgrp.self.refcnt);
+	kfree(root);
+}
+
 void cgroup_free_root(struct cgroup_root *root)
 {
-	kfree_rcu(root, rcu);
+	call_rcu(&root->rcu, cgroup_free_root_rcu);
 }
 
 static void cgroup_destroy_root(struct cgroup_root *root)
@@ -1417,8 +1425,8 @@ static void cgroup_destroy_root(struct cgroup_root *root)
 
 	list_for_each_entry_safe(link, tmp_link, &cgrp->cset_links, cset_link) {
 		list_del(&link->cset_link);
-		list_del(&link->cgrp_link);
-		kfree(link);
+		list_del_rcu(&link->cgrp_link);
+		kfree_rcu(link, rcu_head);
 	}
 
 	spin_unlock_irq(&css_set_lock);
@@ -1440,6 +1448,7 @@ static void cgroup_destroy_root(struct cgroup_root *root)
 
 /*
  * Returned cgroup is without refcount but it's valid as long as cset pins it.
+ * Under RCU alone it may be on its way out: use cgroup_tryget().
  */
 static inline struct cgroup *__cset_cgroup_from_root(struct css_set *cset,
 					    struct cgroup_root *root)
@@ -1452,9 +1461,9 @@ static inline struct cgroup *__cset_cgroup_from_root(struct css_set *cset,
 		res_cgroup = cset->dfl_cgrp;
 	} else {
 		struct cgrp_cset_link *link;
-		lockdep_assert_held(&css_set_lock);
 
-		list_for_each_entry(link, &cset->cgrp_links, cgrp_link) {
+		list_for_each_entry_rcu(link, &cset->cgrp_links, cgrp_link,
+					lockdep_is_held(&css_set_lock)) {
 			struct cgroup *c = link->cgrp;
 
 			if (c->root == root) {
@@ -1539,6 +1548,17 @@ static struct cgroup *cset_cgroup_from_root(struct css_set *cset,
 	lockdep_assert_held(&css_set_lock);
 
 	return __cset_cgroup_from_root(cset, root);
+}
+
+/*
+ * The same under rcu_read_lock() alone, for callers that cannot take
+ * css_set_lock. The task may move meanwhile, and the cgroup may be dying or
+ * the hierarchy going away: the result may be NULL and needs cgroup_tryget().
+ */
+struct cgroup *task_cgroup_from_root_rcu(struct task_struct *task,
+					 struct cgroup_root *root)
+{
+	return __cset_cgroup_from_root(task_css_set(task), root);
 }
 
 /*
@@ -2209,11 +2229,11 @@ int cgroup_setup_root(struct cgroup_root *root, u32 ss_mask)
 	 */
 	ret = allocate_cgrp_cset_links(2 * css_set_count, &tmp_links);
 	if (ret)
-		goto cancel_ref;
+		goto out;
 
 	ret = cgroup_init_root_id(root);
 	if (ret)
-		goto cancel_ref;
+		goto out;
 
 	kf_sops = root == &cgrp_dfl_root ?
 		&cgroup_kf_syscall_ops : &cgroup1_kf_syscall_ops;
@@ -2283,9 +2303,8 @@ destroy_root:
 	root->kf_root = NULL;
 exit_root_id:
 	cgroup_exit_root_id(root);
-cancel_ref:
-	percpu_ref_exit(&root_cgrp->self.refcnt);
 out:
+	/* cgroup_free_root() exits the refcount */
 	free_cgrp_cset_links(&tmp_links);
 	return ret;
 }
@@ -5745,7 +5764,12 @@ static void css_free_rwork_fn(struct work_struct *work)
 	struct cgroup_subsys *ss = css->ss;
 	struct cgroup *cgrp = css->cgroup;
 
-	percpu_ref_exit(&css->refcnt);
+	/*
+	 * RCU readers still find the root cgroup of a hierarchy, which is on
+	 * cgroup_roots, and try to get it: cgroup_free_root() does this then.
+	 */
+	if (!css_is_self(css) || cgroup_parent(cgrp))
+		percpu_ref_exit(&css->refcnt);
 	css_rstat_exit(css);
 
 	if (!css_is_self(css)) {

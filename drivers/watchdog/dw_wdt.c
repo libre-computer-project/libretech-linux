@@ -19,6 +19,7 @@
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/limits.h>
 #include <linux/module.h>
@@ -90,6 +91,7 @@ struct dw_wdt {
 	struct watchdog_device	wdd;
 	struct reset_control	*rst;
 	int			irq;
+	unsigned int		orig_irq_type;
 	bool			suspended;
 	/* Save/restore */
 	u32			control;
@@ -583,6 +585,14 @@ static void dw_wdt_dbgfs_clear(struct dw_wdt *dw_wdt) {}
 
 #endif /* !CONFIG_DEBUG_FS */
 
+static void dw_wdt_restore_irq_type(void *data)
+{
+	struct dw_wdt *dw_wdt = data;
+
+	if (dw_wdt->orig_irq_type && dw_wdt->orig_irq_type != IRQ_TYPE_NONE)
+		irq_set_irq_type(dw_wdt->irq, dw_wdt->orig_irq_type);
+}
+
 static int dw_wdt_drv_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -642,6 +652,11 @@ static int dw_wdt_drv_probe(struct platform_device *pdev)
 	ret = platform_get_irq_optional(pdev, 0);
 	if (ret > 0) {
 		dw_wdt->irq = ret;
+		dw_wdt->orig_irq_type = irq_get_trigger_type(dw_wdt->irq);
+		ret = devm_add_action_or_reset(dev, dw_wdt_restore_irq_type, dw_wdt);
+		if (ret)
+			return ret;
+
 		ret = devm_request_irq(dev, dw_wdt->irq, dw_wdt_irq,
 				       IRQF_SHARED | IRQF_TRIGGER_RISING,
 				       pdev->name, dw_wdt);

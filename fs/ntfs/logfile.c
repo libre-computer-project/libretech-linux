@@ -628,6 +628,30 @@ err_out:
 }
 
 /*
+ * ntfs_is_logfile_clean - check whether the journal was closed
+ * @log_vi:	LogFile inode, already checked by ntfs_check_logfile()
+ * @rp:		restart page found by ntfs_check_logfile(), NULL if it is empty
+ *
+ * Return 'false' if the journal has an active client and was not marked clean:
+ * the volume was in use by Windows when it was removed or lost power, and the
+ * journal can hold changes that are not on the volume yet.
+ */
+bool ntfs_is_logfile_clean(struct inode *log_vi,
+		const struct restart_page_header *rp)
+{
+	const struct restart_area *ra;
+
+	/* An empty LogFile must have been clean before it got emptied. */
+	if (!rp || NVolLogFileEmpty(NTFS_SB(log_vi->i_sb)))
+		return true;
+
+	ra = (const struct restart_area *)((const u8 *)rp +
+			le16_to_cpu(rp->restart_area_offset));
+	return ra->client_in_use_list == LOGFILE_NO_CLIENT ||
+		(ra->flags & RESTART_VOLUME_IS_CLEAN);
+}
+
+/*
  * ntfs_empty_logfile - empty the contents of the LogFile journal
  * @log_vi:	struct inode of loaded journal LogFile to empty
  *

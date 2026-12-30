@@ -276,8 +276,15 @@ static int msm_dp_panel_read_dpcd(struct msm_dp_panel *msm_dp_panel)
 		if (link_info->rate > link->max_dp_link_rate)
 			link_info->rate = link->max_dp_link_rate;
 
-		/* Limit link rate from LTTPR capabilities, if any */
-		if (max_lttpr_rate && max_lttpr_rate < link_info->rate)
+		/*
+		 * Limit link rate from LTTPR capabilities, if any. Only clamp to a *valid*
+		 * LTTPR rate (>= RBR): a garbled DP-alt AUX read of
+		 * DP_MAX_LINK_RATE_PHY_REPEATER can return a bogus sub-RBR value that would
+		 * otherwise pin link_info->rate below HBR, which prunes high-res modes
+		 * (e.g. XREAL 1S full-SBS 3840x1080) down to the 640x480 failsafe.
+		 */
+		if (max_lttpr_rate >= drm_dp_bw_code_to_link_rate(DP_LINK_BW_1_62) &&
+		    max_lttpr_rate < link_info->rate)
 			link_info->rate = max_lttpr_rate;
 	}
 

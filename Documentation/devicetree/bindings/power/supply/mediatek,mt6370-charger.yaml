@@ -30,16 +30,22 @@ properties:
       a workaround needs to be applied at this time.
       In summary, "MT6370_IRQ_OVPCTRL_UVP_D", "MT6370_IRQ_ATTACH" and
       "MT6370_IRQ_CHG_MIVR" are required in this charger driver.
+      The optional IRQ "MT6370_IRQ_CHG_TMR" reports that the fast-charge
+      safety timer ran out, which stops charging until it is restarted.
+    minItems: 3
     items:
       - description: irq of "USB is plugged in"
       - description: irq of "BC1.2 is done"
       - description: irq of "Minimum Input Voltage Regulation loop is active"
+      - description: irq of "the fast-charge safety timer ran out"
 
   interrupt-names:
+    minItems: 3
     items:
       - const: uvp_d_evt
       - const: attach_i
       - const: mivr
+      - const: chg_tmr
 
   io-channels:
     description: |
@@ -84,6 +90,93 @@ properties:
     properties:
       enable-gpios:
         maxItems: 1
+
+  monitored-battery:
+    description: |
+      A phandle to the monitored battery node whose charge limits this
+      charger is to enforce. The driver reads the node at probe and writes
+      constant-charge-current-max-microamp to ICHG,
+      constant-charge-voltage-max-microvolt to CV and
+      charge-term-current-microamp to IEOC; a value the node leaves out is
+      left at what the driver initialised. It is required in practice for a
+      board whose battery temperature is not on this chip's own TS_BAT, such
+      as the MT8183 UMIDIGI F3 (the thermistor hangs off the MT6358's
+      AUXADC), because there the charge limits have no other enforcement
+      once the bootloader is gone.
+
+  power-supplies:
+    maxItems: 1
+    description: |
+      The Type-C port's power supply, usually the MT6370's own Type-C port
+      controller node. When a source there reports a current (the Rp
+      advertisement or a USB PD contract), the driver sets its input current
+      limit to it. A node that names no supply takes its input limit from
+      BC1.2 detection alone, as before.
+
+  "#cooling-cells":
+    const: 2
+    description: |
+      The charger is a thermal cooling device with three states: 0 charges
+      at the monitored battery's current, 1 at the driver's own 900 mA
+      floor, 2 stops charging. As a cooling-maps entry it is named the
+      legacy two-cell way, <&charger lower upper>
+      (Documentation/devicetree/bindings/thermal/thermal-cooling-devices.yaml).
+      A node that describes no #cooling-cells is not registered as a
+      cooling device at all, and its charge current is whatever the battery
+      node and any user write ask for, uncapped.
+
+  mediatek,chg-safety-timer-hours:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    description: |
+      Arm the charger's own charge-time limit and say how long a charge may
+      run, in hours. The hours become a 3-bit code through the stock ladder
+      (steps of 6/8/10/12/14/16/18 hours, capped at code 7), so the hours a
+      code stands for are a datasheet constant and not a promise this
+      binding makes. The MT8183 UMIDIGI F3 carries 12 here, which is what
+      its stock charger node's safety_timer = <0x0c> becomes when written
+      (reg 0x1C bits 7:5 = 0x80). A charger node that describes no
+      mediatek,chg-safety-timer-hours leaves the timer unarmed, which is how
+      it was before; 0 is not a value, because this field has no encoding
+      for "unlimited".
+
+  thermal-zone:
+    $ref: /schemas/types.yaml#/definitions/string
+    description: |
+      Name of the thermal zone whose temperature decides whether this
+      charger may charge at all: the cold half of the charge policy, which
+      a thermal zone cannot express itself because a trip fires above its
+      threshold. The string is a thermal zone's own name, which for a zone
+      described under /thermal-zones is its node name
+      (drivers/thermal/thermal_of.c looks the zone's trips up under the
+      child node of that name). Naming the same zone a cooling map already
+      names is the expected shape: the hot stop and the cold stop are two
+      halves of one policy on one sensor, and reading it twice through two
+      paths would let them disagree about what the battery is. The property
+      name follows charger-manager.yaml's thermal-zone, which is the same
+      job in the generic power-supply vocabulary. A charger node that
+      describes no thermal-zone performs no temperature check before
+      charging, which is how every board on this driver behaves today.
+
+  cold-charge-temp:
+    $ref: /schemas/types.yaml#/definitions/int32
+    description: |
+      Millicelsius below which charging stops, compared against the
+      temperature of the thermal-zone named above. Required with
+      thermal-zone; a board whose DT carries stock's min_charge_temp =
+      <0x00> carries 0 here. Unlike a trip, this is an below-threshold
+      condition, which is why it is a charger property and not a trip in
+      the thermal zone.
+
+  cold-charge-temp-hysteresis:
+    $ref: /schemas/types.yaml#/definitions/int32
+    minimum: 0
+    description: |
+      Millicelsius of hysteresis above cold-charge-temp at which charging
+      resumes, so the resume point is cold-charge-temp plus this value.
+      Required with thermal-zone; stock's +x_degree = <0x05> on the base
+      device tree is 5000 here. It is not negative: a resume below the
+      stop point would oscillate by construction.
 
 required:
   - compatible

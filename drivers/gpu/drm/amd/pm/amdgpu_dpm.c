@@ -22,6 +22,8 @@
  * Authors: Alex Deucher
  */
 
+#include <linux/pci.h>
+
 #include "amdgpu.h"
 #include "amdgpu_atombios.h"
 #include "amdgpu_i2c.h"
@@ -1242,6 +1244,93 @@ int amdgpu_dpm_force_performance_level(struct amdgpu_device *adev,
 	mutex_unlock(&adev->pm.mutex);
 
 	return 0;
+}
+
+static void amdgpu_p2p_aspm_l1_clear(struct pci_dev *pdev, u16 *saved)
+{
+	u16 ctl;
+
+	*saved = 0;
+	if (!pdev || !pci_is_pcie(pdev))
+		return;
+
+	pcie_capability_read_word(pdev, PCI_EXP_LNKCTL, &ctl);
+	*saved = ctl & PCI_EXP_LNKCTL_ASPM_L1;
+	if (*saved)
+		pcie_capability_clear_word(pdev, PCI_EXP_LNKCTL,
+					   PCI_EXP_LNKCTL_ASPM_L1);
+}
+
+static void amdgpu_p2p_aspm_l1_restore(struct pci_dev *pdev, u16 saved)
+{
+	if (!pdev || !saved || !pci_is_pcie(pdev))
+		return;
+
+	pcie_capability_set_word(pdev, PCI_EXP_LNKCTL, saved);
+}
+
+/*
+ * A peer reading VRAM does not submit a job, so UMD pstate never rises and
+ * the memory clock stays on its idle rung. Hold PROFILE_PEAK for the first
+ * such pin and restore on the last unpin. A level the user already forced
+ * is left alone. The same pin keeps the GPU link out of L1; a 1 ms idle
+ * otherwise makes the next read wait out the L1 exit.
+ *
+ * The whole transition runs under p2p_lock, so a first pin can never
+ * interleave with a last unpin and leave a live holder unheld. p2p_lock
+ * nests outside pm.mutex, which the DPM calls take.
+ */
+void amdgpu_dpm_p2p_vram_get(struct amdgpu_device *adev)
+{
+	mutex_lock(&adev->pm.p2p_lock);
+	if (adev->pm.p2p_holders++)
+		goto out;
+
+	/*
+	 * The ASPM core's counted hold keeps its link state in step. Where
+	 * the core does not program the link (no OS ASPM control), clear the
+	 * L1 enables directly; nothing else rewrites them there.
+	 */
+	adev->pm.p2p_aspm_core = !pcie_aspm_l1_hold(adev->pdev);
+	if (!adev->pm.p2p_aspm_core) {
+		amdgpu_p2p_aspm_l1_clear(adev->pdev, &adev->pm.p2p_aspm_dev);
+		amdgpu_p2p_aspm_l1_clear(pci_upstream_bridge(adev->pdev),
+					 &adev->pm.p2p_aspm_up);
+	}
+
+	if (adev->pm.dpm_enabled &&
+	    amdgpu_dpm_get_performance_level(adev) == AMD_DPM_FORCED_LEVEL_AUTO &&
+	    !amdgpu_dpm_force_performance_level(adev,
+						AMD_DPM_FORCED_LEVEL_PROFILE_PEAK))
+		adev->pm.p2p_raised = true;
+out:
+	mutex_unlock(&adev->pm.p2p_lock);
+}
+
+void amdgpu_dpm_p2p_vram_put(struct amdgpu_device *adev)
+{
+	mutex_lock(&adev->pm.p2p_lock);
+	if (!adev->pm.p2p_holders || --adev->pm.p2p_holders)
+		goto out;
+
+	if (adev->pm.p2p_raised) {
+		amdgpu_dpm_force_performance_level(adev,
+						   AMD_DPM_FORCED_LEVEL_PROFILE_EXIT);
+		adev->pm.p2p_raised = false;
+	}
+
+	if (adev->pm.p2p_aspm_core) {
+		pcie_aspm_l1_release(adev->pdev);
+		adev->pm.p2p_aspm_core = false;
+	} else {
+		amdgpu_p2p_aspm_l1_restore(adev->pdev, adev->pm.p2p_aspm_dev);
+		amdgpu_p2p_aspm_l1_restore(pci_upstream_bridge(adev->pdev),
+					   adev->pm.p2p_aspm_up);
+		adev->pm.p2p_aspm_dev = 0;
+		adev->pm.p2p_aspm_up = 0;
+	}
+out:
+	mutex_unlock(&adev->pm.p2p_lock);
 }
 
 int amdgpu_dpm_get_pp_num_states(struct amdgpu_device *adev,

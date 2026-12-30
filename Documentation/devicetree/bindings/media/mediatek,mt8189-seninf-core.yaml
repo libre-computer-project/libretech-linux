@@ -1,0 +1,284 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+# Copyright (c) 2023 MediaTek, BayLibre
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/mediatek,mt8189-seninf-core.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek Sensor Interface 6S
+
+maintainers:
+  - Rongdong Wang <rongdong.wang@mediatek.com>
+  - Andy Hsieh <andy.hsieh@mediatek.com>
+
+description:
+  The ISP6S SENINF is the CSI-2 interface found in multiple MediaTek SoCs.
+  It supports up to two physical CSI-2 input ports, in D-PHY or C-PHY mode.
+  Its outputs feed the CAMSV engines, which write the sensor data to memory
+  without image processing.
+
+properties:
+  compatible:
+    oneOf:
+      - const: mediatek,mt8189-seninf-core
+      - items:
+          - enum:
+              - mediatek,mt8186-seninf-core
+          - const: mediatek,mt8189-seninf-core
+
+  reg:
+    maxItems: 1
+
+  reg-names:
+    items:
+      - const: base
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    minItems: 12
+    maxItems: 14
+
+  clock-names:
+    minItems: 12
+    maxItems: 14
+
+  power-domains:
+    items:
+      - description: Camera system
+      - description: CSI receiver PHYs
+
+patternProperties:
+  "^seninf-csi-port-[01]$":
+    type: object
+    additionalProperties: false
+    description: One CSI-2 receiver port
+
+    properties:
+      compatible:
+        oneOf:
+          - const: mediatek,mt8189-seninf
+          - items:
+              - enum:
+                  - mediatek,mt8186-seninf
+              - const: mediatek,mt8189-seninf
+
+      mediatek,csi-port:
+        $ref: /schemas/types.yaml#/definitions/string
+        enum: ["0", "1", "0A", "0B", "1A", "1B"]
+        description: The CSI port, the same as in the node of its PHY
+
+      phys:
+        maxItems: 1
+        description:
+          Optional on MT8186, where only the test pattern works without it
+
+      phy-names:
+        items:
+          - enum: [csi0, csi1]
+
+      status: true
+
+      ports:
+        $ref: /schemas/graph.yaml#/properties/ports
+
+        properties:
+          port@0:
+            $ref: /schemas/graph.yaml#/$defs/port-base
+            unevaluatedProperties: false
+            description: Input from the sensor
+
+            properties:
+              endpoint:
+                $ref: video-interfaces.yaml#
+                unevaluatedProperties: false
+
+        patternProperties:
+          "^port@[1-6]$":
+            $ref: /schemas/graph.yaml#/properties/port
+            description: Output to CAMSV 2 to 7
+
+        required:
+          - port@0
+
+    required:
+      - compatible
+      - mediatek,csi-port
+      - ports
+
+    dependentRequired:
+      phys: [phy-names]
+      phy-names: [phys]
+
+    if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: mediatek,mt8186-seninf
+    then:
+      required:
+        - phys
+        - phy-names
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - clocks
+  - clock-names
+  - power-domains
+  - seninf-csi-port-0
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt8186-seninf-core
+    then:
+      properties:
+        clocks:
+          items:
+            - description: SENINF clock gate
+            - description: SENINF clock mux
+            - description: Second SENINF clock mux
+            - description: Sensor master clock 0 mux
+            - description: Sensor master clock 1 mux
+            - description: Sensor master clock 2 mux
+            - description: Master clock source, 24 MHz
+            - description: Master clock source, 48 MHz
+            - description: Master clock source, 26 MHz
+            - description: Master clock source, 12 MHz
+            - description: Master clock source, 6 MHz
+            - description: Test pattern generator clock mux
+
+        clock-names:
+          items:
+            - const: CAMSYS_SENINF_CGPDN
+            - const: TOP_MUX_SENINF
+            - const: TOP_MUX_SENINF1
+            - const: TOP_MUX_CAMTG
+            - const: TOP_MUX_CAMTG1
+            - const: TOP_MUX_CAMTG2
+            - const: TOP_UNIVP_192M_D8
+            - const: TOP_UNIVP_192M_D4
+            - const: TOP_CLK26M
+            - const: TOP_UNIVP_192M_D16
+            - const: TOP_UNIVP_192M_D32
+            - const: TOP_CAMTM
+    else:
+      properties:
+        clocks:
+          items:
+            - description: SENINF clock gate
+            - description: SENINF clock mux
+            - description: Second SENINF clock mux
+            - description: Sensor master clock 0 mux
+            - description: Sensor master clock 1 mux
+            - description: Sensor master clock 2 mux
+            - description: Master clock source, 13 MHz
+            - description: Master clock source, 24 MHz
+            - description: Master clock source, UNIVPLL divided by 6 and 8
+            - description: Master clock source, 48 MHz
+            - description: Master clock source, 26 MHz
+            - description: Master clock source, 12 MHz
+            - description: Master clock source, 6 MHz
+            - description: Test pattern generator clock mux
+
+        clock-names:
+          items:
+            - const: CAMSYS_SENINF_CGPDN
+            - const: TOP_MUX_SENINF
+            - const: TOP_MUX_SENINF1
+            - const: TOP_MUX_CAMTG
+            - const: TOP_MUX_CAMTG1
+            - const: TOP_MUX_CAMTG2
+            - const: TOP_F26M_CK_D2
+            - const: TOP_UNIVP_192M_D8
+            - const: TOP_UNIVPLL_D6_D8
+            - const: TOP_UNIVP_192M_D4
+            - const: TOP_CLK26M
+            - const: TOP_UNIVP_192M_D16
+            - const: TOP_UNIVP_192M_D32
+            - const: TOP_CAMTM
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/mediatek,mt8189-clk.h>
+    #include <dt-bindings/phy/phy.h>
+    #include <dt-bindings/power/mediatek,mt8189-power.h>
+
+    soc {
+      #address-cells = <2>;
+      #size-cells = <2>;
+
+      seninf@1a004000 {
+        compatible = "mediatek,mt8189-seninf-core";
+        reg = <0 0x1a004000 0 0x8000>;
+        reg-names = "base";
+        clocks = <&camsys_main_clk CLK_CAM_M_SENINF>,
+                 <&topckgen_clk CLK_TOP_SENINF_SEL>,
+                 <&topckgen_clk CLK_TOP_SENINF1_SEL>,
+                 <&vlp_cksys_clk CLK_VLP_CK_CAMTG0_SEL>,
+                 <&vlp_cksys_clk CLK_VLP_CK_CAMTG1_SEL>,
+                 <&vlp_cksys_clk CLK_VLP_CK_CAMTG2_SEL>,
+                 <&topckgen_clk CLK_TOP_F26M_CK_D2>,
+                 <&topckgen_clk CLK_TOP_UNIVPLL_192M_D8>,
+                 <&topckgen_clk CLK_TOP_UNIVPLL_D6_D8>,
+                 <&topckgen_clk CLK_TOP_UNIVPLL_192M_D4>,
+                 <&clk26m>,
+                 <&topckgen_clk CLK_TOP_UNIVPLL_192M_D16>,
+                 <&topckgen_clk CLK_TOP_UNIVPLL_192M_D32>,
+                 <&topckgen_clk CLK_TOP_CAMTM_SEL>;
+        clock-names = "CAMSYS_SENINF_CGPDN",
+                      "TOP_MUX_SENINF",
+                      "TOP_MUX_SENINF1",
+                      "TOP_MUX_CAMTG",
+                      "TOP_MUX_CAMTG1",
+                      "TOP_MUX_CAMTG2",
+                      "TOP_F26M_CK_D2",
+                      "TOP_UNIVP_192M_D8",
+                      "TOP_UNIVPLL_D6_D8",
+                      "TOP_UNIVP_192M_D4",
+                      "TOP_CLK26M",
+                      "TOP_UNIVP_192M_D16",
+                      "TOP_UNIVP_192M_D32",
+                      "TOP_CAMTM";
+        power-domains = <&scpsys MT8189_POWER_DOMAIN_CAM_MAIN>,
+                        <&scpsys MT8189_POWER_DOMAIN_CSI_RX>;
+
+        seninf-csi-port-0 {
+          compatible = "mediatek,mt8189-seninf";
+          mediatek,csi-port = "0";
+          phys = <&mipi_csi0 PHY_TYPE_DPHY>;
+          phy-names = "csi0";
+
+          ports {
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            port@0 {
+              reg = <0>;
+
+              endpoint {
+                data-lanes = <1 2 3 4>;
+                remote-endpoint = <&sensor_out>;
+              };
+            };
+
+            port@1 {
+              reg = <1>;
+
+              endpoint {
+                remote-endpoint = <&camsv2_seninf0_endpoint>;
+              };
+            };
+          };
+        };
+      };
+    };
+...

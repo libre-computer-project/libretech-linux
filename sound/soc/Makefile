@@ -41,6 +41,9 @@ obj-$(CONFIG_SND_SOC_ACPI) += snd-soc-acpi.o
 
 obj-$(CONFIG_SND_SOC_USB) += soc-usb.o
 
+snd-soc-audiopp-chain-y := audiopp-chain.o
+obj-$(CONFIG_SND_SOC_AUDIOPP_CHAIN) += snd-soc-audiopp-chain.o
+
 obj-$(CONFIG_SND_SOC)	+= snd-soc-core.o
 obj-$(CONFIG_SND_SOC)	+= codecs/
 obj-$(CONFIG_SND_SOC)	+= generic/

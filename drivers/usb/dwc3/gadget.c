@@ -2613,6 +2613,8 @@ static void __dwc3_gadget_set_speed(struct dwc3 *dwc)
 	speed = dwc->gadget_max_speed;
 	if (speed == USB_SPEED_UNKNOWN || speed > dwc->maximum_speed)
 		speed = dwc->maximum_speed;
+	if (dwc->gadget_usb2_only && speed > USB_SPEED_HIGH)
+		speed = USB_SPEED_HIGH;
 
 	if (speed == USB_SPEED_SUPER_PLUS &&
 	    DWC3_IP_IS(DWC32)) {
@@ -2828,9 +2830,23 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 	return ret;
 }
 
+/*
+ * The USB3 PHY of a Type-C port may have no lanes: nothing is plugged in, or
+ * DisplayPort has them. Such a PHY says so in its validate(). Any other answer,
+ * also that of a PHY without validate(), means that nothing is known against
+ * SuperSpeed.
+ */
+static bool dwc3_gadget_has_usb3_lanes(struct dwc3 *dwc)
+{
+	return phy_validate(dwc->usb3_generic_phy[0], PHY_MODE_USB_DEVICE, 0,
+			    NULL) != -ENOLINK;
+}
+
 static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
 {
 	int ret;
+
+	dwc->gadget_usb2_only = !dwc3_gadget_has_usb3_lanes(dwc);
 
 	/*
 	 * In the Synopsys DWC_usb31 1.90a programming guide section
@@ -5037,6 +5053,38 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 			  dwc->ep0_trb, dwc->ep0_trb_addr);
 }
 EXPORT_SYMBOL_GPL(dwc3_gadget_exit);
+
+/**
+ * dwc3_gadget_check_usb3_lanes - reconnect if the USB3 lanes came or went
+ * @dwc: pointer to our controller context structure
+ *
+ * A port that is a device both without a plug and with a host attached changes
+ * no role when the host is plugged in, so nothing else resets the controller
+ * after the USB3 PHY has started. Without this the port would stay at USB 2.0.
+ */
+void dwc3_gadget_check_usb3_lanes(struct dwc3 *dwc)
+{
+	int ret;
+
+	/* serializes against dwc3_gadget_pullup() */
+	guard(mutex)(&dwc->connect_mutex);
+
+	if (!dwc->pullups_connected ||
+	    dwc3_gadget_has_usb3_lanes(dwc) != dwc->gadget_usb2_only)
+		return;
+
+	ret = dwc3_gadget_soft_disconnect(dwc);
+	dwc3_disconnect_gadget_sleepable(dwc);
+	if (ret)
+		dev_warn(dwc->dev, "gadget did not stop: %d\n", ret);
+
+	/* soft_connect resets the event buffer */
+	synchronize_irq(dwc->irq_gadget);
+
+	ret = dwc3_gadget_soft_connect(dwc);
+	if (ret)
+		dev_err(dwc->dev, "gadget did not start again: %d\n", ret);
+}
 
 int dwc3_gadget_suspend(struct dwc3 *dwc)
 {

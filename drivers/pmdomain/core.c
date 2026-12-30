@@ -191,6 +191,7 @@ static const struct genpd_lock_ops genpd_raw_spin_ops = {
 #define genpd_is_no_sync_state(genpd)	(genpd->flags & GENPD_FLAG_NO_SYNC_STATE)
 #define genpd_is_no_stay_on(genpd)	(genpd->flags & GENPD_FLAG_NO_STAY_ON)
 #define genpd_is_power_unknown(genpd)	(genpd->flags & GENPD_FLAG_POWER_UNKNOWN)
+#define genpd_is_supply_sleeps(genpd)	(genpd->flags & GENPD_FLAG_SUPPLY_SLEEPS)
 
 static inline bool irq_safe_dev_in_sleep_domain(struct device *dev,
 		const struct generic_pm_domain *genpd)
@@ -917,6 +918,7 @@ static int _genpd_power_on(struct generic_pm_domain *genpd, bool timed)
 out:
 	raw_notifier_call_chain(&genpd->power_notifiers, GENPD_NOTIFY_ON, NULL);
 	genpd->synced_poweroff = false;
+	genpd->sync_off = false;
 	return 0;
 err:
 	raw_notifier_call_chain(&genpd->power_notifiers, GENPD_NOTIFY_OFF,
@@ -1542,7 +1544,11 @@ static void genpd_sync_power_off(struct generic_pm_domain *genpd, bool use_lock,
 		genpd->state_idx = genpd->state_count - 1;
 	}
 
+	/* For ->power_off(), and for ->power_on() until it succeeds. */
+	genpd->sync_off = true;
+
 	if (_genpd_power_off(genpd, false)) {
+		genpd->sync_off = false;
 		genpd->states[genpd->state_idx].rejected++;
 		return;
 	} else {
@@ -1580,14 +1586,26 @@ static void genpd_sync_power_off(struct generic_pm_domain *genpd, bool use_lock,
  * This function is only called in "noirq" and "syscore" stages of system power
  * transitions. The "noirq" callbacks may be executed asynchronously, thus in
  * these cases the lock must be held.
+ *
+ * Return: 0 if the PM domain is on. Otherwise a negative error value: the PM
+ * domain is left off, none of its parents counts it, and the next call here or
+ * of genpd_power_on() tries again.
  */
-static void genpd_sync_power_on(struct generic_pm_domain *genpd, bool use_lock,
-				unsigned int depth)
+static int genpd_sync_power_on(struct generic_pm_domain *genpd, bool use_lock,
+			       unsigned int depth)
 {
 	struct gpd_link *link;
+	int ret;
 
 	if (genpd_status_on_unlocked(genpd))
-		return;
+		return 0;
+
+	/*
+	 * It was off before the sleep, so all its devices were runtime suspended,
+	 * and its supply cannot be switched on now.
+	 */
+	if (genpd_is_supply_sleeps(genpd) && !genpd->sync_off)
+		return -EAGAIN;
 
 	list_for_each_entry(link, &genpd->child_links, child_node) {
 		genpd_sd_counter_inc(link->parent);
@@ -1595,14 +1613,44 @@ static void genpd_sync_power_on(struct generic_pm_domain *genpd, bool use_lock,
 		if (use_lock)
 			genpd_lock_nested(link->parent, depth + 1);
 
-		genpd_sync_power_on(link->parent, use_lock, depth + 1);
+		ret = genpd_sync_power_on(link->parent, use_lock, depth + 1);
+
+		if (use_lock)
+			genpd_unlock(link->parent);
+
+		if (ret) {
+			genpd_sd_counter_dec(link->parent);
+			goto err;
+		}
+	}
+
+	ret = _genpd_power_on(genpd, false);
+	if (ret)
+		goto err;
+
+	genpd->status = GENPD_STATE_ON;
+
+	return 0;
+
+err:
+	/*
+	 * A parent that has devices of its own, one of them resumed, stays on.
+	 * Any other one may have nobody left to power it off later.
+	 */
+	list_for_each_entry_continue_reverse(link, &genpd->child_links,
+					     child_node) {
+		genpd_sd_counter_dec(link->parent);
+
+		if (use_lock)
+			genpd_lock_nested(link->parent, depth + 1);
+
+		genpd_sync_power_off(link->parent, use_lock, depth + 1);
 
 		if (use_lock)
 			genpd_unlock(link->parent);
 	}
 
-	_genpd_power_on(genpd, false);
-	genpd->status = GENPD_STATE_ON;
+	return ret;
 }
 
 /**
@@ -1648,13 +1696,15 @@ static int genpd_prepare(struct device *dev)
  * @dev: Device to suspend.
  * @suspend_noirq: Generic suspend_noirq callback.
  * @resume_noirq: Generic resume_noirq callback.
+ * @may_wakeup: The device may be left on to wake up the system.
  *
  * Stop the device and remove power from the domain if all devices in it have
  * been stopped.
  */
 static int genpd_finish_suspend(struct device *dev,
 				int (*suspend_noirq)(struct device *dev),
-				int (*resume_noirq)(struct device *dev))
+				int (*resume_noirq)(struct device *dev),
+				bool may_wakeup)
 {
 	struct generic_pm_domain *genpd;
 	int ret = 0;
@@ -1667,8 +1717,8 @@ static int genpd_finish_suspend(struct device *dev,
 	if (ret)
 		return ret;
 
-	if (device_awake_path(dev) && genpd_is_active_wakeup(genpd) &&
-	    !device_out_band_wakeup(dev))
+	if (may_wakeup && device_awake_path(dev) &&
+	    genpd_is_active_wakeup(genpd) && !device_out_band_wakeup(dev))
 		return 0;
 
 	if (genpd->dev_ops.stop && genpd->dev_ops.start &&
@@ -1682,6 +1732,7 @@ static int genpd_finish_suspend(struct device *dev,
 
 	genpd_lock(genpd);
 	genpd->suspended_count++;
+	dev_gpd_data(dev)->sync_suspended = true;
 	genpd_sync_power_off(genpd, true, 0);
 	genpd_unlock(genpd);
 
@@ -1701,7 +1752,7 @@ static int genpd_suspend_noirq(struct device *dev)
 
 	return genpd_finish_suspend(dev,
 				    pm_generic_suspend_noirq,
-				    pm_generic_resume_noirq);
+				    pm_generic_resume_noirq, true);
 }
 
 /**
@@ -1723,14 +1774,29 @@ static int genpd_finish_resume(struct device *dev,
 	if (IS_ERR(genpd))
 		return -EINVAL;
 
-	if (device_awake_path(dev) && genpd_is_active_wakeup(genpd) &&
-	    !device_out_band_wakeup(dev))
+	/* genpd_finish_suspend() has left the device and its domain on. */
+	if (!dev_gpd_data(dev)->sync_suspended)
 		return resume_noirq(dev);
 
 	genpd_lock(genpd);
-	genpd_sync_power_on(genpd, true, 0);
+	ret = genpd_sync_power_on(genpd, true, 0);
 	genpd->suspended_count--;
+	dev_gpd_data(dev)->sync_suspended = false;
 	genpd_unlock(genpd);
+
+	/*
+	 * A device that is runtime suspended does not need the domain yet, its
+	 * runtime resume tries again. Neither the clocks nor the driver of any
+	 * other device may be touched now. pm_runtime_force_resume() tries again
+	 * for a device that pm_runtime_force_suspend() has suspended. For the
+	 * rest, change the status, or no runtime resume ever comes.
+	 */
+	if (ret && !pm_runtime_status_suspended(dev)) {
+		if (!dev->power.needs_force_resume)
+			pm_runtime_set_suspended(dev);
+
+		return ret;
+	}
 
 	if (genpd->dev_ops.stop && genpd->dev_ops.start &&
 	    !pm_runtime_status_suspended(dev)) {
@@ -1768,9 +1834,14 @@ static int genpd_freeze_noirq(struct device *dev)
 {
 	dev_dbg(dev, "%s()\n", __func__);
 
+	/*
+	 * Nothing wakes up the system from here, and the image must not record
+	 * the domain as on: the boot kernel may leave it off, and then
+	 * genpd_restore_noirq() has to power it on.
+	 */
 	return genpd_finish_suspend(dev,
 				    pm_generic_freeze_noirq,
-				    pm_generic_thaw_noirq);
+				    pm_generic_thaw_noirq, false);
 }
 
 /**
@@ -1801,7 +1872,7 @@ static int genpd_poweroff_noirq(struct device *dev)
 
 	return genpd_finish_suspend(dev,
 				    pm_generic_poweroff_noirq,
-				    pm_generic_restore_noirq);
+				    pm_generic_restore_noirq, true);
 }
 
 /**

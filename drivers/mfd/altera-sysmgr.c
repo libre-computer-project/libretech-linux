@@ -80,6 +80,7 @@ static struct regmap_config altr_sysmgr_regmap_cfg = {
 	.reg_stride = 4,
 	.val_bits = 32,
 	.fast_io = true,
+	.use_raw_spinlock = true,	/* used by the EDAC irq_chip */
 	.use_single_read = true,
 	.use_single_write = true,
 };

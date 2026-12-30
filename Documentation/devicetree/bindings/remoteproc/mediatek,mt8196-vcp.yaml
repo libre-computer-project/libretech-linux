@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/remoteproc/mediatek,mt8196-vcp.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek Video Companion Processor (VCP)
+
+maintainers:
+  - Jjian Zhou <jjian.zhou@mediatek.com>
+  - Xiangzhi Tang <xiangzhi.tang@mediatek.com>
+
+description:
+  The VCP is the multimedia co-processor of MT8196. It has two RISC-V cores,
+  the VCP core (RV55) and the MMUP core (RV33), loaded from one firmware
+  image, and runs the firmware the video codec drivers talk to over the
+  VCP mailboxes.
+
+properties:
+  compatible:
+    const: mediatek,mt8196-vcp
+
+  reg:
+    items:
+      - description: internal SRAM (TCM)
+      - description: cluster configuration registers
+      - description: per-core configuration registers
+      - description: mailbox secure general purpose registers
+      - description: always-on ready flag (VLP_AO_RSVD7)
+
+  reg-names:
+    items:
+      - const: sram
+      - const: cfg
+      - const: cfg_core
+      - const: mbox_init
+      - const: vcp_vlp_ao_rsvd7
+
+  interrupts:
+    items:
+      - description: watchdog
+
+  interrupt-names:
+    items:
+      - const: wdt
+
+  power-domains:
+    maxItems: 1
+
+  iommus:
+    maxItems: 1
+    description:
+      The VCP's stream on the MM SMMU. Optional: the firmware needs its
+      RTOS image at 0x180600000 modulo 128 MiB, which an IOMMU gives at
+      that IOVA, and which without one is met inside memory-region if the
+      region holds a congruent address with room for the image.
+
+  mediatek,mm-smmu:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The MM SMMU, if it is in use and the VCP has no iommus. The MMUP
+      firmware switches the SMMU's power domain, so the SMMU has to give
+      that domain up before the VCP suspends.
+
+  memory-region:
+    minItems: 1
+    items:
+      - description:
+          Reserved memory for the RTOS image and its data. Without an
+          IOMMU the image is placed at the lowest address in it congruent
+          to 0x180600000 modulo 128 MiB.
+      - description:
+          No-map reserved memory for the buffers shared with the firmware
+          (the non-zero ids of vcp-mem-tbl), used without an IOMMU. Both
+          cores reach DRAM for these buffers only at bus addresses
+          0x180000000 to 0x1ffffffff, so the region must lie there, end
+          included. With an IOMMU they are allocated at an IOVA instead.
+
+  mboxes:
+    description: The five VCP mailboxes, in mailbox-number order.
+    maxItems: 5
+
+  firmware-name:
+    maxItems: 1
+    description:
+      Firmware file to load, relative to the firmware search path.
+      Defaults to mediatek/mt8196/vcp.img.
+
+  vcp-mem-tbl:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    description:
+      Pairs of <memory id, size>; id 0 is the RTOS image at the base of
+      memory-region, the others are shared buffers.
+    items:
+      items:
+        - description: memory id
+        - description: size in bytes
+
+patternProperties:
+  "^(vcp|mmup)-core$":
+    type: object
+    additionalProperties: false
+    properties:
+      compatible:
+        enum:
+          - mediatek,vcp-core
+          - mediatek,mmup-core
+
+      twohart:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        enum: [0, 1]
+        description: 1 if the core runs two harts.
+
+      sram-offset:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        description: Offset of the core's TCM in the SRAM region.
+
+    required:
+      - compatible
+      - twohart
+      - sram-offset
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - power-domains
+  - memory-region
+  - mboxes
+  - vcp-mem-tbl
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        vcp@31800000 {
+            compatible = "mediatek,mt8196-vcp";
+            reg = <0 0x31800000 0 0x60000>,
+                  <0 0x31a04000 0 0xa000>,
+                  <0 0x31bd0000 0 0x1000>,
+                  <0 0x31a70020 0 0x100>,
+                  <0 0x1c00091c 0 0x4>;
+            reg-names = "sram", "cfg", "cfg_core", "mbox_init",
+                        "vcp_vlp_ao_rsvd7";
+            interrupts = <GIC_SPI 787 IRQ_TYPE_LEVEL_HIGH 0>;
+            interrupt-names = "wdt";
+            power-domains = <&scpsys 0>;
+            iommus = <&mm_smmu 160>;
+            memory-region = <&vcp_resv_mem>;
+            mboxes = <&vcp_mbox0>, <&vcp_mbox1>, <&vcp_mbox2>,
+                     <&vcp_mbox3>, <&vcp_mbox4>;
+            firmware-name = "mediatek/mt8196/vcp.img";
+            vcp-mem-tbl = <0 0x1a00000>, <1 0x30000>, <2 0x12000>,
+                          <3 0x1000>, <4 0x1000>, <5 0x1000>;
+
+            vcp-core {
+                compatible = "mediatek,vcp-core";
+                twohart = <1>;
+                sram-offset = <0>;
+            };
+
+            mmup-core {
+                compatible = "mediatek,mmup-core";
+                twohart = <0>;
+                sram-offset = <0x31000>;
+            };
+        };
+    };

@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/npu/amlogic,a9-adla.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic Deep Learning Accelerator (ADLA)
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description:
+  The neural engine of Amlogic SoCs. It fetches its commands and data from DRAM
+  through an MMU of its own, so it needs no iommus property. Its reset lines
+  belong to the secure world; the operating system resets it by register.
+
+properties:
+  compatible:
+    const: amlogic,a9-adla
+
+  reg:
+    items:
+      - description: Core registers, followed by the command parser registers
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    items:
+      - description: Engine clock
+      - description: Register interface clock
+
+  clock-names:
+    items:
+      - const: core
+      - const: bus
+
+  power-domains:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - power-domains
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/amlogic,a9-peripherals-clkc.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/power/amlogic,a9-pwrc.h>
+
+    npu@fe098000 {
+        compatible = "amlogic,a9-adla";
+        reg = <0xfe098000 0x2000>;
+        interrupts = <GIC_SPI 260 IRQ_TYPE_LEVEL_HIGH>;
+        clocks = <&clkc_periphs CLKID_NNA>,
+                 <&clkc_periphs CLKID_SYS_NNA>;
+        clock-names = "core", "bus";
+        power-domains = <&pwrc PWRC_A9_NNA_4T_ID>;
+    };

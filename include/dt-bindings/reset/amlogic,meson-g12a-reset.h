@@ -134,6 +134,7 @@
 #define RESET_HCODEC_DMC_PIPL		235
 #define RESET_WAVE420_DMC_PIPL		236
 #define RESET_HEVCF_DMC_PIPL		237
-/*					238-255	*/
+#define RESET_HEVCB_DMC_PIPL		238 /* G12B only */
+/*					239-255	*/
 
 #endif

@@ -28,6 +28,15 @@ config HWSPINLOCK_QCOM
 
 	  If unsure, say N.
 
+config HWSPINLOCK_ROCKCHIP
+	tristate "Rockchip Hardware Spinlock device"
+	depends on ARCH_ROCKCHIP || COMPILE_TEST
+	help
+	  Say y here to support the hardware spinlocks of the Rockchip RK3588,
+	  which its processors use to share a resource.
+
+	  If unsure, say N.
+
 config HWSPINLOCK_SPRD
 	tristate "SPRD Hardware Spinlock device"
 	depends on ARCH_SPRD || COMPILE_TEST

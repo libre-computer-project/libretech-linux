@@ -279,6 +279,96 @@ int ntfs_nls_to_utf16(struct ntfs_sb_info *sbi, const u8 *name, u32 name_len,
 	return ret;
 }
 
+struct ntfs_name_iter {
+	const u8 *s, *end;
+	struct nls_table *nls;
+	bool ads;
+	bool started;
+	bool stream; /* The name of a stream follows. */
+	u16 low;
+};
+
+/*
+ * ntfs_next_char - The next UTF-16 unit of a name, as ntfs_nls_to_utf16() converts it.
+ *
+ * Return: The unit, -ENODATA at the end, -EINVAL if the name cannot be converted.
+ */
+static int ntfs_next_char(struct ntfs_name_iter *it)
+{
+	unicode_t u;
+	wchar_t wc;
+	int len;
+
+	if (it->low) {
+		u = it->low;
+		it->low = 0;
+		return u;
+	}
+
+	if (it->s >= it->end || (!it->nls && !*it->s))
+		return -ENODATA;
+
+	if (it->nls) {
+		len = it->nls->char2uni(it->s, it->end - it->s, &wc);
+		u = len > 0 ? wc : 0;
+	} else {
+		len = utf8_to_utf32(it->s, it->end - it->s, &u);
+	}
+	if (len <= 0)
+		return -EINVAL;
+	it->s += len;
+
+	/* See ntfs_nls_to_utf16(). */
+	if (u == ':' && it->ads && it->started && it->s < it->end)
+		it->stream = true;
+	it->started = true;
+
+	if (u >= PLANE_SIZE) {
+		u -= PLANE_SIZE;
+		it->low = SURROGATE_PAIR | SURROGATE_LOW | (u & SURROGATE_BITS);
+		u = SURROGATE_PAIR | ((u >> 10) & SURROGATE_BITS);
+	}
+	return (u16)u;
+}
+
+/*
+ * ntfs_same_name - Compare two names without regard to case.
+ *
+ * The name of a stream is compared exactly, because that is how
+ * ntfs_test_inode() and ntfs_init_ads_node() look for it.
+ *
+ * ->d_compare() is called with a bit spinlock held, which turns preemption
+ * off, so this must not allocate: on PREEMPT_RT not even GFP_NOWAIT is
+ * allowed there.
+ */
+bool ntfs_same_name(struct ntfs_sb_info *sbi, const u8 *name1, u32 len1,
+		    const u8 *name2, u32 len2)
+{
+	struct ntfs_name_iter a = { .s = name1, .end = name1 + len1 };
+	struct ntfs_name_iter b = { .s = name2, .end = name2 + len2 };
+	struct ntfs_mount_options *opts;
+	int c1, c2;
+
+	/* ntfs_fs_reconfigure() may replace the options, but not ->nls */
+	rcu_read_lock();
+	opts = READ_ONCE(sbi->options);
+	a.nls = b.nls = opts->nls;
+	a.ads = b.ads = opts->ads;
+	rcu_read_unlock();
+
+	do {
+		c1 = ntfs_next_char(&a);
+		c2 = ntfs_next_char(&b);
+		if (c1 < 0 || c2 < 0)
+			return c1 == -ENODATA && c2 == -ENODATA;
+	} while (c1 == c2 ||
+		 (!a.stream && !b.stream &&
+		  upcase_unicode_char(sbi->upcase, c1) ==
+		  upcase_unicode_char(sbi->upcase, c2)));
+
+	return false;
+}
+
 /*
  * dir_search_u - Helper function.
  */

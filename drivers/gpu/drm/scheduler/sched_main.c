@@ -83,13 +83,14 @@
 #define CREATE_TRACE_POINTS
 #include "gpu_scheduler_trace.h"
 
-int drm_sched_policy = DRM_SCHED_POLICY_FIFO;
+static int drm_sched_policy = DRM_SCHED_POLICY_AUTO;
 
 /**
  * DOC: sched_policy (int)
- * Used to override default entities scheduling policy in a run queue.
+ * Used to override default entities scheduling policy in a run queue. A value
+ * applies to every driver. Without one each driver has its own default.
  */
-MODULE_PARM_DESC(sched_policy, "Specify the scheduling policy for entities on a run-queue, " __stringify(DRM_SCHED_POLICY_RR) " = Round Robin, " __stringify(DRM_SCHED_POLICY_FIFO) " = FIFO (default), " __stringify(DRM_SCHED_POLICY_FAIR) " = Fair (experimental).");
+MODULE_PARM_DESC(sched_policy, "Specify the scheduling policy for entities on a run-queue, " __stringify(DRM_SCHED_POLICY_AUTO) " = Default of each driver (default), " __stringify(DRM_SCHED_POLICY_RR) " = Round Robin, " __stringify(DRM_SCHED_POLICY_FIFO) " = FIFO, " __stringify(DRM_SCHED_POLICY_FAIR) " = Fair (experimental).");
 module_param_named(sched_policy, drm_sched_policy, int, 0444);
 
 static u32 drm_sched_available_credits(struct drm_gpu_scheduler *sched)
@@ -841,6 +842,7 @@ void drm_sched_job_cleanup(struct drm_sched_job *job)
 		 * been called.
 		 */
 		dma_fence_put(&job->s_fence->finished);
+		drm_sched_entity_stats_job_end(job);
 		drm_sched_entity_stats_put(job->entity_stats);
 	} else {
 		/* The job was aborted before it has been committed to be run;
@@ -1004,6 +1006,10 @@ static void drm_sched_free_job_work(struct work_struct *w)
 		container_of(w, struct drm_gpu_scheduler, work_free_job);
 	struct drm_sched_job *job;
 
+	/* Queued too late for drm_sched_wqueue_stop() to cancel it */
+	if (drm_sched_is_stopped(sched))
+		return;
+
 	while ((job = drm_sched_get_finished_job(sched))) {
 		ktime_t duration = drm_sched_entity_stats_job_add_gpu_time(job);
 
@@ -1031,6 +1037,10 @@ static void drm_sched_run_job_work(struct work_struct *w)
 	struct drm_sched_fence *s_fence;
 	struct drm_sched_job *sched_job;
 	int r;
+
+	/* Queued too late for drm_sched_wqueue_stop() to cancel it */
+	if (drm_sched_is_stopped(sched))
+		return;
 
 	/* Find entity with a ready job */
 	entity = drm_sched_select_entity(sched);
@@ -1147,8 +1157,14 @@ int drm_sched_init(struct drm_gpu_scheduler *sched, const struct drm_sched_init_
 		sched->own_submit_wq = true;
 	}
 
+	if (drm_sched_policy != DRM_SCHED_POLICY_AUTO)
+		sched->policy = drm_sched_policy;
+	else
+		sched->policy = args->fair ? DRM_SCHED_POLICY_FAIR :
+					     DRM_SCHED_POLICY_FIFO;
+
 	sched->num_user_rqs = args->num_rqs;
-	sched->num_rqs = drm_sched_policy != DRM_SCHED_POLICY_FAIR ?
+	sched->num_rqs = sched->policy != DRM_SCHED_POLICY_FAIR ?
 			 args->num_rqs : 1;
 	sched->sched_rq = kzalloc_objs(*sched->sched_rq, args->num_rqs);
 	if (!sched->sched_rq)

@@ -62,7 +62,7 @@ struct xlp_gpio_priv {
 	void __iomem *gpio_intr_pol;	/* pointer to first intr polarity reg */
 	void __iomem *gpio_out_en;	/* pointer to first output enable reg */
 	void __iomem *gpio_paddrv;	/* pointer to first pad drive reg */
-	spinlock_t lock;
+	raw_spinlock_t lock;
 };
 
 static int xlp_gpio_get_reg(void __iomem *addr, unsigned gpio)
@@ -103,10 +103,10 @@ static void xlp_gpio_irq_disable(struct irq_data *d)
 	struct xlp_gpio_priv *priv = gpiochip_get_data(gc);
 	unsigned long flags;
 
-	spin_lock_irqsave(&priv->lock, flags);
+	raw_spin_lock_irqsave(&priv->lock, flags);
 	xlp_gpio_set_reg(priv->gpio_intr_en, d->hwirq, 0x0);
 	__clear_bit(d->hwirq, priv->gpio_enabled_mask);
-	spin_unlock_irqrestore(&priv->lock, flags);
+	raw_spin_unlock_irqrestore(&priv->lock, flags);
 	gpiochip_disable_irq(gc, irqd_to_hwirq(d));
 }
 
@@ -116,11 +116,11 @@ static void xlp_gpio_irq_mask_ack(struct irq_data *d)
 	struct xlp_gpio_priv *priv = gpiochip_get_data(gc);
 	unsigned long flags;
 
-	spin_lock_irqsave(&priv->lock, flags);
+	raw_spin_lock_irqsave(&priv->lock, flags);
 	xlp_gpio_set_reg(priv->gpio_intr_en, d->hwirq, 0x0);
 	xlp_gpio_set_reg(priv->gpio_intr_stat, d->hwirq, 0x1);
 	__clear_bit(d->hwirq, priv->gpio_enabled_mask);
-	spin_unlock_irqrestore(&priv->lock, flags);
+	raw_spin_unlock_irqrestore(&priv->lock, flags);
 }
 
 static void xlp_gpio_irq_unmask(struct irq_data *d)
@@ -129,10 +129,10 @@ static void xlp_gpio_irq_unmask(struct irq_data *d)
 	struct xlp_gpio_priv *priv = gpiochip_get_data(gc);
 	unsigned long flags;
 
-	spin_lock_irqsave(&priv->lock, flags);
+	raw_spin_lock_irqsave(&priv->lock, flags);
 	xlp_gpio_set_reg(priv->gpio_intr_en, d->hwirq, 0x1);
 	__set_bit(d->hwirq, priv->gpio_enabled_mask);
-	spin_unlock_irqrestore(&priv->lock, flags);
+	raw_spin_unlock_irqrestore(&priv->lock, flags);
 }
 
 static int xlp_gpio_set_irq_type(struct irq_data *d, unsigned int type)
@@ -277,7 +277,7 @@ static int xlp_gpio_probe(struct platform_device *pdev)
 	gc->set = xlp_gpio_set;
 	gc->get = xlp_gpio_get;
 
-	spin_lock_init(&priv->lock);
+	raw_spin_lock_init(&priv->lock);
 
 	girq = &gc->irq;
 	gpio_irq_chip_set_chip(girq, &xlp_gpio_irq_chip);

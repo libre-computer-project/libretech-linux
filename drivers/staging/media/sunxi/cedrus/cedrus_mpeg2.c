@@ -48,6 +48,13 @@ static void cedrus_mpeg2_irq_disable(struct cedrus_ctx *ctx)
 	cedrus_write(dev, VE_DEC_MPEG_CTRL, reg);
 }
 
+static int cedrus_mpeg2_start(struct cedrus_ctx *ctx)
+{
+	ctx->codec.mpeg2.first_field = false;
+
+	return 0;
+}
+
 static int cedrus_mpeg2_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
 {
 	const struct v4l2_ctrl_mpeg2_sequence *seq;
@@ -55,6 +62,8 @@ static int cedrus_mpeg2_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
 	const struct v4l2_ctrl_mpeg2_quantisation *quantisation;
 	dma_addr_t src_buf_addr, dst_luma_addr, dst_chroma_addr;
 	struct cedrus_dev *dev = ctx->dev;
+	u64 dst_ts = run->dst->vb2_buf.timestamp;
+	bool field_pic, second_field;
 	struct vb2_queue *vq;
 	const u8 *matrix;
 	unsigned int i;
@@ -62,6 +71,23 @@ static int cedrus_mpeg2_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
 
 	seq = run->mpeg2.sequence;
 	pic = run->mpeg2.picture;
+
+	if (!cedrus_dst_fits(ctx, seq->horizontal_size, seq->vertical_size))
+		return -EINVAL;
+
+	/*
+	 * A frame coded as two field pictures decodes both into one CAPTURE
+	 * buffer, so the second field is the field picture that decodes into
+	 * the buffer the first did (top_field_first means nothing in a field
+	 * picture). The VE finds a second field's opposite-parity reference,
+	 * the first field of its own frame, in that buffer by itself, as long
+	 * as it is told the frame's field order (below).
+	 */
+	field_pic = pic->picture_structure != V4L2_MPEG2_PIC_FRAME;
+	second_field = field_pic && ctx->codec.mpeg2.first_field &&
+		       ctx->codec.mpeg2.first_field_ts == dst_ts;
+	ctx->codec.mpeg2.first_field = field_pic && !second_field;
+	ctx->codec.mpeg2.first_field_ts = dst_ts;
 
 	quantisation = run->mpeg2.quantisation;
 
@@ -95,7 +121,16 @@ static int cedrus_mpeg2_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
 	reg |= VE_DEC_MPEG_MP12HDR_F_CODE(1, 1, pic->f_code[1][1]);
 	reg |= VE_DEC_MPEG_MP12HDR_INTRA_DC_PRECISION(pic->intra_dc_precision);
 	reg |= VE_DEC_MPEG_MP12HDR_INTRA_PICTURE_STRUCTURE(pic->picture_structure);
-	reg |= VE_DEC_MPEG_MP12HDR_TOP_FIELD_FIRST(pic->flags & V4L2_MPEG2_PIC_FLAG_TOP_FIELD_FIRST);
+	/*
+	 * A field picture's top_field_first is always 0; the VE wants the
+	 * frame's field order there instead: top first when the top field is
+	 * the first field.
+	 */
+	if (field_pic)
+		reg |= VE_DEC_MPEG_MP12HDR_TOP_FIELD_FIRST((pic->picture_structure ==
+							    V4L2_MPEG2_PIC_TOP_FIELD) != second_field);
+	else
+		reg |= VE_DEC_MPEG_MP12HDR_TOP_FIELD_FIRST(pic->flags & V4L2_MPEG2_PIC_FLAG_TOP_FIELD_FIRST);
 	reg |= VE_DEC_MPEG_MP12HDR_FRAME_PRED_FRAME_DCT(pic->flags & V4L2_MPEG2_PIC_FLAG_FRAME_PRED_DCT);
 	reg |= VE_DEC_MPEG_MP12HDR_CONCEALMENT_MOTION_VECTORS(pic->flags & V4L2_MPEG2_PIC_FLAG_CONCEALMENT_MV);
 	reg |= VE_DEC_MPEG_MP12HDR_Q_SCALE_TYPE(pic->flags & V4L2_MPEG2_PIC_FLAG_Q_SCALE_TYPE);
@@ -108,8 +143,10 @@ static int cedrus_mpeg2_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
 
 	/* Set frame dimensions. */
 
+	/* a field picture is half the frame's height */
 	reg = VE_DEC_MPEG_PICCODEDSIZE_WIDTH(seq->horizontal_size);
-	reg |= VE_DEC_MPEG_PICCODEDSIZE_HEIGHT(seq->vertical_size);
+	reg |= VE_DEC_MPEG_PICCODEDSIZE_HEIGHT(field_pic ? seq->vertical_size / 2 :
+						       seq->vertical_size);
 
 	cedrus_write(dev, VE_DEC_MPEG_PICCODEDSIZE, reg);
 
@@ -177,14 +214,34 @@ static int cedrus_mpeg2_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
 	return 0;
 }
 
+static bool cedrus_mpeg2_is_mpeg1(struct cedrus_ctx *ctx)
+{
+	const struct v4l2_ctrl_mpeg2_sequence *seq;
+
+	seq = cedrus_find_control_data(ctx, V4L2_CID_STATELESS_MPEG2_SEQUENCE);
+	if (!seq)
+		return false;
+
+	/*
+	 * MPEG-1 streams have no sequence extension, so
+	 * profile_and_level_indication and chroma_format are both zero.
+	 * Valid MPEG-2 always has a non-zero profile_and_level_indication.
+	 */
+	return seq->profile_and_level_indication == 0;
+}
+
 static void cedrus_mpeg2_trigger(struct cedrus_ctx *ctx)
 {
 	struct cedrus_dev *dev = ctx->dev;
 	u32 reg;
 
-	/* Trigger MPEG engine. */
-	reg = VE_DEC_MPEG_TRIGGER_HW_MPEG_VLD | VE_DEC_MPEG_TRIGGER_MPEG2 |
-	      VE_DEC_MPEG_TRIGGER_MB_BOUNDARY;
+	/* Select MPEG-1 or MPEG-2 trigger mode based on sequence params. */
+	reg = VE_DEC_MPEG_TRIGGER_HW_MPEG_VLD | VE_DEC_MPEG_TRIGGER_MB_BOUNDARY;
+
+	if (cedrus_mpeg2_is_mpeg1(ctx))
+		reg |= VE_DEC_MPEG_TRIGGER_MPEG1;
+	else
+		reg |= VE_DEC_MPEG_TRIGGER_MPEG2;
 
 	cedrus_write(dev, VE_DEC_MPEG_TRIGGER, reg);
 }
@@ -194,5 +251,6 @@ struct cedrus_dec_ops cedrus_dec_ops_mpeg2 = {
 	.irq_disable	= cedrus_mpeg2_irq_disable,
 	.irq_status	= cedrus_mpeg2_irq_status,
 	.setup		= cedrus_mpeg2_setup,
+	.start		= cedrus_mpeg2_start,
 	.trigger	= cedrus_mpeg2_trigger,
 };

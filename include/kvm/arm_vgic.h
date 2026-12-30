@@ -8,6 +8,7 @@
 #include <linux/bits.h>
 #include <linux/kvm.h>
 #include <linux/irqreturn.h>
+#include <linux/irq_work.h>
 #include <linux/mutex.h>
 #include <linux/refcount.h>
 #include <linux/spinlock.h>
@@ -524,7 +525,7 @@ struct vgic_dist {
 	/* The GIC maintenance IRQ for nested hypervisors. */
 	u32			mi_intid;
 
-	/* Track the number of in-flight active SPIs */
+	/* SPIs on the ap_lists, which may be active: see vgic_get_active_spi() */
 	atomic_t		active_spis;
 
 	/* base addresses in guest physical address space: */
@@ -561,6 +562,8 @@ struct vgic_dist {
 	u64			propbaser;
 
 	struct xarray		lpi_xa;
+	/* PREEMPT_RT only: frees LPIs that lost their last reference in atomic context */
+	struct irq_work		lpi_release_work;
 
 	/*
 	 * GICv4 ITS per-VM data, containing the IRQ domain, the VPE
@@ -675,6 +678,13 @@ struct vgic_cpu {
 
 	/* Cache guest interrupt ID bits */
 	u32 num_id_bits;
+
+	/*
+	 * ICH_LRn_EL2 of the guest hypervisor whose HW interrupt the nested
+	 * guest has deactivated, and which vgic_v3_finish_nested() still has
+	 * to deactivate for the guest hypervisor.
+	 */
+	u16 nested_deactivate;
 };
 
 extern struct static_key_false vgic_v2_cpuif_trap;
@@ -735,6 +745,7 @@ void kvm_vgic_sync_hwstate(struct kvm_vcpu *vcpu);
 void kvm_vgic_flush_hwstate(struct kvm_vcpu *vcpu);
 void kvm_vgic_reset_mapped_irq(struct kvm_vcpu *vcpu, u32 vintid);
 void kvm_vgic_process_async_update(struct kvm_vcpu *vcpu);
+void vgic_v3_finish_nested(struct kvm_vcpu *vcpu);
 
 void vgic_v3_dispatch_sgi(struct kvm_vcpu *vcpu, u64 reg, bool allow_group1);
 

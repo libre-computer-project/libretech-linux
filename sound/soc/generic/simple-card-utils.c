@@ -693,6 +693,33 @@ end:
 	return simple_ret(priv, ret);
 }
 
+/*
+ * An HDMI codec knows from its HDMI driver whether a sink is there. Give it an
+ * "HDMI Jack", as other machine drivers do, so user space can tell. The card
+ * plays without it, so a failure here is not the card's.
+ */
+static void simple_init_hdmi_jack(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_card *card = rtd->card;
+	struct snd_soc_jack *jack;
+	struct snd_soc_dai *dai;
+	int i;
+
+	for_each_rtd_codec_dais(rtd, i, dai) {
+		if (snd_soc_component_get_jack_type(dai->component) != SND_JACK_AVOUT)
+			continue;
+
+		jack = devm_kzalloc(card->dev, sizeof(*jack), GFP_KERNEL);
+		if (!jack)
+			return;
+
+		if (snd_soc_card_jack_new(card, "HDMI Jack", SND_JACK_AVOUT, jack))
+			return;
+
+		snd_soc_component_set_jack(dai->component, jack, NULL);
+	}
+}
+
 int simple_util_dai_init(struct snd_soc_pcm_runtime *rtd)
 {
 	struct simple_util_priv *priv = snd_soc_card_get_drvdata(rtd->card);
@@ -710,6 +737,8 @@ int simple_util_dai_init(struct snd_soc_pcm_runtime *rtd)
 		if (ret < 0)
 			goto end;
 	}
+
+	simple_init_hdmi_jack(rtd);
 
 	ret = simple_init_for_codec2codec(priv, rtd, props);
 end:

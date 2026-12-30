@@ -144,6 +144,10 @@ struct v4l2_m2m_buffer {
  * v4l2_m2m_get_curr_priv() - return driver private data for the currently
  * running instance or NULL if no instance is running
  *
+ * It is incompatible with using parallel instances enabled by calling
+ * v4l2_m2m_set_max_parallel_jobs(), as it is undefined which private data of
+ * the parallel running instances is returned.
+ *
  * @m2m_dev: opaque pointer to the internal data to handle M2M context
  */
 void *v4l2_m2m_get_curr_priv(struct v4l2_m2m_dev *m2m_dev);
@@ -199,6 +203,25 @@ void v4l2_m2m_try_schedule(struct v4l2_m2m_ctx *m2m_ctx);
  */
 void v4l2_m2m_job_finish(struct v4l2_m2m_dev *m2m_dev,
 			 struct v4l2_m2m_ctx *m2m_ctx);
+
+/**
+ * v4l2_m2m_job_finish_capture_later() - finish a job whose CAPTURE buffer is
+ * returned by a later stage of the driver's own pipeline
+ *
+ * @m2m_dev: opaque pointer to the internal data to handle M2M context
+ * @m2m_ctx: m2m context assigned to the instance given by struct &v4l2_m2m_ctx
+ *
+ * As v4l2_m2m_job_finish(), for a driver that supports holding capture
+ * buffers but does not return the CAPTURE buffer when the job ends: a
+ * two-stage decoder whose second stage writes the frame after the job that
+ * fed its first stage has finished. That stage returns the CAPTURE buffer,
+ * or keeps it queued for the next request when the OUTPUT buffer carried
+ * %V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF. The driver has already returned the
+ * OUTPUT buffer. v4l2_m2m_buf_done_and_job_finish() would return CAPTURE
+ * before it is written.
+ */
+void v4l2_m2m_job_finish_capture_later(struct v4l2_m2m_dev *m2m_dev,
+				       struct v4l2_m2m_ctx *m2m_ctx);
 
 /**
  * v4l2_m2m_buf_done_and_job_finish() - return source/destination buffers with
@@ -593,6 +616,20 @@ static inline void v4l2_m2m_set_dst_buffered(struct v4l2_m2m_ctx *m2m_ctx,
 {
 	m2m_ctx->cap_q_ctx.buffered = buffered;
 }
+
+/**
+ * v4l2_m2m_set_max_parallel_jobs() - adjust the limit of the maximum number of
+ * jobs being run in parallel.
+ *
+ * By default only one job is allowed to be run at any time. A driver with
+ * multiple cores can call this function to (dynamically) adjust this limit
+ * based on the underlying hardware capabilities.
+ *
+ * @m2m_dev: opaque pointer to the internal data to handle M2M context
+ * @max_parallel_jobs: maximum number of jobs to queue in parallel
+ */
+void v4l2_m2m_set_max_parallel_jobs(struct v4l2_m2m_dev *m2m_dev,
+				    u32 max_parallel_jobs);
 
 /**
  * v4l2_m2m_ctx_release() - release m2m context

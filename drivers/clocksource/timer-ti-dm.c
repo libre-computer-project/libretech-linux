@@ -1328,7 +1328,7 @@ static int omap_dm_timer_evt_set_periodic(struct clock_event_device *evt)
 
 	omap_dm_timer_evt_shutdown(evt);
 
-	omap_dm_timer_set_load(&timer->cookie, clkevt->period);
+	dmtimer_write(timer, OMAP_TIMER_LOAD_REG, clkevt->period);
 	dmtimer_write(timer, OMAP_TIMER_COUNTER_REG, clkevt->period);
 	dmtimer_write(timer, OMAP_TIMER_CTRL_REG,
 		      OMAP_TIMER_CTRL_AR | OMAP_TIMER_CTRL_ST);

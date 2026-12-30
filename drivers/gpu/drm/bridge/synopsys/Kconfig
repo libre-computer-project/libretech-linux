@@ -53,6 +53,22 @@ config DRM_DW_HDMI_CEC
 	  Support the CE interface which is part of the Synopsys
 	  Designware HDMI block.
 
+config DRM_DW_HDMI_PHY_DEBUG
+	bool "Synopsys Designware HDMI PHY register overrides in debugfs"
+	depends on DRM_DW_HDMI && DEBUG_FS
+	help
+	  Add a "phy_override" debugfs file to every DW HDMI instance that
+	  drives the Synopsys PHY over its I2C master. Writing "reg=value"
+	  pairs makes the driver write those PHY registers right after its
+	  own PHY configuration, on every following modeset, so a setting is
+	  tested through the real init sequence; reading lists each override
+	  and the value the PHY reads back; "clear" drops them all. Nothing
+	  changes until the file is written, and the first write taints the
+	  kernel (TAINT_USER). For HDMI PHY bring-up and signal-integrity
+	  sweeps.
+
+	  If unsure, say N.
+
 config DRM_DW_HDMI_QP
 	tristate
 	select DRM_DISPLAY_HDMI_HELPER

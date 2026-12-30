@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Libre Computer MED-MT83-ACE V0.2 (MT8385 / Genio 500, MT8183 die).
+ *
+ * V0.2-specific board hardware over the shared mt8183-med-mt83-ace.dtsi
+ * (changes from V0.1):
+ *   - Header 3.3 V (U1) and J6/J7/J8 3.3 V (U5) always on (no GPIO gate)
+ *   - Dedicated WiFi 3.3 V buck (U4) gated by GPIO166; onboard MT7663 on MSDC1
+ *     with vqmmc = MT6358 VMC fixed at 1.86 V and SYSRST_B 20 ms timing
+ *   - SuperSpeed USB powered by VA09 LDO (no u3p-dis-msk)
+ *   - Three status LEDs: green (GPIO52), blue (GPIO158), orange (GPIO159)
+ *   - 4-wire UART1 on 40-pin header (GPIO115/121 + URTS1 GPIO12 / UCTS1 GPIO11)
+ *   - HDMI audio I2S5_BCK moved to GPIO170
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/leds/common.h>
+#include "mt8183-med-mt83-ace.dtsi"
+
+/ {
+	model = "Libre Computer MED-MT83-ACE V0.2";
+	compatible = "libretech,med-mt83-ace-v02", "libretech,med-mt83-ace", "mediatek,mt8183";
+
+	/* V0.2: U1 (header 3.3 V) tied always-on; separate from WiFi U4. */
+	ext_3v3: regulator-ext-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "ext_3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/* V0.2: U4 dedicated WiFi 3.3 V buck, enabled by GPIO166 (100K pull-down). */
+	wifi_3v3: regulator-wifi-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "wifi_3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&pio 166 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <10000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wifi_3v3_en_pins>;
+	};
+
+	/* V0.2: U5 (J6/J7/J8 3.3 V) always-on (R122 fitted, R124 deleted). */
+	vcc_lcm: regulator-vcc-lcm {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc-3v3-lcm";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+		pinctrl-names = "default";
+		pinctrl-0 = <&led_pins>;
+
+		led-green {
+			label = "libre-computer:green";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_HEARTBEAT;
+			gpios = <&pio 52 GPIO_ACTIVE_HIGH>;
+			linux,default-trigger = "heartbeat";
+		};
+
+		led-blue {
+			label = "libre-computer:blue";
+			color = <LED_COLOR_ID_BLUE>;
+			function = LED_FUNCTION_ACTIVITY;
+			gpios = <&pio 158 GPIO_ACTIVE_HIGH>;
+			linux,default-trigger = "mmc0";
+		};
+
+		led-orange {
+			label = "libre-computer:orange";
+			color = <LED_COLOR_ID_ORANGE>;
+			function = LED_FUNCTION_FAULT;
+			gpios = <&pio 159 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+			panic-indicator;
+		};
+	};
+};
+
+/* V0.2: onboard MT7663 SYSRST_B (10K / 0.1 uF RC): hold low >= 20 ms, wait >= 20 ms. */
+&wifi_pwrseq {
+	post-power-on-delay-ms = <20>;
+	power-off-delay-us = <20000>;
+};
+
+/* V0.2: MSDC1 signalling rail VMC fixed at 1.86 V so MMC core never tries 3.3 V. */
+&mt6358_vmc_reg {
+	regulator-min-microvolt = <1860000>;
+	regulator-max-microvolt = <1860000>;
+};
+
+&mmc1 {
+	vmmc-supply = <&wifi_3v3>;
+	vqmmc-supply = <&mt6358_vmc_reg>;
+};
+
+&pio {
+	/* V0.2: I2S5_BCK moved to GPIO170 (ball AG23, alt 4); GPIO12 freed for URTS1. */
+	aud_i2s5_hdmi_pins: aud-i2s5-hdmi-pins {
+		pins-i2s5 {
+			pinmux = <PINMUX_GPIO170__FUNC_I2S5_BCK>,
+				 <PINMUX_GPIO46__FUNC_I2S5_LRCK>,
+				 <PINMUX_GPIO47__FUNC_I2S5_DO>;
+		};
+	};
+
+	/* V0.2: 4-wire UART1 on 40-pin header (TX/RX/RTS/CTS via 3.3 V FET translator). */
+	uart1_pins: uart1-pins {
+		pins-uart {
+			pinmux = <PINMUX_GPIO115__FUNC_UTXD1>,
+				 <PINMUX_GPIO121__FUNC_URXD1>,
+				 <PINMUX_GPIO12__FUNC_URTS1>,
+				 <PINMUX_GPIO11__FUNC_UCTS1>;
+		};
+	};
+
+	wifi_3v3_en_pins: wifi-3v3-en-pins {
+		pins-en {
+			pinmux = <PINMUX_GPIO166__FUNC_GPIO166>;
+			output-low;
+		};
+	};
+
+	led_pins: led-pins {
+		pins-led {
+			pinmux = <PINMUX_GPIO52__FUNC_GPIO52>,
+				 <PINMUX_GPIO158__FUNC_GPIO158>,
+				 <PINMUX_GPIO159__FUNC_GPIO159>;
+			bias-disable;
+		};
+	};
+};

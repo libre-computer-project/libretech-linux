@@ -69,6 +69,7 @@
 /* New registers introduced in A64 */
 #define SDXC_REG_A12A		0x058 /* SMC Auto Command 12 Register */
 #define SDXC_REG_SD_NTSR	0x05C /* SMC New Timing Set Register */
+#define SDXC_REG_THLD		0x100 /* SMC Card Threshold Control Register */
 #define SDXC_REG_DRV_DL		0x140 /* Drive Delay Control Register */
 #define SDXC_REG_SAMP_DL_REG	0x144 /* SMC sample delay control */
 #define SDXC_REG_DS_DL_REG	0x148 /* SMC data strobe delay control */
@@ -419,10 +420,26 @@ static int sunxi_mmc_map_dma(struct sunxi_mmc_host *host,
 	return 0;
 }
 
+/* Card threshold control bits */
+#define SDXC_CARD_RD_THLD_ENB	BIT(0)
+#define SDXC_CARD_RD_THLD(v)	(((v) & 0xfff) << 16)
+
+static bool thldc_en = true;
+module_param(thldc_en, bool, 0644);
+MODULE_PARM_DESC(thldc_en, "Enable card read threshold control (SD_THLD_REG 0x100)");
+
 static void sunxi_mmc_start_dma(struct sunxi_mmc_host *host,
 				struct mmc_data *data)
 {
 	u32 rval;
+
+	if (thldc_en && !(data->flags & MMC_DATA_WRITE) &&
+	    data->blksz >= 512) {
+		mmc_writel(host, REG_THLD,
+			   SDXC_CARD_RD_THLD(512) | SDXC_CARD_RD_THLD_ENB);
+	} else {
+		mmc_writel(host, REG_THLD, 0);
+	}
 
 	sunxi_mmc_init_idma_des(host, data);
 

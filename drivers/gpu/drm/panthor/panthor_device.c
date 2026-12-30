@@ -5,6 +5,7 @@
 /* Copyright 2025 ARM Limited. All rights reserved. */
 
 #include <linux/clk.h>
+#include <linux/interconnect.h>
 #include <linux/mm.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -49,6 +50,41 @@ static int panthor_clk_init(struct panthor_device *ptdev)
 
 	drm_info(&ptdev->base, "clock rate = %lu\n", clk_get_rate(ptdev->clks.core));
 	return 0;
+}
+
+/*
+ * A SoC whose DRAM follows bandwidth votes (MT8196 with DVFSRC START)
+ * gives the GPU a path to DRAM. The GPU votes on it while runtime active:
+ * the scheduler holds a runtime PM reference while any group has work,
+ * and the 50 ms autosuspend delay is the hold time after the last job.
+ */
+static int panthor_icc_init(struct panthor_device *ptdev)
+{
+	struct icc_path *path;
+
+	if (!ptdev->soc_data || !ptdev->soc_data->dram_kbps)
+		return 0;
+
+	path = devm_of_icc_get(ptdev->base.dev, NULL);
+	if (IS_ERR(path))
+		return dev_err_probe(ptdev->base.dev, PTR_ERR(path),
+				     "get interconnect path failed");
+
+	ptdev->mem_path = path;	/* NULL without an "interconnects" property */
+	return 0;
+}
+
+static void panthor_icc_vote(struct panthor_device *ptdev, bool on)
+{
+	u32 bw = on ? ptdev->soc_data->dram_kbps : 0;
+	int ret;
+
+	if (!ptdev->mem_path)
+		return;
+
+	ret = icc_set_bw(ptdev->mem_path, bw, bw);
+	if (ret)
+		drm_warn_once(&ptdev->base, "DRAM vote %u kBps failed: %d", bw, ret);
 }
 
 static int panthor_init_power(struct device *dev)
@@ -230,6 +266,10 @@ int panthor_device_init(struct panthor_device *ptdev)
 	}
 
 	ret = panthor_devfreq_init(ptdev);
+	if (ret)
+		return ret;
+
+	ret = panthor_icc_init(ptdev);
 	if (ret)
 		return ret;
 
@@ -511,6 +551,7 @@ int panthor_device_resume(struct device *dev)
 	if (ret)
 		goto err_disable_stacks_clk;
 
+	panthor_icc_vote(ptdev, true);
 	panthor_devfreq_resume(ptdev);
 
 	if (panthor_device_is_initialized(ptdev) &&
@@ -553,6 +594,7 @@ int panthor_device_resume(struct device *dev)
 
 err_suspend_devfreq:
 	panthor_devfreq_suspend(ptdev);
+	panthor_icc_vote(ptdev, false);
 	clk_disable_unprepare(ptdev->clks.coregroup);
 
 err_disable_stacks_clk:
@@ -604,6 +646,7 @@ int panthor_device_suspend(struct device *dev)
 	}
 
 	panthor_devfreq_suspend(ptdev);
+	panthor_icc_vote(ptdev, false);
 
 	clk_disable_unprepare(ptdev->clks.coregroup);
 	clk_disable_unprepare(ptdev->clks.stacks);

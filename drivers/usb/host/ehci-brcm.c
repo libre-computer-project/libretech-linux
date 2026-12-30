@@ -60,8 +60,7 @@ static int ehci_brcm_hub_control(
 	struct ehci_hcd	*ehci = hcd_to_ehci(hcd);
 	int		ports = HCS_N_PORTS(ehci->hcs_params);
 	u32 __iomem	*status_reg;
-	unsigned long flags;
-	int retval, irq_disabled = 0;
+	unsigned long flags, irqflags;
 	u32 temp;
 
 	temp = (wIndex & 0xff) - 1;
@@ -79,19 +78,31 @@ static int ehci_brcm_hub_control(
 	    time_after_eq(jiffies, ehci->reset_done[wIndex-1]) &&
 	    (ehci_readl(ehci, status_reg) & PORT_RESUME)) {
 
-		/*
-		 * to make sure we are not interrupted until RESUME bit
-		 * is cleared, disable interrupts on current CPU
-		 */
 		ehci_dbg(ehci, "SOF alignment workaround\n");
-		irq_disabled = 1;
-		local_irq_save(flags);
-		ehci_brcm_wait_for_sof(ehci, 5);
+
+		spin_lock_irqsave(&ehci->lock, flags);
+		if (test_bit(wIndex - 1, &ehci->resuming_ports)) {
+			/*
+			 * To make sure we are not interrupted until the RESUME
+			 * bit is cleared, disable interrupts on the current
+			 * CPU: on PREEMPT_RT the lock above does not. For the
+			 * same reason clear the bit here and not in
+			 * ehci_hub_control(), which takes that lock.
+			 * ehci_hub_control() then finds the resume signaling
+			 * stopped and completes the resume.
+			 */
+			local_irq_save(irqflags);
+			ehci_brcm_wait_for_sof(ehci, 5);
+			temp = ehci_readl(ehci, status_reg);
+			temp &= ~(PORT_RWC_BITS | PORT_SUSPEND | PORT_RESUME);
+			ehci_writel(ehci, temp, status_reg);
+			ehci_readl(ehci, status_reg);	/* flush the write */
+			local_irq_restore(irqflags);
+		}
+		spin_unlock_irqrestore(&ehci->lock, flags);
 	}
-	retval = ehci_hub_control(hcd, typeReq, wValue, wIndex, buf, wLength);
-	if (irq_disabled)
-		local_irq_restore(flags);
-	return retval;
+
+	return ehci_hub_control(hcd, typeReq, wValue, wIndex, buf, wLength);
 }
 
 static int ehci_brcm_reset(struct usb_hcd *hcd)

@@ -458,6 +458,7 @@ static int meson_i2c_probe(struct platform_device *pdev)
 	struct device_node *np = pdev->dev.of_node;
 	struct meson_i2c *i2c;
 	struct i2c_timings timings;
+	u32 sda_filter = 0, scl_filter = 0;
 	int irq, ret = 0;
 
 	i2c = devm_kzalloc_obj(&pdev->dev, struct meson_i2c);
@@ -515,9 +516,23 @@ static int meson_i2c_probe(struct platform_device *pdev)
 	 */
 	meson_i2c_set_mask(i2c, REG_CTRL, REG_CTRL_START, 0);
 
-	/* Disable filtering */
+	/* Configure optional SDA/SCL digital glitch filters (0..7 cycles, default 0) */
+	if (!of_property_read_u32(np, "amlogic,sda-filter", &sda_filter) &&
+	    sda_filter > FIELD_MAX(REG_SLV_SDA_FILTER_MASK)) {
+		dev_warn(&pdev->dev, "clamping sda-filter %u to %lu\n",
+			 sda_filter, FIELD_MAX(REG_SLV_SDA_FILTER_MASK));
+		sda_filter = FIELD_MAX(REG_SLV_SDA_FILTER_MASK);
+	}
+	if (!of_property_read_u32(np, "amlogic,scl-filter", &scl_filter) &&
+	    scl_filter > FIELD_MAX(REG_SLV_SCL_FILTER_MASK)) {
+		dev_warn(&pdev->dev, "clamping scl-filter %u to %lu\n",
+			 scl_filter, FIELD_MAX(REG_SLV_SCL_FILTER_MASK));
+		scl_filter = FIELD_MAX(REG_SLV_SCL_FILTER_MASK);
+	}
 	meson_i2c_set_mask(i2c, REG_SLAVE_ADDR,
-			   REG_SLV_SDA_FILTER_MASK | REG_SLV_SCL_FILTER_MASK, 0);
+			   REG_SLV_SDA_FILTER_MASK | REG_SLV_SCL_FILTER_MASK,
+			   FIELD_PREP(REG_SLV_SDA_FILTER_MASK, sda_filter) |
+			   FIELD_PREP(REG_SLV_SCL_FILTER_MASK, scl_filter));
 
 	if (!i2c->data->set_clk_div) {
 		clk_disable_unprepare(i2c->clk);

@@ -35,6 +35,7 @@
 
 #include <drm/clients/drm_fbdev_helper.h>
 #include <drm/drm_atomic.h>
+#include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -293,9 +294,17 @@ static void drm_fb_helper_fb_dirty(struct drm_fb_helper *helper)
 	int ret;
 
 	mutex_lock(&helper->lock);
-	crtc_index = drm_fb_helper_find_crtc_index(helper);
-	if (crtc_index >= 0)
-		drm_client_modeset_wait_for_vblank(&helper->client, crtc_index);
+	/*
+	 * A framebuffer whose .dirty is drm_atomic_helper_dirtyfb() turns the
+	 * damage into a blocking atomic commit, which already waits for the
+	 * CRTC's next vblank and lets damage pile up meanwhile. Waiting for a
+	 * vblank here as well would halve the update rate.
+	 */
+	if (!(helper->fb && helper->fb->funcs->dirty == drm_atomic_helper_dirtyfb)) {
+		crtc_index = drm_fb_helper_find_crtc_index(helper);
+		if (crtc_index >= 0)
+			drm_client_modeset_wait_for_vblank(&helper->client, crtc_index);
+	}
 	mutex_unlock(&helper->lock);
 
 	if (drm_WARN_ON_ONCE(dev, !helper->funcs->fb_dirty))

@@ -1164,6 +1164,24 @@ config MFD_MT6397
 	  accessing the device; additional drivers must be enabled in order
 	  to use the functionality of the device.
 
+config MFD_MTK_SPMI_PMIC
+	tristate "MediaTek MT6363/MT6373 SPMI PMIC Support"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF
+	depends on SPMI
+	select REGMAP_SPMI
+	help
+	  Say yes here to add support for the MediaTek MT6363 and MT6373
+	  SPMI PMICs. This driver provides the regmap and creates the
+	  function devices described in the device tree; the regulator and
+	  AUXADC drivers must be enabled to use them.
+
+	  It also binds the MT6685 SPMI clock IC, whose RTC is driven by
+	  RTC_DRV_MT6397.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called mtk-spmi-pmic.
+
 config MFD_MENF21BMC
 	tristate "MEN 14F021P00 Board Management Controller Support"
 	depends on I2C

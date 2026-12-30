@@ -8,6 +8,8 @@ Compute Accelerators
    :maxdepth: 1
 
    introduction
+   adla/index
    amdxdna/index
+   gna
    qaic/index
    rocket/index

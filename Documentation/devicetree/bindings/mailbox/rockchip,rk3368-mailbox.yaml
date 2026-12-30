@@ -15,7 +15,11 @@ description:
 
 properties:
   compatible:
-    const: rockchip,rk3368-mailbox
+    oneOf:
+      - const: rockchip,rk3368-mailbox
+      - items:
+          - const: rockchip,rk3568-mailbox
+          - const: rockchip,rk3368-mailbox
 
   reg:
     maxItems: 1

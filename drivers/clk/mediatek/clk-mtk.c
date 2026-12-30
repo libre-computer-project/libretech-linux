@@ -702,4 +702,25 @@ struct regmap *mtk_clk_get_hwv_regmap(struct device_node *node)
 }
 EXPORT_SYMBOL_GPL(mtk_clk_get_hwv_regmap);
 
+/*
+ * A clock behind a hardware voter (HWV) runs while any voter holds it. At
+ * boot the AP has voted for none, so clearing the AP's vote, which is all
+ * a plain .disable does, leaves a clock the boot firmware turned on running.
+ * With this set, clk_disable_unused() votes such a clock on and then off,
+ * as the ChromeOS clock driver does, and the clock stops unless another
+ * voter still holds it. Clocks that firmware owns carry CLK_IGNORE_UNUSED
+ * and are not touched. On by default; clk_mtk.hwv_disable_unused=0 leaves
+ * the clocks as the boot firmware set them.
+ */
+static bool hwv_disable_unused = true;
+module_param(hwv_disable_unused, bool, 0444);
+MODULE_PARM_DESC(hwv_disable_unused,
+		 "stop unused clocks behind the hardware voter at boot (default: on)");
+
+bool mtk_clk_hwv_disable_unused(void)
+{
+	return hwv_disable_unused;
+}
+EXPORT_SYMBOL_GPL(mtk_clk_hwv_disable_unused);
+
 MODULE_LICENSE("GPL");

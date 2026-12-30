@@ -3,6 +3,7 @@
  * Copyright (c) 2014 MediaTek Inc.
  */
 
+#include <linux/delay.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -40,6 +41,14 @@ static int mtk_reset_deassert(struct reset_controller_dev *rcdev,
 	return mtk_reset_update(rcdev, id, true);
 }
 
+static void mtk_reset_pulse_delay(struct reset_controller_dev *rcdev)
+{
+	struct mtk_clk_rst_data *data = to_mtk_clk_rst_data(rcdev);
+
+	if (data->desc->rst_pulse_us)
+		fsleep(data->desc->rst_pulse_us);
+}
+
 static int mtk_reset(struct reset_controller_dev *rcdev, unsigned long id)
 {
 	int ret;
@@ -47,6 +56,8 @@ static int mtk_reset(struct reset_controller_dev *rcdev, unsigned long id)
 	ret = mtk_reset_assert(rcdev, id);
 	if (ret)
 		return ret;
+
+	mtk_reset_pulse_delay(rcdev);
 
 	return mtk_reset_deassert(rcdev, id);
 }
@@ -83,6 +94,9 @@ static int mtk_reset_set_clr(struct reset_controller_dev *rcdev,
 	ret = mtk_reset_assert_set_clr(rcdev, id);
 	if (ret)
 		return ret;
+
+	mtk_reset_pulse_delay(rcdev);
+
 	return mtk_reset_deassert_set_clr(rcdev, id);
 }
 

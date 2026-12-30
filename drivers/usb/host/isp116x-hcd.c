@@ -895,8 +895,17 @@ static int isp116x_get_frame(struct usb_hcd *hcd)
 	u32 fmnum;
 	unsigned long flags;
 
-	spin_lock_irqsave(&isp116x->lock, flags);
+	/*
+	 * This may be called with interrupts off, where PREEMPT_RT cannot wait
+	 * for the lock. If it is taken, the last frame number read has to do.
+	 */
+	if (!IS_ENABLED(CONFIG_PREEMPT_RT) || preemptible())
+		spin_lock_irqsave(&isp116x->lock, flags);
+	else if (!spin_trylock_irqsave(&isp116x->lock, flags))
+		return (int)READ_ONCE(isp116x->last_frame);
+
 	fmnum = isp116x_read_reg32(isp116x, HCFMNUM);
+	WRITE_ONCE(isp116x->last_frame, fmnum);
 	spin_unlock_irqrestore(&isp116x->lock, flags);
 	return (int)fmnum;
 }

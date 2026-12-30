@@ -2241,8 +2241,21 @@ static int fw_devlink_create_devlink(struct device *con,
 		}
 
 		if (con != sup_dev && !device_link_add(con, sup_dev, flags)) {
-			dev_err(con, "Failed to create device link (0x%x) with supplier %s for %pfwf\n",
-				flags, dev_name(sup_dev), link->consumer);
+			/*
+			 * device_link_add() refuses a SYNC_STATE_ONLY link to
+			 * a consumer that has already probed, by design. That
+			 * is the proxy for a consumer fwnode whose own device
+			 * comes later (a Type-C connector under a bound UCSI
+			 * driver): the real link is made when it is added.
+			 */
+			if (flags & DL_FLAG_SYNC_STATE_ONLY &&
+			    con->links.status == DL_DEV_DRIVER_BOUND)
+				dev_dbg(con, "Not linking %pfwf to %s: %s has probed, its sync-state-only proxy is not needed\n",
+					link->consumer, dev_name(sup_dev),
+					dev_name(con));
+			else
+				dev_err(con, "Failed to create device link (0x%x) with supplier %s for %pfwf\n",
+					flags, dev_name(sup_dev), link->consumer);
 			ret = -EINVAL;
 		}
 

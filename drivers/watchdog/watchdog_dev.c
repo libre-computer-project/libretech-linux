@@ -1102,7 +1102,8 @@ static int watchdog_cdev_register(struct watchdog_device *wdd)
 	 * If the watchdog is running, prevent its driver from being unloaded,
 	 * and schedule an immediate ping.
 	 */
-	if (watchdog_hw_running(wdd)) {
+	hw_running = watchdog_hw_running(wdd);
+	if (hw_running) {
 		__module_get(wdd->ops->owner);
 		get_device(&wd_data->dev);
 		if (handle_boot_enabled)
@@ -1141,6 +1142,13 @@ static int watchdog_cdev_register(struct watchdog_device *wdd)
 		}
 		goto err_clear;
 	}
+
+	/*
+	 * The state the driver found the hardware in, before userspace could
+	 * open it. Nothing else records it: sysfs "state" follows userspace.
+	 */
+	dev_info(&wd_data->dev, "%s: %s at registration\n",
+		 wdd->info->identity, hw_running ? "running" : "not running");
 
 	return 0;
 

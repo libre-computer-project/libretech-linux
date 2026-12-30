@@ -25,6 +25,9 @@ enum mtk_ddp_comp_id {
 	DDP_COMPONENT_AAL1,
 	DDP_COMPONENT_BLS,
 	DDP_COMPONENT_CCORR,
+	DDP_COMPONENT_CCORR1,
+	DDP_COMPONENT_CCORR2,
+	DDP_COMPONENT_CCORR3,
 	DDP_COMPONENT_COLOR0,
 	DDP_COMPONENT_COLOR1,
 	DDP_COMPONENT_DITHER0,
@@ -39,8 +42,11 @@ enum mtk_ddp_comp_id {
 	DDP_COMPONENT_DSI1,
 	DDP_COMPONENT_DSI2,
 	DDP_COMPONENT_DSI3,
+	DDP_COMPONENT_DVO0,
+	DDP_COMPONENT_DVO1,
 	DDP_COMPONENT_ETHDR_MIXER,
 	DDP_COMPONENT_GAMMA,
+	DDP_COMPONENT_GAMMA1,
 	DDP_COMPONENT_MDP_RDMA0,
 	DDP_COMPONENT_MDP_RDMA1,
 	DDP_COMPONENT_MDP_RDMA2,
@@ -81,7 +87,42 @@ enum mtk_ddp_comp_id {
 	DDP_COMPONENT_UFOE,
 	DDP_COMPONENT_WDMA0,
 	DDP_COMPONENT_WDMA1,
+	/* MT8196 OVLSYS0 main path: four EXDMA/blender layers, one OUTPROC */
+	DDP_COMPONENT_OVL0_EXDMA2,
+	DDP_COMPONENT_OVL0_EXDMA3,
+	DDP_COMPONENT_OVL0_EXDMA4,
+	DDP_COMPONENT_OVL0_EXDMA5,
+	DDP_COMPONENT_OVL0_BLENDER1,
+	DDP_COMPONENT_OVL0_BLENDER2,
+	DDP_COMPONENT_OVL0_BLENDER3,
+	DDP_COMPONENT_OVL0_BLENDER4,
+	DDP_COMPONENT_OVL0_OUTPROC0,
+	/* MT8196 async relays joining OVLSYS0, DISPSYS0 and DISPSYS1 */
+	DDP_COMPONENT_OVL0_DLO_ASYNC5,
+	DDP_COMPONENT_DLI_ASYNC0,
+	DDP_COMPONENT_DLO_ASYNC1,
+	DDP_COMPONENT_DLI_ASYNC21,
+	/* MT8196 ext path: OVLSYS0's second pipe, its relays, to DP_INTF0 */
+	DDP_COMPONENT_OVL0_EXDMA6,
+	DDP_COMPONENT_OVL0_EXDMA7,
+	DDP_COMPONENT_OVL0_EXDMA8,
+	DDP_COMPONENT_OVL0_EXDMA9,
+	DDP_COMPONENT_OVL0_BLENDER5,
+	DDP_COMPONENT_OVL0_BLENDER6,
+	DDP_COMPONENT_OVL0_BLENDER7,
+	DDP_COMPONENT_OVL0_BLENDER8,
+	DDP_COMPONENT_OVL0_OUTPROC1,
+	DDP_COMPONENT_OVL0_DLO_ASYNC6,
+	DDP_COMPONENT_DLI_ASYNC1,
+	DDP_COMPONENT_DLO_ASYNC2,
+	DDP_COMPONENT_DLI_ASYNC22,
 	DDP_COMPONENT_ID_MAX,
+};
+
+enum mtk_isp_ctrl {
+	ISP_CTRL_CAM1,
+	ISP_CTRL_CAM2,
+	ISP_CTRL_MAX
 };
 
 void mtk_mmsys_ddp_connect(struct device *dev,
@@ -100,16 +141,49 @@ void mtk_mmsys_merge_async_config(struct device *dev, int idx, int width,
 void mtk_mmsys_hdr_config(struct device *dev, int be_width, int be_height,
 			  struct cmdq_pkt *cmdq_pkt);
 
+void mtk_mmsys_cross_sys_config(struct device *main_dev, struct device *cross_dev,
+				int width, int height, struct cmdq_pkt *cmdq_pkt);
+
+int mtk_mmsys_cross_sys_clk_enable(struct device *main_dev, struct device *cross_dev);
+
+void mtk_mmsys_cross_sys_clk_disable(struct device *main_dev, struct device *cross_dev);
+void mtk_mmsys_cross_sys_link_reset(struct device *main_dev,
+				    struct device *cross_dev);
+
 void mtk_mmsys_mixer_in_config(struct device *dev, int idx, bool alpha_sel, u16 alpha,
 			       u8 mode, u32 biwidth, struct cmdq_pkt *cmdq_pkt);
 
 void mtk_mmsys_mixer_in_channel_swap(struct device *dev, int idx, bool channel_swap,
 				     struct cmdq_pkt *cmdq_pkt);
 
+/* @id: the MERGE the RSZ feeds, by its id within the MERGE type (0 = SVPP2's,
+ * 1 = SVPP3's) -- not the RSZ's alias, which differs between SoCs.
+ */
 void mtk_mmsys_vpp_rsz_merge_config(struct device *dev, u32 id, bool enable,
 				    struct cmdq_pkt *cmdq_pkt);
 
 void mtk_mmsys_vpp_rsz_dcm_config(struct device *dev, bool enable,
 				  struct cmdq_pkt *cmdq_pkt);
+
+void mtk_mmsys_mdp_isp_ctrl(struct device *dev, struct cmdq_pkt *cmdq_pkt,
+			    enum mtk_isp_ctrl idx);
+
+void mtk_mmsys_mdp_camin_ctrl(struct device *dev, struct cmdq_pkt *cmdq_pkt,
+			      enum mtk_isp_ctrl idx,
+			      u32 camin_w, u32 camin_h);
+/*
+ * Multi-mmsys display paths (MT8196): each mmsys has its own config clocks,
+ * a table of default register settings, and async relays whose clocks and
+ * frame size the mmsys owns. All are no-ops on an mmsys without them.
+ */
+int mtk_mmsys_top_clk_enable(struct device *dev);
+void mtk_mmsys_top_clk_disable(struct device *dev);
+void mtk_mmsys_default_config(struct device *dev);
+void mtk_mmsys_path_config(struct device *dev, enum mtk_ddp_comp_id output);
+int mtk_mmsys_async_clk_enable(struct device *dev, enum mtk_ddp_comp_id id);
+void mtk_mmsys_async_clk_disable(struct device *dev, enum mtk_ddp_comp_id id);
+void mtk_mmsys_async_config(struct device *dev, enum mtk_ddp_comp_id id,
+			    unsigned int width, unsigned int height,
+			    struct cmdq_pkt *cmdq_pkt);
 
 #endif /* __MTK_MMSYS_H */

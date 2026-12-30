@@ -809,7 +809,8 @@ static inline void __cn10k_aura_freeptr(struct otx2_nic *pfvf, u64 aura,
 	u64 size = 0, count_eot = 0;
 	u64 tar_addr, val = 0;
 
-	lmt_info = per_cpu_ptr(pfvf->hw.lmt_info, smp_processor_id());
+	/* The LMT line is per CPU: nobody else may fill it before the flush */
+	lmt_info = get_cpu_ptr(pfvf->hw.lmt_info);
 	tar_addr = (__force u64)otx2_get_regaddr(pfvf, NPA_LF_AURA_BATCH_FREE0);
 	/* LMTID is same as AURA Id */
 	val = (lmt_info->lmt_id & 0x7FF) | BIT_ULL(63);
@@ -839,6 +840,7 @@ static inline void __cn10k_aura_freeptr(struct otx2_nic *pfvf, u64 aura,
 	memcpy((u64 *)lmt_info->lmt_addr, ptrs, sizeof(u64) * num_ptrs);
 	/* Perform LMTST flush */
 	cn10k_lmt_flush(val, tar_addr);
+	put_cpu_ptr(pfvf->hw.lmt_info);
 }
 
 static inline void cn10k_aura_freeptr(void *dev, int aura, u64 buf)
@@ -847,10 +849,8 @@ static inline void cn10k_aura_freeptr(void *dev, int aura, u64 buf)
 	u64 ptrs[2];
 
 	ptrs[1] = buf;
-	get_cpu();
 	/* Free only one buffer at time during init and teardown */
 	__cn10k_aura_freeptr(pfvf, aura, ptrs, 2);
-	put_cpu();
 }
 
 /* Alloc pointer from pool/aura */

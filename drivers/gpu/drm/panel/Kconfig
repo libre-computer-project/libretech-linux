@@ -116,6 +116,19 @@ config DRM_PANEL_BOE_TV101WUM_LL2
 	  Say Y here if you want to support for BOE TV101WUM-LL2
 	  WUXGA PANEL DSI Video Mode panel
 
+config DRM_PANEL_BOE_TV110XUM_LB0_IT6112
+	tristate "BOE TV110XUM-LB0 1600x2176 panel behind an ITE IT6112 bridge"
+	depends on OF
+	depends on I2C
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here to support the BOE TV110XUM-LB0 in-cell panel of the
+	  CHUWI HiPad Plus, driven through an ITE IT6112 DSI-to-dual-DSI
+	  bridge on I2C. The panel is 1600x2176 on an 8-lane dual DSI link;
+	  the bridge takes the SoC's 4-lane DSI stream and is programmed
+	  over I2C by this driver.
+
 config DRM_PANEL_CHIPONE_ICNA35XX
 	tristate "Chipone ICNA35XX panel driver"
 	depends on OF
@@ -1394,6 +1407,16 @@ config DRM_PANEL_TRULY_NT35597_WQXGA
 	help
 	  Say Y here if you want to enable support for Truly NT35597 WQXGA Dual DSI
 	  Video Mode panel
+
+config DRM_PANEL_UMIDIGI_F3
+	tristate "UMIDIGI F3 720x1650 TDDI panels (NT36525B / FT8006S)"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here to support the two 720x1650 DSI video-mode panels
+	  (Novatek NT36525B and FocalTech FT8006S modules) fitted to the
+	  UMIDIGI F3 phone.
 
 config DRM_PANEL_VISIONOX_G2647FB105
 	tristate "Visionox G2647FB105"

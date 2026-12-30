@@ -2189,6 +2189,13 @@ static inline bool boost_watermark(struct zone *zone)
 		return false;
 
 	/*
+	 * While the OOM killer is disabled, an allocation that finds its zones
+	 * below the min watermark fails, so do not raise the watermarks then.
+	 */
+	if (oom_killer_disabled)
+		return false;
+
+	/*
 	 * Don't bother in zones that are unlikely to produce results.
 	 * On small machines, boosting the watermark can cause an out of
 	 * memory situation immediately.

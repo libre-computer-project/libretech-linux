@@ -368,7 +368,7 @@ static irqreturn_t ioh_gpio_handler(int irq, void *dev_id)
 					__func__, j, irq, reg_val);
 				iowrite32(BIT(j),
 					  &chip->reg->regs[chip->ch].iclr);
-				generic_handle_irq(chip->irq_base + j);
+				generic_handle_irq_safe(chip->irq_base + j);
 				ret = IRQ_HANDLED;
 			}
 		}

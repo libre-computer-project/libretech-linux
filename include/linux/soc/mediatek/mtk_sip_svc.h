@@ -31,4 +31,13 @@
 /* IOMMU related SMC call */
 #define MTK_SIP_KERNEL_IOMMU_CONTROL	MTK_SIP_SMC_CMD(0x514)
 
+/* Display related SMC call */
+#define MTK_SIP_KERNEL_DISP_CONTROL	MTK_SIP_SMC_CMD(0x51C)
+
+/* APUSYS SMC call */
+#define MTK_SIP_APUSYS_CONTROL		MTK_SIP_SMC_CMD(0x51E)
+
+/* VCP (video companion processor) reset and boot SMC call */
+#define MTK_SIP_TINYSYS_VCP_CONTROL	MTK_SIP_SMC_CMD(0x52C)
+
 #endif

@@ -39,6 +39,7 @@
 #include "amdgpu_vm.h"
 #include "amdgpu_ttm.h"
 #include <drm/amdgpu_drm.h>
+#include <drm/ttm/ttm_placement.h>
 #include <drm/ttm/ttm_tt.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-fence-array.h>
@@ -110,10 +111,18 @@ static int amdgpu_dma_buf_attach(struct dma_buf *dmabuf,
 		struct device *dev = adev_to_drm(adev)->dev;
 		int ret = pm_runtime_get_if_active(dev);
 
-		if (!ret)
-			attach->peer2peer = false;
-		else if (ret < 0)
+		/*
+		 * An idle exporter is the case a peer read cares about: the
+		 * memory clock is on its bottom rung. Wake it instead of
+		 * dropping peer2peer and pinning the buffer in GTT.
+		 */
+		if (ret < 0)
 			pm_runtime_get_noresume(dev);
+		else if (!ret) {
+			ret = pm_runtime_resume_and_get(dev);
+			if (ret < 0)
+				attach->peer2peer = false;
+		}
 	}
 
 	r = dma_resv_lock(bo->tbo.base.resv, NULL);
@@ -162,7 +171,9 @@ static int amdgpu_dma_buf_pin(struct dma_buf_attachment *attach)
 {
 	struct dma_buf *dmabuf = attach->dmabuf;
 	struct amdgpu_bo *bo = gem_to_amdgpu_bo(dmabuf->priv);
+	struct dma_buf_attachment *pin_attach = attach;
 	u32 domains = bo->allowed_domains;
+	int ret;
 
 	dma_resv_assert_held(dmabuf->resv);
 
@@ -184,7 +195,15 @@ static int amdgpu_dma_buf_pin(struct dma_buf_attachment *attach)
 	if (WARN_ON(!domains))
 		return -EINVAL;
 
-	return amdgpu_bo_pin(bo, domains);
+	ret = amdgpu_bo_pin(bo, domains);
+	if (ret)
+		return ret;
+
+	if (pin_attach->peer2peer && bo->tbo.resource &&
+	    bo->tbo.resource->mem_type == TTM_PL_VRAM)
+		amdgpu_dpm_p2p_vram_get(amdgpu_ttm_adev(bo->tbo.bdev));
+
+	return 0;
 }
 
 /**
@@ -198,8 +217,12 @@ static void amdgpu_dma_buf_unpin(struct dma_buf_attachment *attach)
 {
 	struct drm_gem_object *obj = attach->dmabuf->priv;
 	struct amdgpu_bo *bo = gem_to_amdgpu_bo(obj);
+	bool vram_peer = attach->peer2peer && bo->tbo.resource &&
+			 bo->tbo.resource->mem_type == TTM_PL_VRAM;
 
 	amdgpu_bo_unpin(bo);
+	if (vram_peer)
+		amdgpu_dpm_p2p_vram_put(amdgpu_ttm_adev(bo->tbo.bdev));
 }
 
 /**

@@ -27,6 +27,9 @@
 #include <linux/spinlock.h>
 #include <linux/string_choices.h>
 
+#include <soc/rockchip/pm_domains.h>
+#include <soc/rockchip/rockchip_iommu.h>
+
 #include "iommu-pages.h"
 
 /** MMU register offsets */
@@ -115,11 +118,12 @@ struct rk_iommu {
 	struct iommu_device iommu;
 	struct list_head node; /* entry in rk_iommu_domain.iommus */
 	struct iommu_domain *domain; /* domain to which iommu is attached */
+	bool paging; /* the hardware is set up for that domain and translates */
+	bool held; /* zap no TLB lines, under the domain's iommus_lock */
 	const struct rk_iommu_ops *rk_ops;
 };
 
 struct rk_iommudata {
-	struct device_link *link; /* runtime PM link from IOMMU to master */
 	struct rk_iommu *iommu;
 };
 
@@ -359,6 +363,11 @@ static void rk_iommu_zap_lines(struct rk_iommu *iommu, dma_addr_t iova_start,
 {
 	int i;
 	dma_addr_t iova_end = iova_start + size;
+
+	/* Out of reach. rk_iommu_enable() drops the whole TLB later */
+	if (rockchip_pmu_bus_closed(iommu->dev))
+		return;
+
 	/*
 	 * TODO(djkurtz): Figure out when it is more efficient to shootdown the
 	 * entire iotlb rather than iterate over individual iovas.
@@ -550,7 +559,7 @@ static void log_iova(struct rk_iommu *iommu, int index, dma_addr_t iova)
 	u32 mmu_dte_addr;
 	phys_addr_t mmu_dte_addr_phys, dte_addr_phys;
 	u32 *dte_addr;
-	u32 dte;
+	u32 dte = 0;
 	phys_addr_t pte_addr_phys = 0;
 	u32 *pte_addr = NULL;
 	u32 pte = 0;
@@ -565,6 +574,17 @@ static void log_iova(struct rk_iommu *iommu, int index, dma_addr_t iova)
 	mmu_dte_addr_phys = iommu->rk_ops->pt_address(mmu_dte_addr);
 
 	dte_addr_phys = mmu_dte_addr_phys + (4 * dte_index);
+	/*
+	 * The table addresses come from the hardware. While a client resets
+	 * its IOMMU (rkvdec attaches and detaches an empty domain after a
+	 * decode error) a second fault reads RK_MMU_DTE_ADDR as 0, and
+	 * physical 0 is outside the linear map on the RK3399 (the TF-A
+	 * reservation is no-map): dereferencing phys_to_virt() of it oopsed in
+	 * the fault interrupt and panicked the kernel. Only walk memory the
+	 * kernel maps.
+	 */
+	if (!mmu_dte_addr_phys || !pfn_valid(PHYS_PFN(dte_addr_phys)))
+		goto print_it;
 	dte_addr = phys_to_virt(dte_addr_phys);
 	dte = *dte_addr;
 
@@ -572,6 +592,8 @@ static void log_iova(struct rk_iommu *iommu, int index, dma_addr_t iova)
 		goto print_it;
 
 	pte_addr_phys = iommu->rk_ops->pt_address(dte) + (pte_index * 4);
+	if (!pfn_valid(PHYS_PFN(pte_addr_phys)))
+		goto print_it;
 	pte_addr = phys_to_virt(pte_addr_phys);
 	pte = *pte_addr;
 
@@ -598,6 +620,13 @@ static irqreturn_t rk_iommu_irq(int irq, void *dev_id)
 	dma_addr_t iova;
 	irqreturn_t ret = IRQ_NONE;
 	int i, err;
+
+	/*
+	 * The interrupt cannot be cleared. Not handled, so that the core turns
+	 * the line off if it stays asserted.
+	 */
+	if (rockchip_pmu_bus_closed(iommu->dev))
+		return IRQ_NONE;
 
 	err = pm_runtime_get_if_in_use(iommu->dev);
 	if (!err || WARN_ON_ONCE(err < 0))
@@ -700,6 +729,10 @@ static void rk_iommu_zap_iova(struct rk_iommu_domain *rk_domain,
 		int ret;
 
 		iommu = list_entry(pos, struct rk_iommu, node);
+
+		/* rockchip_iommu_release() drops the whole TLB */
+		if (iommu->held)
+			continue;
 
 		/* Only zap TLBs of IOMMUs that are powered on. */
 		ret = pm_runtime_get_if_in_use(iommu->dev);
@@ -923,14 +956,29 @@ static void rk_iommu_disable(struct rk_iommu *iommu)
 {
 	int i;
 
+	iommu->paging = false;
+
+	/*
+	 * A failed reset of a master can leave the bus of the power domain
+	 * closed, and a register access would hang this CPU.
+	 */
+	if (rockchip_pmu_bus_closed(iommu->dev))
+		return;
+
 	/* Ignore error while disabling, just keep going */
 	WARN_ON(clk_bulk_enable(iommu->num_clocks, iommu->clocks));
+	/*
+	 * Mask the interrupts first: during a runtime suspend rk_iommu_irq()
+	 * finds no reference held and returns IRQ_NONE, so a fault still
+	 * asserted while the stall request times out would be counted as
+	 * unhandled until the kernel disables the line for good.
+	 */
+	for (i = 0; i < iommu->num_mmu; i++)
+		rk_iommu_write(iommu->bases[i], RK_MMU_INT_MASK, 0);
 	rk_iommu_enable_stall(iommu);
 	rk_iommu_disable_paging(iommu);
-	for (i = 0; i < iommu->num_mmu; i++) {
-		rk_iommu_write(iommu->bases[i], RK_MMU_INT_MASK, 0);
+	for (i = 0; i < iommu->num_mmu; i++)
 		rk_iommu_write(iommu->bases[i], RK_MMU_DTE_ADDR, 0);
-	}
 	rk_iommu_disable_stall(iommu);
 	clk_bulk_disable(iommu->num_clocks, iommu->clocks);
 }
@@ -942,6 +990,12 @@ static int rk_iommu_enable(struct rk_iommu *iommu)
 	struct rk_iommu_domain *rk_domain = to_rk_domain(domain);
 	int ret, i;
 	u32 auto_gate;
+
+	iommu->paging = false;
+
+	/* Also keeps a master from being resumed behind a closed bus */
+	if (rockchip_pmu_bus_closed(iommu->dev))
+		return -EIO;
 
 	ret = clk_bulk_enable(iommu->num_clocks, iommu->clocks);
 	if (ret)
@@ -968,6 +1022,7 @@ static int rk_iommu_enable(struct rk_iommu *iommu)
 	}
 
 	ret = rk_iommu_enable_paging(iommu);
+	iommu->paging = !ret;
 
 out_disable_stall:
 	rk_iommu_disable_stall(iommu);
@@ -1165,8 +1220,8 @@ static struct iommu_device *rk_iommu_probe_device(struct device *dev)
 
 	iommu = rk_iommu_from_dev(dev);
 
-	data->link = device_link_add(dev, iommu->dev,
-				     DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME);
+	device_link_add(dev, iommu->dev,
+			DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME);
 
 	return &iommu->iommu;
 }
@@ -1175,7 +1230,8 @@ static void rk_iommu_release_device(struct device *dev)
 {
 	struct rk_iommudata *data = dev_iommu_priv_get(dev);
 
-	device_link_del(data->link);
+	/* The core may have purged the link already, so look it up. */
+	device_link_remove(dev, data->iommu->dev);
 }
 
 static int rk_iommu_of_xlate(struct device *dev,
@@ -1200,6 +1256,7 @@ static int rk_iommu_of_xlate(struct device *dev,
 
 static const struct iommu_ops rk_iommu_ops = {
 	.identity_domain = &rk_identity_domain,
+	.release_domain = &rk_identity_domain,
 	.domain_alloc_paging = rk_iommu_domain_alloc_paging,
 	.probe_device = rk_iommu_probe_device,
 	.release_device = rk_iommu_release_device,
@@ -1348,10 +1405,162 @@ static int __maybe_unused rk_iommu_resume(struct device *dev)
 	return rk_iommu_enable(iommu);
 }
 
+/**
+ * rockchip_iommu_restore() - Reprogram the IOMMU of a master after its reset
+ * @dev: master device, runtime active, with no DMA in flight
+ *
+ * Some masters reset their IOMMU with themselves, which turns paging off.
+ * This bypasses the IOMMU group mutex: the caller must own the IOMMU
+ * exclusively and call this right after its own reset.
+ *
+ * Context: may sleep.
+ *
+ * Return: 0 on success or a negative error code.
+ */
+int rockchip_iommu_restore(struct device *dev)
+{
+	struct rk_iommu *iommu;
+	int ret;
+
+	if (!device_iommu_mapped(dev) ||
+	    dev->iommu->iommu_dev->ops != &rk_iommu_ops)
+		return 0;
+
+	iommu = rk_iommu_from_dev(dev);
+	if (!iommu || iommu->domain == &rk_identity_domain)
+		return 0;
+
+	ret = pm_runtime_get_if_in_use(iommu->dev);
+	if (ret <= 0)
+		return ret;
+
+	ret = rk_iommu_enable(iommu);
+	pm_runtime_put(iommu->dev);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rockchip_iommu_restore);
+
+/*
+ * Set or clear @held of the IOMMU of @dev, then read the status of each bank, or
+ * drop its TLB. Touches no register if the IOMMU is off or its bus is closed.
+ */
+static void rk_iommu_set_held(struct device *dev, bool held)
+{
+	struct rk_iommu_domain *rk_domain;
+	struct rk_iommu *iommu;
+	unsigned long flags;
+	int i;
+
+	if (!device_iommu_mapped(dev) ||
+	    dev->iommu->iommu_dev->ops != &rk_iommu_ops)
+		return;
+
+	iommu = rk_iommu_from_dev(dev);
+	if (!iommu || iommu->domain == &rk_identity_domain)
+		return;
+
+	rk_domain = to_rk_domain(iommu->domain);
+
+	spin_lock_irqsave(&rk_domain->iommus_lock, flags);
+	iommu->held = held;
+	if (rockchip_pmu_bus_closed(iommu->dev) ||
+	    pm_runtime_get_if_in_use(iommu->dev) <= 0)
+		goto unlock;
+
+	if (!WARN_ON(clk_bulk_enable(iommu->num_clocks, iommu->clocks))) {
+		if (held) {
+			/* Writes are posted: a read waits for the last zap */
+			for (i = 0; i < iommu->num_mmu; i++)
+				rk_iommu_read(iommu->bases[i], RK_MMU_STATUS);
+		} else {
+			rk_iommu_command(iommu, RK_MMU_CMD_ZAP_CACHE);
+		}
+		clk_bulk_disable(iommu->num_clocks, iommu->clocks);
+	}
+	pm_runtime_put(iommu->dev);
+unlock:
+	spin_unlock_irqrestore(&rk_domain->iommus_lock, flags);
+}
+
+/**
+ * rockchip_iommu_hold() - Keep the other CPUs off the registers of an IOMMU
+ * @dev: master device, runtime active
+ *
+ * Any CPU that maps or unmaps memory in the master's domain zaps lines of the
+ * TLB, also while the master is being reset. Call this before the bus of the
+ * power domain is held idle with rockchip_pmu_idle_request(), or a zap could go
+ * to a closed bus with the interrupts off. The interrupt of the IOMMU is the
+ * caller's to disable.
+ *
+ * On return no zap is under way and none starts until rockchip_iommu_release().
+ * The caller must own the IOMMU exclusively, and must not attach or detach a
+ * domain in between.
+ *
+ * Context: any, not nested.
+ */
+void rockchip_iommu_hold(struct device *dev)
+{
+	rk_iommu_set_held(dev, true);
+}
+EXPORT_SYMBOL_GPL(rockchip_iommu_hold);
+
+/**
+ * rockchip_iommu_release() - End what rockchip_iommu_hold() began
+ * @dev: master device, runtime active since then
+ *
+ * Call it as soon as the bus is open again. Drops the whole TLB in place of the
+ * zaps that were left out. After a release of the bus that failed it touches no
+ * register, and rockchip_pmu_bus_closed() keeps the zaps off from then on.
+ *
+ * Context: any.
+ */
+void rockchip_iommu_release(struct device *dev)
+{
+	rk_iommu_set_held(dev, false);
+}
+EXPORT_SYMBOL_GPL(rockchip_iommu_release);
+
+/**
+ * rockchip_iommu_bypassed() - Is the IOMMU of a master off when it must not be?
+ * @dev: master device
+ *
+ * When this driver cannot set the hardware up for a domain, it leaves it off:
+ * the addresses of the master's DMA then go out as physical ones. The IOMMU core
+ * keeps the old domain, or takes the new one with no more than a warning, so the
+ * master cannot tell from iommu_get_domain_for_dev().
+ *
+ * It is off as well after a system resume that could not switch it on. The master
+ * can be on all the same, when its usage count kept it from a runtime suspend.
+ * And it goes off in a system suspend, while the runtime PM status of both stays
+ * active. So this does not ask for that status.
+ *
+ * Ask with the master runtime active, right before each job: from its runtime
+ * resume on, the device link keeps the IOMMU on.
+ *
+ * Return: true when the master has a domain that translates and the hardware is
+ * left off, false otherwise.
+ */
+bool rockchip_iommu_bypassed(struct device *dev)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+	struct rk_iommu *iommu;
+
+	if (!domain || domain->type == IOMMU_DOMAIN_IDENTITY ||
+	    !device_iommu_mapped(dev) ||
+	    dev->iommu->iommu_dev->ops != &rk_iommu_ops)
+		return false;
+
+	iommu = rk_iommu_from_dev(dev);
+
+	return iommu && (iommu->domain == &rk_identity_domain || !iommu->paging);
+}
+EXPORT_SYMBOL_GPL(rockchip_iommu_bypassed);
+
 static const struct dev_pm_ops rk_iommu_pm_ops = {
 	SET_RUNTIME_PM_OPS(rk_iommu_suspend, rk_iommu_resume, NULL)
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
-				pm_runtime_force_resume)
+	SET_LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				     pm_runtime_force_resume)
 };
 
 static struct rk_iommu_ops iommu_data_ops_v1 = {
@@ -1370,11 +1579,29 @@ static struct rk_iommu_ops iommu_data_ops_v2 = {
 	.gfp_flags = 0,
 };
 
+/*
+ * The entries hold 40-bit addresses, but the RK3568's NPU stops when its page
+ * tables are above 4 GiB. Rockchip's driver keeps every table below that.
+ */
+static struct rk_iommu_ops iommu_data_ops_rk3568 = {
+	.pt_address = &rk_dte_pt_address_v2,
+	.mk_dtentries = &rk_mk_dte_v2,
+	.mk_ptentries = &rk_mk_pte_v2,
+	.dma_bit_mask = DMA_BIT_MASK(40),
+	.gfp_flags = GFP_DMA32,
+};
+
 static const struct of_device_id rk_iommu_dt_ids[] = {
 	{	.compatible = "rockchip,iommu",
 		.data = &iommu_data_ops_v1,
 	},
 	{	.compatible = "rockchip,rk3568-iommu",
+		.data = &iommu_data_ops_rk3568,
+	},
+	{	.compatible = "rockchip,rk3576-iommu",
+		.data = &iommu_data_ops_v2,
+	},
+	{	.compatible = "rockchip,rk3588-iommu",
 		.data = &iommu_data_ops_v2,
 	},
 	{ /* sentinel */ }

@@ -62,6 +62,16 @@ static void rockchip_vpu2_set_src_img_ctrl(struct hantro_dev *vpu,
 
 	reg = VEPU_REG_IN_IMG_CTRL_FMT(ctx->vpu_src_fmt->enc_fmt);
 	vepu_write_relaxed(vpu, reg, VEPU_REG_ENC_CTRL1);
+
+	/*
+	 * In JPEG mode 0x1ac (ENC_CTRL4, the H.264 motion-vector penalties)
+	 * holds the partial-encode row count [23:16] and the restart marker
+	 * [15:0] (register 107 in Rockchip MPP's VEPU2 JPEG HAL). Zero: the
+	 * whole picture, no restart marker. An H.264 encode leaves its MV
+	 * penalties there, 0x0410a81a, which the next JPEG read as "16 rows":
+	 * its stream broke at MB row 16.
+	 */
+	vepu_write_relaxed(vpu, 0, VEPU_REG_ENC_CTRL4);
 }
 
 static void rockchip_vpu2_jpeg_enc_set_buffers(struct hantro_dev *vpu,
@@ -143,8 +153,10 @@ int rockchip_vpu2_jpeg_enc_run(struct hantro_ctx *ctx)
 
 	memset(&jpeg_ctx, 0, sizeof(jpeg_ctx));
 	jpeg_ctx.buffer = vb2_plane_vaddr(&dst_buf->vb2_buf, 0);
-	if (!jpeg_ctx.buffer)
+	if (!jpeg_ctx.buffer) {
+		hantro_abort_prepare_run(ctx);
 		return -ENOMEM;
+	}
 
 	jpeg_ctx.width = ctx->dst_fmt.width;
 	jpeg_ctx.height = ctx->dst_fmt.height;

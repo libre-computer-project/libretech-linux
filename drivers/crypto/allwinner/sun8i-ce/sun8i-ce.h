@@ -38,6 +38,7 @@
 #define CE_DECRYPTION		BIT(8)
 
 #define CE_COMM_INT		BIT(31)
+#define CE_HMAC_SHA1_LAST	BIT(15)
 
 /* ce_task symmetric */
 #define CE_AES_128BITS 0
@@ -46,6 +47,14 @@
 
 #define CE_OP_ECB	0
 #define CE_OP_CBC	(1 << 8)
+#define CE_OP_CTR	(2 << 8)
+#define CE_OP_CTS	(3 << 8)
+#define CE_OP_CBCMAC	(6 << 8)
+#define CE_CBCMAC_LEN_SHIFT	17
+/* CTS last block flag, sym_ctl [16] */
+#define CE_AES_CTS_LAST	BIT(16)
+/* CTR counter width, sym_ctl [3:2]: 3 is 128 bits, as the generic ctr template */
+#define CE_CTR_SIZE_128	(3 << 2)
 
 #define CE_ALG_AES		0
 #define CE_ALG_DES		1
@@ -56,6 +65,7 @@
 #define CE_ALG_SHA256           19
 #define CE_ALG_SHA384           20
 #define CE_ALG_SHA512           21
+#define CE_ALG_HMAC_SHA1        22
 #define CE_ALG_TRNG		48
 #define CE_ALG_TRNG_V2		0x1c
 
@@ -73,11 +83,15 @@
 #define CE_ID_HASH_SHA256	3
 #define CE_ID_HASH_SHA384	4
 #define CE_ID_HASH_SHA512	5
-#define CE_ID_HASH_MAX		6
+#define CE_ID_HASH_CBCMAC_AES	6
+#define CE_ID_HASH_HMAC_SHA1	7
+#define CE_ID_HASH_MAX		8
 
 #define CE_ID_OP_ECB	0
 #define CE_ID_OP_CBC	1
-#define CE_ID_OP_MAX	2
+#define CE_ID_OP_CTR	2
+#define CE_ID_OP_CTS	3
+#define CE_ID_OP_MAX	4
 
 /* Used in CE registers */
 #define CE_ERR_ALGO_NOTSUP	BIT(0)
@@ -146,6 +160,8 @@ struct ce_variant {
 	struct ce_clock ce_clks[CE_MAX_CLOCKS];
 	int esr;
 	unsigned char trng;
+	unsigned short trng_quality;
+	int aes_prio;	/* the AES skciphers' cra_priority; 0: the templates' */
 };
 
 struct sginfo {
@@ -171,6 +187,14 @@ struct ce_task {
 	__le32 next;
 	__le32 reserved[3];
 } __packed __aligned(8);
+
+/*
+ * Each flow's coherent block: its task, then the AES block the engine writes
+ * the next CTR counter to (t_ctr; the BSP's ss_cnt_set()). With no t_ctr a
+ * CTR task never completes.
+ */
+#define CE_FLOW_CTR_OFFSET	sizeof(struct ce_task)
+#define CE_FLOW_ALLOC_SIZE	(CE_FLOW_CTR_OFFSET + AES_BLOCK_SIZE)
 
 /*
  * struct sun8i_ce_flow - Information used by each flow
@@ -289,6 +313,9 @@ struct sun8i_cipher_tfm_ctx {
 struct sun8i_ce_hash_tfm_ctx {
 	struct sun8i_ce_dev *ce;
 	struct crypto_ahash *fallback_tfm;
+	u8 key[64] __aligned(sizeof(u32));
+	u8 ipad[64] __aligned(sizeof(u32));
+	u32 keylen;
 };
 
 /*
@@ -310,6 +337,8 @@ struct sun8i_ce_hash_reqctx {
 	size_t pad_len;
 	dma_addr_t addr_res;
 	dma_addr_t addr_pad;
+	dma_addr_t addr_key;
+	dma_addr_t addr_ipad;
 	u8 result[CE_MAX_HASH_DIGEST_SIZE] __aligned(CRYPTO_DMA_ALIGN);
 	u8 pad[2 * CE_MAX_HASH_BLOCK_SIZE];
 	struct ahash_request fallback_req; // keep at the end
@@ -354,6 +383,8 @@ int sun8i_ce_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
 			unsigned int keylen);
 int sun8i_ce_des3_setkey(struct crypto_skcipher *tfm, const u8 *key,
 			 unsigned int keylen);
+int sun8i_ce_des_setkey(struct crypto_skcipher *tfm, const u8 *key,
+			unsigned int keylen);
 int sun8i_ce_cipher_init(struct crypto_tfm *tfm);
 void sun8i_ce_cipher_exit(struct crypto_tfm *tfm);
 int sun8i_ce_cipher_do_one(struct crypto_engine *engine, void *areq);
@@ -373,6 +404,10 @@ int sun8i_ce_hash_final(struct ahash_request *areq);
 int sun8i_ce_hash_update(struct ahash_request *areq);
 int sun8i_ce_hash_finup(struct ahash_request *areq);
 int sun8i_ce_hash_digest(struct ahash_request *areq);
+int sun8i_ce_cbcmac_setkey(struct crypto_ahash *tfm, const u8 *key,
+			   unsigned int keylen);
+int sun8i_ce_hmac_sha1_setkey(struct crypto_ahash *tfm, const u8 *key,
+			      unsigned int keylen);
 int sun8i_ce_hash_run(struct crypto_engine *engine, void *breq);
 
 int sun8i_ce_hwrng_register(struct sun8i_ce_dev *ce);

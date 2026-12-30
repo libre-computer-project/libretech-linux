@@ -12,7 +12,9 @@ maintainers:
 
 properties:
   compatible:
-    const: arm,mali-c55
+    enum:
+      - arm,mali-c55
+      - amlogic,g12b-isp
 
   reg:
     maxItems: 1
@@ -20,13 +22,18 @@ properties:
   interrupts:
     maxItems: 1
 
+  power-domains:
+    maxItems: 1
+
   clocks:
+    minItems: 1
     items:
       - description: ISP Video Clock
       - description: ISP AXI clock
       - description: ISP AHB-lite clock
 
   clock-names:
+    minItems: 1
     items:
       - const: vclk
       - const: aclk
@@ -58,9 +65,43 @@ required:
   - interrupts
   - clocks
   - clock-names
-  - resets
-  - reset-names
-  - port
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: arm,mali-c55
+    then:
+      properties:
+        clocks:
+          minItems: 3
+        clock-names:
+          minItems: 3
+      required:
+        - resets
+        - reset-names
+        - port
+    else:
+      # Amlogic G12B: the ISP core clock (cts_mipi_isp_clk) plus the MIPI-ISP
+      # block's APB clock (g12b_mipi_isp_gate, the clock the CSI adapter names
+      # "gate"), which also feeds the ISP's register window -- the ISP does not
+      # answer a read without it. No resets, the ISP power domain; the port is
+      # optional while the test pattern generator is the only input.
+      properties:
+        clocks:
+          minItems: 1
+          maxItems: 2
+        clock-names:
+          oneOf:
+            - items:
+                - const: vclk
+            - items:
+                - const: vclk
+                - const: hclk
+        resets: false
+        reset-names: false
+      required:
+        - power-domains
 
 additionalProperties: false
 

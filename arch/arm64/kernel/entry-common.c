@@ -22,6 +22,7 @@
 #include <asm/esr.h>
 #include <asm/exception.h>
 #include <asm/fpsimd.h>
+#include <asm/hw_breakpoint.h>
 #include <asm/irq_regs.h>
 #include <asm/kprobes.h>
 #include <asm/mmu.h>
@@ -743,6 +744,7 @@ static void noinstr el0_breakpt(struct pt_regs *regs, unsigned long esr)
 	do_breakpoint(esr, regs);
 	debug_exception_exit(regs);
 	local_daif_restore(DAIF_PROCCTX);
+	ptrace_hbp_send_sig();
 	arm64_exit_to_user_mode(regs);
 }
 
@@ -777,6 +779,7 @@ static void noinstr el0_watchpt(struct pt_regs *regs, unsigned long esr)
 	do_watchpoint(far, esr, regs);
 	debug_exception_exit(regs);
 	local_daif_restore(DAIF_PROCCTX);
+	ptrace_hbp_send_sig();
 	arm64_exit_to_user_mode(regs);
 }
 

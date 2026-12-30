@@ -517,25 +517,39 @@ int hw_device_reset(struct ci_hdrc *ci)
 	return 0;
 }
 
+/*
+ * In low power mode, leave the interrupt to ci_controller_resume(). The
+ * lock keeps the irq thread, ci_irq() and the resume apart: each disable
+ * and runtime PM reference is undone there exactly once.
+ */
+static bool ci_irq_wakeup(struct ci_hdrc *ci, int irq)
+{
+	guard(spinlock_irqsave)(&ci->lock);
+
+	if (!ci->in_lpm)
+		return false;
+
+	/*
+	 * If we already have a wakeup irq pending there,
+	 * let's just return to wait resume finished firstly.
+	 */
+	if (!ci->wakeup_int) {
+		disable_irq_nosync(irq);
+		ci->wakeup_int = true;
+		pm_runtime_get(ci->dev);
+	}
+
+	return true;
+}
+
 static irqreturn_t ci_irq_handler(int irq, void *data)
 {
 	struct ci_hdrc *ci = data;
 	irqreturn_t ret = IRQ_NONE;
 	u32 otgsc = 0;
 
-	if (ci->in_lpm) {
-		/*
-		 * If we already have a wakeup irq pending there,
-		 * let's just return to wait resume finished firstly.
-		 */
-		if (ci->wakeup_int)
-			return IRQ_HANDLED;
-
-		disable_irq_nosync(irq);
-		ci->wakeup_int = true;
-		pm_runtime_get(ci->dev);
+	if (ci->in_lpm && ci_irq_wakeup(ci, irq))
 		return IRQ_HANDLED;
-	}
 
 	if (ci->is_otg) {
 		otgsc = hw_read_otgsc(ci, ~0);
@@ -582,9 +596,16 @@ static void ci_irq(struct ci_hdrc *ci)
 {
 	unsigned long flags;
 
-	local_irq_save(flags);
+	/*
+	 * The handler expects interrupts off, as when it is entered from the
+	 * interrupt. On PREEMPT_RT it runs in a thread with interrupts on and
+	 * takes sleeping locks, so call it the same way here.
+	 */
+	if (!IS_ENABLED(CONFIG_PREEMPT_RT))
+		local_irq_save(flags);
 	ci_irq_handler(ci->irq, ci);
-	local_irq_restore(flags);
+	if (!IS_ENABLED(CONFIG_PREEMPT_RT))
+		local_irq_restore(flags);
 }
 
 static int ci_cable_notifier(struct notifier_block *nb, unsigned long event,
@@ -1331,6 +1352,7 @@ static void ci_extcon_wakeup_int(struct ci_hdrc *ci)
 static int ci_controller_resume(struct device *dev)
 {
 	struct ci_hdrc *ci = dev_get_drvdata(dev);
+	bool wakeup_int;
 	int ret;
 
 	dev_dbg(dev, "at %s\n", __func__);
@@ -1352,9 +1374,13 @@ static int ci_controller_resume(struct device *dev)
 		hw_wait_phy_stable();
 	}
 
-	ci->in_lpm = false;
-	if (ci->wakeup_int) {
+	scoped_guard(spinlock_irqsave, &ci->lock) {
+		ci->in_lpm = false;
+		wakeup_int = ci->wakeup_int;
 		ci->wakeup_int = false;
+	}
+
+	if (wakeup_int) {
 		pm_runtime_put_autosuspend(ci->dev);
 		enable_irq(ci->irq);
 		if (ci_otg_is_fsm_mode(ci))

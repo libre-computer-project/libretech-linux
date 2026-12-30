@@ -3274,9 +3274,7 @@ static int update_block_group_item(struct btrfs_trans_handle *trans,
 	struct extent_buffer *leaf;
 	struct btrfs_block_group_item_v2 bgi;
 	struct btrfs_key key;
-	u64 old_last_used, old_last_remap_bytes;
-	u32 old_last_identity_remap_count;
-	u64 used, remap_bytes;
+	u64 used, remap_bytes, flags;
 	u32 identity_remap_count;
 
 	if (unlikely(!root)) {
@@ -3291,9 +3289,6 @@ static int update_block_group_item(struct btrfs_trans_handle *trans,
 	 * may be changed.
 	 */
 	spin_lock(&cache->lock);
-	old_last_used = cache->last_used;
-	old_last_remap_bytes = cache->last_remap_bytes;
-	old_last_identity_remap_count = cache->last_identity_remap_count;
 	used = cache->used;
 	remap_bytes = cache->remap_bytes;
 	identity_remap_count = cache->identity_remap_count;
@@ -3305,10 +3300,7 @@ static int update_block_group_item(struct btrfs_trans_handle *trans,
 		spin_unlock(&cache->lock);
 		return 0;
 	}
-	cache->last_used = used;
-	cache->last_remap_bytes = remap_bytes;
-	cache->last_identity_remap_count = identity_remap_count;
-	cache->last_flags = cache->flags;
+	flags = cache->flags;
 	spin_unlock(&cache->lock);
 
 	key.objectid = cache->start;
@@ -3326,12 +3318,11 @@ static int update_block_group_item(struct btrfs_trans_handle *trans,
 	bi = btrfs_item_ptr_offset(leaf, path->slots[0]);
 	btrfs_set_stack_block_group_v2_used(&bgi, used);
 	btrfs_set_stack_block_group_v2_chunk_objectid(&bgi, cache->global_root_id);
-	btrfs_set_stack_block_group_v2_flags(&bgi, cache->flags);
+	btrfs_set_stack_block_group_v2_flags(&bgi, flags);
 
 	if (btrfs_fs_incompat(fs_info, REMAP_TREE)) {
-		btrfs_set_stack_block_group_v2_remap_bytes(&bgi, cache->remap_bytes);
-		btrfs_set_stack_block_group_v2_identity_remap_count(&bgi,
-						cache->identity_remap_count);
+		btrfs_set_stack_block_group_v2_remap_bytes(&bgi, remap_bytes);
+		btrfs_set_stack_block_group_v2_identity_remap_count(&bgi, identity_remap_count);
 		write_extent_buffer(leaf, &bgi, bi,
 				    sizeof(struct btrfs_block_group_item_v2));
 	} else {
@@ -3339,24 +3330,22 @@ static int update_block_group_item(struct btrfs_trans_handle *trans,
 				    sizeof(struct btrfs_block_group_item));
 	}
 
+	/*
+	 * Record the values only now that the item holds them, and while we
+	 * hold the leaf. The item may still be missing, or be inserted by
+	 * insert_block_group_item() at any moment before our search, with
+	 * values older or newer than ours. If we recorded ours before writing
+	 * them, the next update could find them equal to the current ones and
+	 * skip an item that holds others.
+	 */
+	spin_lock(&cache->lock);
+	cache->last_used = used;
+	cache->last_remap_bytes = remap_bytes;
+	cache->last_identity_remap_count = identity_remap_count;
+	cache->last_flags = flags;
+	spin_unlock(&cache->lock);
 fail:
 	btrfs_release_path(path);
-	/*
-	 * We didn't update the block group item, need to revert last_used
-	 * unless the block group item didn't exist yet - this is to prevent a
-	 * race with a concurrent insertion of the block group item, with
-	 * insert_block_group_item(), that happened just after we attempted to
-	 * update. In that case we would reset last_used to 0 just after the
-	 * insertion set it to a value greater than 0 - if the block group later
-	 * becomes with 0 used bytes, we would incorrectly skip its update.
-	 */
-	if (ret < 0 && ret != -ENOENT) {
-		spin_lock(&cache->lock);
-		cache->last_used = old_last_used;
-		cache->last_remap_bytes = old_last_remap_bytes;
-		cache->last_identity_remap_count = old_last_identity_remap_count;
-		spin_unlock(&cache->lock);
-	}
 	return ret;
 
 }

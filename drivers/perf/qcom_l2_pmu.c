@@ -144,7 +144,7 @@ struct cluster_pmu {
 	int on_cpu;
 	/* All the CPUs associated with this cluster */
 	cpumask_t cluster_cpus;
-	spinlock_t pmu_lock;
+	raw_spinlock_t pmu_lock;
 };
 
 #define to_l2cache_pmu(p) (container_of(p, struct l2cache_pmu, pmu))
@@ -251,7 +251,7 @@ static void cluster_pmu_set_resr(struct cluster_pmu *cluster,
 	shift = L2PMRESR_GROUP_BITS * event_group;
 	field = ((u64)(event_cc & L2PMRESR_GROUP_MASK) << shift);
 
-	spin_lock_irqsave(&cluster->pmu_lock, flags);
+	raw_spin_lock_irqsave(&cluster->pmu_lock, flags);
 
 	resr_val = kryo_l2_get_indirect_reg(L2PMRESR);
 	resr_val &= ~(L2PMRESR_GROUP_MASK << shift);
@@ -259,7 +259,7 @@ static void cluster_pmu_set_resr(struct cluster_pmu *cluster,
 	resr_val |= L2PMRESR_EN;
 	kryo_l2_set_indirect_reg(L2PMRESR, resr_val);
 
-	spin_unlock_irqrestore(&cluster->pmu_lock, flags);
+	raw_spin_unlock_irqrestore(&cluster->pmu_lock, flags);
 }
 
 /*
@@ -875,7 +875,7 @@ static int l2_cache_pmu_probe_cluster(struct device *dev, void *data)
 	dev_info(&pdev->dev,
 		 "Registered L2 cache PMU cluster %lld\n", fw_cluster_id);
 
-	spin_lock_init(&cluster->pmu_lock);
+	raw_spin_lock_init(&cluster->pmu_lock);
 
 	list_add(&cluster->next, &l2cache_pmu->clusters);
 	l2cache_pmu->num_pmus++;

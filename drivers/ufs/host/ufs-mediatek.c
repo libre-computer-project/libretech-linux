@@ -49,7 +49,16 @@ static const struct ufs_dev_quirk ufs_mtk_dev_fixups[] = {
 };
 
 static const struct of_device_id ufs_mtk_of_match[] = {
-	{ .compatible = "mediatek,mt8183-ufshci" },
+	{
+		.compatible = "mediatek,mt8183-ufshci",
+		/*
+		 * Neither MT8183-era driver for this SoC uses the DEBUG_SEL /
+		 * PROBE mux to decide whether the link is up, and on the UMIDIGI
+		 * F3 that read carries no link state at all (it reads 0). See
+		 * mediatek/software/mt8183/umidigi-f3/ufs/.
+		 */
+		.data = (void *)UFS_MTK_CAP_BROKEN_LINK_STATE_PROBE,
+	},
 	{ .compatible = "mediatek,mt8195-ufshci" },
 	{},
 };
@@ -474,25 +483,57 @@ static int ufs_mtk_wait_idle_state(struct ufs_hba *hba,
 	return 0;
 }
 
+/* Link state comes from the DEBUG_SEL / PROBE mux, not MMIO_OTSD_CTRL */
+static bool ufs_mtk_link_state_on_probe_mux(struct ufs_mtk_host *host)
+{
+	return host->legacy_ip_ver || host->ip_ver < IP_VER_MT6899;
+}
+
+static u32 ufs_mtk_link_state(struct ufs_hba *hba)
+{
+	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+	u32 val;
+
+	if (ufs_mtk_link_state_on_probe_mux(host)) {
+		ufs_mtk_dbg_sel(hba);
+		val = ufshcd_readl(hba, REG_UFS_PROBE);
+		return val >> 28;
+	}
+
+	val = ufshcd_readl(hba, REG_UFS_UFS_MMIO_OTSD_CTRL);
+	return val >> 24;
+}
+
 static int ufs_mtk_wait_link_state(struct ufs_hba *hba, u32 state,
 				   unsigned long max_wait_ms)
 {
+	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
 	ktime_t timeout, time_checked;
 	u32 val;
-	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+
+	/*
+	 * This IP's DEBUG_SEL / PROBE mux carries no link state (it reads 0
+	 * whatever the link does), so a wait on it can only time out. Every
+	 * caller has just completed the UIC command that moves the link, and
+	 * that command's completion is the state; the stock MT6771 driver
+	 * never waits on the mux either. Without this, clock gating found the
+	 * link "not in hibern8" after hibernating it and never gated a clock
+	 * ("Clock is not turned off", hundreds of times a boot), and system
+	 * suspend failed with -ETIMEDOUT.
+	 *
+	 * The capability rides the mt8183 compatible, which newer SoCs (MT8196)
+	 * also bind through. Their link state is read from MMIO_OTSD_CTRL, not
+	 * the mux, so the wait stays real for them.
+	 */
+	if (host && (host->caps & UFS_MTK_CAP_BROKEN_LINK_STATE_PROBE) &&
+	    ufs_mtk_link_state_on_probe_mux(host))
+		return 0;
 
 	timeout = ktime_add_ms(ktime_get(), max_wait_ms);
 	do {
 		time_checked = ktime_get();
 
-		if (host->legacy_ip_ver || host->ip_ver < IP_VER_MT6899) {
-			ufs_mtk_dbg_sel(hba);
-			val = ufshcd_readl(hba, REG_UFS_PROBE);
-			val = val >> 28;
-		} else {
-			val = ufshcd_readl(hba, REG_UFS_UFS_MMIO_OTSD_CTRL);
-			val = val >> 24;
-		}
+		val = ufs_mtk_link_state(hba);
 
 		if (val == state)
 			return 0;
@@ -500,6 +541,9 @@ static int ufs_mtk_wait_link_state(struct ufs_hba *hba, u32 state,
 		/* Sleep for max. 200us */
 		usleep_range(100, 200);
 	} while (ktime_before(time_checked, timeout));
+
+	dev_dbg(hba->dev, "%s: state 0x%x, want 0x%x, tmo %lums\n",
+		__func__, val, state, max_wait_ms);
 
 	return -ETIMEDOUT;
 }
@@ -708,10 +752,14 @@ static void ufs_mtk_init_va09_pwr_ctrl(struct ufs_hba *hba)
 		host->caps |= UFS_MTK_CAP_VA09_PWR_CTRL;
 }
 
-static void ufs_mtk_init_host_caps(struct ufs_hba *hba)
+static void ufs_mtk_init_host_caps(struct ufs_hba *hba,
+				   const struct of_device_id *id)
 {
 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
 	struct device_node *np = hba->dev->of_node;
+
+	/* Per-SoC caps travel with the matched compatible */
+	host->caps |= (unsigned long)id->data;
 
 	if (of_property_read_bool(np, "mediatek,ufs-boost-crypt"))
 		ufs_mtk_init_boost_crypt(hba);
@@ -905,6 +953,15 @@ static void ufs_mtk_mcq_set_irq_affinity(struct ufs_hba *hba, unsigned int cpu)
 static bool ufs_mtk_is_legacy_chipset(struct ufs_hba *hba, u32 hw_ip_ver)
 {
 	bool is_legacy = false;
+
+	/*
+	 * Before the 01MMmmmm format, the IP version was a date, 0x20YYMMDD
+	 * (MT6893 0x20160706, MT8183 0x20160613). Such an IP has neither the
+	 * MMIO_OTSD_CTRL register nor the later behaviour the version compares
+	 * select, and a date compares above every 0x1MMMmmmm version.
+	 */
+	if ((hw_ip_ver >> 24) == 0x20)
+		is_legacy = true;
 
 	switch (hw_ip_ver) {
 	case IP_LEGACY_VER_MT6893:
@@ -1260,7 +1317,7 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 	}
 
 	/* Initialize host capability */
-	ufs_mtk_init_host_caps(hba);
+	ufs_mtk_init_host_caps(hba, id);
 
 	ufs_mtk_init_mcq_irq(hba);
 
@@ -1307,6 +1364,7 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 	if (host->caps & UFS_MTK_CAP_DISABLE_MCQ)
 		hba->quirks |= UFSHCD_QUIRK_BROKEN_LSDBS_CAP;
 
+	/* device asleep, link active: no PM path asks the link for hibern8 */
 	ufs_mtk_init_clocks(hba);
 
 	/*
@@ -1707,7 +1765,7 @@ static int ufs_mtk_link_set_hpm(struct ufs_hba *hba)
 
 	err = ufs_mtk_unipro_set_lpm(hba, false);
 	if (err) {
-		if (host->ip_ver < IP_VER_MT6899) {
+		if (host->legacy_ip_ver || host->ip_ver < IP_VER_MT6899) {
 			ufs_mtk_dbg_sel(hba);
 			val = ufshcd_readl(hba, REG_UFS_PROBE);
 		} else {

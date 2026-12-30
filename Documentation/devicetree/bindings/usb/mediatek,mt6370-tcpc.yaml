@@ -24,6 +24,9 @@ properties:
   interrupts:
     maxItems: 1
 
+  vbus-supply:
+    description: the VBUS source regulator, the MT6370 charger's OTG boost
+
   connector:
     type: object
     $ref: /schemas/connector/usb-connector.yaml#

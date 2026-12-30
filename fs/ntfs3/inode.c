@@ -572,6 +572,7 @@ static int ntfs_init_ads_node(struct inode *inode, const __le16 *ads_name,
 			/* Looks like the only reasons: ENOSPC/ENOMEM .*/
 			return err;
 		}
+		mark_inode_dirty(&nb->vfs_inode);
 	}
 
 	if (is_attr_sparsed(attr))
@@ -728,9 +729,11 @@ struct inode *ntfs_iget5_flags(struct super_block *sb,
 
 		if (ads) {
 			/* base record is loaded. Init ads node. */
+			ni_lock(ni);
 			err = ntfs_init_ads_node(
 				inode, (__le16 *)&name->name[name->len + 1],
 				name->ads_len, flags);
+			ni_unlock(ni);
 		} else {
 			err = ntfs_read_mft(inode, name, ref);
 		}
@@ -1101,16 +1104,20 @@ static int ntfs_iomap_end(struct inode *inode, loff_t pos, loff_t length,
 			struct ATTRIB *attr;
 			struct mft_inode *mi;
 
+			/* Writers of other streams move attributes. */
+			ni_lock(ni);
 			attr = ni_find_attr(ni, NULL, NULL, ATTR_DATA,
 					    ni->file.ads.name, ni->file.ads.len,
 					    NULL, &mi);
 			if (!attr || attr->non_res) {
+				ni_unlock(ni);
 				err = -EINVAL;
 				goto out;
 			}
 
 			data_size = le32_to_cpu(attr->res.data_size);
 			if (!(pos < data_size && endbyte <= data_size)) {
+				ni_unlock(ni);
 				err = -EINVAL;
 				goto out;
 			}
@@ -1120,6 +1127,7 @@ static int ntfs_iomap_end(struct inode *inode, loff_t pos, loff_t length,
 			       iomap_inline_data(iomap, pos), written);
 			mi->dirty = true;
 			ni->i_valid = data_size;
+			ni_unlock(ni);
 		} else if (ni->i_valid < endbyte) {
 			ni->i_valid = endbyte;
 			mark_inode_dirty(inode);

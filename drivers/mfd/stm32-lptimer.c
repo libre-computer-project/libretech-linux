@@ -98,6 +98,7 @@ static int stm32_lptimer_probe(struct platform_device *pdev)
 						  &stm32_lptimer_regmap_cfg);
 	if (IS_ERR(ddata->regmap))
 		return PTR_ERR(ddata->regmap);
+	ddata->base = mmio;
 
 	ddata->clk = devm_clk_get(dev, NULL);
 	if (IS_ERR(ddata->clk))

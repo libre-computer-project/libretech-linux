@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/boe,tv110xum-lb0-it6112.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: BOE TV110XUM-LB0 panel behind an ITE IT6112 DSI-to-dual-DSI bridge
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description: |
+  The 1600x2176 BOE TV110XUM-LB0 in-cell panel of the CHUWI HiPad Plus, driven over an 8-lane
+  dual DSI link by an ITE IT6112 bridge that takes the SoC's 4-lane DSI stream. The node is the
+  bridge's MIPI TX side on I2C; the driver adds the MIPI RX side (I2C address 0x5e) itself, and
+  the port links to the SoC's DSI output.
+
+allOf:
+  - $ref: panel-common.yaml#
+
+properties:
+  compatible:
+    const: boe,tv110xum-lb0-it6112
+
+  reg:
+    maxItems: 1
+    description: I2C address of the bridge's MIPI TX side
+
+  dvdd-supply:
+    description: bridge core supply
+
+  vpos-supply:
+    description: panel positive bias
+
+  vneg-supply:
+    description: panel negative bias
+
+  reset-gpios:
+    maxItems: 1
+
+  stby-gpios:
+    maxItems: 1
+    description: panel standby, high to run
+
+  ext-pwr-gpios:
+    maxItems: 1
+    description: bridge external power enable
+
+  avdd-gpios:
+    maxItems: 1
+    description: panel AVDD enable, held low while the panel powers up. Not used on the
+      HiPad Plus, where the stock "avdd" line is the backlight's enable
+
+  touch-reset-gpios:
+    maxItems: 1
+    description: reset of the in-cell touch controller, sequenced with the panel's
+
+  backlight: true
+  port: true
+  rotation: true
+
+required:
+  - compatible
+  - reg
+  - dvdd-supply
+  - vpos-supply
+  - vneg-supply
+  - reset-gpios
+  - port
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        panel@56 {
+            compatible = "boe,tv110xum-lb0-it6112";
+            reg = <0x56>;
+            dvdd-supply = <&lcm_dvdd>;
+            vpos-supply = <&dsv_pos>;
+            vneg-supply = <&dsv_neg>;
+            reset-gpios = <&pio 45 GPIO_ACTIVE_LOW>;
+            stby-gpios = <&pio 44 GPIO_ACTIVE_HIGH>;
+            ext-pwr-gpios = <&pio 86 GPIO_ACTIVE_HIGH>;
+            backlight = <&backlight>;
+
+            port {
+                panel_in: endpoint {
+                    remote-endpoint = <&dsi_out>;
+                };
+            };
+        };
+    };
+
+...

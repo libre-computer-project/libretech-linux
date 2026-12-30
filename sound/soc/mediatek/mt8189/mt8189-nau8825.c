@@ -1083,6 +1083,11 @@ static int mt8189_nau8825_soc_card_probe(struct mtk_soc_card_data *soc_card_data
 				dai_link->ops = &mt8189_cs35l41_i2s_ops;
 				card->num_configs = ARRAY_SIZE(mt8189_cs35l41_codec_conf);
 				card->codec_conf = mt8189_cs35l41_codec_conf;
+			} else if (strcmp(dai_link->codecs->dai_name, "snd-soc-dummy-dai") &&
+				   !init_dumb) {
+				/* A plain amplifier such as the RT1019P */
+				dai_link->init = mt8189_dumb_amp_init;
+				init_dumb = true;
 			}
 		}
 	}

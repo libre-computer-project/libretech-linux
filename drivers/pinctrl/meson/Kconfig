@@ -9,6 +9,7 @@ menuconfig PINCTRL_MESON
 	select GENERIC_PINCONF
 	select GPIOLIB
 	select REGMAP_MMIO
+	select MESON_SM
 
 if PINCTRL_MESON
 

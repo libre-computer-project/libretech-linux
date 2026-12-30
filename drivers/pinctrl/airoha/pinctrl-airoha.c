@@ -203,6 +203,19 @@ static int airoha_gpio_direction_output(struct gpio_chip *chip,
 }
 
 /* irq callbacks */
+
+/*
+ * They run under the raw irq descriptor lock, where the regmap cannot be used
+ * on PREEMPT_RT.
+ */
+static void airoha_irq_update_bits(struct airoha_pinctrl *pinctrl, u32 reg,
+				   u32 mask, u32 val)
+{
+	guard(raw_spinlock_irqsave)(&pinctrl->irq_lock);
+
+	writel((readl(pinctrl->base + reg) & ~mask) | val, pinctrl->base + reg);
+}
+
 static void airoha_irq_unmask(struct irq_data *data)
 {
 	struct gpio_chip *gc = irq_data_get_irq_chip_data(data);
@@ -222,18 +235,19 @@ static void airoha_irq_unmask(struct irq_data *data)
 		val = val << 1;
 		fallthrough;
 	case IRQ_TYPE_LEVEL_HIGH:
-		regmap_update_bits(pinctrl->regmap, gpio_regs->level[index],
-				   mask, val);
+		airoha_irq_update_bits(pinctrl, gpio_regs->level[index],
+				       mask, val);
 		break;
 	case IRQ_TYPE_EDGE_FALLING:
 		val = val << 1;
 		fallthrough;
 	case IRQ_TYPE_EDGE_RISING:
-		regmap_update_bits(pinctrl->regmap, gpio_regs->edge[index],
-				   mask, val);
+		airoha_irq_update_bits(pinctrl, gpio_regs->edge[index],
+				       mask, val);
 		break;
 	case IRQ_TYPE_EDGE_BOTH:
-		regmap_set_bits(pinctrl->regmap, gpio_regs->edge[index], mask);
+		airoha_irq_update_bits(pinctrl, gpio_regs->edge[index],
+				       mask, mask);
 		break;
 	default:
 		break;
@@ -252,8 +266,8 @@ static void airoha_irq_mask(struct irq_data *data)
 	if (data->hwirq >= pinctrl->num_irq_pins)
 		return;
 
-	regmap_clear_bits(pinctrl->regmap, gpio_regs->level[index], mask);
-	regmap_clear_bits(pinctrl->regmap, gpio_regs->edge[index], mask);
+	airoha_irq_update_bits(pinctrl, gpio_regs->level[index], mask, 0);
+	airoha_irq_update_bits(pinctrl, gpio_regs->edge[index], mask, 0);
 	gpiochip_disable_irq(gc, irqd_to_hwirq(data));
 }
 
@@ -268,7 +282,7 @@ static void airoha_irq_ack(struct irq_data *data)
 	if (data->hwirq >= pinctrl->num_irq_pins)
 		return;
 
-	regmap_write(pinctrl->regmap, gpio_regs->status[index], BIT(offset));
+	writel(BIT(offset), pinctrl->base + gpio_regs->status[index]);
 }
 
 static int airoha_irq_type(struct irq_data *data, unsigned int type)
@@ -313,21 +327,16 @@ static irqreturn_t airoha_irq_handler(int irq, void *data)
 	nbanks = DIV_ROUND_UP(pinctrl->num_irq_pins, AIROHA_PIN_BANK_SIZE);
 	for (i = 0; i < nbanks; i++) {
 		struct gpio_irq_chip *girq = &pinctrl->gpiochip.irq;
-		u32 regmap;
 		unsigned long status;
 		int irq;
 
-		if (regmap_read(pinctrl->regmap, pinctrl->gpio_regs->status[i],
-				&regmap))
-			continue;
-
-		status = regmap;
+		status = readl(pinctrl->base + pinctrl->gpio_regs->status[i]);
 		for_each_set_bit(irq, &status, AIROHA_PIN_BANK_SIZE) {
 			u32 offset = irq + i * AIROHA_PIN_BANK_SIZE;
 
-			generic_handle_domain_irq(girq->domain, offset);
-			regmap_write(pinctrl->regmap,
-				     pinctrl->gpio_regs->status[i], BIT(irq));
+			generic_handle_domain_irq_safe(girq->domain, offset);
+			writel(BIT(irq),
+			       pinctrl->base + pinctrl->gpio_regs->status[i]);
 		}
 		handled |= !!status;
 	}
@@ -798,6 +807,7 @@ int airoha_pinctrl_probe(struct platform_device *pdev)
 	const struct airoha_pinctrl_match_data *data;
 	struct device *dev = &pdev->dev;
 	struct airoha_pinctrl *pinctrl;
+	struct resource res;
 	struct regmap *map;
 	int err, i;
 
@@ -812,6 +822,17 @@ int airoha_pinctrl_probe(struct platform_device *pdev)
 	pinctrl->regmap = device_node_to_regmap(dev->parent->of_node);
 	if (IS_ERR(pinctrl->regmap))
 		return PTR_ERR(pinctrl->regmap);
+
+	err = of_address_to_resource(dev->parent->of_node, 0, &res);
+	if (err)
+		return err;
+
+	/* The syscon maps it too, so do not request the region */
+	pinctrl->base = devm_ioremap(dev, res.start, resource_size(&res));
+	if (!pinctrl->base)
+		return -ENOMEM;
+
+	raw_spin_lock_init(&pinctrl->irq_lock);
 
 	map = syscon_regmap_lookup_by_phandle(pdev->dev.of_node, "airoha,chip-scu");
 	if (IS_ERR_OR_NULL(map)) {

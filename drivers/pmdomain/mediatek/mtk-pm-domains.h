@@ -191,6 +191,9 @@ struct scpsys_domain_data {
  * @en:         Offset of the HWV ENABLE register
  * @set_sta:    Offset of the HWV SET STATUS register
  * @clr_sta:    Offset of the HWV CLEAR STATUS register
+ * @ack:        Offset of the MTCMOS power ACK register, bit @setclr_bit;
+ *              0 if the domain has none. Power-on then also waits for the
+ *              MTCMOS itself, not only for the voter to take the vote.
  * @setclr_bit: The SET/CLR bit to enable/disable the power domain
  * @sta_bit:    The SET/CLR STA bit to check for on/off ACK
  * @caps:       The flag for active wake-up action
@@ -203,6 +206,7 @@ struct scpsys_hwv_domain_data {
 	u16 en;
 	u16 set_sta;
 	u16 clr_sta;
+	u16 ack;
 	u8 setclr_bit;
 	u8 sta_bit;
 	u16 caps;

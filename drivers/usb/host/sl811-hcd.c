@@ -1072,12 +1072,14 @@ sl811h_hub_status_data(struct usb_hcd *hcd, char *buf)
 	/* non-SMP HACK: use root hub timer as i/o watchdog
 	 * this seems essential when SOF IRQs aren't in use...
 	 */
-	local_irq_save(flags);
+	if (!IS_ENABLED(CONFIG_PREEMPT_RT))
+		local_irq_save(flags);
 	if (!timer_pending(&sl811->timer)) {
 		if (sl811h_irq( /* ~0, */ hcd) != IRQ_NONE)
 			sl811->stat_lost++;
 	}
-	local_irq_restore(flags);
+	if (!IS_ENABLED(CONFIG_PREEMPT_RT))
+		local_irq_restore(flags);
 #endif
 
 	if (!(sl811->port1 & (0xffff << 16)))

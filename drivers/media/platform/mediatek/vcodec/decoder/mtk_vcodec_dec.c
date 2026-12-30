@@ -5,6 +5,7 @@
  *         Tiffany Lin <tiffany.lin@mediatek.com>
  */
 
+#include <drm/twod.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
@@ -42,8 +43,19 @@ static bool mtk_vdec_get_cap_fmt(struct mtk_vcodec_dec_ctx *ctx, int format_inde
 	bool ret = false;
 
 	fmt = &dec_pdata->vdec_formats[format_index];
+	if (mtk_vdec_is_linear_fourcc(fmt->fourcc))
+		return mtk_vdec_linear_fourcc_ok(ctx, fmt->fourcc);
+	/*
+	 * An AV1 sequence with film grain, decoded linear: the block format
+	 * cannot carry the grain, so it is not offered (a client that S_FMTs it
+	 * anyway still gets it, grain-free).
+	 */
+	if (ctx->cap_linear && ctx->av1_grain_present && mtk_vdec_linear_allowed(ctx))
+		return false;
+
 	for (i = 0; i < *dec_pdata->num_formats; i++) {
-		if (dec_pdata->vdec_formats[i].type != MTK_FMT_FRAME)
+		if (dec_pdata->vdec_formats[i].type != MTK_FMT_FRAME ||
+		    mtk_vdec_is_linear_fourcc(dec_pdata->vdec_formats[i].fourcc))
 			continue;
 
 		num_frame_count++;
@@ -188,6 +200,8 @@ void mtk_vdec_lock(struct mtk_vcodec_dec_ctx *ctx)
 
 void mtk_vcodec_dec_release(struct mtk_vcodec_dec_ctx *ctx)
 {
+	mtk_vdec_linear_drain(ctx);
+	mtk_vdec_linear_release(ctx);
 	vdec_if_deinit(ctx);
 	ctx->state = MTK_STATE_FREE;
 }
@@ -309,6 +323,62 @@ static int vidioc_try_fmt(struct mtk_vcodec_dec_ctx *ctx, struct v4l2_format *f,
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		int tmp_w, tmp_h;
 
+		if (ctx->dev->vdec_pdata->no_firmware) {
+			/*
+			 * MT8365 direct-register backend (vdec_h264_mt8365_if):
+			 * the HW writes the MM21 recon planes DENSELY at the coded
+			 * TILE geometry -- Y as 16x32 tiles over ALIGN(w,16) x
+			 * ALIGN(h,32), UV as 16x16 tiles over the same width x
+			 * ALIGN(h,32)/2, with the UV plane immediately following the
+			 * packed Y. The generic 64-alignment below over-declares the
+			 * luma stride (bytesperline = ALIGN(w,64), e.g. 192 for a
+			 * 176-wide dense plane) and floats the UV plane at
+			 * ALIGN(w,64)*ALIGN(h,64) -- so a standard MM21/NV12_16L32S
+			 * detiler reads 12 tile-columns from an 11-tile-column plane
+			 * (a per-tile-row diagonal shift) and reads UV from the wrong
+			 * offset, collapsing an otherwise bit-exact decode to ~8.58 dB
+			 * through GStreamer videoconvert / vdec-sweep. Declare the
+			 * CAPTURE at the tile geometry so bytesperline matches the
+			 * HW's dense stride and the UV plane sits at the packed offset,
+			 * making the CAPTURE a standard detileable MM21 (this is the
+			 * same geometry the vendor vpud path emits). The visible/crop
+			 * rectangle stays the true display size (q_data->visible_*).
+			 */
+			/*
+			 * ...except for VP9, whose recon is written at the
+			 * SUPERBLOCK geometry ALIGN(w,64) x ALIGN(h,64) --
+			 * MEASURED against the vendor CAPTURE geometry on five
+			 * resolutions (176x144 -> 192x192, 192x192 -> 192x192,
+			 * 320x240 -> 320x256, 160x128 -> 192x128, 96x64 ->
+			 * 128x64). The same dense-plane argument applies, only
+			 * with a different alignment.
+			 */
+			/*
+			 * ...and HEVC, whose recon is written at the CTB
+			 * geometry ALIGN(w,CtbSizeY) x ALIGN(h,CtbSizeY) --
+			 * MEASURED on two same-resolution 416x240 vendor
+			 * traces that differ only in CtbSizeY (MERGE_A_TI_3
+			 * CTB 64 -> MC+0x22c = 28 i.e. stride 448;
+			 * MAXBINS_A_TI_5 CTB 16 -> MC+0x22c = 26 i.e. stride
+			 * 416). try_fmt runs BEFORE the stateless SPS control
+			 * exists, so it cannot know CtbSizeY and uses the
+			 * 64 upper bound; vdec_hevc_mt8365_get_param() applies
+			 * the real per-SPS alignment once the header is in.
+			 */
+			if (ctx->q_data[MTK_Q_DATA_SRC].fmt &&
+			    (ctx->q_data[MTK_Q_DATA_SRC].fmt->fourcc ==
+			     V4L2_PIX_FMT_VP9_FRAME ||
+			     ctx->q_data[MTK_Q_DATA_SRC].fmt->fourcc ==
+			     V4L2_PIX_FMT_HEVC_SLICE)) {
+				pix_fmt_mp->width = ALIGN(pix_fmt_mp->width, 64);
+				pix_fmt_mp->height = ALIGN(pix_fmt_mp->height, 64);
+			} else {
+				pix_fmt_mp->width = ALIGN(pix_fmt_mp->width, 16);
+				pix_fmt_mp->height = ALIGN(pix_fmt_mp->height, 32);
+			}
+			goto cap_plane_fmt;
+		}
+
 		/*
 		 * Find next closer width align 64, height align 64, size align
 		 * 64 rectangle
@@ -333,9 +403,14 @@ static int vidioc_try_fmt(struct mtk_vcodec_dec_ctx *ctx, struct v4l2_format *f,
 				  tmp_w, tmp_h, pix_fmt_mp->width, pix_fmt_mp->height,
 				  pix_fmt_mp->width * pix_fmt_mp->height);
 
+cap_plane_fmt:
 		pix_fmt_mp->num_planes = fmt->num_planes;
 		pix_fmt_mp->plane_fmt[0].sizeimage =
 				pix_fmt_mp->width * pix_fmt_mp->height;
+		/* a single-plane 4:2:0 capture (NV12) carries its CbCr in plane 0 */
+		if (pix_fmt_mp->num_planes == 1)
+			pix_fmt_mp->plane_fmt[0].sizeimage +=
+				(pix_fmt_mp->width * pix_fmt_mp->height) / 2;
 		pix_fmt_mp->plane_fmt[0].bytesperline = pix_fmt_mp->width;
 
 		if (pix_fmt_mp->num_planes == 2) {
@@ -343,6 +418,11 @@ static int vidioc_try_fmt(struct mtk_vcodec_dec_ctx *ctx, struct v4l2_format *f,
 				(pix_fmt_mp->width * pix_fmt_mp->height) / 2;
 			pix_fmt_mp->plane_fmt[1].bytesperline =
 				pix_fmt_mp->width;
+		}
+		/* P010: two bytes a sample */
+		if (fmt->fourcc == V4L2_PIX_FMT_P010) {
+			pix_fmt_mp->plane_fmt[0].sizeimage *= 2;
+			pix_fmt_mp->plane_fmt[0].bytesperline *= 2;
 		}
 	}
 
@@ -358,6 +438,9 @@ static int vidioc_try_fmt_vid_cap_mplane(struct file *file, void *priv,
 	const struct mtk_vcodec_dec_pdata *dec_pdata = ctx->dev->vdec_pdata;
 
 	fmt = mtk_vdec_find_format(f, dec_pdata);
+	if (fmt && mtk_vdec_is_linear_fourcc(fmt->fourcc) &&
+	    !mtk_vdec_linear_fourcc_ok(ctx, fmt->fourcc))
+		fmt = NULL;
 	if (!fmt) {
 		f->fmt.pix.pixelformat =
 			ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc;
@@ -461,6 +544,64 @@ static int vidioc_vdec_s_selection(struct file *file, void *priv,
 	return 0;
 }
 
+/*
+ * H.264 field/PAFF pictures are coded as two field pictures (top + bottom) that
+ * decode into a single CAPTURE (frame) buffer. The stateless userspace pairs the
+ * two fields by holding that CAPTURE buffer across the two OUTPUT field requests
+ * via V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF. The m2m core honours that hold flag
+ * only when the OUTPUT queue advertises VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF
+ * -- otherwise the flag is stripped at QBUF (videobuf2-v4l2.c) and the
+ * field-pairing request is rejected ("Driver did not accept the decode request").
+ *
+ * MPEG-2 is the SAME shape and was missed: ISO/IEC 13818-2 field pictures
+ * (picture_structure = TOP_FIELD / BOTTOM_FIELD) are likewise two coded
+ * pictures decoding into one CAPTURE frame buffer, and GStreamer's
+ * gst_v4l2_codec_mpeg2_dec pairs them with the same hold flag. N182 measured
+ * the consequence directly: the five MPEG2_VIDEO-MAIN vectors whose FIRST
+ * coded picture is field-coded (sony-ct1, sony-ct2, tcela-8, tcela-9,
+ * tcela-10) fail with exactly the string this comment predicts, "Driver did
+ * not accept the decode request", and emit ZERO driver log lines -- the
+ * request never reaches vdec_if_decode, so it was never a register-program
+ * defect. The silicon does support field-coded MPEG-2: the vendor HAL trace
+ * (N156 section 2.2) decoded 16 field pictures of sony-ct1 on this chip, and
+ * vdec_mpeg2_mt8365_if.c already carries the VDEC_TOP+0x70 field arm.
+ *
+ * Every other codec here decodes one frame per buffer. Gating advertisement on
+ * the coded OUTPUT format keeps every other path byte-identical, and is safe
+ * for frame-coded streams too: userspace sets the per-buffer hold flag only
+ * for a field pair, never for a frame, so a frame-coded stream never exercises
+ * the hold path. Mirrors the reference stateless H.264 driver
+ * drivers/media/platform/verisilicon/hantro_v4l2.c.
+ *
+ * The single-core (non-LAT) path completes a job with
+ * v4l2_m2m_buf_done_and_job_finish(). The LAT path (MT8192/MT8195/MT8188)
+ * hands CAPTURE to the core stage, which returns it after the job, so it ends
+ * the job with v4l2_m2m_job_finish_capture_later() while the hold is
+ * advertised, and its core stage keeps CAPTURE for a held first field
+ * (vdec_h264_req_multi_if.c). LAT advertises the hold for H.264 only when the
+ * firmware reads field pictures (MTK_VDEC_IS_SUPPORT_H264_FIELD); for any
+ * other firmware the LAT path refuses field pictures, so there is no pair to
+ * hold.
+ */
+static void mtk_vdec_update_hold_capture_buf(struct mtk_vcodec_dec_ctx *ctx,
+					     u32 out_fourcc)
+{
+	bool lat = IS_VDEC_LAT_ARCH(ctx->dev->vdec_pdata->hw_arch);
+	struct vb2_queue *vq;
+
+	vq = v4l2_m2m_get_vq(ctx->m2m_ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	if (!vq)
+		return;
+
+	if ((!lat && (out_fourcc == V4L2_PIX_FMT_H264_SLICE ||
+		      out_fourcc == V4L2_PIX_FMT_MPEG2_SLICE)) ||
+	    (lat && out_fourcc == V4L2_PIX_FMT_H264_SLICE &&
+	     (ctx->dev->dec_capability & MTK_VDEC_IS_SUPPORT_H264_FIELD)))
+		vq->subsystem_flags |= VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF;
+	else
+		vq->subsystem_flags &= ~VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF;
+}
+
 static int vidioc_vdec_s_fmt(struct file *file, void *priv,
 			     struct v4l2_format *f)
 {
@@ -500,6 +641,12 @@ static int vidioc_vdec_s_fmt(struct file *file, void *priv,
 	}
 
 	fmt = mtk_vdec_find_format(f, dec_pdata);
+	/* Linear capture only where this context can produce it; the default otherwise. */
+	if (fmt && mtk_vdec_is_linear_fourcc(fmt->fourcc) &&
+	    (f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE || ret ||
+	     !mtk_vdec_linear_fourcc_ok(ctx, fmt->fourcc) ||
+	     mtk_vdec_linear_select(ctx, true)))
+		fmt = NULL;
 	if (fmt == NULL) {
 		if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 			f->fmt.pix.pixelformat =
@@ -514,6 +661,10 @@ static int vidioc_vdec_s_fmt(struct file *file, void *priv,
 	if (fmt == NULL)
 		return -EINVAL;
 
+	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE && !ret &&
+	    !mtk_vdec_is_linear_fourcc(fmt->fourcc))
+		mtk_vdec_linear_select(ctx, false);
+
 	q_data->fmt = fmt;
 	vidioc_try_fmt(ctx, f, q_data->fmt);
 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
@@ -527,6 +678,8 @@ static int vidioc_vdec_s_fmt(struct file *file, void *priv,
 		ctx->xfer_func = pix_mp->xfer_func;
 
 		ctx->current_codec = fmt->fourcc;
+		if (dec_pdata->uses_stateless_api)
+			mtk_vdec_update_hold_capture_buf(ctx, fmt->fourcc);
 		if (ctx->state == MTK_STATE_FREE) {
 			ret = vdec_if_init(ctx, q_data->fmt->fourcc);
 			if (ret) {
@@ -579,6 +732,7 @@ static int vidioc_vdec_s_fmt(struct file *file, void *priv,
 
 		ctx->q_data[MTK_Q_DATA_DST].coded_width = ctx->picinfo.buf_w;
 		ctx->q_data[MTK_Q_DATA_DST].coded_height = ctx->picinfo.buf_h;
+		mtk_vdec_linear_size_p010(ctx);
 		mtk_v4l2_vdec_dbg(2, ctx,
 				  "[%d] init() plane:%d wxh=%dx%d pic wxh=%dx%d sz=0x%x_0x%x",
 				  ctx->id, pix_mp->num_planes,
@@ -694,10 +848,14 @@ static int vidioc_vdec_g_fmt(struct file *file, void *priv,
 		 */
 		q_data->sizeimage[0] = ctx->picinfo.fb_sz[0];
 		q_data->sizeimage[1] = ctx->picinfo.fb_sz[1];
+		/* single-plane capture: Y and CbCr in plane 0, as S_FMT sizes it */
+		if (q_data->fmt->num_planes == 1)
+			q_data->sizeimage[0] += ctx->picinfo.fb_sz[1];
 		q_data->bytesperline[0] = ctx->last_decoded_picinfo.buf_w;
 		q_data->bytesperline[1] = ctx->last_decoded_picinfo.buf_w;
 		q_data->coded_width = ctx->picinfo.buf_w;
 		q_data->coded_height = ctx->picinfo.buf_h;
+		mtk_vdec_linear_size_p010(ctx);
 		ctx->last_decoded_picinfo.cap_fourcc = q_data->fmt->fourcc;
 
 		/*
@@ -851,9 +1009,16 @@ int vb2ops_vdec_buf_init(struct vb2_buffer *vb)
 	if (vb->vb2_queue->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		buf->used = false;
 		buf->queued_in_v4l2 = false;
+		return mtk_vdec_linear_buf_init(vb2_get_drv_priv(vb->vb2_queue), vb);
 	}
 
 	return 0;
+}
+
+void vb2ops_vdec_buf_cleanup(struct vb2_buffer *vb)
+{
+	if (vb->vb2_queue->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		mtk_vdec_linear_buf_cleanup(vb);
 }
 
 int vb2ops_vdec_start_streaming(struct vb2_queue *q, unsigned int count)
@@ -913,6 +1078,8 @@ void vb2ops_vdec_stop_streaming(struct vb2_queue *q)
 		if (ret)
 			mtk_v4l2_vdec_err(ctx, "DecodeFinal failed, ret=%d", ret);
 	}
+	/* linear capture: the MDP3 passes the flushed frames started */
+	mtk_vdec_linear_drain(ctx);
 	ctx->state = MTK_STATE_FLUSH;
 
 	while ((dst_buf = v4l2_m2m_dst_buf_remove(ctx->m2m_ctx))) {
@@ -929,6 +1096,7 @@ static void m2mops_vdec_device_run(void *priv)
 	struct mtk_vcodec_dec_ctx *ctx = priv;
 	struct mtk_vcodec_dec_dev *dev = ctx->dev;
 
+	twod_decoder_report_job(dev->twod_dec_reg);
 	queue_work(dev->decode_workqueue, &ctx->decode_work);
 }
 
@@ -983,6 +1151,7 @@ const struct v4l2_ioctl_ops mtk_vdec_ioctl_ops = {
 	.vidioc_g_fmt_vid_out_mplane	= vidioc_vdec_g_fmt,
 
 	.vidioc_create_bufs		= v4l2_m2m_ioctl_create_bufs,
+	.vidioc_remove_bufs		= v4l2_m2m_ioctl_remove_bufs,
 
 	.vidioc_enum_fmt_vid_cap	= vidioc_vdec_enum_fmt_vid_cap,
 	.vidioc_enum_fmt_vid_out	= vidioc_vdec_enum_fmt_vid_out,
@@ -1032,6 +1201,7 @@ int mtk_vcodec_dec_queue_init(void *priv, struct vb2_queue *src_vq,
 	dst_vq->lock		= &ctx->dev->dev_mutex;
 	dst_vq->dev             = &ctx->dev->plat_dev->dev;
 	dst_vq->allow_cache_hints = 1;
+	dst_vq->max_num_buffers = MTK_VDEC_MAX_CAPTURE_BUFS;
 
 	ret = vb2_queue_init(dst_vq);
 	if (ret)

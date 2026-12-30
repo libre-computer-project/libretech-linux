@@ -1,0 +1,2908 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * MediaTek MT8196 (Dimensity 9400 / Genio Ultra) — PRUNED boot subset.
+ *
+ * Forward-port of the ChromeOS cros-6.6 mt8196.dtsi (~6200 lines) to the
+ * upstream-based linux-7.4.y-lc kernel, block by block. A block without a node
+ * here is not ported yet.
+ *
+ */
+
+/dts-v1/;
+#include <dt-bindings/clock/mediatek,mt8196-clock.h>
+#include <dt-bindings/interconnect/mediatek,mt8196.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/phy/phy.h>
+#include <dt-bindings/power/mediatek,mt8196-power.h>
+#include <dt-bindings/reset/mediatek,mt8196-resets.h>
+#include <dt-bindings/thermal/mediatek,lvts-thermal.h>
+#include <dt-bindings/thermal/thermal.h>
+
+/ {
+	compatible = "mediatek,mt8196";
+	interrupt-parent = <&gic>;
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	aliases {
+		serial0 = &uart0;
+		mmc1 = &mmc1;
+		/* spmi-mtk-pmif names each bus from its alias */
+		spmi0 = &spmi_p;
+		spmi1 = &spmi_m;
+		/* display: the mediatek-drm and OVLSYS adaptor component ids */
+		blender1 = &blender1;
+		blender2 = &blender2;
+		blender3 = &blender3;
+		blender4 = &blender4;
+		blender5 = &blender5;
+		blender6 = &blender6;
+		blender7 = &blender7;
+		blender8 = &blender8;
+		dp-intf0 = &dp_intf0;
+		dvo0 = &dvo0;
+		exdma2 = &exdma2;
+		exdma3 = &exdma3;
+		exdma4 = &exdma4;
+		exdma5 = &exdma5;
+		exdma6 = &exdma6;
+		exdma7 = &exdma7;
+		exdma8 = &exdma8;
+		exdma9 = &exdma9;
+		mutex0 = &disp_mutex0;
+		mutex1 = &disp_mutex1;
+		mutex2 = &disp_mutex2;
+		outproc0 = &outproc0;
+		outproc1 = &outproc1;
+	};
+
+	/*
+	 * APUMMU (mtk_apu_mem): the APU's session and address tables. It has no
+	 * registers of its own here; it allocates through apu-rv-dev and talks
+	 * to the APU over the rpmsg channels under apusys_rv.
+	 */
+	apummu: apusys-apummu {
+		compatible = "mediatek,rv-apummu-mt8196";
+		apu-rv-dev = <&apusys_rv>;
+		iommus = <&apu_smmu 0xd>;
+		status = "disabled";
+	};
+
+	/*
+	 * APU midware (mtk_apu_mdw) DMA devices: the code (type 1) and data
+	 * (type 2) streams through which it maps user buffers for the APU.
+	 */
+	mtk_apu_mem_code: mtk-apu-mem-code {
+		compatible = "mediatek, apu_mem_code";
+		type = <1>;
+		mask = /bits/ 64 <0x00000003ffffffff>;
+		iommus = <&apu_smmu 0xb>;
+		status = "disabled";
+	};
+
+	mtk_apu_mem_data: mtk-apu-mem-data {
+		compatible = "mediatek, apu_mem_data";
+		type = <2>;
+		mask = /bits/ 64 <0x00000003ffffffff>;
+		iommus = <&apu_smmu 0xa>;
+		status = "disabled";
+	};
+
+	/*
+	 * MVPU (mtk_apu_mvpu): only its core count is read, to size the
+	 * preemption buffers the remoteproc hands the APU firmware.
+	 */
+	mvpu: mvpu {
+		compatible = "mediatek, mt8196-mvpu";
+		core-num = <2>;
+		mask = /bits/ 64 <0x00000003ffffffff>;
+		iommus = <&apu_smmu 0xf>;
+		status = "disabled";
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a720";
+			reg = <0x000>;
+			performance-domains = <&performance 0>;
+			enable-method = "psci";
+			clock-frequency = <2100000000>;
+			capacity-dmips-mhz = <714>;
+			cpu-idle-states = <&cpuoff_l &clusteroff_l &s2idle>;
+			i-cache-size = <65536>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <65536>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <256>;
+			next-level-cache = <&l2_0>;
+			#cooling-cells = <2>;
+		};
+
+		cpu1: cpu@100 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a720";
+			reg = <0x100>;
+			performance-domains = <&performance 0>;
+			enable-method = "psci";
+			clock-frequency = <2100000000>;
+			capacity-dmips-mhz = <714>;
+			cpu-idle-states = <&cpuoff_l &clusteroff_l &s2idle>;
+			i-cache-size = <65536>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <65536>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <256>;
+			next-level-cache = <&l2_0>;
+			#cooling-cells = <2>;
+		};
+
+		cpu2: cpu@200 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a720";
+			reg = <0x200>;
+			performance-domains = <&performance 0>;
+			enable-method = "psci";
+			clock-frequency = <2100000000>;
+			capacity-dmips-mhz = <714>;
+			cpu-idle-states = <&cpuoff_l &clusteroff_l &s2idle>;
+			i-cache-size = <65536>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <65536>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <256>;
+			next-level-cache = <&l2_0>;
+			#cooling-cells = <2>;
+		};
+
+		cpu3: cpu@300 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a720";
+			reg = <0x300>;
+			performance-domains = <&performance 0>;
+			enable-method = "psci";
+			clock-frequency = <2100000000>;
+			capacity-dmips-mhz = <714>;
+			cpu-idle-states = <&cpuoff_l &clusteroff_l &s2idle>;
+			i-cache-size = <65536>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <65536>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <256>;
+			next-level-cache = <&l2_0>;
+			#cooling-cells = <2>;
+		};
+
+		cpu4: cpu@400 {
+			device_type = "cpu";
+			compatible = "arm,cortex-x4";
+			reg = <0x400>;
+			performance-domains = <&performance 1>;
+			enable-method = "psci";
+			clock-frequency = <2800000000>;
+			capacity-dmips-mhz = <835>;
+			cpu-idle-states = <&cpuoff_m &clusteroff_m &s2idle>;
+			i-cache-size = <65536>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <65536>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <256>;
+			next-level-cache = <&l2_1>;
+			#cooling-cells = <2>;
+		};
+
+		cpu5: cpu@500 {
+			device_type = "cpu";
+			compatible = "arm,cortex-x4";
+			reg = <0x500>;
+			performance-domains = <&performance 1>;
+			enable-method = "psci";
+			clock-frequency = <2800000000>;
+			capacity-dmips-mhz = <835>;
+			cpu-idle-states = <&cpuoff_m &clusteroff_m &s2idle>;
+			i-cache-size = <65536>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <65536>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <256>;
+			next-level-cache = <&l2_1>;
+			#cooling-cells = <2>;
+		};
+
+		cpu6: cpu@600 {
+			device_type = "cpu";
+			compatible = "arm,cortex-x4";
+			reg = <0x600>;
+			performance-domains = <&performance 1>;
+			enable-method = "psci";
+			clock-frequency = <2800000000>;
+			capacity-dmips-mhz = <835>;
+			cpu-idle-states = <&cpuoff_m &clusteroff_m &s2idle>;
+			i-cache-size = <65536>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <65536>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <256>;
+			next-level-cache = <&l2_1>;
+			#cooling-cells = <2>;
+		};
+
+		cpu7: cpu@700 {
+			device_type = "cpu";
+			compatible = "arm,cortex-x925";
+			reg = <0x700>;
+			performance-domains = <&performance 2>;
+			enable-method = "psci";
+			clock-frequency = <3600000000>;
+			capacity-dmips-mhz = <1024>;
+			cpu-idle-states = <&cpuoff_b &clusteroff_b &s2idle>;
+			i-cache-size = <65536>;
+			i-cache-line-size = <64>;
+			i-cache-sets = <256>;
+			d-cache-size = <65536>;
+			d-cache-line-size = <64>;
+			d-cache-sets = <256>;
+			next-level-cache = <&l2_2>;
+			#cooling-cells = <2>;
+		};
+
+		cpu-map {
+			cluster0 {
+				core0 { cpu = <&cpu0>; };
+				core1 { cpu = <&cpu1>; };
+				core2 { cpu = <&cpu2>; };
+				core3 { cpu = <&cpu3>; };
+			};
+
+			cluster1 {
+				core0 { cpu = <&cpu4>; };
+				core1 { cpu = <&cpu5>; };
+				core2 { cpu = <&cpu6>; };
+			};
+
+			cluster2 {
+				core0 { cpu = <&cpu7>; };
+			};
+		};
+
+		/*
+		 * PSCI CPU_SUSPEND power-down states, parameters and timings
+		 * from cros mt8196.dtsi:313-410. TF-A (plat/mediatek
+		 * cpcv5_4) answers them by itself, but refuses them while
+		 * MCUPM is still in MCUPM_TASK_INIT (mailbox 3 TASK_STA 1,
+		 * cpupm_pwr_state_valid); see the mcupm node. The kernel makes
+		 * no SPM call for them. The mcusys-off and system-vcore states
+		 * are left out, as cros references neither. s2idle is in: its
+		 * SPM constraint is valid from TF-A init without a kernel call,
+		 * and it wakes through the SPM's own sources (EINT for the EC
+		 * and the PMIC, USB0, PCIe WAKE#, keypad). TF-A uses CIRQ only
+		 * after a kernel IRQS_REMAIN list, which cros never sends
+		 * either.
+		 */
+		idle-states {
+			entry-method = "psci";
+
+			cpuoff_l: cpuoff-l {
+				compatible = "arm,idle-state";
+				arm,psci-suspend-param = <0x00010000>;
+				local-timer-stop;
+				entry-latency-us = <97>;
+				exit-latency-us = <252>;
+				min-residency-us = <6710>;
+			};
+
+			cpuoff_m: cpuoff-m {
+				compatible = "arm,idle-state";
+				arm,psci-suspend-param = <0x00010000>;
+				local-timer-stop;
+				entry-latency-us = <53>;
+				exit-latency-us = <143>;
+				min-residency-us = <2120>;
+			};
+
+			cpuoff_b: cpuoff-b {
+				compatible = "arm,idle-state";
+				arm,psci-suspend-param = <0x00010000>;
+				local-timer-stop;
+				entry-latency-us = <40>;
+				exit-latency-us = <107>;
+				min-residency-us = <2580>;
+			};
+
+			/*
+			 * PSCI power level 1 is the whole DSU (TF-A
+			 * PLATFORM_CLUSTER_COUNT = 1): it goes off only when
+			 * all eight cores ask for this state. GIC state is
+			 * kept; TF-A saves it only for mcusys off.
+			 */
+			clusteroff_l: clusteroff-l {
+				compatible = "arm,idle-state";
+				arm,psci-suspend-param = <0x01010001>;
+				local-timer-stop;
+				entry-latency-us = <109>;
+				exit-latency-us = <325>;
+				min-residency-us = <6710>;
+			};
+
+			clusteroff_m: clusteroff-m {
+				compatible = "arm,idle-state";
+				arm,psci-suspend-param = <0x01010001>;
+				local-timer-stop;
+				entry-latency-us = <59>;
+				exit-latency-us = <188>;
+				min-residency-us = <2120>;
+			};
+
+			clusteroff_b: clusteroff-b {
+				compatible = "arm,idle-state";
+				arm,psci-suspend-param = <0x01010001>;
+				local-timer-stop;
+				entry-latency-us = <43>;
+				exit-latency-us = <138>;
+				min-residency-us = <2580>;
+			};
+
+			/*
+			 * Suspend-to-idle only, as in cros mt8196.dtsi: with
+			 * min-residency 0xffffffff us (about 71 min) the menu and
+			 * teo governors never predict an idle long enough to pick
+			 * it, while s2idle (find_deepest_state with s2idle set)
+			 * takes the state with the largest exit latency that has
+			 * enter_s2idle, which every DT state has. When all online
+			 * cores ask for it, TF-A turns MCUSYS off and runs the SPM
+			 * suspend scenario (cpcv5_4 mcusys_prepare_suspend,
+			 * MT_PLAT_PWR_STATE_SUSPEND).
+			 */
+			s2idle: s2idle {
+				compatible = "arm,idle-state";
+				arm,psci-suspend-param = <0x020180ff>;
+				local-timer-stop;
+				entry-latency-us = <10000>;
+				exit-latency-us = <10000>;
+				min-residency-us = <0xffffffff>;
+			};
+		};
+
+		l2_0: l2-cache0 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-size = <524288>;
+			cache-line-size = <64>;
+			cache-sets = <2048>;
+			next-level-cache = <&l3_0>;
+			cache-unified;
+		};
+
+		l2_1: l2-cache1 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-size = <1048576>;
+			cache-line-size = <64>;
+			cache-sets = <4096>;
+			next-level-cache = <&l3_0>;
+			cache-unified;
+		};
+
+		l2_2: l2-cache2 {
+			compatible = "cache";
+			cache-level = <2>;
+			cache-size = <2097152>;
+			cache-line-size = <64>;
+			cache-sets = <8192>;
+			next-level-cache = <&l3_0>;
+			cache-unified;
+		};
+
+		l3_0: l3-cache {
+			compatible = "cache";
+			cache-level = <3>;
+			cache-size = <12582912>;
+			cache-line-size = <64>;
+			cache-sets = <49152>;
+			cache-unified;
+		};
+	};
+
+	clk26m: oscillator-26m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+		clock-output-names = "clk26m";
+	};
+
+	clk13m: oscillator-13m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <13000000>;
+		clock-output-names = "clk13m";
+	};
+
+	clk32k: oscillator-32k {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <32000>;
+		clock-output-names = "clk32k";
+	};
+
+	ulposc: oscillator-ulposc {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <520000000>;
+		clock-output-names = "ulposc";
+	};
+
+	ulposc3: oscillator-ulposc3 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+		clock-output-names = "ulposc3";
+	};
+
+	pmu-a720 {
+		compatible = "arm,cortex-a720-pmu";
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_PPI 7 IRQ_TYPE_LEVEL_HIGH &ppi_cluster0>;
+	};
+
+	pmu-x4 {
+		compatible = "arm,cortex-x4-pmu";
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_PPI 7 IRQ_TYPE_LEVEL_HIGH &ppi_cluster1>;
+	};
+
+	pmu-x925 {
+		compatible = "arm,cortex-x925-pmu";
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_PPI 7 IRQ_TYPE_LEVEL_HIGH &ppi_cluster2>;
+	};
+
+	psci {
+		compatible = "arm,psci-1.0";
+		method = "smc";
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_PPI 14 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_PPI 11 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_PPI 10 IRQ_TYPE_LEVEL_HIGH 0>;
+		clock-frequency = <13000000>;
+	};
+
+	/*
+	 * LVTS zones, named as in cros mt8196.dtsi:5365-5755. The 16 CPU
+	 * zones carry cros's one trip, critical at 118.8 C with 2 C
+	 * hysteresis (mt8196.dtsi:5369-5570, same sensors: both drivers read
+	 * ATP slot n of the same MCU controller). cros has no passive trip:
+	 * it hands firmware a 105 C TTJ through its therm_intf driver
+	 * (init-ttj-cpu), which 7.4 lacks. Here Linux throttles by itself at
+	 * that 105 C: a passive trip (2 C hysteresis) maps each core zone to
+	 * its own cluster's cpufreq cooling device (cpu0: cores 0-3, cpu4:
+	 * cores 4-6, cpu7: core 7), and each DSU zone to all three. Both
+	 * LVTS blocks are firmware-owned and raise no interrupt here, so the
+	 * zones are polled: every 2000 ms, which is over a second so the core
+	 * rounds the timers to whole seconds and the zones expire together,
+	 * and every 250 ms while a passive trip is crossed. The hardware
+	 * thermal resets stay firmware's. The SoC zones keep no trip. cros's
+	 * soc_max zone is left out: it is a cros-driver aggregate (sensor id
+	 * 0) with no 7.4 equivalent. APU and GPU domains have no 7.4 support.
+	 */
+	thermal-zones {
+		cpu-6-0-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_MEDIUM_CPU6_0>;
+
+			trips {
+				cpu_medium_core6_0_alert: cpu-medium-core6-0-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-medium-core6-0-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_medium_core6_0_alert>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-6-1-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_MEDIUM_CPU6_1>;
+
+			trips {
+				cpu_medium_core6_1_alert: cpu-medium-core6-1-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-medium-core6-1-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_medium_core6_1_alert>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-dsu2-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_DSU2>;
+
+			trips {
+				cpu_dsu2_alert: cpu-dsu2-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-dsu2-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_dsu2_alert>;
+					cooling-device =
+						<&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-dsu3-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_DSU3>;
+
+			trips {
+				cpu_dsu3_alert: cpu-dsu3-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-dsu3-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_dsu3_alert>;
+					cooling-device =
+						<&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-3-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_LITTLE_CPU3>;
+
+			trips {
+				cpu_little_core3_alert: cpu-little-core3-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-little-core3-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_little_core3_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-0-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_LITTLE_CPU0>;
+
+			trips {
+				cpu_little_core0_alert: cpu-little-core0-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-little-core0-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_little_core0_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-1-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_LITTLE_CPU1>;
+
+			trips {
+				cpu_little_core1_alert: cpu-little-core1-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-little-core1-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_little_core1_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-2-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_LITTLE_CPU2>;
+
+			trips {
+				cpu_little_core2_alert: cpu-little-core2-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-little-core2-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_little_core2_alert>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-4-0-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_MEDIUM_CPU4_0>;
+
+			trips {
+				cpu_medium_core4_0_alert: cpu-medium-core4-0-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-medium-core4-0-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_medium_core4_0_alert>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-4-1-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_MEDIUM_CPU4_1>;
+
+			trips {
+				cpu_medium_core4_1_alert: cpu-medium-core4-1-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-medium-core4-1-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_medium_core4_1_alert>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-5-0-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_MEDIUM_CPU5_0>;
+
+			trips {
+				cpu_medium_core5_0_alert: cpu-medium-core5-0-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-medium-core5-0-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_medium_core5_0_alert>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-5-1-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_MEDIUM_CPU5_1>;
+
+			trips {
+				cpu_medium_core5_1_alert: cpu-medium-core5-1-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-medium-core5-1-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_medium_core5_1_alert>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-dsu0-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_DSU0>;
+
+			trips {
+				cpu_dsu0_alert: cpu-dsu0-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-dsu0-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_dsu0_alert>;
+					cooling-device =
+						<&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-dsu1-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_DSU1>;
+
+			trips {
+				cpu_dsu1_alert: cpu-dsu1-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-dsu1-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_dsu1_alert>;
+					cooling-device =
+						<&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-7-0-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_BIG_CPU7_0>;
+
+			trips {
+				cpu_big_core7_0_alert: cpu-big-core7-0-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-big-core7-0-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_big_core7_0_alert>;
+					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu-7-1-thermal {
+			polling-delay = <2000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&lvts_mcu MT8196_MCU_BIG_CPU7_1>;
+
+			trips {
+				cpu_big_core7_1_alert: cpu-big-core7-1-alert {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-big-core7-1-crit {
+					temperature = <118800>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_big_core7_1_alert>;
+					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		soc-top0-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&lvts_ap MT8196_AP_TOP0>;
+		};
+
+		soc-top1-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&lvts_ap MT8196_AP_TOP1>;
+		};
+
+		soc-top2-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&lvts_ap MT8196_AP_TOP2>;
+		};
+
+		soc-top3-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&lvts_ap MT8196_AP_TOP3>;
+		};
+
+		soc-bot0-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&lvts_ap MT8196_AP_BOT0>;
+		};
+
+		soc-bot1-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&lvts_ap MT8196_AP_BOT1>;
+		};
+
+		soc-bot2-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&lvts_ap MT8196_AP_BOT2>;
+		};
+
+		soc-bot3-thermal {
+			polling-delay = <0>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&lvts_ap MT8196_AP_BOT3>;
+		};
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		dma-ranges = <0x0 0x0 0x0 0x0 0x10 0x0>;
+
+		/*
+		 * reg[0] is FDVFS: per-CPU frequency requests in 26 MHz units,
+		 * 4 bytes per CPU, 8 CPUs (cros fdvfs@c220400 "fdvfs-reg").
+		 * reg[1..3] are the CSRAM blocks of performance domains 0-2
+		 * (cros performance-controller@c2c0f20).
+		 * reg[4] is the FDVFS CCI request and reg[5] the word that reads
+		 * 0xabcd0001 when FDVFS is supported (cros "fdvfs-cci-reg" and
+		 * "fdvfs-support").
+		 */
+		performance: performance-controller@c220400 {
+			compatible = "mediatek,mt8196-cpufreq-hw";
+			reg = <0 0xc220400 0 0x20>,
+			      <0 0xc2c0f20 0 0x120>,
+			      <0 0xc2c1040 0 0x120>,
+			      <0 0xc2c1160 0 0x120>,
+			      <0 0xc220420 0 0x4>,
+			      <0 0xc2c2034 0 0x4>;
+			#performance-domain-cells = <1>;
+			/* DRAM vote per domain (cros cm-mgr uses MCU_1 -> DDR_EMI) */
+			interconnects = <&emi_icc MASTER_MCU_0 &emi_icc SLAVE_DDR_EMI>,
+					<&emi_icc MASTER_MCU_1 &emi_icc SLAVE_DDR_EMI>,
+					<&emi_icc MASTER_MCU_2 &emi_icc SLAVE_DDR_EMI>;
+		};
+
+		/*
+		 * LVTS, MCU domain (cros mt8196.dtsi:1984-1998 reg[1], irq
+		 * SPI 104). The boot firmware runs and calibrates LVTS and
+		 * arms its RGU thermal reset; the driver (fw_owned) only reads
+		 * the ATP registers and leaves the interrupt unrequested.
+		 * No resets: resetting a firmware-armed LVTS can itself trip
+		 * the thermal protection (lvts_probe comment).
+		 */
+		lvts_mcu: thermal-sensor@c230000 {
+			compatible = "mediatek,mt8196-lvts-mcu";
+			reg = <0 0x0c230000 0 0x1000>;
+			interrupts = <GIC_SPI 104 IRQ_TYPE_LEVEL_HIGH 0>;
+			nvmem-cells = <&lvts_efuse_data1>;
+			nvmem-cell-names = "lvts-calib-data-1";
+			#thermal-sensor-cells = <1>;
+		};
+
+		/*
+		 * MCUPM mailboxes (cros mt8196.dtsi mcupm@c240000): control
+		 * registers at mbox0_send 0x0c242000 .. mbox0_clr 0x0c242018,
+		 * and the 16 mailboxes from mbox0_base 0x0c2cf600, 0xa0 bytes
+		 * each (cros mediatek,mbox-extend = 16). Mailbox 3 is BL31's
+		 * CPU-PM handshake (TF-A MCUPM_MBOX_3_BASE 0x0c2cf7e0).
+		 */
+		mcupm: mcupm@c242000 {
+			compatible = "mediatek,mt8196-mcupm";
+			reg = <0 0x0c242000 0 0x20>, <0 0x0c2cf600 0 0xa00>;
+			reg-names = "ctl", "mbox";
+			interrupts = <GIC_SPI 48 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 49 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 50 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 51 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 52 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 53 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 54 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 55 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 56 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 57 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 58 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 63 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupt-names = "mbox0", "mbox1", "mbox2", "mbox3",
+					  "mbox4", "mbox5", "mbox6", "mbox7",
+					  "mbox8", "mbox9", "mbox10", "mbox11",
+					  "mbox12", "mbox13", "mbox14", "mbox15";
+		};
+
+		gic: interrupt-controller@c400000 {
+			compatible = "arm,gic-v3";
+			reg = <0 0xc400000 0 0x40000>,    /* distributor */
+			      <0 0xc440000 0 0x200000>;   /* redistributor */
+			#interrupt-cells = <4>;
+			#address-cells = <2>;
+			#size-cells = <2>;
+			#redistributor-regions = <1>;
+			interrupt-parent = <&gic>;
+			interrupt-controller;
+			interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH 0>;
+
+			ppi-partitions {
+				ppi_cluster0: interrupt-partition-0 {
+					affinity = <&cpu0 &cpu1 &cpu2 &cpu3>;
+				};
+
+				ppi_cluster1: interrupt-partition-1 {
+					affinity = <&cpu4 &cpu5 &cpu6>;
+				};
+
+				ppi_cluster2: interrupt-partition-2 {
+					affinity = <&cpu7>;
+				};
+			};
+		};
+
+		topckgen: syscon@10000000 {
+			compatible = "mediatek,mt8196-topckgen", "syscon";
+			reg = <0 0x10000000 0 0x800>;
+			mediatek,hardware-voter = <&hwv>;
+			#clock-cells = <1>;
+		};
+
+		apmixedsys: syscon@10000800 {
+			compatible = "mediatek,mt8196-apmixedsys", "syscon";
+			reg = <0 0x10000800 0 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		/* Multimedia muxes (DVO/DP pixel clocks) and their PLLs. */
+		topckgen2: syscon@1000c000 {
+			compatible = "mediatek,mt8196-topckgen-gp2", "syscon";
+			reg = <0 0x1000c000 0 0x800>;
+			mediatek,hardware-voter = <&mm_hwv>;
+			#clock-cells = <1>;
+		};
+
+		apmixedsys2: syscon@1000c800 {
+			compatible = "mediatek,mt8196-apmixedsys-gp2", "syscon";
+			reg = <0 0x1000c800 0 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		/* INFRA bus protection, the scpsys's first access controller. */
+		ifr_bus: syscon@1002c000 {
+			compatible = "mediatek,mt8196-ifr-bus", "syscon";
+			reg = <0 0x1002c000 0 0x1000>;
+		};
+
+		pio: pinctrl@1002d000 {
+			compatible = "mediatek,mt8196-pinctrl";
+			reg = <0 0x1002d000 0 0x1000>,
+			      <0 0x12000000 0 0x1000>,
+			      <0 0x12020000 0 0x1000>,
+			      <0 0x12040000 0 0x1000>,
+			      <0 0x12060000 0 0x1000>,
+			      <0 0x12820000 0 0x1000>,
+			      <0 0x12840000 0 0x1000>,
+			      <0 0x12860000 0 0x1000>,
+			      <0 0x13000000 0 0x1000>,
+			      <0 0x13020000 0 0x1000>,
+			      <0 0x13040000 0 0x1000>,
+			      <0 0x130f0000 0 0x1000>,
+			      <0 0x13110000 0 0x1000>,
+			      <0 0x13800000 0 0x1000>,
+			      <0 0x13820000 0 0x1000>,
+			      <0 0x13860000 0 0x1000>,
+			      <0 0x12080000 0 0x1000>,
+			      <0 0x12880000 0 0x1000>,
+			      <0 0x13080000 0 0x1000>,
+			      <0 0x13880000 0 0x1000>,
+			      <0 0x1c54a000 0 0x1000>;
+			reg-names = "base", "rt", "rm1", "rm2", "rb",
+				    "bm1", "bm2", "bm3", "lt", "lm1",
+				    "lm2", "lb1", "lb2", "tm1", "tm2",
+				    "tm3", "eint0", "eint1", "eint2", "eint3",
+				    "eint4";
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pio 0 0 271>;
+			interrupt-controller;
+			interrupts = <GIC_SPI 396 IRQ_TYPE_LEVEL_HIGH 0>;
+			#interrupt-cells = <2>;
+		};
+
+		/*
+		 * I2C. Each controller: its imp_iic_wrap gate ("main"), then the
+		 * AP DMA bus clock ("dma"); the second reg range is its AP DMA
+		 * channel. The 7.4 driver has no mt8196 entry; the mt8188
+		 * fallback's data is the same as cros's (cros binds mt8188 too).
+		 */
+		i2c5: i2c@120a0000 {
+			compatible = "mediatek,mt8196-i2c", "mediatek,mt8188-i2c";
+			reg = <0 0x120a0000 0 0x20000>,
+			      <0 0x16400000 0 0x10000>;
+			interrupts = <GIC_SPI 341 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&imp_iic_wrap_e CLK_IMPE_I2C5>,
+				 <&pericfg_ao CLK_PERI_AO_AP_DMA_X32W_BCLK>;
+			clock-names = "main", "dma";
+			clock-div = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		imp_iic_wrap_e: clock-controller@120c0000 {
+			compatible = "mediatek,mt8196-imp-iic-wrap-e", "syscon";
+			reg = <0 0x120c0000 0 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		i2c0: i2c@13130000 {
+			compatible = "mediatek,mt8196-i2c", "mediatek,mt8188-i2c";
+			reg = <0 0x13130000 0 0x20000>,
+			      <0 0x16370000 0 0x10000>;
+			interrupts = <GIC_SPI 342 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&imp_iic_wrap_w CLK_IMPW_I2C0>,
+				 <&pericfg_ao CLK_PERI_AO_AP_DMA_X32W_BCLK>;
+			clock-names = "main", "dma";
+			clock-div = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c3: i2c@13150000 {
+			compatible = "mediatek,mt8196-i2c", "mediatek,mt8188-i2c";
+			reg = <0 0x13150000 0 0x20000>,
+			      <0 0x163c0000 0 0x10000>;
+			interrupts = <GIC_SPI 340 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&imp_iic_wrap_w CLK_IMPW_I2C3>,
+				 <&pericfg_ao CLK_PERI_AO_AP_DMA_X32W_BCLK>;
+			clock-names = "main", "dma";
+			clock-div = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c6: i2c@13170000 {
+			compatible = "mediatek,mt8196-i2c", "mediatek,mt8188-i2c";
+			reg = <0 0x13170000 0 0x20000>,
+			      <0 0x16410000 0 0x10000>;
+			interrupts = <GIC_SPI 343 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&imp_iic_wrap_w CLK_IMPW_I2C6>,
+				 <&pericfg_ao CLK_PERI_AO_AP_DMA_X32W_BCLK>;
+			clock-names = "main", "dma";
+			clock-div = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		imp_iic_wrap_w: clock-controller@131b0000 {
+			compatible = "mediatek,mt8196-imp-iic-wrap-w", "syscon";
+			reg = <0 0x131b0000 0 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		efuse: efuse@13260000 {
+			compatible = "mediatek,mt8196-efuse", "mediatek,efuse";
+			reg = <0 0x13260000 0 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/*
+			 * LVTS calibration: cros lvts_e_data1..3 (0x334 +0xc,
+			 * 0x340 +0x14, 0x354 +0x20; cros mt8196.dtsi:1793-1803)
+			 * are contiguous, so one 0x40-byte cell. The 7.4 driver
+			 * reads golden temp from byte 0 and sensor data from
+			 * stream offsets 0x04-0x23 (MCU) and 0x30-0x3f (AP).
+			 * cros lvts_e_data4 (0x388, count_rc / op_cali) is not
+			 * used by the 7.4 driver.
+			 */
+			lvts_efuse_data1: lvts-calib@334 {
+				reg = <0x334 0x40>;
+			};
+		};
+
+		i2c1: i2c@13930000 {
+			compatible = "mediatek,mt8196-i2c", "mediatek,mt8188-i2c";
+			reg = <0 0x13930000 0 0x80000>,
+			      <0 0x16380000 0 0x10000>;
+			interrupts = <GIC_SPI 345 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&imp_iic_wrap_n CLK_IMPN_I2C1>,
+				 <&pericfg_ao CLK_PERI_AO_AP_DMA_X32W_BCLK>;
+			clock-names = "main", "dma";
+			clock-div = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c2: i2c@139b0000 {
+			compatible = "mediatek,mt8196-i2c", "mediatek,mt8188-i2c";
+			reg = <0 0x139b0000 0 0x80000>,
+			      <0 0x16390000 0 0x30000>;
+			interrupts = <GIC_SPI 346 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&imp_iic_wrap_n CLK_IMPN_I2C2>,
+				 <&pericfg_ao CLK_PERI_AO_AP_DMA_X32W_BCLK>;
+			clock-names = "main", "dma";
+			clock-div = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c4: i2c@13a30000 {
+			compatible = "mediatek,mt8196-i2c", "mediatek,mt8188-i2c";
+			reg = <0 0x13a30000 0 0x80000>,
+			      <0 0x163d0000 0 0x30000>;
+			interrupts = <GIC_SPI 347 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&imp_iic_wrap_n CLK_IMPN_I2C4>,
+				 <&pericfg_ao CLK_PERI_AO_AP_DMA_X32W_BCLK>;
+			clock-names = "main", "dma";
+			clock-div = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/* I2C7's gate goes through the hardware voter (upstream GATE_HWV_IMPN). */
+		imp_iic_wrap_n: clock-controller@13c30000 {
+			compatible = "mediatek,mt8196-imp-iic-wrap-n", "syscon";
+			reg = <0 0x13c30000 0 0x1000>;
+			mediatek,hardware-voter = <&hwv>;
+			#clock-cells = <1>;
+		};
+
+		infracfg_ao: syscon@14136000 {
+			compatible = "mediatek,infracfg", "syscon";
+			reg = <0 0x14136000 0 0x1000>;
+		};
+
+		/*
+		 * LVTS, AP domain (cros reg[0], irq SPI 358; cros sets
+		 * ap_domain_no_irq and never requests it). Read only, as
+		 * lvts_mcu.
+		 */
+		lvts_ap: thermal-sensor@14414000 {
+			compatible = "mediatek,mt8196-lvts-ap";
+			reg = <0 0x14414000 0 0x1000>;
+			interrupts = <GIC_SPI 358 IRQ_TYPE_LEVEL_HIGH 0>;
+			nvmem-cells = <&lvts_efuse_data1>;
+			nvmem-cell-names = "lvts-calib-data-1";
+			#thermal-sensor-cells = <1>;
+		};
+
+		/*
+		 * Hardware voter: pericfg-ao/vlpckgen/topckgen gate clocks and the
+		 * SCP HW-voter power domains (cros hw-voter-regmap; VOTE_MTCMOS_*
+		 * at 0x218..0x1470, cros mt8196-scpsys.h).
+		 */
+		hwv: syscon@14500000 {
+			compatible = "mediatek,mt8196-hwv", "syscon", "simple-mfd";
+			reg = <0 0x14500000 0 0x3000>;
+
+			scpsys_hwv: power-controller {
+				compatible = "mediatek,mt8196-hwv-scp-power-controller";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				#power-domain-cells = <1>;
+
+				/*
+				 * Parent of MM_INFRA_AO, CSI_*_RX and DSI_PHY0..2 in
+				 * the HFRP voter, as in cros: linked from hfrpsys_hwv
+				 * by power-domains-child-ids. Always on.
+				 */
+				power-domain@MT8196_POWER_DOMAIN_MM_PROC_DORMANT {
+					reg = <MT8196_POWER_DOMAIN_MM_PROC_DORMANT>;
+					#power-domain-cells = <0>;
+				};
+
+				power-domain@MT8196_POWER_DOMAIN_SSR {
+					reg = <MT8196_POWER_DOMAIN_SSR>;
+					#power-domain-cells = <0>;
+				};
+			};
+		};
+
+		uart0: serial@16000000 {
+			compatible = "mediatek,mt6577-uart";
+			reg = <0 0x16000000 0 0x1000>;
+			interrupts = <GIC_SPI 311 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&clk26m>, <&pericfg_ao CLK_PERI_AO_UART0_BCLK>;
+			clock-names = "baud", "bus";
+			status = "disabled";
+		};
+
+		/*
+		 * The driver also wants an "mm" clock; on MT8196 the PWM has only
+		 * its topckgen source (cros: clocks = <DISP_PWM_SEL> "main").
+		 */
+		disp_pwm0: pwm@160b0000 {
+			compatible = "mediatek,mt8196-disp-pwm", "mediatek,mt8183-disp-pwm";
+			reg = <0 0x160b0000 0 0x1000>;
+			interrupts = <GIC_SPI 254 IRQ_TYPE_LEVEL_HIGH 0>;
+			#pwm-cells = <2>;
+			clocks = <&topckgen CLK_TOP_DISP_PWM>, <&topckgen CLK_TOP_DISP_PWM>;
+			clock-names = "main", "mm";
+			status = "disabled";
+		};
+
+		/*
+		 * The 7.4 driver has no mt8196 entry; the mt6991 fallback's data
+		 * is field for field cros's mt8196_compat.
+		 */
+		spi1: spi@16130000 {
+			compatible = "mediatek,mt8196-spi", "mediatek,mt6991-spi";
+			reg = <0 0x16130000 0 0x100>;
+			interrupts = <GIC_SPI 304 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&topckgen CLK_TOP_UNIVPLL_D6_D2>,
+				 <&topckgen CLK_TOP_SPI1_BCLK>,
+				 <&pericfg_ao CLK_PERI_AO_SPI1_BCLK>;
+			clock-names = "parent-clk", "sel-clk", "spi-clk";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			mediatek,pad-select = <0>;
+			status = "disabled";
+		};
+
+		mmc1: mmc@16310000 {
+			compatible = "mediatek,mt8196-mmc";
+			reg = <0 0x16310000 0 0x1000>,
+			      <0 0x12a10000 0 0x1000>;
+			interrupts = <GIC_SPI 267 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&topckgen CLK_TOP_MSDC30_1>,
+				 <&pericfg_ao CLK_PERI_AO_MSDC1_AXI>,
+				 <&pericfg_ao CLK_PERI_AO_MSDC1_HCLK>,
+				 <&pericfg_ao CLK_PERI_AO_MSDC1_MSDC_SRC>,
+				 <&pericfg_ao CLK_PERI_AO_MSDC1_HCLK_WRAP>;
+			clock-names = "source", "axi_cg", "hclk", "source_cg", "ahb_cg";
+			status = "disabled";
+		};
+
+		pericfg_ao: syscon@16640000 {
+			compatible = "mediatek,mt8196-pericfg-ao", "syscon";
+			reg = <0 0x16640000 0 0x1000>;
+			mediatek,hardware-voter = <&hwv>;
+			#clock-cells = <1>;
+		};
+
+		/*
+		 * USB. From the cros DT: P0 (xhci0) has a USB2 and a USB3 port, P1
+		 * (xhci1) a USB2 port only. Clocks mapped by name to the upstream
+		 * clock IDs (the cros raw indices are vendor numbering); power-domain
+		 * IDs from the upstream header (one above the cros ones). Remote
+		 * wakeup as in the cros DT: glue versions 107 and 108 at 0x200 in
+		 * usbwkcfg, and the wakeup EINTs, virtual pins 273 and 276, active
+		 * low. The XS-PHY tuning properties (discth / rx-sqth / rx-sqd) are
+		 * cros-only names.
+		 */
+		xhci0: usb@16700000 {
+			compatible = "mediatek,mt8196-xhci", "mediatek,mtk-xhci";
+			reg = <0 0x16700000 0 0x1000>,
+			      <0 0x16703e00 0 0x100>;
+			reg-names = "mac", "ippc";
+			interrupts-extended = <&gic GIC_SPI 600 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&pio 273 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-names = "host", "wakeup";
+			phys = <&u2port0 PHY_TYPE_USB2>, <&u3port0 PHY_TYPE_USB3>;
+			clocks = <&vlpckgen CLK_VLP_USB_TOP>,
+				 <&vlpckgen CLK_VLP_USB_XHCI>,
+				 <&topckgen CLK_TOP_USB_FMCNT_P1>;
+			clock-names = "sys_ck", "xhci_ck", "frmcnt_ck";
+			power-domains = <&spm MT8196_POWER_DOMAIN_SSUSB_P0>;
+			mediatek,syscon-wakeup = <&usbwkcfg 0x200 107>;
+			wakeup-source;
+			usb2-lpm-disable;
+			status = "disabled";
+		};
+
+		xhci1: usb@16710000 {
+			compatible = "mediatek,mt8196-xhci", "mediatek,mtk-xhci";
+			reg = <0 0x16710000 0 0x1000>,
+			      <0 0x16713e00 0 0x100>;
+			reg-names = "mac", "ippc";
+			interrupts-extended = <&gic GIC_SPI 603 IRQ_TYPE_LEVEL_HIGH 0>,
+					      <&pio 276 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-names = "host", "wakeup";
+			phys = <&u2port1 PHY_TYPE_USB2>;
+			clocks = <&topckgen CLK_TOP_USB_TOP_1P>,
+				 <&topckgen CLK_TOP_USB_XHCI_1P>,
+				 <&topckgen CLK_TOP_USB_FMCNT_P1>;
+			clock-names = "sys_ck", "xhci_ck", "frmcnt_ck";
+			power-domains = <&spm MT8196_POWER_DOMAIN_SSUSB_P1>;
+			mediatek,syscon-wakeup = <&usbwkcfg 0x200 108>;
+			wakeup-source;
+			usb2-lpm-disable;
+			status = "disabled";
+		};
+
+		u2phy0: xs-phy@16730000 {
+			compatible = "mediatek,mt8196-xsphy", "mediatek,xsphy";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0 0 0x16730000 0x700>;
+			status = "disabled";
+
+			u2port0: usb-phy@0 {
+				reg = <0 0x400>;
+				clocks = <&clk26m>;
+				clock-names = "ref";
+				#phy-cells = <1>;
+			};
+		};
+
+		u2phy1: xs-phy@16740000 {
+			compatible = "mediatek,mt8196-xsphy", "mediatek,xsphy";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0 0 0x16740000 0x700>;
+			status = "disabled";
+
+			u2port1: usb-phy@0 {
+				reg = <0 0x400>;
+				clocks = <&clk26m>;
+				clock-names = "ref";
+				#phy-cells = <1>;
+			};
+		};
+
+		u3phy0: xs-phy@16773000 {
+			compatible = "mediatek,mt8196-xsphy", "mediatek,xsphy";
+			reg = <0 0x16773000 0 0x200>;
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+			power-domains = <&spm MT8196_POWER_DOMAIN_SSUSB_DP_PHY_P0>;
+			status = "disabled";
+
+			u3port0: usb-phy@16773400 {
+				reg = <0 0x16773400 0 0x500>;
+				clocks = <&clk26m>;
+				clock-names = "ref";
+				#phy-cells = <1>;
+			};
+		};
+
+		/* USB wakeup glue for both xHCIs (cros mt8196.dtsi usbwkcfg_ao_clk) */
+		usbwkcfg: syscon@167a0000 {
+			compatible = "mediatek,mt8196-usbwkcfg-ao", "syscon";
+			reg = <0 0x167a0000 0 0x1000>;
+		};
+
+		ufshci: ufshci@16810000 {
+			compatible = "mediatek,mt8183-ufshci";
+			reg = <0 0x16810000 0 0x2a00>;
+			interrupts = <GIC_SPI 320 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 329 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 330 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 331 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 332 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 333 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 334 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 335 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 336 IRQ_TYPE_LEVEL_HIGH 0>;
+			/*
+			 * Clock names/providers mapped BY NAME from the cros DT
+			 * (its raw indices use vendor clock numbering, not the
+			 * mainline mediatek,mt8196-clock.h scheme). The clk-scaling
+			 * source clocks (ufs_sel_min_src/max_src) and the boost-crypt
+			 * clocks are omitted for this first bring-up: the driver
+			 * disables clk-scaling gracefully when the sources are absent,
+			 * and boost-crypt is gated by mediatek,ufs-boost-crypt (not set).
+			 */
+			clocks = <&topckgen CLK_TOP_UFS>,
+				 <&ufscfg_ao CLK_UFSAO_UNIPRO_TX_SYM>,
+				 <&ufscfg_ao CLK_UFSAO_UNIPRO_RX_SYM0>,
+				 <&ufscfg_ao CLK_UFSAO_UNIPRO_RX_SYM1>,
+				 <&ufscfg_ao CLK_UFSAO_UNIPRO_SYS>,
+				 <&ufscfg_ao CLK_UFSAO_UNIPRO_SAP>,
+				 <&ufscfg_ao CLK_UFSAO_PHY_SAP>,
+				 <&ufscfg_ao CLK_UFSAO_UFSHCI_UFS>,
+				 <&ufscfg_ao CLK_UFSAO_UFSHCI_AES>,
+				 <&topckgen CLK_TOP_AES_UFSFDE>;
+			clock-names = "ufs_sel",
+				      "unipro_tx_sym", "unipro_rx_sym0",
+				      "unipro_rx_sym1", "unipro_sys", "unipro_sap",
+				      "ufs_phy_sap", "ufshci_ufs", "ufshci_aes",
+				      "ufs_fde";
+			/*
+			 * ufshcd takes the clocks above only when this is present;
+			 * without it none is claimed and clk_disable_unused gates
+			 * them under a running host (root reads time out). All 0:
+			 * enable only, no rate set, as clk-scaling is off.
+			 */
+			freq-table-hz = <0 0>, <0 0>, <0 0>, <0 0>, <0 0>,
+					<0 0>, <0 0>, <0 0>, <0 0>, <0 0>;
+			/*
+			 * Host reset lines, the three the cros DT gives (no mphy_rst:
+			 * cros leaves it out, and the driver then skips the MPHY
+			 * backup/restore SMCs).
+			 */
+			resets = <&ufscfg_ao MT8196_UFSAO_RST1_UFS_UNIPRO>,
+				 <&ufscfg_ao MT8196_UFSAO_RST1_UFS_CRYPTO>,
+				 <&ufscfg_ao MT8196_UFSAO_RST1_UFSHCI>;
+			reset-names = "unipro_rst", "crypto_rst", "hci_rst";
+			mediatek,ufs-pmc-via-fastauto;
+			mediatek,ufs-broken-vcc;
+			status = "disabled";
+		};
+
+		ufscfg_ao: syscon@168a0000 {
+			compatible = "mediatek,mt8196-ufscfg-ao", "syscon";
+			reg = <0 0x168a0000 0 0x1000>;
+			#clock-cells = <1>;
+			#reset-cells = <1>;
+		};
+
+		/*
+		 * PCIe port 0 (rauru's Wi-Fi). From the cros DT: the cros clock
+		 * indices name the HW-voter "_PCIE" twins of the PEXTP0 gates, which
+		 * the upstream clock driver folds into the plain gates; the upstream
+		 * SPHY binding takes no clocks. Power-domain IDs from the upstream
+		 * header (one above the cros ones). Ports 1/2 are disabled on rauru
+		 * and not described.
+		 */
+		pcie0_phy: phy@16900000 {
+			compatible = "mediatek,mt8196-pcie-sphy";
+			reg = <0 0x16900000 0 0x10000>,
+			      <0 0x16920000 0 0x10000>;
+			reg-names = "sif", "ckm";
+			clocks = <&pextp0cfg_ao CLK_PEXT_PEXTP_PHY_P0_MCU_BUS>,
+				 <&pextp0cfg_ao CLK_PEXT_PEXTP_PHY_P0_PEXTP_REF>;
+			power-domains = <&spm MT8196_POWER_DOMAIN_PEXTP_PHY0>;
+			#phy-cells = <0>;
+			status = "disabled";
+		};
+
+		pcie0: pcie@16910000 {
+			compatible = "mediatek,mt8196-pcie";
+			device_type = "pci";
+			reg = <0 0x16910000 0 0x4000>;
+			reg-names = "pcie-mac";
+			#address-cells = <3>;
+			#size-cells = <2>;
+			interrupts = <GIC_SPI 337 IRQ_TYPE_LEVEL_HIGH 0>;
+			bus-range = <0x00 0xff>;
+			linux,pci-domain = <0>;
+			ranges = <0x82000000 0 0x50000000 0 0x50000000 0 0x8000000>;
+			clocks = <&pextp0cfg_ao CLK_PEXT_PEXTP_MAC_P0_PL_P>,
+				 <&pextp0cfg_ao CLK_PEXT_PEXTP_MAC_P0_TL>,
+				 <&pextp0cfg_ao CLK_PEXT_PEXTP_MAC_P0_AHB_APB>,
+				 <&pextp0cfg_ao CLK_PEXT_PEXTP_VLP_AO_P0_LP>,
+				 <&pextp0cfg_ao CLK_PEXT_PEXTP_MAC_P0_REF>,
+				 <&pextp0cfg_ao CLK_PEXT_PEXTP_MAC_P0_AXI_250>;
+			clock-names = "pl_250m", "tl_26m", "bus", "low_power",
+				      "peri_26m", "peri_mem";
+			assigned-clocks = <&topckgen CLK_TOP_TL>;
+			assigned-clock-parents = <&topckgen CLK_TOP_MAINPLL_D4_D4>;
+			resets = <&pextp0cfg_ao MT8196_PEXTP0_RST0_PCIE0_PHY>,
+				 <&pextp0cfg_ao MT8196_PEXTP0_RST0_PCIE0_MAC>;
+			reset-names = "phy", "mac";
+			power-domains = <&spm MT8196_POWER_DOMAIN_PEXTP_MAC0>;
+			phys = <&pcie0_phy>;
+			phy-names = "pcie-phy";
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 7>;
+			interrupt-map = <0 0 0 1 &pcie0_intc 0>,
+					<0 0 0 2 &pcie0_intc 1>,
+					<0 0 0 3 &pcie0_intc 2>,
+					<0 0 0 4 &pcie0_intc 3>;
+			status = "disabled";
+
+			pcie0_intc: interrupt-controller {
+				interrupt-controller;
+				#address-cells = <0>;
+				#interrupt-cells = <1>;
+			};
+		};
+
+		pextp0cfg_ao: clock-controller@169b0000 {
+			compatible = "mediatek,mt8196-pextp0cfg-ao", "syscon";
+			reg = <0 0x169b0000 0 0x1000>;
+			#clock-cells = <1>;
+			#reset-cells = <1>;
+		};
+
+		/*
+		 * Audio front end. Address, interrupt and power domain from cros
+		 * mt8196.dtsi mt8196-afe-pcm@1a110000; the clocks are the twelve
+		 * the upstream driver asks for (mediatek,mt8196-afe.yaml), mapped
+		 * by name onto the upstream clock binding. The upstream topckgen
+		 * folds each APLL12 divider into its MCK mux (APLL_I2SIN0,
+		 * APLL_I2SIN1, APLL_FMI2S); TDMOUT keeps separate dividers.
+		 */
+		afe: audio-controller@1a110000 {
+			compatible = "mediatek,mt8196-afe";
+			reg = <0 0x1a110000 0 0x9000>;
+			interrupts = <GIC_SPI 351 IRQ_TYPE_LEVEL_HIGH 0>;
+			power-domains = <&spm MT8196_POWER_DOMAIN_AUDIO>;
+			clocks = <&vlpckgen CLK_VLP_AUD_INTBUS>,
+				 <&vlpckgen CLK_VLP_AUD_ENGEN1>,
+				 <&vlpckgen CLK_VLP_AUD_ENGEN2>,
+				 <&vlpckgen CLK_VLP_AUDIO_H>,
+				 <&vlpckgen CLK_VLP_APLL1>,
+				 <&vlpckgen CLK_VLP_APLL2>,
+				 <&topckgen CLK_TOP_APLL_I2SIN0>,
+				 <&topckgen CLK_TOP_APLL_I2SIN1>,
+				 <&topckgen CLK_TOP_APLL_FMI2S>,
+				 <&topckgen CLK_TOP_APLL12_DIV_TDMOUT_M>,
+				 <&topckgen CLK_TOP_APLL12_DIV_TDMOUT_B>,
+				 <&topckgen CLK_TOP_ADSP>;
+			clock-names = "top_aud_intbus",
+				      "top_aud_eng1",
+				      "top_aud_eng2",
+				      "top_aud_h",
+				      "apll1",
+				      "apll2",
+				      "apll12_div_i2sin0",
+				      "apll12_div_i2sin1",
+				      "apll12_div_fmi2s",
+				      "apll12_div_tdmout_m",
+				      "apll12_div_tdmout_b",
+				      "top_adsp";
+			status = "disabled";
+		};
+
+		/*
+		 * APU (NPU 890): the RISC-V core remoteproc, its hardware logger
+		 * and the APU power block, from the cros-6.6 mt8196.dtsi; the
+		 * values match the running rauru's DT. The core is booted through
+		 * the secure firmware (MTK_SIP_APUSYS_CONTROL). The rpmsg channel
+		 * subnodes come with the drivers that use them. memory-region is
+		 * set by the board, which owns the reserved memory.
+		 */
+		apusys_rv: remoteproc@19001000 {
+			compatible = "mediatek,mt8196-apusys_rv";
+			reg = <0 0x19001000 0 0x1000>;
+			iommus = <&apu_smmu 9>;
+			interrupts = <GIC_SPI 629 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupt-names = "apu_wdt";
+			mboxes = <&apu_mailbox 0>;
+			mediatek,mbox-spare-reg = <&apu_mailbox>;
+			mediatek,hw-logger = <&apusys_hw_logger>;
+			mediatek,apu-power = <&apu_top_3>;
+			status = "disabled";
+
+			/* rpmsg channel of the APU midware (mtk_apu_mdw) */
+			apu-mdw-rpmsg {
+				compatible = "mediatek,apu-mdw-rpmsg-v5";
+				mediatek,rpmsg-name = "apu-mdw-rpmsg";
+				version = <5>;
+				/* DRAM vote while commands are in flight */
+				interconnects = <&emi_icc MASTER_MDLA_0 &emi_icc SLAVE_DDR_EMI>;
+			};
+
+			/* rpmsg channels of the APUMMU driver (mtk_apu_mem) */
+			apu-apummu {
+				compatible = "mediatek,apu-apummu-rpmsg";
+				mediatek,rpmsg-name = "apu-apummu-rpmsg";
+			};
+
+			apu-apummu-rx {
+				compatible = "mediatek,apu-apummu-rx";
+				mediatek,rpmsg-name = "apu-apummu-rx";
+			};
+		};
+
+		/*
+		 * APU top power (mtk_apu_top). It provides one power domain whose
+		 * on/off are the BL31 APU top power SMCs; the APU SMMU is in it.
+		 */
+		apu_top_3: power-controller@19020000 {
+			compatible = "mt8196,apu-top-3";
+			reg = <0 0x19020000 0 0x1000>,
+			      <0 0x190e0000 0 0x4000>,
+			      <0 0x190f0000 0 0x1000>;
+			reg-names = "RCX",
+				    "VCORE",
+				    "RPC";
+			mediatek,mbox-spare-reg = <&apu_mailbox>;
+			#power-domain-cells = <0>;
+			status = "disabled";
+		};
+
+		apusys_hw_logger: logger@19024000 {
+			compatible = "mediatek,apusys-hw-logger";
+			reg = <0 0x19024000 0 0x1000>;
+			interrupts = <GIC_SPI 632 IRQ_TYPE_EDGE_RISING 0>;
+			iommus = <&apu_smmu 12>;
+			mediatek,mbox-spare-reg = <&apu_mailbox>;
+			mediatek,apu-power = <&apu_top_3>;
+			status = "disabled";
+		};
+
+		/*
+		 * SPM: the direct-control SCPSYS domains (upstream
+		 * mt8196-pm-domains.h scpsys_domain_data_mt8196; PWR_CON registers
+		 * such as SSUSB_P0 at 0xe1c are SPM offsets, cros mt8196-scpsys.h).
+		 * Every domain of the driver; the nesting is cros
+		 * scp_subdomain_mt8196_spm. No domain takes a clock (cros clk_id
+		 * is empty for all of them). The five SSUSB/PEXTP port-0 domains
+		 * predate the rest and stay flat, as they were.
+		 */
+		scpsys: syscon@1c004000 {
+			compatible = "mediatek,mt8196-scpsys", "syscon", "simple-mfd";
+			reg = <0 0x1c004000 0 0x1000>;
+
+			spm: power-controller {
+				compatible = "mediatek,mt8196-power-controller";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				#power-domain-cells = <1>;
+				/* INFRA then SPM bus protection (scpsys_bus_prot_blocks_mt8196). */
+				access-controllers = <&ifr_bus>, <&scpsys_bus>;
+
+				power-domain@MT8196_POWER_DOMAIN_SSUSB_DP_PHY_P0 {
+					reg = <MT8196_POWER_DOMAIN_SSUSB_DP_PHY_P0>;
+					#power-domain-cells = <0>;
+				};
+
+				power-domain@MT8196_POWER_DOMAIN_SSUSB_P0 {
+					reg = <MT8196_POWER_DOMAIN_SSUSB_P0>;
+					#power-domain-cells = <0>;
+				};
+
+				power-domain@MT8196_POWER_DOMAIN_SSUSB_P1 {
+					reg = <MT8196_POWER_DOMAIN_SSUSB_P1>;
+					#power-domain-cells = <0>;
+				};
+
+				power-domain@MT8196_POWER_DOMAIN_PEXTP_MAC0 {
+					reg = <MT8196_POWER_DOMAIN_PEXTP_MAC0>;
+					#power-domain-cells = <0>;
+				};
+
+				power-domain@MT8196_POWER_DOMAIN_PEXTP_PHY0 {
+					reg = <MT8196_POWER_DOMAIN_PEXTP_PHY0>;
+					#power-domain-cells = <0>;
+				};
+
+				/* default off in the driver; no modem on rauru */
+				power-domain@MT8196_POWER_DOMAIN_MD {
+					reg = <MT8196_POWER_DOMAIN_MD>;
+					#power-domain-cells = <0>;
+				};
+
+				/* default off in the driver */
+				power-domain@MT8196_POWER_DOMAIN_CONN {
+					reg = <MT8196_POWER_DOMAIN_CONN>;
+					#power-domain-cells = <0>;
+				};
+
+				/* default off in the driver */
+				power-domain@MT8196_POWER_DOMAIN_SSUSB_P23 {
+					reg = <MT8196_POWER_DOMAIN_SSUSB_P23>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+					#power-domain-cells = <1>;
+
+					power-domain@MT8196_POWER_DOMAIN_SSUSB_PHY_P2 {
+						reg = <MT8196_POWER_DOMAIN_SSUSB_PHY_P2>;
+						#power-domain-cells = <0>;
+					};
+				};
+
+				power-domain@MT8196_POWER_DOMAIN_PEXTP_MAC1 {
+					reg = <MT8196_POWER_DOMAIN_PEXTP_MAC1>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+					#power-domain-cells = <1>;
+
+					power-domain@MT8196_POWER_DOMAIN_PEXTP_PHY1 {
+						reg = <MT8196_POWER_DOMAIN_PEXTP_PHY1>;
+						#power-domain-cells = <0>;
+					};
+				};
+
+				power-domain@MT8196_POWER_DOMAIN_PEXTP_MAC2 {
+					reg = <MT8196_POWER_DOMAIN_PEXTP_MAC2>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+					#power-domain-cells = <1>;
+
+					power-domain@MT8196_POWER_DOMAIN_PEXTP_PHY2 {
+						reg = <MT8196_POWER_DOMAIN_PEXTP_PHY2>;
+						#power-domain-cells = <0>;
+					};
+				};
+
+				/* ADSP_AO and ADSP_INFRA are always on in the driver */
+				power-domain@MT8196_POWER_DOMAIN_ADSP_AO {
+					reg = <MT8196_POWER_DOMAIN_ADSP_AO>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+					#power-domain-cells = <1>;
+
+					power-domain@MT8196_POWER_DOMAIN_ADSP_INFRA {
+						reg = <MT8196_POWER_DOMAIN_ADSP_INFRA>;
+						#address-cells = <1>;
+						#size-cells = <0>;
+						#power-domain-cells = <1>;
+
+						power-domain@MT8196_POWER_DOMAIN_AUDIO {
+							reg = <MT8196_POWER_DOMAIN_AUDIO>;
+							#power-domain-cells = <0>;
+						};
+
+						power-domain@MT8196_POWER_DOMAIN_ADSP_TOP_DORMANT {
+							reg = <MT8196_POWER_DOMAIN_ADSP_TOP_DORMANT>;
+							#power-domain-cells = <0>;
+						};
+					};
+				};
+			};
+		};
+
+		/* SPM bus protection (cros "spm" handle: BUS_PROTECT_EN_SET 0xdc). */
+		scpsys_bus: syscon@1c00d000 {
+			compatible = "mediatek,mt8196-scpsys-bus", "syscon";
+			reg = <0 0x1c00d000 0 0x1000>;
+		};
+
+		watchdog: watchdog@1c010000 {
+			compatible = "mediatek,mt8196-wdt", "mediatek,mt6589-wdt",
+				     "syscon", "simple-mfd";
+			reg = <0 0x1c010000 0 0x1000>;
+			#reset-cells = <1>;
+			mediatek,disable-extrst;
+		};
+
+		/*
+		 * DVFS resource collector: DRAM/EMI and Vcore levels (cros
+		 * dvfsrc@1c013000, mt8196.dtsi:3211-3255; cros also maps the
+		 * SPM at 0x1c004000, the 7.4 driver does not).
+		 * Probe makes the TF-A DVFSRC_INIT call, which forces the top
+		 * level (DVFSRC_SW_BW_9 = 0x3ff) and enables DVFSRC; on MT8196
+		 * the driver then holds that level and sends no START, as cros
+		 * does until its consumers vote. Linux's own votes (EMI icc,
+		 * dvfsrc-vcore) use other request registers and only add a
+		 * floor, so sync_state dropping them to 0 does not lower it.
+		 * The clock is a gateless mux (mtk_mux_clr_set_upd_ops) the
+		 * 7.4 driver requires; cros names none.
+		 */
+		dvfsrc: dvfsrc@1c013000 {
+			compatible = "mediatek,mt8196-dvfsrc";
+			reg = <0 0x1c013000 0 0x1000>;
+			clocks = <&vlpckgen CLK_VLP_DVFSRC>;
+
+			dvfsrc_regulators: regulators {
+				compatible = "mediatek,mt8196-dvfsrc-regulator";
+
+				dvfsrc_vcore: dvfsrc-vcore {
+					regulator-name = "dvfsrc-vcore";
+					regulator-min-microvolt = <575000>;
+					regulator-max-microvolt = <875000>;
+					regulator-always-on;
+				};
+			};
+
+			emi_icc: interconnect {
+				compatible = "mediatek,mt8196-emi";
+				#interconnect-cells = <1>;
+			};
+		};
+
+		vlpckgen: syscon@1c016000 {
+			compatible = "mediatek,mt8196-vlpckgen", "syscon";
+			reg = <0 0x1c016000 0 0x1000>;
+			mediatek,hardware-voter = <&hwv>;
+			#clock-cells = <1>;
+		};
+
+		/*
+		 * SPMI 2.0 arbiter, two buses. Windows and interrupts from
+		 * the cros spmi@1c01a000 (mt8196.dtsi): P bus = pmif-p
+		 * 0x1c018000 + spmimst-p 0x1c01c800, rcs_irq_p pio 292;
+		 * M bus = pmif 0x1c01a000 + spmimst 0x1c01c000, rcs_irq pio
+		 * 291. cros enables no clock on MT8196 (caps != 1), and the
+		 * clock binding has no PMIF gate: pmif_sys_ck and pmif_tmr_ck
+		 * are clk26m stand-ins (the driver only enables them, never
+		 * reads a rate), and the master mux is CLK_VLP_SPMI_M_MST, a
+		 * mux without a gate. vlpckgen has no P-bus mux, so both
+		 * buses name the M one.
+		 */
+		spmi: spmi-arbiter@1c018000 {
+			compatible = "mediatek,mt8196-spmi";
+			ranges = <0 0 0x1c018000 0x4900>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/* P bus: the MT6316 CPU/GPU bucks (cros spmi-dev-mask 0x85c0) */
+			spmi_p: spmi@0 {
+				reg = <0 0xe00>, <0x4800 0x100>;
+				reg-names = "pmif", "spmimst";
+				interrupts-extended = <&pio 292 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-names = "rcs";
+				interrupt-controller;
+				#interrupt-cells = <3>;
+				clocks = <&clk26m>, <&clk26m>,
+					 <&vlpckgen CLK_VLP_SPMI_M_MST>;
+				clock-names = "pmif_sys_ck", "pmif_tmr_ck",
+					      "spmimst_clk_mux";
+				#address-cells = <2>;
+				#size-cells = <0>;
+			};
+
+			/* M bus: MT6363 @4, MT6373 @5 (in the board file) */
+			spmi_m: spmi@2000 {
+				reg = <0x2000 0xe00>, <0x4000 0x100>;
+				reg-names = "pmif", "spmimst";
+				interrupts-extended = <&pio 291 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-names = "rcs";
+				interrupt-controller;
+				#interrupt-cells = <3>;
+				clocks = <&clk26m>, <&clk26m>,
+					 <&vlpckgen CLK_VLP_SPMI_M_MST>;
+				clock-names = "pmif_sys_ck", "pmif_tmr_ck",
+					      "spmimst_clk_mux";
+				#address-cells = <2>;
+				#size-cells = <0>;
+			};
+		};
+
+		/*
+		 * System timer, from cros mt8196.dtsi:3358-3364. Its SYST
+		 * comparator (offset 0x40) is an always-on clockevent for all
+		 * CPUs, so it becomes the tick broadcast device for idle states
+		 * with local-timer-stop. TF-A only writes the counter access
+		 * registers at 0x10/0x14 (mt_systimer_init).
+		 */
+		systimer: timer@1c400000 {
+			compatible = "mediatek,mt8196-timer",
+				     "mediatek,mt6765-timer";
+			reg = <0 0x1c400000 0 0x1000>;
+			interrupts = <GIC_SPI 813 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&clk13m>;
+		};
+
+		/*
+		 * The multimedia SMMU (SMMUv3), from the ChromeOS mm_smmu node.
+		 * BL31 assigns the masters' stream IDs at boot; ChromeOS uses
+		 * decoder 179, encoder 176, VCP 160, display EXDMA 144, GCE 199
+		 * and 183, JPEG 164 and 165. Its registers sit in MM infra:
+		 * power-domains holds MM_INFRA1, and with it MM_INFRA0 and
+		 * MM_INFRA_AO, on while it is bound (arm-smmu-v3 has no runtime
+		 * PM). The driver starts every stream in bypass, so a master
+		 * without "iommus" keeps the physical addresses it has with the
+		 * SMMU off, and programs it again on resume. Of the MediaTek
+		 * wrapper at +0x1e0000 it sets STD_AXI_MODE_DIS and reads the
+		 * translation-fault monitors.
+		 * Disabled: a board enables it with the masters it translates.
+		 */
+		mm_smmu: iommu@30800000 {
+			compatible = "mediatek,mt8196-mm-smmu", "arm,smmu-v3";
+			reg = <0 0x30800000 0 0x1e0000>;
+			interrupts = <GIC_SPI 477 IRQ_TYPE_EDGE_RISING 0>;
+			interrupt-names = "combined";
+			#iommu-cells = <1>;
+			status = "disabled";
+		};
+
+		/*
+		 * Video companion processor, from the ChromeOS vcp node. No
+		 * iommus: the VCP stays in the MM SMMU's bypass, so the driver places
+		 * the RTOS image in memory-region at the address congruent to
+		 * the firmware's 0x180600000 window modulo 128 MiB. Disabled
+		 * until the first board test.
+		 */
+		vcp: vcp@31800000 {
+			compatible = "mediatek,mt8196-vcp";
+			reg = <0 0x31800000 0 0x60000>,
+			      <0 0x31a04000 0 0xa000>,
+			      <0 0x31bd0000 0 0x1000>,
+			      <0 0x31a70020 0 0x100>,
+			      <0 0x1c00091c 0 0x4>;
+			reg-names = "sram", "cfg", "cfg_core", "mbox_init",
+				    "vcp_vlp_ao_rsvd7";
+			interrupts = <GIC_SPI 787 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupt-names = "wdt";
+			power-domains = <&scpsys_hwv MT8196_POWER_DOMAIN_MM_PROC_DORMANT>;
+			mboxes = <&vcp_mbox0>, <&vcp_mbox1>, <&vcp_mbox2>,
+				 <&vcp_mbox3>, <&vcp_mbox4>;
+			vcp-mem-tbl = <0 0x1a00000>, <1 0x30000>, <2 0x12000>,
+				      <3 0x1000>, <4 0x1000>, <5 0x1000>;
+			status = "disabled";
+
+			vcp-core {
+				compatible = "mediatek,vcp-core";
+				twohart = <1>;
+				sram-offset = <0>;
+			};
+
+			mmup-core {
+				compatible = "mediatek,mmup-core";
+				twohart = <0>;
+				sram-offset = <0x31000>;
+			};
+		};
+
+		/*
+		 * Display: OVLSYS0 -> DISPSYS0 -> DISPSYS1 DVO0 -> eDP TX. Addresses,
+		 * interrupts and clock/power wiring from the running rauru's
+		 * ChromeOS DT, the
+		 * vendor clock and power-domain numbers mapped by name to the
+		 * upstream bindings. No IOMMU: the MM SMMU (arm,smmu-v3 at
+		 * 0x30800000) is not described, so the EXDMA reads physical
+		 * addresses, which the 32-bit EXDMA address register limits to
+		 * buffers below 4 GiB. No SMI larb driver either: each EXDMA
+		 * enables its larb's clock itself.
+		 */
+
+		/* Multimedia hardware voter: MM clock gates and HFRP power domains. */
+		mm_hwv: syscon@31b00000 {
+			compatible = "mediatek,mt8196-mm-hwv", "syscon", "simple-mfd";
+			reg = <0 0x31b00000 0 0x6000>;
+
+			hfrpsys_hwv: power-controller {
+				compatible = "mediatek,mt8196-hwv-hfrp-power-controller";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				#power-domain-cells = <1>;
+				/*
+				 * cros parent of the top HFRP domains: MM_PROC_DORMANT
+				 * in the SCP voter. The display chain under MM_INFRA_AO
+				 * holds MM_PROC on while the panel is on.
+				 */
+				power-domains = <&scpsys_hwv MT8196_POWER_DOMAIN_MM_PROC_DORMANT>,
+						<&scpsys_hwv MT8196_POWER_DOMAIN_MM_PROC_DORMANT>,
+						<&scpsys_hwv MT8196_POWER_DOMAIN_MM_PROC_DORMANT>,
+						<&scpsys_hwv MT8196_POWER_DOMAIN_MM_PROC_DORMANT>,
+						<&scpsys_hwv MT8196_POWER_DOMAIN_MM_PROC_DORMANT>,
+						<&scpsys_hwv MT8196_POWER_DOMAIN_MM_PROC_DORMANT>;
+				power-domains-child-ids = <MT8196_POWER_DOMAIN_MM_INFRA_AO>,
+							  <MT8196_POWER_DOMAIN_CSI_BS_RX>,
+							  <MT8196_POWER_DOMAIN_CSI_LS_RX>,
+							  <MT8196_POWER_DOMAIN_DSI_PHY0>,
+							  <MT8196_POWER_DOMAIN_DSI_PHY1>,
+							  <MT8196_POWER_DOMAIN_DSI_PHY2>;
+
+				power-domain@MT8196_POWER_DOMAIN_MM_INFRA_AO {
+					reg = <MT8196_POWER_DOMAIN_MM_INFRA_AO>;
+					#address-cells = <1>;
+					#size-cells = <0>;
+					#power-domain-cells = <1>;
+
+					power-domain@MT8196_POWER_DOMAIN_MM_INFRA0 {
+						reg = <MT8196_POWER_DOMAIN_MM_INFRA0>;
+						#address-cells = <1>;
+						#size-cells = <0>;
+						#power-domain-cells = <1>;
+
+						power-domain@MT8196_POWER_DOMAIN_MM_INFRA1 {
+							reg = <MT8196_POWER_DOMAIN_MM_INFRA1>;
+							#address-cells = <1>;
+							#size-cells = <0>;
+							#power-domain-cells = <1>;
+
+							power-domain@MT8196_POWER_DOMAIN_DISP_VCORE {
+								reg = <MT8196_POWER_DOMAIN_DISP_VCORE>;
+								#address-cells = <1>;
+								#size-cells = <0>;
+								#power-domain-cells = <1>;
+
+								power-domain@MT8196_POWER_DOMAIN_DIS0_DORMANT {
+									reg = <MT8196_POWER_DOMAIN_DIS0_DORMANT>;
+									clocks = <&vdisp_ao CLK_MM_V_DISP_VDISP_AO_CONFIG>,
+										 <&vdisp_ao CLK_MM_V_DISP_DPC>;
+									clock-names = "ao_config", "dpc";
+									#power-domain-cells = <0>;
+								};
+
+								power-domain@MT8196_POWER_DOMAIN_DIS1_DORMANT {
+									reg = <MT8196_POWER_DOMAIN_DIS1_DORMANT>;
+									clocks = <&vdisp_ao CLK_MM_V_DISP_VDISP_AO_CONFIG>,
+										 <&vdisp_ao CLK_MM_V_DISP_DPC>;
+									clock-names = "ao_config", "dpc";
+									#power-domain-cells = <0>;
+								};
+
+								power-domain@MT8196_POWER_DOMAIN_OVL0_DORMANT {
+									reg = <MT8196_POWER_DOMAIN_OVL0_DORMANT>;
+									clocks = <&vdisp_ao CLK_MM_V_DISP_VDISP_AO_CONFIG>,
+										 <&vdisp_ao CLK_MM_V_DISP_DPC>;
+									clock-names = "ao_config", "dpc";
+									#power-domain-cells = <0>;
+								};
+
+								power-domain@MT8196_POWER_DOMAIN_DISP_EDPTX_DORMANT {
+									reg = <MT8196_POWER_DOMAIN_DISP_EDPTX_DORMANT>;
+									clocks = <&vdisp_ao CLK_MM_V_DISP_VDISP_AO_CONFIG>,
+										 <&vdisp_ao CLK_MM_V_DISP_DPC>;
+									clock-names = "ao_config", "dpc";
+									#power-domain-cells = <0>;
+								};
+
+								power-domain@MT8196_POWER_DOMAIN_OVL1_DORMANT {
+									reg = <MT8196_POWER_DOMAIN_OVL1_DORMANT>;
+									clocks = <&vdisp_ao CLK_MM_V_DISP_VDISP_AO_CONFIG>,
+										 <&vdisp_ao CLK_MM_V_DISP_DPC>;
+									clock-names = "ao_config", "dpc";
+									#power-domain-cells = <0>;
+								};
+
+								power-domain@MT8196_POWER_DOMAIN_DISP_DPTX_DORMANT {
+									reg = <MT8196_POWER_DOMAIN_DISP_DPTX_DORMANT>;
+									clocks = <&vdisp_ao CLK_MM_V_DISP_VDISP_AO_CONFIG>,
+										 <&vdisp_ao CLK_MM_V_DISP_DPC>;
+									clock-names = "ao_config", "dpc";
+									#power-domain-cells = <0>;
+								};
+
+								power-domain@MT8196_POWER_DOMAIN_MML0_SHUTDOWN {
+									reg = <MT8196_POWER_DOMAIN_MML0_SHUTDOWN>;
+									#power-domain-cells = <0>;
+								};
+
+								power-domain@MT8196_POWER_DOMAIN_MML1_SHUTDOWN {
+									reg = <MT8196_POWER_DOMAIN_MML1_SHUTDOWN>;
+									#power-domain-cells = <0>;
+								};
+							};
+
+							/*
+							 * Video decoder domains: VDE_VCORE0 under
+							 * MM_INFRA1, VDE0 and VDE1 under it (cros
+							 * mtk-scpsys.c mt8196 subdomain table;
+							 * 7.4 hfrpsys_hwv_domain_data_mt8196 bits
+							 * 9/7/8). KEEP_DEFAULT_OFF: registered off
+							 * and voted only by a consumer, so a failed
+							 * vote fails that consumer, never the
+							 * controller and the display. No
+							 * domain-supply: cros's "vdec-vcore"
+							 * (mt8196-vmm) is not a power switch but
+							 * VDE's user vote for the VMM buck, which
+							 * the VCP's MMUP firmware serves; as with
+							 * DISP_VCORE and cros's "vdisp", the domain
+							 * powers without it.
+							 */
+							power-domain@MT8196_POWER_DOMAIN_VDE_VCORE0 {
+								reg = <MT8196_POWER_DOMAIN_VDE_VCORE0>;
+								#address-cells = <1>;
+								#size-cells = <0>;
+								#power-domain-cells = <1>;
+
+								power-domain@MT8196_POWER_DOMAIN_VDE0 {
+									reg = <MT8196_POWER_DOMAIN_VDE0>;
+									#power-domain-cells = <0>;
+								};
+
+								power-domain@MT8196_POWER_DOMAIN_VDE1 {
+									reg = <MT8196_POWER_DOMAIN_VDE1>;
+									#power-domain-cells = <0>;
+								};
+							};
+
+							/*
+							 * VEN1 under VEN0 and VEN2 under VEN1 as
+							 * cros has it: VEN2 sits one level deeper
+							 * than the binding's schema nests.
+							 */
+							power-domain@MT8196_POWER_DOMAIN_VEN0 {
+								reg = <MT8196_POWER_DOMAIN_VEN0>;
+								#address-cells = <1>;
+								#size-cells = <0>;
+								#power-domain-cells = <1>;
+
+								power-domain@MT8196_POWER_DOMAIN_VEN1 {
+									reg = <MT8196_POWER_DOMAIN_VEN1>;
+									#address-cells = <1>;
+									#size-cells = <0>;
+									#power-domain-cells = <1>;
+
+									power-domain@MT8196_POWER_DOMAIN_VEN2 {
+										reg = <MT8196_POWER_DOMAIN_VEN2>;
+										#power-domain-cells = <0>;
+									};
+								};
+							};
+						};
+					};
+				};
+
+				/* parent: MM_PROC_DORMANT, see power-domains above */
+				power-domain@MT8196_POWER_DOMAIN_CSI_BS_RX {
+					reg = <MT8196_POWER_DOMAIN_CSI_BS_RX>;
+					#power-domain-cells = <0>;
+				};
+
+				power-domain@MT8196_POWER_DOMAIN_CSI_LS_RX {
+					reg = <MT8196_POWER_DOMAIN_CSI_LS_RX>;
+					#power-domain-cells = <0>;
+				};
+
+				power-domain@MT8196_POWER_DOMAIN_DSI_PHY0 {
+					reg = <MT8196_POWER_DOMAIN_DSI_PHY0>;
+					#power-domain-cells = <0>;
+				};
+
+				power-domain@MT8196_POWER_DOMAIN_DSI_PHY1 {
+					reg = <MT8196_POWER_DOMAIN_DSI_PHY1>;
+					#power-domain-cells = <0>;
+				};
+
+				power-domain@MT8196_POWER_DOMAIN_DSI_PHY2 {
+					reg = <MT8196_POWER_DOMAIN_DSI_PHY2>;
+					#power-domain-cells = <0>;
+				};
+			};
+		};
+
+		/*
+		 * HFRP MMPC direct control (cros hfrpsys "mmpc", 0x31b50000):
+		 * PWR_CON of the eDP TX at 0x74 and the DP TX at 0x78. EDPTX is
+		 * left out: our mtk_dp drives that PWR_CON itself (edp_tx's third
+		 * reg range), and edp_tx already holds its one power-domains
+		 * entry (DISP_EDPTX_DORMANT), so a genpd on 0x74 would have no
+		 * consumer and the late unused-domain sweep would cut the panel.
+		 */
+		hfrpsys: syscon@31b50000 {
+			compatible = "mediatek,mt8196-hfrpsys", "syscon", "simple-mfd";
+			reg = <0 0x31b50000 0 0x1000>;
+
+			hfrpsys_mmpc: power-controller {
+				compatible = "mediatek,mt8196-hfrp-power-controller";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				#power-domain-cells = <1>;
+
+				power-domain@MT8196_POWER_DOMAIN_DPTX {
+					reg = <MT8196_POWER_DOMAIN_DPTX>;
+					#power-domain-cells = <0>;
+				};
+			};
+		};
+
+		/*
+		 * VCP mailboxes 0-4: the ChromeOS vcp node's mbox_base and mbox0-4
+		 * IRQs. Disabled with the VCP: the mailbox driver requests its IRQ
+		 * at probe and its handler reads these registers, which need
+		 * MM_PROC powered, and the nodes carry no power domain.
+		 */
+		vcp_mbox0: mailbox@31b80000 {
+			compatible = "mediatek,mt8196-vcp-mbox";
+			reg = <0 0x31b80000 0 0x1000>;
+			interrupts = <GIC_SPI 789 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		vcp_mbox1: mailbox@31b90000 {
+			compatible = "mediatek,mt8196-vcp-mbox";
+			reg = <0 0x31b90000 0 0x1000>;
+			interrupts = <GIC_SPI 790 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		vcp_mbox2: mailbox@31ba0000 {
+			compatible = "mediatek,mt8196-vcp-mbox";
+			reg = <0 0x31ba0000 0 0x1000>;
+			interrupts = <GIC_SPI 791 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		vcp_mbox3: mailbox@31bb0000 {
+			compatible = "mediatek,mt8196-vcp-mbox";
+			reg = <0 0x31bb0000 0 0x1000>;
+			interrupts = <GIC_SPI 792 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		vcp_mbox4: mailbox@31bc0000 {
+			compatible = "mediatek,mt8196-vcp-mbox";
+			reg = <0 0x31bc0000 0 0x1000>;
+			interrupts = <GIC_SPI 793 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		dispsys0: syscon@32000000 {
+			compatible = "mediatek,mt8196-dispsys0", "syscon";
+			reg = <0 0x32000000 0 0x1000>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_DIS0_DORMANT>;
+			mediatek,hardware-voter = <&mm_hwv>;
+			#clock-cells = <1>;
+
+			/* the mmsys driver's async relays and register clock, by index */
+			async {
+				clocks = <&dispsys0 CLK_MM_DISP_DLI_ASYNC0>,
+					 <&dispsys0 CLK_MM_DISP_DLO_ASYNC1>,
+					 <&dispsys0 CLK_MM_DISP_DLI_ASYNC1>,
+					 <&dispsys0 CLK_MM_DISP_DLO_ASYNC2>;
+			};
+
+			top {
+				clocks = <&dispsys0 CLK_MM_CONFIG>;
+			};
+		};
+
+		disp_mutex0: mutex@32020000 {
+			compatible = "mediatek,mt8196-disp-mutex";
+			reg = <0 0x32020000 0 0x1000>;
+			clocks = <&dispsys0 CLK_MM_DISP_MUTEX0>;
+		};
+
+		dispsys1: syscon@32400000 {
+			compatible = "mediatek,mt8196-dispsys1", "syscon";
+			reg = <0 0x32400000 0 0x1000>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_DIS1_DORMANT>;
+			mediatek,hardware-voter = <&mm_hwv>;
+			#clock-cells = <1>;
+
+			async {
+				clocks = <&dispsys1 CLK_MM1_DISP_DLI_ASYNC21>,
+					 <&dispsys1 CLK_MM1_DISP_DLI_ASYNC22>;
+			};
+
+			top {
+				clocks = <&dispsys1 CLK_MM1_DISPSYS1_CONFIG>;
+			};
+		};
+
+		disp_mutex1: mutex@32420000 {
+			compatible = "mediatek,mt8196-disp-mutex";
+			reg = <0 0x32420000 0 0x1000>;
+			clocks = <&dispsys1 CLK_MM1_DISP_MUTEX0>;
+		};
+
+		/*
+		 * The ext path's output, to the DP transmitter of the left
+		 * Type-C port. A board enables it together with exdma6-9,
+		 * blender5-8, outproc1 and dp_tx; that also creates the second
+		 * CRTC. Its pixel clock is the topckgen2 dp0 mux on TVDPLL1.
+		 */
+		dp_intf0: dp-intf@32430000 {
+			compatible = "mediatek,mt8196-dp-intf";
+			reg = <0 0x32430000 0 0x1000>;
+			interrupts = <GIC_SPI 460 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&dispsys1 CLK_MM1_DISP_DP_INTF0>,
+				 <&dispsys1 CLK_MM1_MOD4>,
+				 <&topckgen2 CLK_TOP2_DP0>,
+				 <&topckgen2 CLK_TOP2_TVDPLL1_D4>,
+				 <&topckgen2 CLK_TOP2_TVDPLL1_D8>,
+				 <&topckgen2 CLK_TOP2_TVDPLL1_D16>,
+				 <&apmixedsys2 CLK_APMIXED2_TVDPLL1>,
+				 <&clk26m>;
+			clock-names = "engine", "mod", "mux", "pll-d4", "pll-d8",
+				      "pll-d16", "pll", "ref";
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_DIS1_DORMANT>;
+			status = "disabled";
+
+			port {
+				dp_intf0_out: endpoint {
+					remote-endpoint = <&dp_tx_in>;
+				};
+			};
+		};
+
+		dvo0: dvo@324c0000 {
+			compatible = "mediatek,mt8196-edp-dvo";
+			reg = <0 0x324c0000 0 0x1000>;
+			interrupts = <GIC_SPI 461 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&dispsys1 CLK_MM1_DISP_DVO0>,
+				 <&topckgen2 CLK_TOP2_DVO>,
+				 <&apmixedsys2 CLK_APMIXED2_TVDPLL3>,
+				 <&dispsys1 CLK_MM1_MOD6>;
+			clock-names = "engine", "pixel", "pll", "hf_fdvo_clk";
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_DIS1_DORMANT>;
+			status = "disabled";
+
+			port {
+				dvo0_out: endpoint {
+					remote-endpoint = <&edp_in>;
+				};
+			};
+		};
+
+		ovlsys0: syscon@32800000 {
+			compatible = "mediatek,mt8196-ovlsys0", "syscon";
+			reg = <0 0x32800000 0 0x1000>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_OVL0_DORMANT>;
+			mediatek,hardware-voter = <&mm_hwv>;
+			#clock-cells = <1>;
+
+			async {
+				clocks = <&ovlsys0 CLK_OVL_DLO5>,
+					 <&ovlsys0 CLK_OVL_DLO6>;
+			};
+		};
+
+		disp_mutex2: mutex@32820000 {
+			compatible = "mediatek,mt8196-disp-mutex";
+			reg = <0 0x32820000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_MUTEX0>;
+		};
+
+		/* each EXDMA: its engine clock, then its SMI larb's clock */
+		exdma2: exdma@32850000 {
+			compatible = "mediatek,mt8196-exdma";
+			reg = <0 0x32850000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_EXDMA2>, <&ovlsys0 CLK_OVL_SMI>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_OVL0_DORMANT>;
+		};
+
+		exdma3: exdma@32860000 {
+			compatible = "mediatek,mt8196-exdma";
+			reg = <0 0x32860000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_EXDMA3>, <&ovlsys0 CLK_OVL_SMI>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_OVL0_DORMANT>;
+		};
+
+		exdma4: exdma@32870000 {
+			compatible = "mediatek,mt8196-exdma";
+			reg = <0 0x32870000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_EXDMA4>, <&ovlsys0 CLK_OVL_SMI>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_OVL0_DORMANT>;
+		};
+
+		exdma5: exdma@32880000 {
+			compatible = "mediatek,mt8196-exdma";
+			reg = <0 0x32880000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_EXDMA5>, <&ovlsys0 CLK_OVL_SMI>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_OVL0_DORMANT>;
+		};
+
+		/* exdma6-9, blender5-8, outproc1: the ext (DP) pipe, see dp_intf0 */
+		exdma6: exdma@32890000 {
+			compatible = "mediatek,mt8196-exdma";
+			reg = <0 0x32890000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_EXDMA6>, <&ovlsys0 CLK_OVL_SMI>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_OVL0_DORMANT>;
+			status = "disabled";
+		};
+
+		exdma7: exdma@328a0000 {
+			compatible = "mediatek,mt8196-exdma";
+			reg = <0 0x328a0000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_EXDMA7>, <&ovlsys0 CLK_OVL_SMI>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_OVL0_DORMANT>;
+			status = "disabled";
+		};
+
+		exdma8: exdma@328b0000 {
+			compatible = "mediatek,mt8196-exdma";
+			reg = <0 0x328b0000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_EXDMA8>, <&ovlsys0 CLK_OVL_SMI>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_OVL0_DORMANT>;
+			status = "disabled";
+		};
+
+		exdma9: exdma@328c0000 {
+			compatible = "mediatek,mt8196-exdma";
+			reg = <0 0x328c0000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_EXDMA9>, <&ovlsys0 CLK_OVL_SMI>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_OVL0_DORMANT>;
+			status = "disabled";
+		};
+
+		blender1: blender@328e0000 {
+			compatible = "mediatek,mt8196-blender";
+			reg = <0 0x328e0000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_BLENDER1>;
+		};
+
+		blender2: blender@328f0000 {
+			compatible = "mediatek,mt8196-blender";
+			reg = <0 0x328f0000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_BLENDER2>;
+		};
+
+		blender3: blender@32900000 {
+			compatible = "mediatek,mt8196-blender";
+			reg = <0 0x32900000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_BLENDER3>;
+		};
+
+		blender4: blender@32910000 {
+			compatible = "mediatek,mt8196-blender";
+			reg = <0 0x32910000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_BLENDER4>;
+		};
+
+		blender5: blender@32920000 {
+			compatible = "mediatek,mt8196-blender";
+			reg = <0 0x32920000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_BLENDER5>;
+			status = "disabled";
+		};
+
+		blender6: blender@32930000 {
+			compatible = "mediatek,mt8196-blender";
+			reg = <0 0x32930000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_BLENDER6>;
+			status = "disabled";
+		};
+
+		blender7: blender@32940000 {
+			compatible = "mediatek,mt8196-blender";
+			reg = <0 0x32940000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_BLENDER7>;
+			status = "disabled";
+		};
+
+		blender8: blender@32950000 {
+			compatible = "mediatek,mt8196-blender";
+			reg = <0 0x32950000 0 0x1000>;
+			clocks = <&ovlsys0 CLK_OVL_BLENDER8>;
+			status = "disabled";
+		};
+
+		/* routed onto GIC SPI 450 by VDISP_AO (mmsys default config) */
+		outproc0: outproc@32970000 {
+			compatible = "mediatek,mt8196-outproc";
+			reg = <0 0x32970000 0 0x1000>;
+			interrupts = <GIC_SPI 450 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&ovlsys0 CLK_OVL_OUTPROC0>;
+		};
+
+		/* GIC SPI 451, routed by VDISP_AO when the ext path starts */
+		outproc1: outproc@32980000 {
+			compatible = "mediatek,mt8196-outproc";
+			reg = <0 0x32980000 0 0x1000>;
+			interrupts = <GIC_SPI 451 IRQ_TYPE_LEVEL_HIGH 0>;
+			clocks = <&ovlsys0 CLK_OVL_OUTPROC1>;
+			status = "disabled";
+		};
+
+		/*
+		 * VDEC clock controllers: VDE1 clocks (vdecsys-soc) in VDE0, VDE2
+		 * clocks (vdecsys) in VDE1, as on ChromeOS. Their gate status
+		 * registers sit behind that power, and a read with it off
+		 * aborts (clk_disable_unused and clk_summary read every gate:
+		 * clk-gate.c mtk_cg_bit_is_set). With the domain named, the
+		 * driver's runtime PM powers it around every read, as for
+		 * vencsys. Gates switch through mm_hwv only. Disabled until a
+		 * board enables the decoder.
+		 */
+		vdecsys_soc: clock-controller@3600f000 {
+			compatible = "mediatek,mt8196-vdecsys-soc", "syscon";
+			reg = <0 0x3600f000 0 0x1000>;
+			mediatek,hardware-voter = <&mm_hwv>;
+			#clock-cells = <1>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_VDE0>;
+			status = "disabled";
+		};
+
+		vdecsys: clock-controller@3602f000 {
+			compatible = "mediatek,mt8196-vdecsys", "syscon";
+			reg = <0 0x3602f000 0 0x1000>;
+			mediatek,hardware-voter = <&mm_hwv>;
+			#clock-cells = <1>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_VDE1>;
+			status = "disabled";
+		};
+
+		/*
+		 * Video decoder, LAT + core, driven by the VCP firmware. From
+		 * the ChromeOS rauru DT, less what this bring-up does without:
+		 * no iommus (the decoder sees physical addresses; ChromeOS's
+		 * stream is 179, which mt8196-rauru-mm-smmu.dtso adds), no SMI
+		 * larbs or interconnects (larbs need no setup behind SMMUv3), and no
+		 * mmdvfs clock. The clock order is ChromeOS's, including its
+		 * core names ("vdec" on VDE2_LAT_CKEN). No memory-region: the
+		 * firmware dereferences only the VSI block in the VCP's own
+		 * shared memory, and every frame and working buffer goes only to
+		 * the hardware's registers (36-bit DMA mask, as ChromeOS's; that
+		 * the master reaches 36 bits with the SMMU in bypass is assumed,
+		 * not measured). Disabled: a board
+		 * enables it together with the VCP and both clock controllers.
+		 */
+		video_decoder: video-codec@36000000 {
+			compatible = "mediatek,mt8196-vcodec-dec";
+			reg = <0 0x36000000 0 0x1000>,
+			      <0 0x36098000 0 0x1000>;
+			mediatek,vcp = <&vcp>;
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges = <0 0 0 0x36000000 0 0x26000>;
+			status = "disabled";
+
+			video-codec@10000 {
+				compatible = "mediatek,mtk-vcodec-lat";
+				reg = <0 0x10000 0 0x800>;
+				interrupts = <GIC_SPI 676 IRQ_TYPE_LEVEL_HIGH 0>;
+				clocks = <&topckgen2 CLK_TOP2_VDEC>,
+					 <&vdecsys_soc CLK_VDE1_VDEC_CKEN>,
+					 <&vdecsys_soc CLK_VDE1_LAT_CKEN>,
+					 <&topckgen2 CLK_TOP2_MAINPLL2_D4>;
+				clock-names = "sel", "vdec", "lat", "top";
+				assigned-clocks = <&topckgen2 CLK_TOP2_VDEC>;
+				assigned-clock-parents = <&topckgen2 CLK_TOP2_MAINPLL2_D4>;
+				power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_VDE0>;
+			};
+
+			video-codec@25000 {
+				compatible = "mediatek,mtk-vcodec-core";
+				reg = <0 0x25000 0 0x1000>;
+				interrupts = <GIC_SPI 673 IRQ_TYPE_LEVEL_HIGH 0>;
+				clocks = <&topckgen2 CLK_TOP2_VDEC>,
+					 <&vdecsys CLK_VDE2_LAT_CKEN>,
+					 <&vdecsys CLK_VDE2_VDEC_CKEN>,
+					 <&topckgen2 CLK_TOP2_MAINPLL2_D4>;
+				clock-names = "sel", "vdec", "lat", "top";
+				assigned-clocks = <&topckgen2 CLK_TOP2_VDEC>;
+				assigned-clock-parents = <&topckgen2 CLK_TOP2_MAINPLL2_D4>;
+				power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_VDE1>;
+			};
+		};
+
+		/*
+		 * VENC clock controller (core 0). Its gate status registers sit
+		 * behind VEN0, and a read with VEN0 off aborts, so it is in VEN0
+		 * as on ChromeOS: the driver's runtime PM powers VEN0 whenever
+		 * the clock core reads a gate. Gates switch through mm_hwv only.
+		 * VEN0 has no VCP-voted supply (ChromeOS gives one only to
+		 * VDE_VCORE0 and DISP_VCORE). Disabled until a board enables the
+		 * encoder.
+		 */
+		vencsys: clock-controller@38000000 {
+			compatible = "mediatek,mt8196-vencsys", "syscon";
+			reg = <0 0x38000000 0 0x1000>;
+			mediatek,hardware-voter = <&mm_hwv>;
+			#clock-cells = <1>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_VEN0>;
+			status = "disabled";
+		};
+
+		/*
+		 * H.264 encoder, driven by the VCP firmware. From the ChromeOS
+		 * rauru DT, less what this bring-up does without, as for the
+		 * decoder: no iommus (the MM SMMU is in bypass), no SMI larbs or
+		 * interconnects, no mmdvfs clock or OPP table (DVFS only), and
+		 * no mediatek,vencsys (bandwidth monitor, DVFS only). Without the
+		 * SMMU a board must give it a memory-region in the VCP's reach.
+		 * Disabled: a board enables it together with the VCP and vencsys.
+		 */
+		video_encoder: video-codec@38020000 {
+			compatible = "mediatek,mt8196-vcodec-enc";
+			reg = <0 0x38020000 0 0x6000>;
+			interrupts = <GIC_SPI 487 IRQ_TYPE_LEVEL_HIGH 0>;
+			mediatek,vcp = <&vcp>;
+			clocks = <&vencsys CLK_VEN1_CKE1_VENC>;
+			clock-names = "venc_sel";
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_VEN0>;
+			status = "disabled";
+		};
+
+		vdisp_ao: syscon@3e800000 {
+			compatible = "mediatek,mt8196-vdisp-ao", "syscon";
+			reg = <0 0x3e800000 0 0x1000>;
+			mediatek,hardware-voter = <&mm_hwv>;
+			#clock-cells = <1>;
+		};
+
+		/*
+		 * The DP transmitter of the left Type-C port (ChromeOS
+		 * dp-tx@3ec00000): MAC, PHY, the PHY lane/orientation mux word
+		 * and its HFRP power word. Needs dp_intf0.
+		 */
+		dp_tx: dp-tx@3ec00000 {
+			compatible = "mediatek,mt8196-dp-tx";
+			reg = <0 0x3ec00000 0 0x5000>,
+			      <0 0x128b0000 0 0x1500>,
+			      <0 0x1002d600 0 0x4>,
+			      <0 0x31b50078 0 0x4>;
+			interrupts = <GIC_SPI 447 IRQ_TYPE_LEVEL_HIGH 0>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_DISP_DPTX_DORMANT>,
+					<&spm MT8196_POWER_DOMAIN_SSUSB_DP_PHY_P0>;
+			power-domain-names = "dp-tx", "phy";
+			clocks = <&topckgen2 CLK_TOP2_DP0>, <&clk26m>;
+			clock-names = "mux", "ref";
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					dp_tx_in: endpoint {
+						remote-endpoint = <&dp_intf0_out>;
+					};
+				};
+
+				dp_tx_port1: port@1 {
+					reg = <1>;
+				};
+			};
+		};
+
+		/*
+		 * The third range is the HFRP eDP TX power control register the
+		 * driver drives itself (cros reg layout).
+		 */
+		edp_tx: edp-tx@3ec40000 {
+			compatible = "mediatek,mt8196-edp-tx";
+			reg = <0 0x3ec40000 0 0x4000>,
+			      <0 0x130a0000 0 0x1500>,
+			      <0 0x31b50074 0 0x4>;
+			interrupts = <GIC_SPI 448 IRQ_TYPE_LEVEL_HIGH 0>;
+			power-domains = <&hfrpsys_hwv MT8196_POWER_DOMAIN_DISP_EDPTX_DORMANT>;
+			clocks = <&topckgen2 CLK_TOP2_DVO>;
+			clock-names = "power";
+			max-linkrate-mhz = <8100>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					edp_in: endpoint {
+						remote-endpoint = <&dvo0_out>;
+					};
+				};
+
+				edp_port1: port@1 {
+					reg = <1>;
+				};
+			};
+		};
+
+		/*
+		 * Immortalis-G925 (panthor). Its clocks, OPPs, power domain and
+		 * shader-present mask all come from the GPU-EB, through gpufreq.
+		 */
+		gpu: gpu@48000000 {
+			compatible = "mediatek,mt8196-mali", "arm,mali-valhall-csf";
+			reg = <0 0x48000000 0 0x480000>;
+			clocks = <&gpufreq 0>, <&gpufreq 1>;
+			clock-names = "core", "stacks";
+			interrupts = <GIC_SPI 606 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 605 IRQ_TYPE_LEVEL_HIGH 0>,
+				     <GIC_SPI 604 IRQ_TYPE_LEVEL_HIGH 0>;
+			interrupt-names = "job", "mmu", "gpu";
+			/* DRAM vote while the GPU is powered for work */
+			interconnects = <&emi_icc MASTER_GPUSYS &emi_icc SLAVE_DDR_EMI>;
+			nvmem-cells = <&shader_present>;
+			nvmem-cell-names = "shader-present";
+			power-domains = <&gpufreq>;
+			status = "disabled";
+		};
+
+		/* The GPU-EB's power and frequency service; the board adds its memory. */
+		gpufreq: power-controller@4b09fd00 {
+			compatible = "mediatek,mt8196-gpufreq";
+			reg = <0 0x4b09fd00 0 0x80>,
+			      <0 0x4b800000 0 0x1000>,
+			      <0 0x4b860128 0 0x4>;
+			reg-names = "gpr", "rpc", "hw-revision";
+			clocks = <&topckgen CLK_TOP_MFG_EB>,
+				 <&mfgpll CLK_MFG_AO_MFGPLL>,
+				 <&mfgpll_sc0 CLK_MFGSC0_AO_MFGPLL_SC0>,
+				 <&mfgpll_sc1 CLK_MFGSC1_AO_MFGPLL_SC1>;
+			clock-names = "eb", "core", "stack0", "stack1";
+			mboxes = <&gpueb_mbox 0>, <&gpueb_mbox 1>, <&gpueb_mbox 2>,
+				 <&gpueb_mbox 3>, <&gpueb_mbox 4>, <&gpueb_mbox 5>,
+				 <&gpueb_mbox 7>;
+			mbox-names = "fast-dvfs-event", "gpufreq", "sleep", "timer",
+				     "fhctl", "ccf", "fast-dvfs";
+			#clock-cells = <1>;
+			#nvmem-cell-cells = <0>;
+			#power-domain-cells = <0>;
+			status = "disabled";
+
+			shader_present: shader-present {
+			};
+		};
+
+		gpueb_mbox: mailbox@4b09fd80 {
+			compatible = "mediatek,mt8196-gpueb-mbox";
+			reg = <0 0x4b09fd80 0 0x280>,
+			      <0 0x4b170000 0 0x7c>;
+			reg-names = "data", "ctl";
+			clocks = <&topckgen CLK_TOP_MFG_EB>;
+			interrupts = <GIC_SPI 608 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+		};
+
+		mfgpll: syscon@4b810000 {
+			compatible = "mediatek,mt8196-mfgpll-pll-ctrl", "syscon";
+			reg = <0 0x4b810000 0 0x400>;
+			#clock-cells = <1>;
+		};
+
+		mfgpll_sc0: syscon@4b810400 {
+			compatible = "mediatek,mt8196-mfgpll-sc0-pll-ctrl", "syscon";
+			reg = <0 0x4b810400 0 0x400>;
+			#clock-cells = <1>;
+		};
+
+		mfgpll_sc1: syscon@4b810800 {
+			compatible = "mediatek,mt8196-mfgpll-sc1-pll-ctrl", "syscon";
+			reg = <0 0x4b810800 0 0x1000>;
+			#clock-cells = <1>;
+		};
+
+		/*
+		 * The APU's SMMU. Its registers sit in the APU top power domain.
+		 * power-domains orders its probe after apu_top_3's (which releases
+		 * the APU hardware semaphore) and holds the domain on while it is
+		 * bound; arm-smmu-v3 has no runtime PM, so the domain stays on.
+		 */
+		apu_smmu: iommu@4c000000 {
+			compatible = "mediatek,mt8196-apu-smmu", "arm,smmu-v3";
+			reg = <0 0x4c000000 0 0x1e0000>;
+			interrupts = <GIC_SPI 651 IRQ_TYPE_EDGE_RISING 0>;
+			interrupt-names = "combined";
+			#iommu-cells = <1>;
+			power-domains = <&apu_top_3>;
+			status = "disabled";
+		};
+
+		apu_mailbox: mailbox@4c200000 {
+			compatible = "mediatek,mt8196-apu-mailbox";
+			reg = <0 0x4c200000 0 0xfffff>;
+			interrupts = <GIC_SPI 638 IRQ_TYPE_LEVEL_HIGH 0>;
+			#mbox-cells = <1>;
+			status = "disabled";
+		};
+	};
+};

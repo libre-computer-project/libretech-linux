@@ -304,9 +304,11 @@ void vgic_v3_sync_nested(struct kvm_vcpu *vcpu)
 		/*
 		 * If we had a HW lr programmed by the guest hypervisor, we
 		 * need to emulate the HW effect between the guest hypervisor
-		 * and the nested guest.
+		 * and the nested guest. If another vCPU has the interrupt in
+		 * an LR, that has to wait until we can sleep.
 		 */
-		vgic_v3_deactivate(vcpu, FIELD_GET(ICH_LR_PHYS_ID_MASK, lr));
+		if (!vgic_v3_try_deactivate(vcpu, FIELD_GET(ICH_LR_PHYS_ID_MASK, lr)))
+			vcpu->arch.vgic_cpu.nested_deactivate |= BIT(i);
 	}
 
 	/* We need these to be synchronised to generate the MI */
@@ -318,6 +320,23 @@ void vgic_v3_sync_nested(struct kvm_vcpu *vcpu)
 	isb();
 
 	vgic_v3_nested_update_mi(vcpu);
+}
+
+/*
+ * Do what vgic_v3_sync_nested() had to leave, with interrupts and preemption
+ * on. The guest hypervisor must not have run in between: its LRs still say
+ * which interrupts it is about.
+ */
+void vgic_v3_finish_nested(struct kvm_vcpu *vcpu)
+{
+	unsigned long lrs = vcpu->arch.vgic_cpu.nested_deactivate;
+	int i;
+
+	vcpu->arch.vgic_cpu.nested_deactivate = 0;
+
+	for_each_set_bit(i, &lrs, kvm_vgic_global_state.nr_lr)
+		vgic_v3_deactivate_in_lr(vcpu, FIELD_GET(ICH_LR_PHYS_ID_MASK,
+							 __vcpu_sys_reg(vcpu, ICH_LRN(i))));
 }
 
 static void vgic_v3_create_shadow_state(struct kvm_vcpu *vcpu,

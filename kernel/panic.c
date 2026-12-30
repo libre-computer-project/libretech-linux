@@ -732,6 +732,12 @@ void vpanic(const char *fmt, va_list args)
 		 * We can't use the "normal" timers since we just panicked.
 		 */
 		pr_emerg("Rebooting in %d seconds..\n", panic_timeout);
+		/*
+		 * Flush the atomic-unsafe consoles (see below) before the
+		 * delay: a network console only queues its frames, and the
+		 * delay is what lets the device send them.
+		 */
+		nbcon_atomic_flush_unsafe();
 
 		for (i = 0; i < panic_timeout * 1000; i += PANIC_TIMER_STEP) {
 			touch_nmi_watchdog();
@@ -750,6 +756,15 @@ void vpanic(const char *fmt, va_list args)
 		 */
 		if (panic_reboot_mode != REBOOT_UNDEFINED)
 			reboot_mode = panic_reboot_mode;
+		/*
+		 * The flush at the end is never reached on this path, and a
+		 * CON_NBCON_ATOMIC_UNSAFE console (netconsole) is written at
+		 * panic only by it: give such consoles their last attempt
+		 * before the restart, or they print nothing of the panic.
+		 * After the delay above this sends nothing new; it is the
+		 * only attempt when panic_timeout < 0.
+		 */
+		nbcon_atomic_flush_unsafe();
 		emergency_restart();
 	}
 	pr_emerg("---[ end Kernel panic - not syncing: %s ]---\n", buf);

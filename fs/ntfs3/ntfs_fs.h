@@ -540,6 +540,8 @@ size_t get_set_bits_ex(const void *map, size_t bit, size_t nbits);
 /* Globals from dir.c */
 int ntfs_utf16_to_nls(struct ntfs_sb_info *sbi, const __le16 *name, u32 len,
 		      u8 *buf, int buf_len);
+bool ntfs_same_name(struct ntfs_sb_info *sbi, const u8 *name1, u32 len1,
+		    const u8 *name2, u32 len2);
 int ntfs_nls_to_utf16(struct ntfs_sb_info *sbi, const u8 *name, u32 name_len,
 		      struct cpu_str *uni, u32 max_ulen,
 		      enum utf16_endian endian);
@@ -961,6 +963,16 @@ unsigned int ntfs_bitmap_weight_le(const void *bitmap, int bits);
 /* Globals from upcase.c */
 int ntfs_cmp_names(const __le16 *s1, size_t l1, const __le16 *s2, size_t l2,
 		   const u16 *upcase, bool bothcase);
+static inline u16 upcase_unicode_char(const u16 *upcase, u16 chr)
+{
+	if (chr < 'a')
+		return chr;
+
+	if (chr <= 'z')
+		return chr - ('a' - 'A');
+
+	return upcase[chr];
+}
 int ntfs_cmp_names_cpu(const struct cpu_str *uni1, const struct le_str *uni2,
 		       const u16 *upcase, bool bothcase);
 unsigned long ntfs_names_hash(const u16 *name, size_t len, const u16 *upcase,

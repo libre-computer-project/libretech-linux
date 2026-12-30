@@ -30,6 +30,7 @@
 #define BIT_WRITEABLE_SHIFT	16
 #define SCHEDULE_DELAY		(60 * HZ)
 #define OTG_SCHEDULE_DELAY	(2 * HZ)
+#define RK3568_FILTER_COUNTER	0xf4240
 
 struct rockchip_usb2phy;
 
@@ -1512,6 +1513,18 @@ static int rk3128_usb2phy_tuning(struct rockchip_usb2phy *rphy)
 				BIT(2) << BIT_WRITEABLE_SHIFT | 0);
 }
 
+static int rk3399_usb2phy_tuning(struct rockchip_usb2phy *rphy)
+{
+	/*
+	 * The host port comes out of reset running, and the firmware can leave
+	 * it so. A high-speed device can then fail to enumerate. Suspend it, so
+	 * that the first power on really resumes it.
+	 */
+	return property_enable(rphy->grf,
+			       &rphy->phy_cfg->port_cfgs[USB2PHY_PORT_HOST].phy_sus,
+			       true);
+}
+
 static int rk3528_usb2phy_tuning(struct rockchip_usb2phy *rphy)
 {
 	int ret;
@@ -1540,6 +1553,48 @@ static int rk3528_usb2phy_tuning(struct rockchip_usb2phy *rphy)
 	ret = regmap_write(rphy->phy_base, 0x94, GENMASK(22, 19) | 0x0018);
 	if (ret)
 		return ret;
+
+	return 0;
+}
+
+static int rk3568_usb2phy_tuning(struct rockchip_usb2phy *rphy)
+{
+	int ret;
+
+	/* Turn off differential receiver by default to save power */
+	ret = regmap_clear_bits(rphy->phy_base, 0x30, BIT(2));
+	if (ret)
+		return ret;
+
+	/* Enable otg port pre-emphasis during non-chirp phase */
+	ret = regmap_update_bits(rphy->phy_base, 0x00, GENMASK(2, 0), 0x04);
+	if (ret)
+		return ret;
+
+	/* Enable host port pre-emphasis during non-chirp phase */
+	ret = regmap_update_bits(rphy->phy_base, 0x400, GENMASK(2, 0), 0x04);
+	if (ret)
+		return ret;
+
+	if (rphy->phy_cfg->reg == 0xfe8a0000) {
+		/* Set otg port HS eye height to 437.5 mV (default is 400 mV) */
+		ret = regmap_update_bits(rphy->phy_base, 0x30,
+					 GENMASK(6, 4), 0x06 << 4);
+		if (ret)
+			return ret;
+
+		/*
+		 * Set the bvalid and id filter time to 10 ms based on the
+		 * usb2phy grf pclk (100 MHz).
+		 */
+		ret = regmap_write(rphy->grf, 0x0048, RK3568_FILTER_COUNTER);
+		if (ret)
+			return ret;
+
+		ret = regmap_write(rphy->grf, 0x004c, RK3568_FILTER_COUNTER);
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }
@@ -1885,6 +1940,7 @@ static const struct rockchip_usb2phy_cfg rk3399_phy_cfgs[] = {
 	{
 		.reg		= 0xe450,
 		.num_ports	= 2,
+		.phy_tuning	= rk3399_usb2phy_tuning,
 		.clkout_ctl	= { 0xe450, 4, 4, 1, 0 },
 		.port_cfgs	= {
 			[USB2PHY_PORT_OTG] = {
@@ -1927,6 +1983,7 @@ static const struct rockchip_usb2phy_cfg rk3399_phy_cfgs[] = {
 	{
 		.reg		= 0xe460,
 		.num_ports	= 2,
+		.phy_tuning	= rk3399_usb2phy_tuning,
 		.clkout_ctl	= { 0xe460, 4, 4, 1, 0 },
 		.port_cfgs	= {
 			[USB2PHY_PORT_OTG] = {
@@ -2060,6 +2117,7 @@ static const struct rockchip_usb2phy_cfg rk3568_phy_cfgs[] = {
 	{
 		.reg = 0xfe8a0000,
 		.num_ports	= 2,
+		.phy_tuning	= rk3568_usb2phy_tuning,
 		.clkout_ctl	= { 0x0008, 4, 4, 1, 0 },
 		.port_cfgs	= {
 			[USB2PHY_PORT_OTG] = {
@@ -2103,6 +2161,7 @@ static const struct rockchip_usb2phy_cfg rk3568_phy_cfgs[] = {
 	{
 		.reg = 0xfe8b0000,
 		.num_ports	= 2,
+		.phy_tuning	= rk3568_usb2phy_tuning,
 		.clkout_ctl	= { 0x0008, 4, 4, 1, 0 },
 		.port_cfgs	= {
 			[USB2PHY_PORT_OTG] = {

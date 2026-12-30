@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/mediatek/mediatek,mt8196-dp-intf.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT8196 DP_INTF
+
+maintainers:
+  - Chun-Kuang Hu <chunkuang.hu@kernel.org>
+
+description: |
+  The MT8196 DP_INTF is the end of a DISPSYS1 display path. It turns the
+  pixel stream into the timing the DisplayPort transmitter
+  (mediatek,mt8196-dp-tx) sends. Its pixel clock is the topckgen2 dp0 mux,
+  fed from one of three TVDPLL1 dividers. It is a later generation than the
+  MT8188/MT8195 DP_INTF (mediatek,dpi.yaml), with its own register layout
+  and clocks.
+
+properties:
+  compatible:
+    const: mediatek,mt8196-dp-intf
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    items:
+      - description: DP_INTF engine clock (DISPSYS1)
+      - description: DISPSYS1 DP module clock
+      - description: Pixel clock mux (topckgen2 dp0)
+      - description: TVDPLL1 divided by 4
+      - description: TVDPLL1 divided by 8
+      - description: TVDPLL1 divided by 16
+      - description: TVDPLL1
+      - description: 26 MHz reference
+
+  clock-names:
+    items:
+      - const: engine
+      - const: mod
+      - const: mux
+      - const: pll-d4
+      - const: pll-d8
+      - const: pll-d16
+      - const: pll
+      - const: ref
+
+  power-domains:
+    maxItems: 1
+
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+    description: Output port, to the DP-TX input port.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - power-domains
+  - port
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        dp-intf@32430000 {
+            compatible = "mediatek,mt8196-dp-intf";
+            reg = <0 0x32430000 0 0x1000>;
+            interrupts = <GIC_SPI 460 IRQ_TYPE_LEVEL_HIGH 0>;
+            clocks = <&dispsys1 16>, <&dispsys1 48>, <&topckgen2 16>,
+                     <&topckgen2 57>, <&topckgen2 58>, <&topckgen2 59>,
+                     <&apmixedsys2 4>, <&clk26m>;
+            clock-names = "engine", "mod", "mux", "pll-d4", "pll-d8",
+                          "pll-d16", "pll", "ref";
+            power-domains = <&hfrpsys_hwv 8>;
+
+            port {
+                endpoint {
+                    remote-endpoint = <&dp_tx_in>;
+                };
+            };
+        };
+    };

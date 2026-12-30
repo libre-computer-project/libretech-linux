@@ -173,6 +173,18 @@ static int soc24_read_register(struct amdgpu_device *adev, u32 se_num,
 static enum amd_reset_method
 soc24_asic_reset_method(struct amdgpu_device *adev)
 {
+	/*
+	 * BLOCKED-EXTERNAL (closed PSP/SMU BACO): on TRX50 AI TOP, Navi48 BACO
+	 * takes the whole host down (see amdgpu_device_navi48_baco_broken()),
+	 * so refuse it even when requested via amdgpu.reset_method.
+	 */
+	if (amdgpu_reset_method == AMD_RESET_METHOD_BACO &&
+	    amdgpu_device_navi48_baco_broken(adev)) {
+		dev_warn_once(adev->dev,
+			      "reset_method BACO is host-fatal on TRX50 AI TOP; using MODE1\n");
+		return AMD_RESET_METHOD_MODE1;
+	}
+
 	if (amdgpu_reset_method == AMD_RESET_METHOD_MODE1 ||
 	    amdgpu_reset_method == AMD_RESET_METHOD_MODE2 ||
 	    amdgpu_reset_method == AMD_RESET_METHOD_BACO)
@@ -188,6 +200,13 @@ soc24_asic_reset_method(struct amdgpu_device *adev)
 	case IP_VERSION(14, 0, 3):
 		return AMD_RESET_METHOD_MODE1;
 	default:
+		/*
+		 * BLOCKED-EXTERNAL (closed PSP/SMU BACO, TRX50 AI TOP): force
+		 * MODE1 so a GPU reset recovers the card device-only without
+		 * touching BACO. See amdgpu_device_navi48_baco_broken().
+		 */
+		if (amdgpu_device_navi48_baco_broken(adev))
+			return AMD_RESET_METHOD_MODE1;
 		if (amdgpu_dpm_is_baco_supported(adev))
 			return AMD_RESET_METHOD_BACO;
 		else

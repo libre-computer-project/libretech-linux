@@ -5,7 +5,9 @@
  * Copyright (C) 2017 Corentin Labbe <clabbe.montjoie@gmail.com>
  */
 
+#include <linux/bitrev.h>
 #include <linux/clk.h>
+#include <linux/crc32.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/mdio-mux.h>
@@ -169,6 +171,8 @@ static const struct emac_variant emac_variant_h616_emac1 = {
 #define EMAC_RX_CTL1    0x28
 #define EMAC_RX_DESC_LIST 0x34
 #define EMAC_RX_FRM_FLT 0x38
+#define EMAC_RX_HASH_0  0x40
+#define EMAC_RX_HASH_1  0x44
 #define EMAC_MDIO_CMD   0x48
 #define EMAC_MDIO_DATA  0x4C
 #define EMAC_MACADDR_HI(reg) (0x50 + (reg) * 8)
@@ -192,6 +196,9 @@ static const struct emac_variant emac_variant_h616_emac1 = {
 
 /* Used in EMAC_RX_FRM_FLT */
 #define EMAC_FRM_FLT_RXALL              BIT(0)
+#define EMAC_FRM_FLT_FLT_MD             BIT(1)
+#define EMAC_FRM_FLT_HASH_UNICAST       BIT(8)
+#define EMAC_FRM_FLT_HASH_MULTICAST     BIT(9)
 #define EMAC_FRM_FLT_CTL                BIT(13)
 #define EMAC_FRM_FLT_MULTICAST          BIT(16)
 
@@ -218,6 +225,7 @@ static const struct emac_variant emac_variant_h616_emac1 = {
 
 /* Used in RX_CTL0 */
 #define EMAC_RX_RECEIVER_EN             BIT(31)
+#define EMAC_RX_JUMBO_FRM_EN            BIT(29)
 #define EMAC_RX_DO_CRC BIT(27)
 #define EMAC_RX_FLOW_CTL_EN             BIT(16)
 
@@ -226,6 +234,8 @@ static const struct emac_variant emac_variant_h616_emac1 = {
 
 /* Used in EMAC_TX_FLOW_CTL */
 #define EMAC_TX_FLOW_CTL_EN             BIT(0)
+#define EMAC_TX_PAUSE_TIME_SHIFT        4
+#define EMAC_TX_PAUSE_TIME_MASK         GENMASK(19, 4)
 
 /* Used in EMAC_INT_STA */
 #define EMAC_TX_INT             BIT(0)
@@ -644,6 +654,14 @@ static void sun8i_dwmac_core_init(struct mac_device_info *hw,
 
 	v = (8 << EMAC_BURSTLEN_SHIFT); /* burst len */
 	writel(v, ioaddr + EMAC_BASIC_CTL1);
+
+	/*
+	 * Allow frames larger than 2048 bytes (up to 9018 B RX / 10240 B TX)
+	 * so MTU > 2000 up to tx_fifo_size (4096) is not truncated by the MAC.
+	 */
+	v = readl(ioaddr + EMAC_RX_CTL0);
+	v |= EMAC_RX_JUMBO_FRM_EN;
+	writel(v, ioaddr + EMAC_RX_CTL0);
 }
 
 static void sun8i_dwmac_set_mac(void __iomem *ioaddr, bool enable)
@@ -715,6 +733,7 @@ static void sun8i_dwmac_set_filter(struct mac_device_info *hw,
 				   struct net_device *dev)
 {
 	void __iomem *ioaddr = hw->pcsr;
+	u32 mc_filter[2] = { 0, 0 };
 	u32 v;
 	int i = 1;
 	struct netdev_hw_addr *ha;
@@ -740,15 +759,38 @@ static void sun8i_dwmac_set_filter(struct mac_device_info *hw,
 			}
 		}
 	} else {
-		if (!(readl(ioaddr + EMAC_RX_FRM_FLT) & EMAC_FRM_FLT_RXALL))
-			netdev_info(dev, "Too many address, switching to promiscuous\n");
-		v = EMAC_FRM_FLT_RXALL;
+		/* Use the 64-bit hardware hash table instead of promiscuous */
+		v |= EMAC_FRM_FLT_FLT_MD;
+		if (!netdev_mc_empty(dev)) {
+			v |= EMAC_FRM_FLT_HASH_MULTICAST;
+			netdev_for_each_mc_addr(ha, dev) {
+				int bit_nr = bitrev32(~crc32_le(~0, ha->addr,
+								ETH_ALEN)) >> 26;
+				mc_filter[bit_nr >> 5] |= BIT(bit_nr & 31);
+			}
+		}
+		if (netdev_uc_count(dev) + 1 <= hw->unicast_filter_entries) {
+			netdev_for_each_uc_addr(ha, dev) {
+				sun8i_dwmac_set_umac_addr(hw, ha->addr, i);
+				i++;
+			}
+		} else {
+			v |= EMAC_FRM_FLT_HASH_UNICAST;
+			netdev_for_each_uc_addr(ha, dev) {
+				int bit_nr = bitrev32(~crc32_le(~0, ha->addr,
+								ETH_ALEN)) >> 26;
+				mc_filter[bit_nr >> 5] |= BIT(bit_nr & 31);
+			}
+		}
 	}
 
 	/* Disable unused address filter slots */
 	while (i < hw->unicast_filter_entries)
 		sun8i_dwmac_set_umac_addr(hw, NULL, i++);
 
+	/* RX_HASH_0 holds upper 32 bits (63:32), RX_HASH_1 holds lower 32 bits (31:0) */
+	writel(mc_filter[1], ioaddr + EMAC_RX_HASH_0);
+	writel(mc_filter[0], ioaddr + EMAC_RX_HASH_1);
 	writel(v, ioaddr + EMAC_RX_FRM_FLT);
 }
 
@@ -760,17 +802,18 @@ static void sun8i_dwmac_flow_ctrl(struct mac_device_info *hw,
 	u32 v;
 
 	v = readl(ioaddr + EMAC_RX_CTL0);
-	if (fc == FLOW_AUTO)
+	if (fc & FLOW_RX)
 		v |= EMAC_RX_FLOW_CTL_EN;
 	else
 		v &= ~EMAC_RX_FLOW_CTL_EN;
 	writel(v, ioaddr + EMAC_RX_CTL0);
 
 	v = readl(ioaddr + EMAC_TX_FLOW_CTL);
-	if (fc == FLOW_AUTO)
-		v |= EMAC_TX_FLOW_CTL_EN;
-	else
-		v &= ~EMAC_TX_FLOW_CTL_EN;
+	v &= ~(EMAC_TX_FLOW_CTL_EN | EMAC_TX_PAUSE_TIME_MASK);
+	if (fc & FLOW_TX)
+		v |= EMAC_TX_FLOW_CTL_EN |
+		     ((pause_time << EMAC_TX_PAUSE_TIME_SHIFT) &
+		      EMAC_TX_PAUSE_TIME_MASK);
 	writel(v, ioaddr + EMAC_TX_FLOW_CTL);
 }
 

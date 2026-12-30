@@ -1680,6 +1680,8 @@ static const struct snd_soc_dapm_route mt8196_memif_routes[] = {
 	{"I2SIN3", NULL, "I2S3_PIN"},
 	{"AP DMIC Capture", NULL, "AP_DMIC0_PIN"},
 	{"AP DMIC CH34 Capture", NULL, "AP_DMIC1_PIN"},
+	{"AP DMIC MULTICH Capture", NULL, "AP_DMIC0_PIN"},
+	{"AP DMIC MULTICH Capture", NULL, "AP_DMIC1_PIN"},
 };
 
 #define MT8196_DL_MEMIF(_id) \
@@ -2288,6 +2290,8 @@ static const struct snd_soc_component_driver mt8196_afe_component = {
 	.pcm_free = mt8196_afe_pcm_free,
 	.open = mt8196_afe_pcm_open,
 	.pointer = mtk_afe_pcm_pointer,
+	.suspend = mtk_afe_suspend,
+	.resume = mtk_afe_resume,
 };
 
 static int mt8196_dai_memif_register(struct mtk_base_afe *afe)

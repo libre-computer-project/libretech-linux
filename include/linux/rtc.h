@@ -189,6 +189,8 @@ extern struct rtc_device *devm_rtc_device_register(struct device *dev,
 struct rtc_device *devm_rtc_allocate_device(struct device *dev);
 int __devm_rtc_register_device(struct module *owner, struct rtc_device *rtc);
 
+extern bool rtc_below_build_floor(const struct rtc_time *tm);
+extern time64_t rtc_build_floor(void);
 extern int rtc_read_time(struct rtc_device *rtc, struct rtc_time *tm);
 extern int rtc_set_time(struct rtc_device *rtc, struct rtc_time *tm);
 int __rtc_read_alarm(struct rtc_device *rtc, struct rtc_wkalrm *alarm);
@@ -257,6 +259,15 @@ static inline ktime_t rtc_bound_alarmtime(struct rtc_device *rtc,
 extern int rtc_hctosys_ret;
 #else
 #define rtc_hctosys_ret -ENODEV
+#endif
+
+#if defined(CONFIG_PM_SLEEP) && defined(CONFIG_RTC_HCTOSYS_DEVICE)
+bool rtc_suspend_diff(time64_t *diff);
+#else
+static inline bool rtc_suspend_diff(time64_t *diff)
+{
+	return false;
+}
 #endif
 
 #ifdef CONFIG_RTC_NVMEM

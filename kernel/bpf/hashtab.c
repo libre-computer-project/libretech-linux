@@ -2980,9 +2980,15 @@ struct bpf_rhtab {
 	bool freeing_internal;
 };
 
+/*
+ * A program may insert from any context, e.g. with the runqueue lock held. Leave
+ * it to the worker to grow the table: with insecure_elasticity an insert into a
+ * table that is too full does not allocate the next one itself.
+ */
 static const struct rhashtable_params rhtab_params = {
 	.head_offset = offsetof(struct rhtab_elem, node),
 	.key_offset  = offsetof(struct rhtab_elem, data),
+	.insecure_elasticity = true,
 };
 
 static inline void *rhtab_elem_value(struct rhtab_elem *l, u32 key_size)
@@ -3013,6 +3019,7 @@ static const struct rhashtable_params rhtab_params_long = {
 	.key_len     = sizeof(long),
 	.hashfn      = rhtab_hashfn_long,
 	.obj_cmpfn   = rhtab_key_cmp_long,
+	.insecure_elasticity = true,
 };
 
 static struct bpf_map *rhtab_map_alloc(union bpf_attr *attr)

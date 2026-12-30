@@ -904,7 +904,12 @@ static void sync_hw_clock(struct work_struct *work)
 	if (res == -ENODEV)
 		return;
 rearm:
-	sched_sync_hw_clock(offset_nsec, res != 0);
+	/*
+	 * -ERANGE means the time is outside what the RTC can hold (the core's
+	 * rtc_valid_range(), or the driver): retrying in 2 s cannot succeed, so
+	 * wait for the normal period instead of waking every 2 s for ever.
+	 */
+	sched_sync_hw_clock(offset_nsec, res != 0 && res != -ERANGE);
 }
 
 void ntp_notify_cmos_timer(bool offset_set)

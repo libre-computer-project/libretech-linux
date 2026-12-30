@@ -57,6 +57,11 @@
 #define MTK_SIP_DVFSRC_INIT		0x0
 #define MTK_SIP_DVFSRC_START		0x1
 
+static bool start = true;
+module_param(start, bool, 0444);
+MODULE_PARM_DESC(start,
+		 "Send DVFSRC START on SoCs that hold the boot top level (MT8196), with the fixed HRT and Vcore floors below the consumer votes (default: on)");
+
 enum mtk_dvfsrc_bw_type {
 	DVFSRC_BW_AVG,
 	DVFSRC_BW_PEAK,
@@ -92,6 +97,26 @@ struct dvfsrc_soc_data {
 	const u8 *bw_units;
 	const bool has_emi_ddr;
 	const struct dvfsrc_opp_desc *opps_desc;
+
+	/**
+	 * @hold_boot_level - do not send DVFSRC_START after DVFSRC_INIT
+	 *
+	 * INIT has the firmware force the top level; START releases that
+	 * force. Set this while no bandwidth consumer votes yet, so DRAM and
+	 * Vcore stay at the top level instead of dropping under running
+	 * hardware.
+	 */
+	const bool hold_boot_level;
+
+	/**
+	 * @min_vcore_level - lowest Vcore level any request may set
+	 *
+	 * Applied to every Vcore level request, and written once before a
+	 * START that the start module parameter releases on a
+	 * @hold_boot_level SoC.
+	 */
+	const u32 min_vcore_level;
+
 	u32 (*calc_dram_bw)(struct mtk_dvfsrc *dvfsrc, enum mtk_dvfsrc_bw_type type, u64 bw);
 	u32 (*get_target_level)(struct mtk_dvfsrc *dvfsrc);
 	u32 (*get_current_level)(struct mtk_dvfsrc *dvfsrc);
@@ -583,6 +608,7 @@ int mtk_dvfsrc_send_request(const struct device *dev, u32 cmd, u64 data)
 		dvfsrc->dvd->set_opp_level(dvfsrc, data);
 		break;
 	case MTK_DVFSRC_CMD_VCORE_LEVEL:
+		data = max_t(u64, data, dvfsrc->dvd->min_vcore_level);
 		dvfsrc->dvd->set_vcore_level(dvfsrc, data);
 		break;
 	case MTK_DVFSRC_CMD_VSCP_LEVEL:
@@ -689,6 +715,24 @@ static int mtk_dvfsrc_probe(struct platform_device *pdev)
 	ret = devm_of_platform_populate(&pdev->dev);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Failed to populate child devices\n");
+
+	if (dvfsrc->dvd->hold_boot_level) {
+		if (!start) {
+			dev_info(&pdev->dev, "START not sent: firmware holds the top level\n");
+			return 0;
+		}
+
+		/*
+		 * Floors in place of the missing consumer votes: the HRT
+		 * write is clamped up to bw_min_constraints[DVFSRC_BW_HRT],
+		 * and later Vcore requests cannot go below min_vcore_level.
+		 */
+		dvfsrc->dvd->set_dram_hrt_bw(dvfsrc, 0);
+		dvfsrc->dvd->set_vcore_level(dvfsrc, dvfsrc->dvd->min_vcore_level);
+		dev_info(&pdev->dev, "START with floors: HRT %u, Vcore level %u\n",
+			 dvfsrc_readl(dvfsrc, DVFSRC_SW_HRT_BW),
+			 dvfsrc->dvd->min_vcore_level);
+	}
 
 	/* Everything is set up - make it run! */
 	arm_smccc_smc(MTK_SIP_DVFSRC_VCOREFS_CONTROL, MTK_SIP_DVFSRC_START,
@@ -825,6 +869,17 @@ static const struct dvfsrc_soc_data mt8195_data = {
 	.bw_min_constraints = dvfsrc_bw_min_constr_none,
 };
 
+/*
+ * HRT floor for the display, which votes no bandwidth in this kernel: two
+ * full-screen 32 bpp planes at 2880x1800, 120 Hz is 2 * 2.49 GB/s; round
+ * up to 5000 MB/s, in 30 MB/s HRT units (mt8196_bw_units).
+ */
+static const u32 dvfsrc_bw_min_constr_mt8196[DVFSRC_BW_MAX] = {
+	[DVFSRC_BW_AVG] = 0,
+	[DVFSRC_BW_PEAK] = 0,
+	[DVFSRC_BW_HRT] = DIV_ROUND_UP(5000, 30),
+};
+
 static const u8 mt8196_bw_units[] = {
 	[DVFSRC_BW_AVG] = 64,
 	[DVFSRC_BW_PEAK] = 64,
@@ -835,6 +890,10 @@ static const struct dvfsrc_soc_data mt8196_data = {
 	.regs = dvfsrc_mt8196_regs,
 	.bw_units = mt8196_bw_units,
 	.has_emi_ddr = true,
+	/* No DRAM bandwidth (display HRT, EMI) votes on MT8196 yet */
+	.hold_boot_level = true,
+	/* 650 mV (mt8196_voltages[2]): cros UFS boost-crypt-vcore-min */
+	.min_vcore_level = 2,
 	.get_target_level = dvfsrc_get_target_level_v4,
 	.get_current_level = dvfsrc_get_current_level_v4,
 	.get_vcore_level = dvfsrc_get_vcore_level_v2,
@@ -851,7 +910,7 @@ static const struct dvfsrc_soc_data mt8196_data = {
 	.wait_for_opp_level = dvfsrc_wait_for_opp_level_v4,
 	.wait_for_vcore_level = dvfsrc_wait_for_vcore_level_v4,
 	.bw_max_constraints = dvfsrc_bw_max_constr_v2,
-	.bw_min_constraints = dvfsrc_bw_min_constr_none,
+	.bw_min_constraints = dvfsrc_bw_min_constr_mt8196,
 };
 
 static const struct of_device_id mtk_dvfsrc_of_match[] = {

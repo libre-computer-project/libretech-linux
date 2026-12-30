@@ -388,6 +388,9 @@ struct usb_gadget_ops {
  * @mA: last set mA value
  * @otg_caps: OTG capabilities of this gadget.
  * @sg_supported: true if we can handle scatter-gather
+ * @dmabuf_supported: true if, without general scatter-gather, we take the
+ *	scatterlist requests of a DMABUF transfer (sg_was_mapped), refusing
+ *	one whose segments we cannot carry as they are
  * @is_otg: True if the USB device port uses a Mini-AB jack, so that the
  *	gadget driver must provide a USB OTG descriptor.
  * @is_a_peripheral: False unless is_otg, the "A" end of a USB cable
@@ -465,6 +468,7 @@ struct usb_gadget {
 	struct usb_otg_caps		*otg_caps;
 
 	unsigned			sg_supported:1;
+	unsigned			dmabuf_supported:1;
 	unsigned			is_otg:1;
 	unsigned			is_a_peripheral:1;
 	unsigned			b_hnp_enable:1;

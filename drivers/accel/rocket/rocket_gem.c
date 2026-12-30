@@ -5,8 +5,11 @@
 #include <drm/drm_print.h>
 #include <drm/drm_timeout.h>
 #include <drm/rocket_accel.h>
+#include <linux/dma-fence.h>
 #include <linux/dma-mapping.h>
+#include <linux/dma-resv.h>
 #include <linux/iommu.h>
+#include <linux/pagemap.h>
 
 #include "rocket_drv.h"
 #include "rocket_gem.h"
@@ -28,6 +31,8 @@ static void rocket_gem_bo_free(struct drm_gem_object *obj)
 
 	rocket_vm_put(vm);
 	bo->vm = NULL;
+
+	dma_fence_put(bo->write_fence);
 
 	drm_gem_shmem_free(&bo->base);
 }
@@ -74,6 +79,18 @@ int rocket_ioctl_create_bo(struct drm_device *dev, void *data, struct drm_file *
 
 	gem_obj = &shmem_obj->base;
 	rkt_obj = to_rocket_bo(gem_obj);
+
+	/*
+	 * An NPU with a 32-bit master cannot reach a page above 4 GiB, even
+	 * though its IOMMU's page tables can name one.
+	 */
+	if (rocket_priv->rdev->soc->dma_bits <= 32) {
+		gfp_t mask = mapping_gfp_mask(gem_obj->filp->f_mapping);
+
+		mask &= ~__GFP_HIGHMEM;
+		mask |= __GFP_DMA32;
+		mapping_set_gfp_mask(gem_obj->filp->f_mapping, mask);
+	}
 
 	vm = rocket_vm_get(rocket_priv);
 	rkt_obj->vm = vm;
@@ -135,6 +152,20 @@ err:
 	return ret;
 }
 
+/* The error of the last job that wrote the BO, 0 if it succeeded or still runs */
+static int rocket_gem_write_error(struct rocket_gem_object *bo)
+{
+	struct dma_resv *resv = bo->base.base.resv;
+	int status = 0;
+
+	dma_resv_lock(resv, NULL);
+	if (bo->write_fence)
+		status = dma_fence_get_status(bo->write_fence);
+	dma_resv_unlock(resv);
+
+	return min(status, 0);
+}
+
 int rocket_ioctl_prep_bo(struct drm_device *dev, void *data, struct drm_file *file)
 {
 	struct drm_rocket_prep_bo *args = data;
@@ -156,7 +187,7 @@ int rocket_ioctl_prep_bo(struct drm_device *dev, void *data, struct drm_file *fi
 	if (!ret)
 		ret = timeout ? -ETIMEDOUT : -EBUSY;
 	else if (ret > 0)
-		ret = 0;
+		ret = rocket_gem_write_error(to_rocket_bo(gem_obj));
 
 	shmem_obj = &to_rocket_bo(gem_obj)->base;
 

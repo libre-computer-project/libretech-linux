@@ -3,7 +3,9 @@
  * Copyright (C) 2024 Amlogic, Inc. All rights reserved
  */
 
+#include <linux/bitops.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/math.h>
 #include <linux/module.h>
@@ -60,6 +62,35 @@ enum {
 #define CSI_PHY_CNTL1_COM_BG_EN			BIT(24)
 #define CSI_PHY_CNTL1_HS_SYNC_EN		BIT(25)
 
+/* A9 CSI-2 APHY register */
+#define A9_CSI_PHY_CNTL0			CSI2_REG_A(0x44)
+#define A9_CSI_PHY_CNTL0_HS_EQ_C(x)		((x) << 0)
+#define A9_CSI_PHY_CNTL0_HS_EQ_R(x)		((x) << 4)
+#define A9_CSI_PHY_CNTL0_HS_D2S_CUR(x)		((x) << 8)
+#define A9_CSI_PHY_CNTL0_HS_EQ_PATA_CUR(x)	((x) << 12)
+#define A9_CSI_PHY_CNTL0_HS_EQ_ZATA_CUR(x)	((x) << 16)
+#define A9_CSI_PHY_CNTL0_LP_COMP_CUR(x)		((x) << 20)
+#define A9_CSI_PHY_CNTL0_LP_VTH(x)		((x) << 22)
+#define A9_CSI_PHY_CNTL0_LP_VTL(x)		((x) << 26)
+#define A9_CSI_PHY_CNTL0_TOP_EN			BIT(31)
+
+#define A9_CSI_PHY_CNTL1			CSI2_REG_A(0x48)
+#define A9_CSI_PHY_CNTL1_RTERM_TRIM(x)		((x) << 0)
+
+#define A9_CSI_PHY_CNTL2			CSI2_REG_A(0x4c)
+#define A9_CSI_PHY_CNTL2_LANE3_CLK_SRC_CK1	BIT(6)
+#define A9_CSI_PHY_CNTL2_LANE4_CLK_SRC_CK1	BIT(7)
+
+/*
+ * One analog PHY serves two D-PHYs. Channels 0, 1, 3 and 4 are the data lanes,
+ * 2 and 5 the clock lanes; a set bit gives the channel to the second D-PHY.
+ */
+#define A9_CSI_PHY_CNTL3			CSI2_REG_A(0x50)
+#define A9_CSI_PHY_CNTL3_CH3_DPHY1		BIT(23)
+#define A9_CSI_PHY_CNTL3_CH4_DPHY1		BIT(24)
+#define A9_CSI_PHY_CNTL3_CH5_DPHY1		BIT(25)
+#define A9_CSI_PHY_CNTL3_SKEW_FROM_DPHY		BIT(26)
+
 /* C3 CSI-2 DPHY register */
 #define MIPI_PHY_CTRL				CSI2_REG_D(0x00)
 #define MIPI_PHY_CTRL_DATA_LANE0_EN		(0 << 0)
@@ -72,6 +103,7 @@ enum {
 #define MIPI_PHY_CTRL_DATA_LANE3_DIS		BIT(3)
 #define MIPI_PHY_CTRL_CLOCK_LANE_EN		(0 << 4)
 #define MIPI_PHY_CTRL_CLOCK_LANE_DIS		BIT(4)
+#define MIPI_PHY_CTRL_SOFT_RESET		BIT(31) /* A9 */
 
 #define MIPI_PHY_CLK_LANE_CTRL			CSI2_REG_D(0x04)
 #define MIPI_PHY_CLK_LANE_CTRL_FORCE_ULPS_ENTER	BIT(0)
@@ -85,6 +117,8 @@ enum {
 #define MIPI_PHY_CLK_LANE_CTRL_LPEN_DIS		BIT(7)
 #define MIPI_PHY_CLK_LANE_CTRL_END_EN		BIT(8)
 #define MIPI_PHY_CLK_LANE_CTRL_HS_RX_EN		BIT(9)
+#define MIPI_PHY_CLK_LANE_CTRL_ALIGN_RD_DLY_4	(4 << 12) /* A9 */
+#define MIPI_PHY_CLK_LANE_CTRL_ALIGN_EN		BIT(16) /* A9 */
 
 #define MIPI_PHY_DATA_LANE_CTRL1		CSI2_REG_D(0x0c)
 #define MIPI_PHY_DATA_LANE_CTRL1_INSERT_ERRESC	BIT(0)
@@ -189,6 +223,21 @@ enum {
 #define MIPI_PHY_MUX_CTRL1_LANE0_SRC_SFEN2	(2 << 12)
 #define MIPI_PHY_MUX_CTRL1_LANE0_SRC_SFEN3	(3 << 12)
 
+/* A9 lane mux: C3 fields in a wider form, and the clock lane source */
+#define A9_MUX_LANE_NONE			0xf
+#define A9_MUX_CTRL0_SFEN_SRC(sfen, lane)	((lane) << (12 - 4 * (sfen)))
+#define A9_MUX_CTRL1_LANE_SRC(lane, sfen)	((sfen) << (12 - 4 * (lane)))
+#define A9_MUX_CTRL1_CK1_SRC_INPUT0		BIT(17)
+
+/* A9 deskew registers. The datasheet does not list them. */
+#define A9_MIPI_PHY_DESKEW_CTRL			CSI2_REG_D(0x7c)
+#define A9_MIPI_PHY_DESKEW_CTRL1		CSI2_REG_D(0x2ac)
+#define A9_MIPI_PHY_DESKEW_CTRL2		CSI2_REG_D(0x2b0)
+#define A9_MIPI_PHY_DESKEW_CTRL3		CSI2_REG_D(0x2b4)
+#define A9_MIPI_PHY_DESKEW_CTRL4		CSI2_REG_D(0x2bc)
+#define A9_MIPI_PHY_DESKEW_CTRL5		CSI2_REG_D(0x2c0)
+#define A9_MIPI_PHY_DESKEW_CTRL6		CSI2_REG_D(0x2d4)
+
 /* C3 CSI-2 HOST register */
 #define CSI2_HOST_N_LANES			CSI2_REG_H(0x04)
 #define CSI2_HOST_N_LANES_MASK			GENMASK(1, 0)
@@ -206,6 +255,8 @@ enum {
 #define C3_MIPI_CSI2_MIN_WIDTH			160
 #define C3_MIPI_CSI2_MAX_HEIGHT			2240
 #define C3_MIPI_CSI2_MIN_HEIGHT			120
+#define A9_MIPI_CSI2_MAX_WIDTH			8192
+#define A9_MIPI_CSI2_MAX_HEIGHT			6144
 #define C3_MIPI_CSI2_DEFAULT_WIDTH		1920
 #define C3_MIPI_CSI2_DEFAULT_HEIGHT		1080
 #define C3_MIPI_CSI2_DEFAULT_FMT		MEDIA_BUS_FMT_SRGGB10_1X10
@@ -217,15 +268,35 @@ enum {
 	C3_MIPI_CSI2_PAD_MAX
 };
 
+struct c3_csi_device;
+
 /*
  * struct c3_csi_info - MIPI CSI2 information
  *
  * @clocks: array of MIPI CSI2 clock names
  * @clock_num: actual clock number
+ * @max_lane_rate: highest data rate of a lane, in bit/s
+ * @max_width: largest frame width
+ * @max_height: largest frame height
+ * @clk_lane_ctrl: value of the MIPI_PHY_CLK_LANE_CTRL register
+ * @has_ths_skip: the MIPI_PHY_THS_SKIP register needs a value
+ * @check_bus: check the lanes in the device tree, optional
+ * @cfg_aphy: set up the analog PHY
+ * @cfg_lanes: set the order of the lanes
+ * @stop: turn the PHY off, optional
  */
 struct c3_csi_info {
 	char *clocks[MIPI_CSI2_CLOCK_NUM_MAX];
 	u32 clock_num;
+	s64 max_lane_rate;
+	u32 max_width;
+	u32 max_height;
+	u32 clk_lane_ctrl;
+	bool has_ths_skip;
+	int (*check_bus)(struct c3_csi_device *csi);
+	void (*cfg_aphy)(struct c3_csi_device *csi);
+	void (*cfg_lanes)(struct c3_csi_device *csi);
+	void (*stop)(struct c3_csi_device *csi);
 };
 
 /*
@@ -272,26 +343,36 @@ static const u32 c3_mipi_csi_formats[] = {
 
 /* Hardware configuration */
 
-static void c3_mipi_csi_write(struct c3_csi_device *csi, u32 reg, u32 val)
+static void __iomem *c3_mipi_csi_addr(struct c3_csi_device *csi, u32 reg)
 {
-	void __iomem *addr;
-
 	switch (CSI2_SUBMD(reg)) {
 	case SUBMD_APHY:
-		addr = csi->aphy + CSI2_REG_ADDR(reg);
-		break;
+		return csi->aphy + CSI2_REG_ADDR(reg);
 	case SUBMD_DPHY:
-		addr = csi->dphy + CSI2_REG_ADDR(reg);
-		break;
+		return csi->dphy + CSI2_REG_ADDR(reg);
 	case SUBMD_HOST:
-		addr = csi->host + CSI2_REG_ADDR(reg);
-		break;
+		return csi->host + CSI2_REG_ADDR(reg);
 	default:
 		dev_err(csi->dev, "Invalid sub-module: %lu\n", CSI2_SUBMD(reg));
-		return;
+		return NULL;
 	}
+}
 
-	writel(val, addr);
+static void c3_mipi_csi_write(struct c3_csi_device *csi, u32 reg, u32 val)
+{
+	void __iomem *addr = c3_mipi_csi_addr(csi, reg);
+
+	if (addr)
+		writel(val, addr);
+}
+
+static void c3_mipi_csi_update_bits(struct c3_csi_device *csi, u32 reg,
+				    u32 mask, u32 val)
+{
+	void __iomem *addr = c3_mipi_csi_addr(csi, reg);
+
+	if (addr)
+		writel((readl(addr) & ~mask) | (val & mask), addr);
 }
 
 static void c3_mipi_csi_cfg_aphy(struct c3_csi_device *csi)
@@ -316,6 +397,136 @@ static void c3_mipi_csi_cfg_aphy(struct c3_csi_device *csi)
 			  CSI_PHY_CNTL1_HS_SYNC_EN);
 }
 
+/* Set the order of lanes */
+static void c3_mipi_csi_cfg_lanes(struct c3_csi_device *csi)
+{
+	c3_mipi_csi_write(csi, MIPI_PHY_MUX_CTRL0,
+			  MIPI_PHY_MUX_CTRL0_SFEN3_SRC_LANE3 |
+			  MIPI_PHY_MUX_CTRL0_SFEN2_SRC_LANE2 |
+			  MIPI_PHY_MUX_CTRL0_SFEN1_SRC_LANE1 |
+			  MIPI_PHY_MUX_CTRL0_SFEN0_SRC_LANE0);
+
+	c3_mipi_csi_write(csi, MIPI_PHY_MUX_CTRL1,
+			  MIPI_PHY_MUX_CTRL1_LANE3_SRC_SFEN3 |
+			  MIPI_PHY_MUX_CTRL1_LANE2_SRC_SFEN2 |
+			  MIPI_PHY_MUX_CTRL1_LANE1_SRC_SFEN1 |
+			  MIPI_PHY_MUX_CTRL1_LANE0_SRC_SFEN0);
+}
+
+/*
+ * The driver runs the first D-PHY of a pair, with the first clock lane. It has
+ * all four data lanes, or the first two when the second D-PHY has the others.
+ */
+static int a9_mipi_csi_check_bus(struct c3_csi_device *csi)
+{
+	const struct v4l2_mbus_config_mipi_csi2 *bus = &csi->bus;
+	unsigned int lanes = 0;
+
+	if (bus->num_data_lanes != 2 && bus->num_data_lanes != 4)
+		return -EINVAL;
+
+	if (bus->clock_lane != 0)
+		return -EINVAL;
+
+	for (unsigned int i = 0; i < bus->num_data_lanes; i++) {
+		if (bus->data_lanes[i] < 1 ||
+		    bus->data_lanes[i] > bus->num_data_lanes)
+			return -EINVAL;
+		lanes |= BIT(bus->data_lanes[i]);
+	}
+
+	return hweight32(lanes) == bus->num_data_lanes ? 0 : -EINVAL;
+}
+
+static void a9_mipi_csi_cfg_aphy(struct c3_csi_device *csi)
+{
+	bool two_lanes = csi->bus.num_data_lanes == 2;
+	u32 val;
+
+	c3_mipi_csi_write(csi, A9_CSI_PHY_CNTL0,
+			  A9_CSI_PHY_CNTL0_HS_EQ_C(2) |
+			  A9_CSI_PHY_CNTL0_HS_EQ_R(2) |
+			  A9_CSI_PHY_CNTL0_HS_D2S_CUR(3) |
+			  A9_CSI_PHY_CNTL0_HS_EQ_PATA_CUR(5) |
+			  A9_CSI_PHY_CNTL0_HS_EQ_ZATA_CUR(6) |
+			  A9_CSI_PHY_CNTL0_LP_COMP_CUR(3) |
+			  A9_CSI_PHY_CNTL0_LP_VTH(2) |
+			  A9_CSI_PHY_CNTL0_LP_VTL(4));
+
+	c3_mipi_csi_write(csi, A9_CSI_PHY_CNTL1, A9_CSI_PHY_CNTL1_RTERM_TRIM(7));
+
+	val = 0;
+	if (two_lanes)
+		val = A9_CSI_PHY_CNTL2_LANE3_CLK_SRC_CK1 |
+		      A9_CSI_PHY_CNTL2_LANE4_CLK_SRC_CK1;
+	c3_mipi_csi_write(csi, A9_CSI_PHY_CNTL2, val);
+
+	val = A9_CSI_PHY_CNTL3_CH5_DPHY1;
+	if (two_lanes)
+		val |= A9_CSI_PHY_CNTL3_CH3_DPHY1 | A9_CSI_PHY_CNTL3_CH4_DPHY1;
+	c3_mipi_csi_write(csi, A9_CSI_PHY_CNTL3, val);
+
+	udelay(1);
+
+	c3_mipi_csi_update_bits(csi, A9_CSI_PHY_CNTL0, A9_CSI_PHY_CNTL0_TOP_EN,
+				A9_CSI_PHY_CNTL0_TOP_EN);
+
+	/* The digital side is set up next. Start it from reset. */
+	c3_mipi_csi_update_bits(csi, MIPI_PHY_CTRL, MIPI_PHY_CTRL_SOFT_RESET,
+				MIPI_PHY_CTRL_SOFT_RESET);
+	c3_mipi_csi_update_bits(csi, MIPI_PHY_CTRL, MIPI_PHY_CTRL_SOFT_RESET, 0);
+}
+
+static void a9_mipi_csi_cfg_lanes(struct c3_csi_device *csi)
+{
+	const struct v4l2_mbus_config_mipi_csi2 *bus = &csi->bus;
+	u32 lane_of_sfen[4], sfen_of_lane[4];
+	u32 mux0 = 0;
+	u32 mux1 = A9_MUX_CTRL1_CK1_SRC_INPUT0;
+
+	for (unsigned int i = 0; i < 4; i++) {
+		lane_of_sfen[i] = A9_MUX_LANE_NONE;
+		sfen_of_lane[i] = A9_MUX_LANE_NONE;
+	}
+
+	for (unsigned int i = 0; i < bus->num_data_lanes; i++) {
+		unsigned int lane = bus->data_lanes[i] - 1;
+
+		lane_of_sfen[i] = lane;
+		sfen_of_lane[lane] = i;
+	}
+
+	for (unsigned int i = 0; i < 4; i++) {
+		mux0 |= A9_MUX_CTRL0_SFEN_SRC(i, lane_of_sfen[i]);
+		mux1 |= A9_MUX_CTRL1_LANE_SRC(i, sfen_of_lane[i]);
+	}
+
+	c3_mipi_csi_write(csi, MIPI_PHY_MUX_CTRL0, mux0);
+	c3_mipi_csi_write(csi, MIPI_PHY_MUX_CTRL1, mux1);
+
+	/* Deskew, with the values of the vendor driver */
+	c3_mipi_csi_write(csi, A9_MIPI_PHY_DESKEW_CTRL, 0x86004005);
+	c3_mipi_csi_write(csi, A9_MIPI_PHY_DESKEW_CTRL1, 0x00710014);
+	c3_mipi_csi_write(csi, A9_MIPI_PHY_DESKEW_CTRL2, 0x0040050a);
+	c3_mipi_csi_write(csi, A9_MIPI_PHY_DESKEW_CTRL3, 0x00003001);
+	c3_mipi_csi_write(csi, A9_MIPI_PHY_DESKEW_CTRL4, 0x0000440d);
+	c3_mipi_csi_write(csi, A9_MIPI_PHY_DESKEW_CTRL5, 0x0122ffff);
+	c3_mipi_csi_write(csi, A9_MIPI_PHY_DESKEW_CTRL6, 0x000dee48);
+	c3_mipi_csi_update_bits(csi, A9_CSI_PHY_CNTL3,
+				A9_CSI_PHY_CNTL3_SKEW_FROM_DPHY,
+				A9_CSI_PHY_CNTL3_SKEW_FROM_DPHY);
+}
+
+static void a9_mipi_csi_stop(struct c3_csi_device *csi)
+{
+	c3_mipi_csi_write(csi, MIPI_PHY_CTRL,
+			  MIPI_PHY_CTRL_DATA_LANE0_DIS |
+			  MIPI_PHY_CTRL_DATA_LANE1_DIS |
+			  MIPI_PHY_CTRL_DATA_LANE2_DIS |
+			  MIPI_PHY_CTRL_DATA_LANE3_DIS |
+			  MIPI_PHY_CTRL_CLOCK_LANE_DIS);
+}
+
 static void c3_mipi_csi_cfg_dphy(struct c3_csi_device *csi, s64 rate)
 {
 	u32 val;
@@ -325,18 +536,15 @@ static void c3_mipi_csi_cfg_dphy(struct c3_csi_device *csi, s64 rate)
 	val = DIV_ROUND_UP_ULL(1000000000, rate);
 	settle = (16 * val + 230) / 10;
 
-	c3_mipi_csi_write(csi, MIPI_PHY_CLK_LANE_CTRL,
-			  MIPI_PHY_CLK_LANE_CTRL_HS_RX_EN |
-			  MIPI_PHY_CLK_LANE_CTRL_END_EN |
-			  MIPI_PHY_CLK_LANE_CTRL_LPEN_DIS |
-			  MIPI_PHY_CLK_LANE_CTRL_TCLK_ZERO_EN |
-			  MIPI_PHY_CLK_LANE_CTRL_TCLK_ZERO_HS_8);
+	c3_mipi_csi_write(csi, MIPI_PHY_CLK_LANE_CTRL, csi->info->clk_lane_ctrl);
 
 	c3_mipi_csi_write(csi, MIPI_PHY_TCLK_MISS, MIPI_PHY_TCLK_MISS_CYCLES_9);
 	c3_mipi_csi_write(csi, MIPI_PHY_TCLK_SETTLE,
 			  MIPI_PHY_TCLK_SETTLE_CYCLES_31);
 	c3_mipi_csi_write(csi, MIPI_PHY_THS_EXIT, MIPI_PHY_THS_EXIT_CYCLES_8);
-	c3_mipi_csi_write(csi, MIPI_PHY_THS_SKIP, MIPI_PHY_THS_SKIP_CYCLES_10);
+	if (csi->info->has_ths_skip)
+		c3_mipi_csi_write(csi, MIPI_PHY_THS_SKIP,
+				  MIPI_PHY_THS_SKIP_CYCLES_10);
 	c3_mipi_csi_write(csi, MIPI_PHY_THS_SETTLE, settle);
 	c3_mipi_csi_write(csi, MIPI_PHY_TINIT, MIPI_PHY_TINIT_CYCLES_20000);
 	c3_mipi_csi_write(csi, MIPI_PHY_TMBIAS, MIPI_PHY_TMBIAS_CYCLES_256);
@@ -354,18 +562,7 @@ static void c3_mipi_csi_cfg_dphy(struct c3_csi_device *csi, s64 rate)
 			  MIPI_PHY_DATA_LANE_CTRL1_PIPE_ALL_EN |
 			  MIPI_PHY_DATA_LANE_CTRL1_PIPE_DELAY_3);
 
-	/* Set the order of lanes */
-	c3_mipi_csi_write(csi, MIPI_PHY_MUX_CTRL0,
-			  MIPI_PHY_MUX_CTRL0_SFEN3_SRC_LANE3 |
-			  MIPI_PHY_MUX_CTRL0_SFEN2_SRC_LANE2 |
-			  MIPI_PHY_MUX_CTRL0_SFEN1_SRC_LANE1 |
-			  MIPI_PHY_MUX_CTRL0_SFEN0_SRC_LANE0);
-
-	c3_mipi_csi_write(csi, MIPI_PHY_MUX_CTRL1,
-			  MIPI_PHY_MUX_CTRL1_LANE3_SRC_SFEN3 |
-			  MIPI_PHY_MUX_CTRL1_LANE2_SRC_SFEN2 |
-			  MIPI_PHY_MUX_CTRL1_LANE1_SRC_SFEN1 |
-			  MIPI_PHY_MUX_CTRL1_LANE0_SRC_SFEN0);
+	csi->info->cfg_lanes(csi);
 
 	/* Enable digital data and clock lanes */
 	c3_mipi_csi_write(csi, MIPI_PHY_CTRL,
@@ -401,12 +598,12 @@ static int c3_mipi_csi_start_stream(struct c3_csi_device *csi)
 	}
 
 	lane_rate = link_freq * 2;
-	if (lane_rate > 1500000000) {
+	if (lane_rate > csi->info->max_lane_rate) {
 		dev_err(csi->dev, "Invalid lane rate: %lld\n", lane_rate);
 		return -EINVAL;
 	}
 
-	c3_mipi_csi_cfg_aphy(csi);
+	csi->info->cfg_aphy(csi);
 	c3_mipi_csi_cfg_dphy(csi, lane_rate);
 	c3_mipi_csi_cfg_host(csi);
 
@@ -431,17 +628,23 @@ static int c3_mipi_csi_enable_streams(struct v4l2_subdev *sd,
 
 	src_sd = media_entity_to_v4l2_subdev(csi->src_pad->entity);
 
-	pm_runtime_resume_and_get(csi->dev);
+	ret = pm_runtime_resume_and_get(csi->dev);
+	if (ret)
+		return ret;
 
-	c3_mipi_csi_start_stream(csi);
+	ret = c3_mipi_csi_start_stream(csi);
+	if (ret)
+		goto err_pm_put;
 
 	ret = v4l2_subdev_enable_streams(src_sd, csi->src_pad->index, BIT(0));
-	if (ret) {
-		pm_runtime_put(csi->dev);
-		return ret;
-	}
+	if (ret)
+		goto err_pm_put;
 
 	return 0;
+
+err_pm_put:
+	pm_runtime_put(csi->dev);
+	return ret;
 }
 
 static int c3_mipi_csi_disable_streams(struct v4l2_subdev *sd,
@@ -450,6 +653,9 @@ static int c3_mipi_csi_disable_streams(struct v4l2_subdev *sd,
 {
 	struct c3_csi_device *csi = v4l2_get_subdevdata(sd);
 	struct v4l2_subdev *src_sd;
+
+	if (csi->info->stop)
+		csi->info->stop(csi);
 
 	if (csi->src_pad) {
 		src_sd = media_entity_to_v4l2_subdev(csi->src_pad->entity);
@@ -495,6 +701,7 @@ static int c3_mipi_csi_set_fmt(struct v4l2_subdev *sd,
 			       struct v4l2_subdev_state *state,
 			       struct v4l2_subdev_format *format)
 {
+	struct c3_csi_device *csi = v4l2_get_subdevdata(sd);
 	struct v4l2_mbus_framefmt *fmt;
 	unsigned int i;
 
@@ -514,9 +721,9 @@ static int c3_mipi_csi_set_fmt(struct v4l2_subdev *sd,
 		fmt->code = c3_mipi_csi_formats[0];
 
 	fmt->width = clamp_t(u32, format->format.width,
-			     C3_MIPI_CSI2_MIN_WIDTH, C3_MIPI_CSI2_MAX_WIDTH);
+			     C3_MIPI_CSI2_MIN_WIDTH, csi->info->max_width);
 	fmt->height = clamp_t(u32, format->format.height,
-			      C3_MIPI_CSI2_MIN_HEIGHT, C3_MIPI_CSI2_MAX_HEIGHT);
+			      C3_MIPI_CSI2_MIN_HEIGHT, csi->info->max_height);
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
 	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
 	fmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
@@ -679,6 +886,14 @@ static int c3_mipi_csi_async_register(struct c3_csi_device *csi)
 
 	csi->bus = vep.bus.mipi_csi2;
 
+	if (csi->info->check_bus) {
+		ret = csi->info->check_bus(csi);
+		if (ret) {
+			dev_err(csi->dev, "Unsupported lane setup\n");
+			goto err_put_handle;
+		}
+	}
+
 	asc = v4l2_async_nf_add_fwnode_remote(&csi->notifier, ep,
 					      struct v4l2_async_connection);
 	if (IS_ERR(asc)) {
@@ -799,13 +1014,44 @@ static void c3_mipi_csi_remove(struct platform_device *pdev)
 
 static const struct c3_csi_info c3_mipi_csi_info = {
 	.clocks = {"vapb", "phy0"},
-	.clock_num = 2
+	.clock_num = 2,
+	.max_lane_rate = 1500000000,
+	.max_width = C3_MIPI_CSI2_MAX_WIDTH,
+	.max_height = C3_MIPI_CSI2_MAX_HEIGHT,
+	.clk_lane_ctrl = MIPI_PHY_CLK_LANE_CTRL_HS_RX_EN |
+			 MIPI_PHY_CLK_LANE_CTRL_END_EN |
+			 MIPI_PHY_CLK_LANE_CTRL_LPEN_DIS |
+			 MIPI_PHY_CLK_LANE_CTRL_TCLK_ZERO_EN |
+			 MIPI_PHY_CLK_LANE_CTRL_TCLK_ZERO_HS_8,
+	.has_ths_skip = true,
+	.cfg_aphy = c3_mipi_csi_cfg_aphy,
+	.cfg_lanes = c3_mipi_csi_cfg_lanes,
+};
+
+static const struct c3_csi_info a9_mipi_csi_info = {
+	/* Without the ISP clock, an access to any register hangs the CPU */
+	.clocks = {"vapb", "isp0", "phy0"},
+	.clock_num = 3,
+	.max_lane_rate = 2500000000LL,
+	.max_width = A9_MIPI_CSI2_MAX_WIDTH,
+	.max_height = A9_MIPI_CSI2_MAX_HEIGHT,
+	.clk_lane_ctrl = MIPI_PHY_CLK_LANE_CTRL_TCLK_ZERO_HS_8 |
+			 MIPI_PHY_CLK_LANE_CTRL_TCLK_ZERO_EN |
+			 MIPI_PHY_CLK_LANE_CTRL_ALIGN_RD_DLY_4 |
+			 MIPI_PHY_CLK_LANE_CTRL_ALIGN_EN,
+	.check_bus = a9_mipi_csi_check_bus,
+	.cfg_aphy = a9_mipi_csi_cfg_aphy,
+	.cfg_lanes = a9_mipi_csi_cfg_lanes,
+	.stop = a9_mipi_csi_stop,
 };
 
 static const struct of_device_id c3_mipi_csi_of_match[] = {
 	{
 		.compatible = "amlogic,c3-mipi-csi2",
 		.data = &c3_mipi_csi_info,
+	}, {
+		.compatible = "amlogic,a9-mipi-csi2",
+		.data = &a9_mipi_csi_info,
 	},
 	{ },
 };

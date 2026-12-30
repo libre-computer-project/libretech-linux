@@ -7,10 +7,26 @@
 #define _ASM_RISCV_CACHEFLUSH_H
 
 #include <linux/mm.h>
+#include <asm/alternative-macros.h>
+#include <asm/errata_list_vendors.h>
+#include <asm/vendorid_list.h>
 
+/*
+ * th.dcache.call (write back the whole L1 D-cache) and th.sync.is before the
+ * fence.i, on T-Head cores whose fence.i leaves dirty D-cache lines invisible
+ * to instruction fetch (ERRATA_THEAD_FENCEI).
+ */
 static inline void local_flush_icache_all(void)
 {
+#ifdef CONFIG_ERRATA_THEAD_FENCEI
+	asm volatile (ALTERNATIVE("nop\n\tnop\n\tfence.i",
+				  ".long 0x0010000b\n\t.long 0x01b0000b\n\tfence.i",
+				  THEAD_VENDOR_ID, ERRATA_THEAD_FENCEI,
+				  CONFIG_ERRATA_THEAD_FENCEI)
+		      ::: "memory");
+#else
 	asm volatile ("fence.i" ::: "memory");
+#endif
 }
 
 static inline void local_flush_icache_range(unsigned long start,

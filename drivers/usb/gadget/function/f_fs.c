@@ -1552,7 +1552,7 @@ static int ffs_dmabuf_attach(struct file *file, int fd)
 	struct dma_buf *dmabuf;
 	int err;
 
-	if (!gadget || !gadget->sg_supported)
+	if (!gadget || !(gadget->sg_supported || gadget->dmabuf_supported))
 		return -EPERM;
 
 	dmabuf = dma_buf_get(fd);

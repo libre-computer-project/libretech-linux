@@ -55,6 +55,12 @@ struct musb_hw_ep;
 #define musb_dma_ux500(musb)		0
 #endif
 
+#if IS_ENABLED(CONFIG_USB_MUSB_SUNXI)
+#define musb_dma_sunxi(musb)		(musb->ops->quirks & MUSB_DMA_SUNXI)
+#else
+#define musb_dma_sunxi(musb)		0
+#endif
+
 #ifdef CONFIG_USB_TI_CPPI41_DMA
 #define musb_dma_cppi41(musb)		(musb->ops->quirks & MUSB_DMA_CPPI41)
 #else

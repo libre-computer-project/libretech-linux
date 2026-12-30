@@ -353,7 +353,7 @@ static void bpf_selem_unlink_nofail(struct bpf_local_storage_elem *selem,
 				    struct bpf_local_storage_map_bucket *b)
 {
 	bool in_map_free = !!b, free_storage = false, sleepable_users = false;
-	bool keep_fields = false;
+	bool keep_fields = false, free_fields = false;
 	struct bpf_local_storage *local_storage;
 	struct bpf_local_storage_map *smap;
 	unsigned long flags;
@@ -371,21 +371,28 @@ static void bpf_selem_unlink_nofail(struct bpf_local_storage_elem *selem,
 		err = raw_res_spin_lock_irqsave(&b->lock, flags);
 		if (!err) {
 			/*
-			 * Call bpf_obj_free_fields() under b->lock to make sure it is done
-			 * exactly once for an selem. Safe to free special fields immediately
-			 * as no BPF program should be referencing the selem, unless it
-			 * is sleepable: see below.
+			 * Whoever unlinks the selem from the map frees its special
+			 * fields, so that it is done exactly once.
 			 */
 			if (likely(selem_linked_to_map(selem))) {
 				hlist_del_init_rcu(&selem->map_node);
-				if (sleepable_users)
-					keep_fields = true;
-				else
-					bpf_obj_free_fields(smap->map.record,
-							    SDATA(selem)->data);
+				keep_fields = sleepable_users;
+				free_fields = !sleepable_users;
 				unlink++;
 			}
 			raw_res_spin_unlock_irqrestore(&b->lock, flags);
+		}
+		/*
+		 * Safe to free special fields immediately as no BPF program should be
+		 * referencing the selem, unless it is sleepable: see below. Not under
+		 * b->lock: to unpin the page of a uptr may free it, which takes
+		 * sleeping locks on PREEMPT_RT. The RCU read side critical section
+		 * keeps the selem, and smap as map_free() waits for it.
+		 */
+		if (free_fields) {
+			migrate_disable();
+			bpf_obj_free_fields(smap->map.record, SDATA(selem)->data);
+			migrate_enable();
 		}
 		/*
 		 * Highly unlikely scenario: resource leak

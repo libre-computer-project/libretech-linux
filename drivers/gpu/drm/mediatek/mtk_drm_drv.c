@@ -17,6 +17,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_encoder.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_gem.h>
@@ -37,8 +38,44 @@
 #define DRIVER_MAJOR 1
 #define DRIVER_MINOR 0
 
+static void mtk_drm_atomic_commit_tail(struct drm_atomic_commit *old_state)
+{
+	struct drm_device *dev = old_state->dev;
+	struct mtk_drm_private *priv = dev->dev_private;
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *new_crtc_state;
+	int i;
+
+	drm_atomic_helper_commit_modeset_disables(dev, old_state);
+	drm_atomic_helper_commit_modeset_enables(dev, old_state);
+	drm_atomic_helper_commit_planes(dev, old_state,
+					DRM_PLANE_COMMIT_ACTIVE_ONLY);
+	drm_atomic_helper_fake_vblank(old_state);
+	drm_atomic_helper_commit_hw_done(old_state);
+	drm_atomic_helper_wait_for_vblanks(dev, old_state);
+
+	/*
+	 * Without shadow_register or CMDQ, mtk_crtc_ddp_config() writes the new
+	 * plane registers inside the first vblank IRQ, so the scanout engine
+	 * can still read the previous framebuffer through the following frame.
+	 * Wait one extra vblank before cleanup_planes() unmaps old FBs.
+	 */
+	if (!priv->data->shadow_register) {
+		for_each_new_crtc_in_state(old_state, crtc, new_crtc_state, i) {
+			if (!new_crtc_state->active || mtk_crtc_has_cmdq(crtc))
+				continue;
+			if (drm_crtc_vblank_get(crtc) == 0) {
+				drm_crtc_wait_one_vblank(crtc);
+				drm_crtc_vblank_put(crtc);
+			}
+		}
+	}
+
+	drm_atomic_helper_cleanup_planes(dev, old_state);
+}
+
 static const struct drm_mode_config_helper_funcs mtk_drm_mode_config_helpers = {
-	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
+	.atomic_commit_tail = mtk_drm_atomic_commit_tail,
 };
 
 static struct drm_framebuffer *
@@ -159,6 +196,11 @@ static const unsigned int mt8183_mtk_ddp_ext[] = {
 	DDP_COMPONENT_DPI0,
 };
 
+/* Writeback tap on the main (DSI) CRTC: DISP_WDMA0 after the OVL0_2L blend */
+static const unsigned int mt8183_mtk_ddp_wb[] = {
+	DDP_COMPONENT_WDMA0,
+};
+
 static const unsigned int mt8186_mtk_ddp_main[] = {
 	DDP_COMPONENT_OVL0,
 	DDP_COMPONENT_RDMA0,
@@ -177,6 +219,29 @@ static const unsigned int mt8186_mtk_ddp_ext[] = {
 	DDP_COMPONENT_DPI0,
 };
 
+/*
+ * MT8189: eDP panel on DVO0, DP on DVO1. The output crossbars in front of a
+ * DVO are routed by mmsys as part of the connection into it. The main path
+ * runs the PQ chain, which is fixed in hardware between COLOR0 and DITHER0.
+ */
+static const unsigned int mt8189_mtk_ddp_main[] = {
+	DDP_COMPONENT_OVL0,
+	DDP_COMPONENT_RDMA0,
+	DDP_COMPONENT_COLOR0,
+	DDP_COMPONENT_CCORR,
+	DDP_COMPONENT_CCORR2,
+	DDP_COMPONENT_AAL0,
+	DDP_COMPONENT_GAMMA,
+	DDP_COMPONENT_DITHER0,
+	DDP_COMPONENT_DVO0,
+};
+
+static const unsigned int mt8189_mtk_ddp_ext[] = {
+	DDP_COMPONENT_OVL1,
+	DDP_COMPONENT_RDMA1,
+	DDP_COMPONENT_DVO1,
+};
+
 static const unsigned int mt8188_mtk_ddp_main[] = {
 	DDP_COMPONENT_OVL0,
 	DDP_COMPONENT_RDMA0,
@@ -186,6 +251,15 @@ static const unsigned int mt8188_mtk_ddp_main[] = {
 	DDP_COMPONENT_GAMMA,
 	DDP_COMPONENT_POSTMASK0,
 	DDP_COMPONENT_DITHER0,
+};
+
+/*
+ * Writeback tap: DISP_WDMA0 fans out from OVL0 on the vdosys0 main CRTC, and
+ * takes vdosys1's CRTC (HDMI) through VPP_MERGE0 over the cross-system link.
+ */
+static const unsigned int mt8188_mtk_ddp_wb[] = {
+	DDP_COMPONENT_WDMA0,
+	DDP_COMPONENT_MERGE0,
 };
 
 static const struct mtk_drm_route mt8188_mtk_ddp_main_routes[] = {
@@ -229,6 +303,56 @@ static const unsigned int mt8195_mtk_ddp_ext[] = {
 	DDP_COMPONENT_DRM_OVL_ADAPTOR,
 	DDP_COMPONENT_MERGE5,
 	DDP_COMPONENT_DP_INTF1,
+};
+
+/*
+ * Writeback tap on the vdosys0 main (eDP) CRTC: DISP_WDMA0 fans out from OVL0.
+ * Listed separately from main_path so it is owned by vdosys0 (its writeback
+ * connector binds to the main CRTC) without being spliced into the live
+ * OVL0->...->DP_INTF0 scanout pipe.
+ */
+static const unsigned int mt8195_mtk_ddp_wb[] = {
+	DDP_COMPONENT_WDMA0,
+};
+
+/*
+ * MT8196: the internal panel path runs through three mmsys, joined by async
+ * relays: OVLSYS0 (four layers) -> DISPSYS0 (PQ chain bypassed) -> DISPSYS1
+ * DVO0 -> eDP. mmsys_id follows the "mutexN" aliases of their mutex blocks.
+ */
+static const unsigned int mt8196_mtk_ddp_ovl0_main[] = {
+	DDP_COMPONENT_DRM_OVLSYS_ADAPTOR0,
+	DDP_COMPONENT_OVL0_DLO_ASYNC5,
+};
+
+static const unsigned int mt8196_mtk_ddp_disp0_main[] = {
+	DDP_COMPONENT_DLI_ASYNC0,
+	DDP_COMPONENT_DLO_ASYNC1,
+};
+
+static const unsigned int mt8196_mtk_ddp_disp1_main[] = {
+	DDP_COMPONENT_DLI_ASYNC21,
+	DDP_COMPONENT_DVO0,
+};
+
+/*
+ * The ext path to DisplayPort, the same three mmsys: OVLSYS0's second pipe
+ * (adaptor 1) -> DISPSYS0 relays -> DISPSYS1 DP_INTF0 (ChromeOS chromeos-6.6
+ * mt8196_mtk_ddp_*_ext, without DSC0).
+ */
+static const unsigned int mt8196_mtk_ddp_ovl0_ext[] = {
+	DDP_COMPONENT_DRM_OVLSYS_ADAPTOR1,
+	DDP_COMPONENT_OVL0_DLO_ASYNC6,
+};
+
+static const unsigned int mt8196_mtk_ddp_disp0_ext[] = {
+	DDP_COMPONENT_DLI_ASYNC1,
+	DDP_COMPONENT_DLO_ASYNC2,
+};
+
+static const unsigned int mt8196_mtk_ddp_disp1_ext[] = {
+	DDP_COMPONENT_DLI_ASYNC22,
+	DDP_COMPONENT_DP_INTF0,
 };
 
 static const struct mtk_mmsys_driver_data mt2701_mmsys_driver_data = {
@@ -278,6 +402,12 @@ static const struct mtk_mmsys_driver_data mt8183_mmsys_driver_data = {
 	.main_len = ARRAY_SIZE(mt8183_mtk_ddp_main),
 	.ext_path = mt8183_mtk_ddp_ext,
 	.ext_len = ARRAY_SIZE(mt8183_mtk_ddp_ext),
+	.wb_path = mt8183_mtk_ddp_wb,
+	.wb_len = ARRAY_SIZE(mt8183_mtk_ddp_wb),
+	.wb_src = DDP_COMPONENT_OVL_2L0,
+	/* OVL_2L1 also fans out to DISP_WDMA0 (mt8183-mmsys.h OVL_2L1 -> WDMA0) */
+	.wb_on_ext = true,
+	.wb_src_ext = DDP_COMPONENT_OVL_2L1,
 	.mmsys_dev_num = 1,
 };
 
@@ -289,11 +419,27 @@ static const struct mtk_mmsys_driver_data mt8186_mmsys_driver_data = {
 	.mmsys_dev_num = 1,
 };
 
+static const struct mtk_mmsys_driver_data mt8189_mmsys_driver_data = {
+	.main_path = mt8189_mtk_ddp_main,
+	.main_len = ARRAY_SIZE(mt8189_mtk_ddp_main),
+	.ext_path = mt8189_mtk_ddp_ext,
+	.ext_len = ARRAY_SIZE(mt8189_mtk_ddp_ext),
+	.mmsys_dev_num = 1,
+	.default_sec_mode = true,
+};
+
 static const struct mtk_mmsys_driver_data mt8188_vdosys0_driver_data = {
 	.main_path = mt8188_mtk_ddp_main,
 	.main_len = ARRAY_SIZE(mt8188_mtk_ddp_main),
 	.conn_routes = mt8188_mtk_ddp_main_routes,
 	.num_conn_routes = ARRAY_SIZE(mt8188_mtk_ddp_main_routes),
+	.wb_path = mt8188_mtk_ddp_wb,
+	.wb_len = ARRAY_SIZE(mt8188_mtk_ddp_wb),
+	.wb_src = DDP_COMPONENT_OVL0,
+	.wb_cross = true,
+	.wb_cross_src = DDP_COMPONENT_MERGE5,
+	.wb_cross_merge = DDP_COMPONENT_MERGE0,
+	.wb_cross_skew = 214,
 	.mmsys_dev_num = 2,
 	.max_width = 8191,
 	.min_width = 1,
@@ -311,6 +457,9 @@ static const struct mtk_mmsys_driver_data mt8192_mmsys_driver_data = {
 static const struct mtk_mmsys_driver_data mt8195_vdosys0_driver_data = {
 	.main_path = mt8195_mtk_ddp_main,
 	.main_len = ARRAY_SIZE(mt8195_mtk_ddp_main),
+	.wb_path = mt8195_mtk_ddp_wb,
+	.wb_len = ARRAY_SIZE(mt8195_mtk_ddp_wb),
+	.wb_src = DDP_COMPONENT_OVL0,
 	.mmsys_dev_num = 2,
 	.max_width = 8191,
 	.min_width = 1,
@@ -324,6 +473,51 @@ static const struct mtk_mmsys_driver_data mt8195_vdosys1_driver_data = {
 	.mmsys_dev_num = 2,
 	.max_width = 8191,
 	.min_width = 2, /* 2-pixel align when ethdr is bypassed */
+	.min_height = 1,
+};
+
+static const struct mtk_mmsys_driver_data mt8196_dispsys0_driver_data = {
+	.main_path = mt8196_mtk_ddp_disp0_main,
+	.main_len = ARRAY_SIZE(mt8196_mtk_ddp_disp0_main),
+	.ext_path = mt8196_mtk_ddp_disp0_ext,
+	.ext_len = ARRAY_SIZE(mt8196_mtk_ddp_disp0_ext),
+	.join_ext_output = DDP_COMPONENT_DP_INTF0,
+	.main_order = 1,
+	.join_main_path = true,
+	.mmsys_id = 0,
+	.mmsys_dev_num = 3,
+	.max_width = 8191,
+	.min_width = 2,
+	.min_height = 1,
+};
+
+static const struct mtk_mmsys_driver_data mt8196_dispsys1_driver_data = {
+	.main_path = mt8196_mtk_ddp_disp1_main,
+	.main_len = ARRAY_SIZE(mt8196_mtk_ddp_disp1_main),
+	.ext_path = mt8196_mtk_ddp_disp1_ext,
+	.ext_len = ARRAY_SIZE(mt8196_mtk_ddp_disp1_ext),
+	.join_ext_output = DDP_COMPONENT_DP_INTF0,
+	.main_order = 2,
+	.join_main_path = true,
+	.mmsys_id = 1,
+	.mmsys_dev_num = 3,
+	.max_width = 8191,
+	.min_width = 2,
+	.min_height = 1,
+};
+
+static const struct mtk_mmsys_driver_data mt8196_ovlsys0_driver_data = {
+	.main_path = mt8196_mtk_ddp_ovl0_main,
+	.main_len = ARRAY_SIZE(mt8196_mtk_ddp_ovl0_main),
+	.ext_path = mt8196_mtk_ddp_ovl0_ext,
+	.ext_len = ARRAY_SIZE(mt8196_mtk_ddp_ovl0_ext),
+	.join_ext_output = DDP_COMPONENT_DP_INTF0,
+	.main_order = 0,
+	.join_main_path = true,
+	.mmsys_id = 2,
+	.mmsys_dev_num = 3,
+	.max_width = 8191,
+	.min_width = 2,
 	.min_height = 1,
 };
 
@@ -348,6 +542,8 @@ static const struct of_device_id mtk_drm_of_ids[] = {
 	  .data = &mt8186_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8188-vdosys0",
 	  .data = &mt8188_vdosys0_driver_data},
+	{ .compatible = "mediatek,mt8189-mmsys",
+	  .data = &mt8189_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8188-vdosys1",
 	  .data = &mt8195_vdosys1_driver_data},
 	{ .compatible = "mediatek,mt8192-mmsys",
@@ -358,6 +554,12 @@ static const struct of_device_id mtk_drm_of_ids[] = {
 	  .data = &mt8195_vdosys0_driver_data},
 	{ .compatible = "mediatek,mt8195-vdosys1",
 	  .data = &mt8195_vdosys1_driver_data},
+	{ .compatible = "mediatek,mt8196-dispsys0",
+	  .data = &mt8196_dispsys0_driver_data},
+	{ .compatible = "mediatek,mt8196-dispsys1",
+	  .data = &mt8196_dispsys1_driver_data},
+	{ .compatible = "mediatek,mt8196-ovlsys0",
+	  .data = &mt8196_ovlsys0_driver_data},
 	{ .compatible = "mediatek,mt8365-mmsys",
 	  .data = &mt8365_mmsys_driver_data},
 	{ }
@@ -374,7 +576,7 @@ static int mtk_drm_match(struct device *dev, const void *data)
 static bool mtk_drm_get_all_drm_priv(struct device *dev)
 {
 	struct mtk_drm_private *drm_priv = dev_get_drvdata(dev);
-	struct mtk_drm_private *all_drm_priv[MAX_CRTC];
+	struct mtk_drm_private *all_drm_priv[MAX_CRTC] = { NULL };
 	struct mtk_drm_private *temp_drm_priv;
 	struct device_node *phandle = dev->parent->of_node;
 	const struct of_device_id *of_id;
@@ -404,7 +606,11 @@ static bool mtk_drm_get_all_drm_priv(struct device *dev)
 		if (!temp_drm_priv)
 			continue;
 
-		if (temp_drm_priv->data->main_len)
+		/* every mmsys of a joined main path has a main segment */
+		if (temp_drm_priv->data->join_main_path &&
+		    temp_drm_priv->data->mmsys_id < MAX_CRTC)
+			all_drm_priv[temp_drm_priv->data->mmsys_id] = temp_drm_priv;
+		else if (temp_drm_priv->data->main_len)
 			all_drm_priv[CRTC_MAIN] = temp_drm_priv;
 		else if (temp_drm_priv->data->ext_len)
 			all_drm_priv[CRTC_EXT] = temp_drm_priv;
@@ -421,6 +627,21 @@ static bool mtk_drm_get_all_drm_priv(struct device *dev)
 	}
 
 	if (drm_priv->data->mmsys_dev_num == cnt) {
+		/*
+		 * all_drm_priv[] above is indexed by CRTC role (MAIN/EXT/THIRD),
+		 * but the consolidation below -- and kms_init's all_drm_private[]
+		 * loop -- consume it as a contiguous 0..cnt-1 list of mmsys
+		 * devices. A single-mmsys SoC whose only pipeline is the EXT path
+		 * (e.g. mt8365 HDMI-only, DSI main path disabled) lands at
+		 * CRTC_EXT with the CRTC_MAIN slot left NULL; dereferencing that
+		 * empty slot faults (NULL + offsetof(all_drm_private)). Compact
+		 * the populated slots to the front -- a no-op when a MAIN path is
+		 * present (the common case), so existing configs are unaffected.
+		 */
+		for (i = 0, j = 0; i < MAX_CRTC; i++)
+			if (all_drm_priv[i])
+				all_drm_priv[j++] = all_drm_priv[i];
+
 		for (i = 0; i < cnt; i++)
 			for (j = 0; j < cnt; j++)
 				all_drm_priv[j]->all_drm_private[i] = all_drm_priv[i];
@@ -456,7 +677,91 @@ static bool mtk_drm_find_mmsys_comp(struct mtk_drm_private *private, int comp_id
 			if (drv_data->conn_routes[i].route_ddp == comp_id)
 				return true;
 
+	if (drv_data->wb_path)
+		for (i = 0; i < drv_data->wb_len; i++)
+			if (drv_data->wb_path[i] == comp_id)
+				return true;
+
 	return false;
+}
+
+/*
+ * A writeback connector taps a CRTC that already drives a real encoder (DSI,
+ * eDP, DP), so its virtual encoder and that encoder sit on one CRTC together.
+ * drm_atomic_helper_check_modeset() refuses such a CRTC unless every encoder
+ * on it lists the others in possible_clones, and an encoder left at 0 is
+ * given only itself; make each writeback encoder and the encoders sharing a
+ * CRTC with it clones of each other.
+ */
+static void mtk_drm_set_writeback_clones(struct drm_device *drm)
+{
+	struct drm_encoder *wb, *enc;
+
+	drm_for_each_encoder(wb, drm) {
+		if (wb->encoder_type != DRM_MODE_ENCODER_VIRTUAL)
+			continue;
+		drm_for_each_encoder(enc, drm) {
+			if (enc == wb || !(enc->possible_crtcs & wb->possible_crtcs))
+				continue;
+			enc->possible_clones |= drm_encoder_mask(enc) |
+						drm_encoder_mask(wb);
+			wb->possible_clones |= drm_encoder_mask(wb) |
+					       drm_encoder_mask(enc);
+		}
+	}
+}
+
+static int mtk_drm_bind_comps(struct mtk_drm_private *priv, struct drm_device *drm)
+{
+	if (priv->no_components)
+		return 0;
+
+	return component_bind_all(priv->dev, drm);
+}
+
+static void mtk_drm_unbind_comps(struct mtk_drm_private *priv, struct drm_device *drm)
+{
+	if (!priv->no_components)
+		component_unbind_all(priv->dev, drm);
+}
+
+#define MTK_JOINED_PATH_MAX	32
+
+/*
+ * Join the main (or, with @ext, the ext) segments of all the mmsys, in
+ * main_order, into one crtc. The ext crtc is made only when every mmsys
+ * kept its ext segment, i.e. the board enables the ext output.
+ */
+static int mtk_drm_create_joined_crtc(struct drm_device *drm,
+				      struct mtk_drm_private *private, bool ext)
+{
+	unsigned int path[MTK_JOINED_PATH_MAX], path_priv[MTK_JOINED_PATH_MAX];
+	unsigned int num = private->data->mmsys_dev_num;
+	unsigned int len = 0, order, i, j;
+
+	for (order = 0; order < num; order++) {
+		for (j = 0; j < num; j++) {
+			const struct mtk_mmsys_driver_data *data =
+				private->all_drm_private[j]->data;
+			const unsigned int *seg = ext ? data->ext_path : data->main_path;
+			unsigned int seg_len = ext ? data->ext_len : data->main_len;
+
+			if (data->main_order != order)
+				continue;
+
+			if (ext && !seg_len)
+				return 0;
+
+			for (i = 0; i < seg_len; i++) {
+				if (len == MTK_JOINED_PATH_MAX)
+					return -E2BIG;
+				path[len] = seg[i];
+				path_priv[len++] = j;
+			}
+		}
+	}
+
+	return mtk_crtc_create_joined(drm, path, path_priv, len);
 }
 
 static int mtk_drm_kms_init(struct drm_device *drm)
@@ -489,10 +794,10 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 
 	for (i = 0; i < private->data->mmsys_dev_num; i++) {
 		drm->dev_private = private->all_drm_private[i];
-		ret = component_bind_all(private->all_drm_private[i]->dev, drm);
+		ret = mtk_drm_bind_comps(private->all_drm_private[i], drm);
 		if (ret) {
 			while (--i >= 0)
-				component_unbind_all(private->all_drm_private[i]->dev, drm);
+				mtk_drm_unbind_comps(private->all_drm_private[i], drm);
 			return ret;
 		}
 	}
@@ -511,8 +816,27 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 	 *    different drm private data structures. Loop through crtc index to
 	 *    create crtc from the main path and then ext_path and finally the
 	 *    third path.
+	 * 3. A joined main path (MT8196) is one crtc built from the main
+	 *    segments of all the mmsys.
 	 */
-	for (i = 0; i < MAX_CRTC; i++) {
+	if (private->data->join_main_path) {
+		for (j = 0; j < private->data->mmsys_dev_num; j++) {
+			priv_n = private->all_drm_private[j];
+			drm->mode_config.max_width = priv_n->data->max_width;
+			drm->mode_config.min_width = priv_n->data->min_width;
+			drm->mode_config.min_height = priv_n->data->min_height;
+		}
+
+		ret = mtk_drm_create_joined_crtc(drm, private, false);
+		if (ret)
+			goto err_component_unbind;
+
+		ret = mtk_drm_create_joined_crtc(drm, private, true);
+		if (ret)
+			goto err_component_unbind;
+	}
+
+	for (i = 0; i < MAX_CRTC && !private->data->join_main_path; i++) {
 		for (j = 0; j < private->data->mmsys_dev_num; j++) {
 			priv_n = private->all_drm_private[j];
 
@@ -552,6 +876,8 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 		}
 	}
 
+	mtk_drm_set_writeback_clones(drm);
+
 	/* IGT will check if the cursor size is configured */
 	drm->mode_config.cursor_width = 512;
 	drm->mode_config.cursor_height = 512;
@@ -585,17 +911,20 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 
 err_component_unbind:
 	for (i = 0; i < private->data->mmsys_dev_num; i++)
-		component_unbind_all(private->all_drm_private[i]->dev, drm);
+		mtk_drm_unbind_comps(private->all_drm_private[i], drm);
 
 	return ret;
 }
 
 static void mtk_drm_kms_deinit(struct drm_device *drm)
 {
+	struct mtk_drm_private *private = dev_get_drvdata(drm->dev);
+
 	drm_kms_helper_poll_fini(drm);
 	drm_atomic_helper_shutdown(drm);
 
-	component_unbind_all(drm->dev, drm);
+	if (!private->no_components)
+		component_unbind_all(drm->dev, drm);
 }
 
 DEFINE_DRM_GEM_FOPS(mtk_drm_fops);
@@ -753,10 +1082,24 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt8188-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
+	{ .compatible = "mediatek,mt8189-disp-mutex",
+	  .data = (void *)MTK_DISP_MUTEX },
+	{ .compatible = "mediatek,mt8189-disp-ovl",
+	  .data = (void *)MTK_DISP_OVL },
+	{ .compatible = "mediatek,mt8189-disp-rdma",
+	  .data = (void *)MTK_DISP_RDMA },
+	{ .compatible = "mediatek,mt8189-dp-dvo",
+	  .data = (void *)MTK_DVO },
+	{ .compatible = "mediatek,mt8189-edp-dvo",
+	  .data = (void *)MTK_DVO },
 	{ .compatible = "mediatek,mt8192-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt8195-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
+	{ .compatible = "mediatek,mt8196-disp-mutex",
+	  .data = (void *)MTK_DISP_MUTEX },
+	{ .compatible = "mediatek,mt8196-edp-dvo",
+	  .data = (void *)MTK_DVO },
 	{ .compatible = "mediatek,mt8365-disp-mutex",
 	  .data = (void *)MTK_DISP_MUTEX },
 	{ .compatible = "mediatek,mt8173-disp-od",
@@ -797,7 +1140,13 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	  .data = (void *)MTK_DISP_RDMA },
 	{ .compatible = "mediatek,mt8173-disp-ufoe",
 	  .data = (void *)MTK_DISP_UFOE },
+	{ .compatible = "mediatek,mt6893-disp-wdma",
+	  .data = (void *)MTK_DISP_WDMA },
 	{ .compatible = "mediatek,mt8173-disp-wdma",
+	  .data = (void *)MTK_DISP_WDMA },
+	{ .compatible = "mediatek,mt8183-disp-wdma",
+	  .data = (void *)MTK_DISP_WDMA },
+	{ .compatible = "mediatek,mt8195-disp-wdma",
 	  .data = (void *)MTK_DISP_WDMA },
 	{ .compatible = "mediatek,mt2701-dpi",
 	  .data = (void *)MTK_DPI },
@@ -814,6 +1163,8 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
 	{ .compatible = "mediatek,mt8192-dpi",
 	  .data = (void *)MTK_DPI },
 	{ .compatible = "mediatek,mt8195-dp-intf",
+	  .data = (void *)MTK_DP_INTF },
+	{ .compatible = "mediatek,mt8196-dp-intf",
 	  .data = (void *)MTK_DP_INTF },
 	{ .compatible = "mediatek,mt8195-dpi",
 	  .data = (void *)MTK_DPI },
@@ -979,6 +1330,8 @@ static int mtk_drm_of_ddp_path_build_one(struct device *dev, enum mtk_crtc_path 
 	case DDP_COMPONENT_DSI1:
 	case DDP_COMPONENT_DSI2:
 	case DDP_COMPONENT_DSI3:
+	case DDP_COMPONENT_DVO0:
+	case DDP_COMPONENT_DVO1:
 		break;
 	default:
 		dev_err(dev, "Invalid display hw pipeline. Last component: %d (ret=%d)\n",
@@ -1052,6 +1405,32 @@ static int mtk_drm_of_ddp_path_build(struct device *dev, struct device_node *nod
 	return 0;
 }
 
+/*
+ * Whether the output a joined ext path ends in is enabled: a sibling of the
+ * mmsys of that component id, with status okay. The same answer for every
+ * mmsys of the path, since they look at the same node.
+ */
+static bool mtk_drm_joined_ext_available(struct device_node *mmsys_node,
+					 unsigned int output)
+{
+	struct device_node *node;
+
+	for_each_child_of_node(mmsys_node->parent, node) {
+		enum mtk_ddp_comp_type comp_type;
+
+		if (mtk_drm_of_get_ddp_comp_type(node, &comp_type) ||
+		    mtk_ddp_comp_get_id(node, comp_type) != output)
+			continue;
+
+		if (of_device_is_available(node)) {
+			of_node_put(node);
+			return true;
+		}
+	}
+
+	return false;
+}
+
 static int mtk_drm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1062,6 +1441,7 @@ static int mtk_drm_probe(struct platform_device *pdev)
 	struct device_node *node;
 	struct component_match *match = NULL;
 	struct platform_device *ovl_adaptor = NULL;
+	struct platform_device *ovlsys_adaptor[2] = { NULL, NULL };
 	int ret;
 	int i;
 
@@ -1101,6 +1481,23 @@ static int mtk_drm_probe(struct platform_device *pdev)
 		private->data = mtk_drm_data;
 	}
 
+	/*
+	 * A joined ext path exists only if the board enables its output;
+	 * otherwise this mmsys carries no ext segment, exactly as before the
+	 * ext path was described.
+	 */
+	if (private->data->join_main_path && private->data->ext_len &&
+	    !mtk_drm_joined_ext_available(phandle, private->data->join_ext_output)) {
+		struct mtk_mmsys_driver_data *data;
+
+		data = devm_kmemdup(dev, private->data, sizeof(*data), GFP_KERNEL);
+		if (!data)
+			return -ENOMEM;
+		data->ext_path = NULL;
+		data->ext_len = 0;
+		private->data = data;
+	}
+
 	private->all_drm_private = devm_kmalloc_objs(dev,
 						     *private->all_drm_private,
 						     private->data->mmsys_dev_num);
@@ -1120,6 +1517,45 @@ static int mtk_drm_probe(struct platform_device *pdev)
 		mtk_ddp_comp_init(dev, NULL, &private->ddp_comp[DDP_COMPONENT_DRM_OVL_ADAPTOR],
 				  DDP_COMPONENT_DRM_OVL_ADAPTOR);
 		component_match_add(dev, &match, compare_dev, &ovl_adaptor->dev);
+	}
+
+	/* Bringup the ovlsys_adaptors (MT8196 OVLSYS0 main and ext pipes) */
+	for (i = 0; i < ARRAY_SIZE(ovlsys_adaptor); i++) {
+		unsigned int comp_id = DDP_COMPONENT_DRM_OVLSYS_ADAPTOR0 + i;
+		struct mtk_ovlsys_adaptor_pdata pdata = {
+			.mmsys_dev = private->mmsys_dev,
+			.inst = i,
+		};
+
+		if (!mtk_drm_find_mmsys_comp(private, comp_id))
+			continue;
+
+		ovlsys_adaptor[i] = platform_device_register_data(dev,
+								  "mediatek-disp-ovlsys-adaptor",
+								  PLATFORM_DEVID_AUTO,
+								  &pdata, sizeof(pdata));
+		if (IS_ERR(ovlsys_adaptor[i])) {
+			ret = PTR_ERR(ovlsys_adaptor[i]);
+			ovlsys_adaptor[i] = NULL;
+			goto err_node;
+		}
+
+		private->ddp_comp[comp_id].dev = &ovlsys_adaptor[i]->dev;
+		mtk_ddp_comp_init(dev, NULL, &private->ddp_comp[comp_id], comp_id);
+		component_match_add(dev, &match, compare_dev, &ovlsys_adaptor[i]->dev);
+	}
+
+	/* The async relays of a joined path are run through their mmsys */
+	for (i = 0; i < private->data->main_len + private->data->ext_len; i++) {
+		unsigned int comp_id = i < private->data->main_len ?
+				       private->data->main_path[i] :
+				       private->data->ext_path[i - private->data->main_len];
+
+		if (!mtk_ddp_comp_is_virtual(comp_id))
+			continue;
+
+		mtk_ddp_comp_init(dev, NULL, &private->ddp_comp[comp_id], comp_id);
+		private->ddp_comp[comp_id].dev = private->mmsys_dev;
 	}
 
 	/* Iterate over sibling DISP function blocks */
@@ -1161,22 +1597,27 @@ static int mtk_drm_probe(struct platform_device *pdev)
 		private->comp_node[comp_id] = of_node_get(node);
 
 		/*
-		 * Currently only the AAL, CCORR, COLOR, GAMMA, MERGE, OVL, RDMA, DSI, and DPI
-		 * blocks have separate component platform drivers and initialize their own
-		 * DDP component structure. The others are initialized here.
+		 * Currently only the AAL, CCORR, COLOR, DITHER, GAMMA, MERGE, OVL,
+		 * POSTMASK, RDMA, DSI, DPI and DVO blocks have separate component
+		 * platform drivers and initialize their own DDP component structure.
+		 * The others are initialized here.
 		 */
 		if (comp_type == MTK_DISP_AAL ||
 		    comp_type == MTK_DISP_CCORR ||
 		    comp_type == MTK_DISP_COLOR ||
+		    comp_type == MTK_DISP_DITHER ||
 		    comp_type == MTK_DISP_GAMMA ||
 		    comp_type == MTK_DISP_MERGE ||
 		    comp_type == MTK_DISP_OVL ||
 		    comp_type == MTK_DISP_OVL_2L ||
 		    comp_type == MTK_DISP_OVL_ADAPTOR ||
+		    comp_type == MTK_DISP_POSTMASK ||
 		    comp_type == MTK_DISP_RDMA ||
+		    comp_type == MTK_DISP_WDMA ||
 		    comp_type == MTK_DP_INTF ||
 		    comp_type == MTK_DPI ||
-		    comp_type == MTK_DSI) {
+		    comp_type == MTK_DSI ||
+		    comp_type == MTK_DVO) {
 			dev_info(dev, "Adding component match for %pOF\n",
 				 node);
 			drm_of_component_match_add(dev, &match, component_compare_of,
@@ -1200,6 +1641,30 @@ static int mtk_drm_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, private);
 
+	/*
+	 * A joined-path segment made only of async relays (MT8196 DISPSYS0
+	 * with its PQ chain bypassed) has no component to wait for: bind now.
+	 */
+	if (!match && private->data->join_main_path) {
+		struct platform_device *mutex_pdev;
+		bool mutex_ready;
+
+		mutex_pdev = of_find_device_by_node(private->mutex_node);
+		mutex_ready = mutex_pdev && device_is_bound(&mutex_pdev->dev);
+		if (mutex_pdev)
+			put_device(&mutex_pdev->dev);
+		if (!mutex_ready) {
+			ret = -EPROBE_DEFER;
+			goto err_pm;
+		}
+
+		private->no_components = true;
+		ret = mtk_drm_bind(dev);
+		if (ret)
+			goto err_pm;
+		return 0;
+	}
+
 	ret = component_master_add_with_match(dev, &mtk_drm_ops, match);
 	if (ret)
 		goto err_pm;
@@ -1209,6 +1674,9 @@ static int mtk_drm_probe(struct platform_device *pdev)
 err_pm:
 	pm_runtime_disable(dev);
 err_node:
+	for (i = 0; i < ARRAY_SIZE(ovlsys_adaptor); i++)
+		if (ovlsys_adaptor[i])
+			platform_device_unregister(ovlsys_adaptor[i]);
 	if (ovl_adaptor)
 		platform_device_unregister(ovl_adaptor);
 	of_node_put(private->mutex_node);
@@ -1220,15 +1688,26 @@ err_node:
 static void mtk_drm_remove(struct platform_device *pdev)
 {
 	struct mtk_drm_private *private = platform_get_drvdata(pdev);
-	struct device *ovl_adaptor_dev;
+	struct device *ovl_adaptor_dev, *ovlsys_adaptor_dev[2];
 	int i;
 
 	ovl_adaptor_dev =
 		private->ddp_comp[DDP_COMPONENT_DRM_OVL_ADAPTOR].dev;
+	for (i = 0; i < ARRAY_SIZE(ovlsys_adaptor_dev); i++)
+		ovlsys_adaptor_dev[i] =
+			private->ddp_comp[DDP_COMPONENT_DRM_OVLSYS_ADAPTOR0 + i].dev;
 
-	component_master_del(&pdev->dev, &mtk_drm_ops);
+	if (private->no_components) {
+		if (private->mtk_drm_bound)
+			mtk_drm_unbind(&pdev->dev);
+	} else {
+		component_master_del(&pdev->dev, &mtk_drm_ops);
+	}
 	if (ovl_adaptor_dev)
 		platform_device_unregister(to_platform_device(ovl_adaptor_dev));
+	for (i = 0; i < ARRAY_SIZE(ovlsys_adaptor_dev); i++)
+		if (ovlsys_adaptor_dev[i])
+			platform_device_unregister(to_platform_device(ovlsys_adaptor_dev[i]));
 	pm_runtime_disable(&pdev->dev);
 	of_node_put(private->mutex_node);
 	for (i = 0; i < DDP_COMPONENT_DRM_ID_MAX; i++)
@@ -1282,16 +1761,25 @@ static struct platform_driver mtk_drm_platform_driver = {
 
 static struct platform_driver * const mtk_drm_drivers[] = {
 	&mtk_disp_aal_driver,
+	&mtk_disp_blender_driver,
 	&mtk_disp_ccorr_driver,
 	&mtk_disp_color_driver,
+	&mtk_disp_dither_driver,
+	&mtk_disp_exdma_driver,
 	&mtk_disp_gamma_driver,
 	&mtk_disp_merge_driver,
+	&mtk_disp_outproc_driver,
 	&mtk_disp_ovl_adaptor_driver,
+	&mtk_disp_ovlsys_adaptor_driver,
 	&mtk_disp_ovl_driver,
+	&mtk_disp_postmask_driver,
 	&mtk_disp_rdma_driver,
+	&mtk_disp_wdma_driver,
 	&mtk_dpi_driver,
 	&mtk_drm_platform_driver,
 	&mtk_dsi_driver,
+	&mtk_dvo_driver,
+	&mtk_dp_intf_v2_driver,
 	&mtk_ethdr_driver,
 	&mtk_mdp_rdma_driver,
 	&mtk_padding_driver,

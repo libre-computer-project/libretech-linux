@@ -145,10 +145,52 @@ static int axg_pdm_trigger(struct snd_pcm_substream *substream, int cmd,
 	}
 }
 
-static unsigned int axg_pdm_get_os(struct axg_pdm *priv)
+static const struct axg_pdm_hcic axg_pdm_hcic_osr32 = {
+	.shift = 0x0e,
+	.mult = 0x80,
+	.steps = 7,
+	.ds = 4,
+};
+
+static const struct axg_pdm_hcic *axg_pdm_get_hcic(struct axg_pdm *priv,
+						   unsigned int rate)
+{
+	/*
+	 * Standard MEMS PDM microphones cap dclk around 3.072 MHz. At >48 kHz
+	 * (up to 96 kHz), drop the 7-stage HCIC decimation from 8 to 4 (OSR 64
+	 * -> 32, dclk = 96 kHz * 32 = 3.072 MHz) and adjust the unity-gain
+	 * right shift from 21 (0x15, 8^7) to 14 (0x0e, 4^7), matching the
+	 * Amlogic BSP pdm_gain_table[0][PDM_OSR_32] entry. LPF1-3 stay identical.
+	 */
+	if (rate > 48000)
+		return &axg_pdm_hcic_osr32;
+
+	return &priv->cfg->filters->hcic;
+}
+
+static void axg_pdm_set_hcic_ctrl(struct axg_pdm *priv,
+				  const struct axg_pdm_hcic *hcic)
+{
+	unsigned int val;
+
+	val = PDM_HCIC_CTRL1_STAGE_NUM(hcic->steps);
+	val |= PDM_HCIC_CTRL1_DSR(hcic->ds);
+	val |= PDM_HCIC_CTRL1_GAIN_MULT(hcic->mult);
+	val |= PDM_HCIC_CTRL1_GAIN_SFT(hcic->shift);
+
+	regmap_update_bits(priv->map, PDM_HCIC_CTRL1,
+			   PDM_HCIC_CTRL1_STAGE_NUM_MASK |
+			   PDM_HCIC_CTRL1_DSR_MASK |
+			   PDM_HCIC_CTRL1_GAIN_MULT_MASK |
+			   PDM_HCIC_CTRL1_GAIN_SFT_MASK,
+			   val);
+}
+
+static unsigned int axg_pdm_get_os(struct axg_pdm *priv,
+				   const struct axg_pdm_hcic *hcic)
 {
 	const struct axg_pdm_filters *filters = priv->cfg->filters;
-	unsigned int os = filters->hcic.ds;
+	unsigned int os = hcic->ds;
 	int i;
 
 	/*
@@ -225,8 +267,9 @@ static int axg_pdm_hw_params(struct snd_pcm_substream *substream,
 			     struct snd_soc_dai *dai)
 {
 	struct axg_pdm *priv = snd_soc_dai_get_drvdata(dai);
-	unsigned int os = axg_pdm_get_os(priv);
 	unsigned int rate = params_rate(params);
+	const struct axg_pdm_hcic *hcic = axg_pdm_get_hcic(priv, rate);
+	unsigned int os = axg_pdm_get_os(priv, hcic);
 	unsigned int val;
 	int ret;
 
@@ -243,6 +286,7 @@ static int axg_pdm_hw_params(struct snd_pcm_substream *substream,
 	}
 
 	regmap_update_bits(priv->map, PDM_CTRL, PDM_CTRL_OUT_MODE, val);
+	axg_pdm_set_hcic_ctrl(priv, hcic);
 
 	ret = axg_pdm_set_sysclk(priv, os, rate);
 	if (ret) {
@@ -292,24 +336,6 @@ static void axg_pdm_shutdown(struct snd_pcm_substream *substream,
 
 	axg_pdm_filters_enable(priv->map, false);
 	clk_disable_unprepare(priv->dclk);
-}
-
-static void axg_pdm_set_hcic_ctrl(struct axg_pdm *priv)
-{
-	const struct axg_pdm_hcic *hcic = &priv->cfg->filters->hcic;
-	unsigned int val;
-
-	val = PDM_HCIC_CTRL1_STAGE_NUM(hcic->steps);
-	val |= PDM_HCIC_CTRL1_DSR(hcic->ds);
-	val |= PDM_HCIC_CTRL1_GAIN_MULT(hcic->mult);
-	val |= PDM_HCIC_CTRL1_GAIN_SFT(hcic->shift);
-
-	regmap_update_bits(priv->map, PDM_HCIC_CTRL1,
-			   PDM_HCIC_CTRL1_STAGE_NUM_MASK |
-			   PDM_HCIC_CTRL1_DSR_MASK |
-			   PDM_HCIC_CTRL1_GAIN_MULT_MASK |
-			   PDM_HCIC_CTRL1_GAIN_SFT_MASK,
-			   val);
 }
 
 static void axg_pdm_set_lpf_ctrl(struct axg_pdm *priv, unsigned int index)
@@ -405,7 +431,7 @@ static int axg_pdm_dai_probe(struct snd_soc_dai *dai)
 	regmap_update_bits(priv->map, PDM_CTRL, PDM_CTRL_BYPASS_MODE, 0);
 
 	/* Load filter settings */
-	axg_pdm_set_hcic_ctrl(priv);
+	axg_pdm_set_hcic_ctrl(priv, &priv->cfg->filters->hcic);
 	axg_pdm_set_hpf_ctrl(priv);
 
 	ret = axg_pdm_set_lpf_filters(priv);
@@ -450,7 +476,7 @@ static struct snd_soc_dai_driver axg_pdm_dai_drv = {
 		.channels_max	= 8,
 		.rates		= SNDRV_PCM_RATE_CONTINUOUS,
 		.rate_min	= 5512,
-		.rate_max	= 48000,
+		.rate_max	= 96000,
 		.formats	= (SNDRV_PCM_FMTBIT_S24_LE |
 				   SNDRV_PCM_FMTBIT_S32_LE),
 	},

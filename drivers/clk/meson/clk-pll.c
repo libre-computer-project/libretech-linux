@@ -69,6 +69,8 @@ static unsigned long __pll_params_to_rate(unsigned long parent_rate,
 	return DIV_ROUND_UP_ULL(rate, n);
 }
 
+static int meson_clk_pll_is_enabled(struct clk_hw *hw);
+
 static unsigned long meson_clk_pll_recalc_rate(struct clk_hw *hw,
 						unsigned long parent_rate)
 {
@@ -76,7 +78,14 @@ static unsigned long meson_clk_pll_recalc_rate(struct clk_hw *hw,
 	struct meson_clk_pll_data *pll = meson_clk_pll_data(clk);
 	unsigned int m, n, frac;
 
-	n = meson_parm_read(clk->map, &pll->n);
+	if ((pll->flags & CLK_MESON_PLL_ZERO_IF_OFF) &&
+	    !meson_clk_pll_is_enabled(hw))
+		return 0;
+
+	/* Without N here, the input divider is a clock of its own */
+	n = MESON_PARM_APPLICABLE(&pll->n) ?
+		meson_parm_read(clk->map, &pll->n) :
+		1;
 
 	/*
 	 * On some HW, N is set to zero on init. This value is invalid as
@@ -174,7 +183,7 @@ static int meson_clk_get_pll_range_index(unsigned long rate,
 	*n = index + 1;
 
 	/* Check the predivider range */
-	if (*n >= (1 << pll->n.width))
+	if (*n > 1 && *n >= (1 << pll->n.width))
 		return -EINVAL;
 
 	if (*n == 1) {
@@ -291,13 +300,26 @@ static int meson_clk_pll_wait_lock(struct clk_hw *hw)
 	return -ETIMEDOUT;
 }
 
+static void meson_clk_pll_set_reset(struct clk_regmap *clk,
+				    struct meson_clk_pll_data *pll, bool reset)
+{
+	if (!MESON_PARM_APPLICABLE(&pll->rst))
+		return;
+
+	if (pll->flags & CLK_MESON_PLL_RST_N)
+		reset = !reset;
+
+	meson_parm_write(clk->map, &pll->rst, reset);
+}
+
 static int meson_clk_pll_is_enabled(struct clk_hw *hw)
 {
 	struct clk_regmap *clk = to_clk_regmap(hw);
 	struct meson_clk_pll_data *pll = meson_clk_pll_data(clk);
 
 	if (MESON_PARM_APPLICABLE(&pll->rst) &&
-	    meson_parm_read(clk->map, &pll->rst))
+	    meson_parm_read(clk->map, &pll->rst) !=
+	    !!(pll->flags & CLK_MESON_PLL_RST_N))
 		return 0;
 
 	if (!meson_parm_read(clk->map, &pll->en) ||
@@ -326,14 +348,12 @@ static int meson_clk_pll_init(struct clk_hw *hw)
 		return 0;
 
 	if (pll->init_count) {
-		if (MESON_PARM_APPLICABLE(&pll->rst))
-			meson_parm_write(clk->map, &pll->rst, 1);
+		meson_clk_pll_set_reset(clk, pll, true);
 
 		regmap_multi_reg_write(clk->map, pll->init_regs,
 				       pll->init_count);
 
-		if (MESON_PARM_APPLICABLE(&pll->rst))
-			meson_parm_write(clk->map, &pll->rst, 0);
+		meson_clk_pll_set_reset(clk, pll, false);
 	}
 
 	return 0;
@@ -353,6 +373,41 @@ static int meson_clk_pcie_pll_enable(struct clk_hw *hw)
 	return -EIO;
 }
 
+/*
+ * PLLs whose lock detector has a reset of its own. This is the sequence and the
+ * timing of the vendor driver, which also tries ten times.
+ */
+static int meson_clk_pll_enable_l_rst(struct clk_hw *hw)
+{
+	struct clk_regmap *clk = to_clk_regmap(hw);
+	struct meson_clk_pll_data *pll = meson_clk_pll_data(clk);
+	int try, delay;
+
+	for (try = 0; try < 10; try++) {
+		meson_clk_pll_set_reset(clk, pll, true);
+		meson_parm_write(clk->map, &pll->en, 0);
+		meson_parm_write(clk->map, &pll->l_rst_n, 0);
+
+		meson_parm_write(clk->map, &pll->en, 1);
+		udelay(50);
+		meson_clk_pll_set_reset(clk, pll, false);
+		udelay(20);
+		meson_parm_write(clk->map, &pll->l_rst_n, 1);
+
+		for (delay = 1000; delay; delay--) {
+			if (meson_parm_read(clk->map, &pll->l))
+				return 0;
+			udelay(1);
+		}
+	}
+
+	meson_clk_pll_set_reset(clk, pll, true);
+	meson_parm_write(clk->map, &pll->en, 0);
+	pr_err("%s: PLL did not lock\n", clk_hw_get_name(hw));
+
+	return -EIO;
+}
+
 static int meson_clk_pll_enable(struct clk_hw *hw)
 {
 	struct clk_regmap *clk = to_clk_regmap(hw);
@@ -362,16 +417,27 @@ static int meson_clk_pll_enable(struct clk_hw *hw)
 	if (clk_hw_is_enabled(hw))
 		return 0;
 
+	if (MESON_PARM_APPLICABLE(&pll->l_rst_n))
+		return meson_clk_pll_enable_l_rst(hw);
+
 	/* Make sure the pll is in reset */
-	if (MESON_PARM_APPLICABLE(&pll->rst))
-		meson_parm_write(clk->map, &pll->rst, 1);
+	meson_clk_pll_set_reset(clk, pll, true);
 
 	/* Enable the pll */
 	meson_parm_write(clk->map, &pll->en, 1);
 
-	/* Take the pll out reset */
+	/*
+	 * Let the enabled PLL settle before it leaves reset, as the vendor
+	 * driver does ("if not, it will probably lock failed (GP0 PLL)",
+	 * clk-pll.c meson_clk_pll_enable()). Released at once, the G12A/SM1
+	 * GP0 PLL failed to lock on about one re-enable in three (-EIO from
+	 * the DSI host's bit clock on every HDMI -> DSI modeset that hung).
+	 */
 	if (MESON_PARM_APPLICABLE(&pll->rst))
-		meson_parm_write(clk->map, &pll->rst, 0);
+		udelay(50);
+
+	/* Take the pll out reset */
+	meson_clk_pll_set_reset(clk, pll, false);
 
 	/*
 	 * Compared with the previous SoCs, self-adaption current module
@@ -404,8 +470,7 @@ static void meson_clk_pll_disable(struct clk_hw *hw)
 	struct meson_clk_pll_data *pll = meson_clk_pll_data(clk);
 
 	/* Put the pll is in reset */
-	if (MESON_PARM_APPLICABLE(&pll->rst))
-		meson_parm_write(clk->map, &pll->rst, 1);
+	meson_clk_pll_set_reset(clk, pll, true);
 
 	/* Disable the pll */
 	meson_parm_write(clk->map, &pll->en, 0);
@@ -437,7 +502,8 @@ static int meson_clk_pll_set_rate(struct clk_hw *hw, unsigned long rate,
 	if (enabled)
 		meson_clk_pll_disable(hw);
 
-	meson_parm_write(clk->map, &pll->n, n);
+	if (MESON_PARM_APPLICABLE(&pll->n))
+		meson_parm_write(clk->map, &pll->n, n);
 	meson_parm_write(clk->map, &pll->m, m);
 
 	if (MESON_PARM_APPLICABLE(&pll->frac)) {
@@ -499,6 +565,20 @@ const struct clk_ops meson_clk_pll_ro_ops = {
 	.is_enabled	= meson_clk_pll_is_enabled,
 };
 EXPORT_SYMBOL_NS_GPL(meson_clk_pll_ro_ops, "CLK_MESON");
+
+static int meson_clk_pll_boot_enable(struct clk_hw *hw)
+{
+	return meson_clk_pll_is_enabled(hw) ? 0 : -EIO;
+}
+
+/* Read-only as above, but an attempt to start a stopped PLL is an error */
+const struct clk_ops meson_clk_pll_boot_ops = {
+	.init		= clk_regmap_init,
+	.recalc_rate	= meson_clk_pll_recalc_rate,
+	.is_enabled	= meson_clk_pll_is_enabled,
+	.enable		= meson_clk_pll_boot_enable,
+};
+EXPORT_SYMBOL_NS_GPL(meson_clk_pll_boot_ops, "CLK_MESON");
 
 MODULE_DESCRIPTION("Amlogic PLL driver");
 MODULE_AUTHOR("Carlo Caione <carlo@endlessm.com>");

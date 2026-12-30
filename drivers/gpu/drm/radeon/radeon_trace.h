@@ -28,8 +28,8 @@ TRACE_EVENT(radeon_bo_create,
 );
 
 TRACE_EVENT(radeon_cs,
-	    TP_PROTO(struct radeon_cs_parser *p),
-	    TP_ARGS(p),
+	    TP_PROTO(struct radeon_cs_parser *p, unsigned int fences),
+	    TP_ARGS(p, fences),
 	    TP_STRUCT__entry(
 			     __field(u32, ring)
 			     __field(u32, dw)
@@ -39,8 +39,7 @@ TRACE_EVENT(radeon_cs,
 	    TP_fast_assign(
 			   __entry->ring = p->ring;
 			   __entry->dw = p->chunk_ib->length_dw;
-			   __entry->fences = radeon_fence_count_emitted(
-				p->rdev, p->ring);
+			   __entry->fences = fences;
 			   ),
 	    TP_printk("ring=%u, dw=%u, fences=%u",
 		      __entry->ring, __entry->dw,

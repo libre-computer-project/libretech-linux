@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_MEDIATEK_DPE
+	tristate "MediaTek MT8183 DPE stereo disparity (DVE) driver"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on VIDEO_DEV
+	depends on OF
+	select V4L2_MEM2MEM_DEV
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  V4L2 memory-to-memory driver for the DVE engine of the MT8183
+	  depth engine (DPE): it matches a rectified left/right image pair
+	  and returns one disparity vector per 8x8 block, in 1/8 pixel.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk_dpe.

@@ -281,6 +281,25 @@ Description:
 		This output is useful for system wakeup diagnostics of spurious
 		wakeup interrupts.
 
+What:		/sys/power/wake_reason
+Date:		November 2026
+Contact:	Da Xue <da@libre.computer>
+Description:
+		What ended the last sleep, or what started this boot:
+
+		+ "start <cause>" until the first sleep, the bootloader's reset
+		  cause;
+		+ "wake <source>" the source the always-on firmware recorded
+		  ("rtc", "key", "ir", "cec", "console", "ethernet",
+		  "line <n>");
+		+ "wake irq <n> <name>" the first wakeup interrupt, where no
+		  firmware recorded one (see pm_wakeup_irq);
+		+ "wake unknown" where neither is known.
+
+		A suspend that did not sleep leaves it as it was. Reading fails
+		with ENODATA where nothing is known yet. Each wake also logs the
+		same text once.
+
 What:		/sys/power/pm_debug_messages
 Date:		July 2017
 Contact:	Rafael J. Wysocki <rafael@kernel.org>

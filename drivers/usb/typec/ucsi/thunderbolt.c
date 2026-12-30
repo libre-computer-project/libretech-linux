@@ -97,6 +97,7 @@ static int ucsi_thunderbolt_enter(struct typec_altmode *alt, u32 *vdo)
 		cur = 0xff;
 	}
 
+	cur = ucsi_cur_cam_index(con->ucsi, cur);
 	if (cur != 0xff) {
 		if (cur >= UCSI_MAX_ALTMODES || con->port_altmode[cur] != alt)
 			ret = -EBUSY;

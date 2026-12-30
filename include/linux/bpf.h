@@ -4059,6 +4059,7 @@ static inline int bpf_fd_reuseport_array_update_elem(struct bpf_map *map,
 struct bpf_key {
 	struct key *key;
 	bool has_ref;
+	bool is_static;
 };
 #endif /* CONFIG_KEYS */
 

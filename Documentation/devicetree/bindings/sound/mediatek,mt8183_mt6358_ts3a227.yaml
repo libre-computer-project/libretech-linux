@@ -12,7 +12,10 @@ maintainers:
 description:
   MediaTek MT8183 SoC-based sound cards using the MT6358 codec,
   with optional TS3A227 headset codec, EC codec (via Chrome EC), and HDMI audio.
-  Speaker amplifier can be one of MAX98357A/B, RT1015, or RT1015P.
+  Speaker amplifier can be one of MAX98357A/B, RT1015, RT1015P, or the Awinic
+  AW87339 (the UMIDIGI F3, whose card has no TS3A227E -- it detects the headset
+  on the MT6358's own ACCDET instead, which has no mainline driver, so that card
+  carries no jack).
 
 properties:
   compatible:
@@ -21,6 +24,7 @@ properties:
       - mediatek,mt8183_mt6358_ts3a227_max98357b
       - mediatek,mt8183_mt6358_ts3a227_rt1015
       - mediatek,mt8183_mt6358_ts3a227_rt1015p
+      - mediatek,mt8183-mt6358-aw87339
 
   mediatek,platform:
     $ref: /schemas/types.yaml#/definitions/phandle
@@ -40,6 +44,14 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: Optional phandle to an HDMI audio codec node.
 
+  mediatek,speaker-amp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: |
+      Phandle to the speaker amplifier codec node. Required by the
+      mediatek,mt8183-mt6358-aw87339 card, whose amplifier is an I2C device
+      (see awinic,aw87339.yaml); the other cards name their amplifier by
+      driver instead.
+
 required:
   - compatible
   - mediatek,platform
@@ -54,6 +66,13 @@ examples:
         mediatek,ec-codec = <&ec_codec>;
         mediatek,hdmi-codec = <&it6505dptx>;
         mediatek,platform = <&afe>;
+    };
+
+  - |
+    sound {
+        compatible = "mediatek,mt8183-mt6358-aw87339";
+        mediatek,platform = <&afe>;
+        mediatek,speaker-amp = <&aw87339_pa>;
     };
 
 ...

@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/amlogic,a9-vdec.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic A9 video decoder
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description:
+  Video decoder of the Amlogic A9 family. Its HEVC core is the one of the older
+  Amlogic SoCs (amlogic,gx-vdec.yaml) with the registers at other offsets. It
+  has no stream parser, no canvas table and no power bits in an always-on
+  register block. The power domain takes the place of the last.
+
+properties:
+  compatible:
+    const: amlogic,a9-vdec
+
+  reg:
+    maxItems: 1
+
+  reg-names:
+    items:
+      - const: dos
+
+  interrupts:
+    maxItems: 1
+
+  interrupt-names:
+    items:
+      - const: vdec
+
+  clocks:
+    items:
+      - description: Register bus of the decoder block
+      - description: HEVC core
+
+  clock-names:
+    items:
+      - const: dos
+      - const: vdec_hevcf
+
+  resets:
+    items:
+      - description: Pipeline between the HEVC core and the memory controller
+
+  reset-names:
+    items:
+      - const: hevcf_dmc_pipl
+
+  power-domains:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - clocks
+  - clock-names
+  - resets
+  - reset-names
+  - power-domains
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/amlogic,a9-peripherals-clkc.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/power/amlogic,a9-pwrc.h>
+
+    video-codec@fe320000 {
+        compatible = "amlogic,a9-vdec";
+        reg = <0xfe320000 0x10000>;
+        reg-names = "dos";
+        interrupts = <GIC_SPI 88 IRQ_TYPE_EDGE_RISING>;
+        interrupt-names = "vdec";
+        clocks = <&clkc_periphs CLKID_SYS_DOS>,
+                 <&clkc_periphs CLKID_HEVCF>;
+        clock-names = "dos", "vdec_hevcf";
+        resets = <&reset 161>;
+        reset-names = "hevcf_dmc_pipl";
+        power-domains = <&pwrc PWRC_A9_DOS_HEVC_ID>;
+    };

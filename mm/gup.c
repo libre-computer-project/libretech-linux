@@ -68,6 +68,23 @@ static inline void sanity_check_pinned_pages(struct page **pages,
 }
 
 /*
+ * A reference that GUP-fast took and does not want after all. If that is the
+ * last one, dropping it frees the folio, which sleeps on PREEMPT_RT. There,
+ * gup_fast() drops it once interrupts are on again. A walk ends where it does
+ * not want a folio, so there is at most one.
+ */
+struct gup_fast_late {
+	struct folio *folio;
+	int refs;
+	unsigned int flags;
+};
+
+/* Of the innermost walk on this CPU: an NMI may walk as well */
+static DEFINE_PER_CPU(struct gup_fast_late *, gup_fast_late);
+
+static void gup_fast_put_folio(struct folio *folio, int refs, unsigned int flags);
+
+/*
  * Return the folio with ref appropriately incremented,
  * or NULL if that failed.
  */
@@ -96,7 +113,9 @@ retry:
 	 * belongs to this folio.
 	 */
 	if (unlikely(page_folio(page) != folio)) {
-		folio_put_refs(folio, refs);
+		gup_fast_put_folio(folio, refs, 0);
+		if (IS_ENABLED(CONFIG_PREEMPT_RT))
+			return NULL;
 		goto retry;
 	}
 
@@ -116,6 +135,17 @@ static void gup_put_folio(struct folio *folio, int refs, unsigned int flags)
 	}
 
 	folio_put_refs(folio, refs);
+}
+
+/* Only for a walk that ends here. No FOLL_PIN in @flags: not pinned yet */
+static void gup_fast_put_folio(struct folio *folio, int refs, unsigned int flags)
+{
+	struct gup_fast_late *late = this_cpu_read(gup_fast_late);
+
+	if (IS_ENABLED(CONFIG_PREEMPT_RT) && !WARN_ON_ONCE(!late || late->folio))
+		*late = (struct gup_fast_late){ folio, refs, flags };
+	else
+		gup_put_folio(folio, refs, flags);
 }
 
 /**
@@ -561,7 +591,7 @@ static struct folio *try_grab_folio_fast(struct page *page, int refs,
 	 */
 	if (unlikely((flags & FOLL_LONGTERM) &&
 		     !folio_is_longterm_pinnable(folio))) {
-		folio_put_refs(folio, refs);
+		gup_fast_put_folio(folio, refs, 0);
 		return NULL;
 	}
 
@@ -2897,17 +2927,17 @@ static unsigned long gup_fast_pte_range(pmd_t pmd, pmd_t *pmdp,
 
 		if (unlikely(pmd_val(pmd) != pmd_val(pmdp_get_lockless(pmdp))) ||
 		    unlikely(pte_val(pte) != pte_val(ptep_get_lockless(ptep)))) {
-			gup_put_folio(folio, 1, flags);
+			gup_fast_put_folio(folio, 1, flags);
 			goto pte_unmap;
 		}
 
 		if (!gup_fast_folio_allowed(folio, flags)) {
-			gup_put_folio(folio, 1, flags);
+			gup_fast_put_folio(folio, 1, flags);
 			goto pte_unmap;
 		}
 
 		if (!pte_write(pte) && gup_must_unshare(NULL, flags, page)) {
-			gup_put_folio(folio, 1, flags);
+			gup_fast_put_folio(folio, 1, flags);
 			goto pte_unmap;
 		}
 
@@ -2918,7 +2948,7 @@ static unsigned long gup_fast_pte_range(pmd_t pmd, pmd_t *pmdp,
 		 * details.
 		 */
 		if ((flags & FOLL_PIN) && arch_make_folio_accessible(folio)) {
-			gup_put_folio(folio, 1, flags);
+			gup_fast_put_folio(folio, 1, flags);
 			goto pte_unmap;
 		}
 		folio_set_referenced(folio);
@@ -2975,16 +3005,16 @@ static unsigned long gup_fast_pmd_leaf(pmd_t orig, pmd_t *pmdp,
 		return 0;
 
 	if (unlikely(pmd_val(orig) != pmd_val(pmdp_get_lockless(pmdp)))) {
-		gup_put_folio(folio, nr_pages, flags);
+		gup_fast_put_folio(folio, nr_pages, flags);
 		return 0;
 	}
 
 	if (!gup_fast_folio_allowed(folio, flags)) {
-		gup_put_folio(folio, nr_pages, flags);
+		gup_fast_put_folio(folio, nr_pages, flags);
 		return 0;
 	}
 	if (!pmd_write(orig) && gup_must_unshare(NULL, flags, &folio->page)) {
-		gup_put_folio(folio, nr_pages, flags);
+		gup_fast_put_folio(folio, nr_pages, flags);
 		return 0;
 	}
 
@@ -3016,17 +3046,17 @@ static unsigned long gup_fast_pud_leaf(pud_t orig, pud_t *pudp,
 		return 0;
 
 	if (unlikely(pud_val(orig) != pud_val(pudp_get(pudp)))) {
-		gup_put_folio(folio, nr_pages, flags);
+		gup_fast_put_folio(folio, nr_pages, flags);
 		return 0;
 	}
 
 	if (!gup_fast_folio_allowed(folio, flags)) {
-		gup_put_folio(folio, nr_pages, flags);
+		gup_fast_put_folio(folio, nr_pages, flags);
 		return 0;
 	}
 
 	if (!pud_write(orig) && gup_must_unshare(NULL, flags, &folio->page)) {
-		gup_put_folio(folio, nr_pages, flags);
+		gup_fast_put_folio(folio, nr_pages, flags);
 		return 0;
 	}
 
@@ -3169,6 +3199,7 @@ static bool gup_fast_permitted(unsigned long start, unsigned long end)
 static unsigned long gup_fast(unsigned long start, unsigned long end,
 		unsigned int gup_flags, struct page **pages)
 {
+	struct gup_fast_late late = {}, *outer = NULL;
 	unsigned long flags, nr_pinned;
 	unsigned seq;
 
@@ -3193,8 +3224,14 @@ static unsigned long gup_fast(unsigned long start, unsigned long end,
 	 * that come from callers of tlb_remove_table_sync_one().
 	 */
 	local_irq_save(flags);
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		outer = this_cpu_xchg(gup_fast_late, &late);
 	nr_pinned = gup_fast_pgd_range(start, end, gup_flags, pages);
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		this_cpu_write(gup_fast_late, outer);
 	local_irq_restore(flags);
+	if (late.folio)
+		gup_put_folio(late.folio, late.refs, late.flags);
 
 	/*
 	 * When pinning pages for DMA there could be a concurrent write protect

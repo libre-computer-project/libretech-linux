@@ -3,13 +3,55 @@
  * Copyright (c) 2026 Amlogic, Inc. All rights reserved.
  */
 
+#include <dt-bindings/clock/amlogic,a9-aoclkc.h>
+#include <dt-bindings/clock/amlogic,a9-audio-clkc.h>
+#include <dt-bindings/clock/amlogic,a9-peripherals-clkc.h>
+#include <dt-bindings/clock/amlogic,a9-pll-clkc.h>
+#include <dt-bindings/clock/amlogic,a9-scmi-clkc.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/pinctrl/amlogic,pinctrl.h>
+#include <dt-bindings/power/amlogic,a9-pwrc.h>
+#include <dt-bindings/reset/amlogic,a9-audio-reset.h>
+#include <dt-bindings/reset/amlogic,meson-axg-audio-arb.h>
+#include "amlogic-a9-reset.h"
 
 / {
 	interrupt-parent = <&gic>;
+
+	tdmif_a: audio-controller-0 {
+		compatible = "amlogic,axg-tdm-iface";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "TDM_A";
+		clocks = <&clkc_audio CLKID_AUD_MST_A_SCLK>,
+			 <&clkc_audio CLKID_AUD_MST_A_LRCLK>,
+			 <&clkc_audio CLKID_AUD_MCLK_A>;
+		clock-names = "sclk", "lrclk", "mclk";
+		status = "disabled";
+	};
+
+	tdmif_b: audio-controller-1 {
+		compatible = "amlogic,axg-tdm-iface";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "TDM_B";
+		clocks = <&clkc_audio CLKID_AUD_MST_B_SCLK>,
+			 <&clkc_audio CLKID_AUD_MST_B_LRCLK>,
+			 <&clkc_audio CLKID_AUD_MCLK_B>;
+		clock-names = "sclk", "lrclk", "mclk";
+		status = "disabled";
+	};
+
+	tdmif_c: audio-controller-2 {
+		compatible = "amlogic,axg-tdm-iface";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "TDM_C";
+		clocks = <&clkc_audio CLKID_AUD_MST_C_SCLK>,
+			 <&clkc_audio CLKID_AUD_MST_C_LRCLK>,
+			 <&clkc_audio CLKID_AUD_MCLK_C>;
+		clock-names = "sclk", "lrclk", "mclk";
+		status = "disabled";
+	};
 
 	cpus {
 		#address-cells = <2>;
@@ -92,18 +134,339 @@
 		#clock-cells = <0>;
 	};
 
+	adla_sram: sram@f3c19000 {
+		compatible = "mmio-sram";
+		reg = <0x0 0xf3c19000 0x0 0x3c000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x0 0xf3c19000 0x3c000>;
+	};
+
+	sram@f3c58c00 {
+		compatible = "mmio-sram";
+		reg = <0x0 0xf3c58c00 0x0 0x100>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x0 0xf3c58c00 0x100>;
+
+		scmi_shmem: sram@0 {
+			compatible = "arm,scmi-shmem";
+			reg = <0x0 0x100>;
+		};
+	};
+
+	firmware {
+		scmi: scmi {
+			compatible = "arm,scmi-smc";
+			arm,smc-id = <0x820000c1>;
+			shmem = <&scmi_shmem>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			scmi_clk: protocol@14 {
+				reg = <0x14>;
+				#clock-cells = <1>;
+			};
+		};
+	};
+
+	sm: secure-monitor {
+		compatible = "amlogic,meson-gxbb-sm";
+
+		pwrc: power-controller {
+			compatible = "amlogic,a9-pwrc";
+			#power-domain-cells = <1>;
+		};
+	};
+
 	soc {
 		compatible = "simple-bus";
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
 
+		usb_a: usb@f3b00000 {
+			compatible = "snps,dwc3";
+			reg = <0x0 0xf3b00000 0x0 0x100000>;
+			interrupts = <GIC_SPI 140 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc_periphs CLKID_SYS_U3DRD_A>, <&xtal>, <&xtal>;
+			clock-names = "bus_early", "ref", "suspend";
+			resets = <&reset RESET_U3DRD>;
+			power-domains = <&pwrc PWRC_A9_U3DRD_A_ID>;
+			phys = <&usb2_phy_a>, <&usb3_phy_a>;
+			phy-names = "usb2-phy", "usb3-phy";
+			phy_type = "utmi";
+			dr_mode = "otg";
+			maximum-speed = "super-speed";
+			snps,dis_enblslpm_quirk;
+			snps,dis_u2_susphy_quirk;
+			snps,dis_u3_susphy_quirk;
+			snps,has-lpm-erratum;
+			snps,incr-burst-type-adjustment = <4>;
+			snps,usb2-gadget-lpm-disable;
+			snps,usb2-lpm-disable;
+			status = "disabled";
+		};
+
+		usb_b: usb@f3d00000 {
+			compatible = "snps,dwc3";
+			reg = <0x0 0xf3d00000 0x0 0x100000>;
+			interrupts = <GIC_SPI 143 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc_periphs CLKID_SYS_U3DRD_B>, <&xtal>, <&xtal>;
+			clock-names = "bus_early", "ref", "suspend";
+			resets = <&reset RESET_U3DRDB>;
+			power-domains = <&pwrc PWRC_A9_U3DRD_B_ID>;
+			phys = <&usb2_phy_b>;
+			phy-names = "usb2-phy";
+			phy_type = "utmi";
+			dr_mode = "host";
+			maximum-speed = "high-speed";
+			snps,dis_enblslpm_quirk;
+			snps,dis_u2_susphy_quirk;
+			snps,dis_u3_susphy_quirk;
+			snps,has-lpm-erratum;
+			snps,incr-burst-type-adjustment = <4>;
+			snps,usb2-lpm-disable;
+			status = "disabled";
+		};
+
+		usb_c: usb@f3e00000 {
+			compatible = "snps,dwc3";
+			reg = <0x0 0xf3e00000 0x0 0x100000>;
+			interrupts = <GIC_SPI 136 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc_periphs CLKID_SYS_U2H>, <&xtal>, <&xtal>;
+			clock-names = "bus_early", "ref", "suspend";
+			resets = <&reset RESET_U2H>;
+			power-domains = <&pwrc PWRC_A9_U2H_ID>;
+			phys = <&usb2_phy_c>;
+			phy-names = "usb2-phy";
+			phy_type = "utmi";
+			dr_mode = "host";
+			maximum-speed = "high-speed";
+			snps,dis_enblslpm_quirk;
+			snps,dis_u2_susphy_quirk;
+			snps,dis_u3_susphy_quirk;
+			snps,has-lpm-erratum;
+			snps,incr-burst-type-adjustment = <4>;
+			snps,usb2-lpm-disable;
+			status = "disabled";
+		};
+
+		pcie_a: pcie@f4000000 {
+			compatible = "amlogic,a9-pcie";
+			reg = <0x0 0xf4000000 0x0 0x400000>,
+			      <0x0 0xfe4d0000 0x0 0x1000>,
+			      <0x0 0xf4400000 0x0 0x200000>;
+			reg-names = "dbi", "cfg", "config";
+			device_type = "pci";
+			linux,pci-domain = <0>;
+			bus-range = <0x0 0xff>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			ranges = <0x81000000 0x0 0x0 0x0 0xf4600000 0x0 0x200000>,
+				 <0x82000000 0x0 0xf4800000 0x0 0xf4800000 0x0 0x3800000>;
+			dma-ranges = <0x02000000 0x0 0x0 0x0 0x0 0x0 0xe0000000>;
+			interrupts = <GIC_SPI 293 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 295 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 288 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "msi", "aer", "bw_mg";
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 0>;
+			interrupt-map = <0 0 0 0 &gic GIC_SPI 303 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&clkc_periphs CLKID_SYS_PCIE_MAC_A>,
+				 <&clkc_periphs CLKID_PCIE0_TL>,
+				 <&clkc_periphs CLKID_PP>;
+			assigned-clocks = <&clkc_periphs CLKID_PCIE0_TL>,
+					  <&clkc_periphs CLKID_PP>;
+			assigned-clock-rates = <20000000>, <400000000>;
+			resets = <&reset RESET_PCIEA_MAC_APB>,
+				 <&reset RESET_PCIE_A_POR>,
+				 <&reset RESET_PCIEA_0>,
+				 <&reset RESET_PCIEA_1>,
+				 <&reset RESET_PCIEA_2>,
+				 <&reset RESET_PCIEA_3>,
+				 <&reset RESET_PCIEA_4>,
+				 <&reset RESET_PCIEA_5>,
+				 <&reset RESET_PCIEA_6>,
+				 <&reset RESET_PCIEA_7>;
+			power-domains = <&pwrc PWRC_A9_PCIE_A_ID>;
+			phys = <&pcie3_phy 0>;
+			phy-names = "pcie";
+			num-lanes = <1>;
+			max-link-speed = <3>;
+			status = "disabled";
+		};
+
+		pcie_b: pcie@f8000000 {
+			compatible = "amlogic,a9-pcie";
+			reg = <0x0 0xf8000000 0x0 0x400000>,
+			      <0x0 0xfe4d2000 0x0 0x1000>,
+			      <0x0 0xf8400000 0x0 0x200000>;
+			reg-names = "dbi", "cfg", "config";
+			device_type = "pci";
+			linux,pci-domain = <1>;
+			bus-range = <0x0 0xff>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			ranges = <0x81000000 0x0 0x0 0x0 0xf8600000 0x0 0x200000>,
+				 <0x82000000 0x0 0xf8800000 0x0 0xf8800000 0x0 0x3800000>;
+			dma-ranges = <0x02000000 0x0 0x0 0x0 0x0 0x0 0xe0000000>;
+			interrupts = <GIC_SPI 325 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 327 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 320 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "msi", "aer", "bw_mg";
+			#interrupt-cells = <1>;
+			interrupt-map-mask = <0 0 0 0>;
+			interrupt-map = <0 0 0 0 &gic GIC_SPI 335 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&clkc_periphs CLKID_SYS_PCIE_MAC_B>,
+				 <&clkc_periphs CLKID_PCIE1_TL>,
+				 <&clkc_periphs CLKID_PP>;
+			assigned-clocks = <&clkc_periphs CLKID_PCIE1_TL>,
+					  <&clkc_periphs CLKID_PP>;
+			assigned-clock-rates = <20000000>, <400000000>;
+			resets = <&reset RESET_PCIEB_MAC_APB>,
+				 <&reset RESET_PCIE_B_POR>,
+				 <&reset RESET_PCIEB_0>,
+				 <&reset RESET_PCIEB_1>,
+				 <&reset RESET_PCIEB_2>,
+				 <&reset RESET_PCIEB_3>,
+				 <&reset RESET_PCIEB_4>,
+				 <&reset RESET_PCIEB_5>,
+				 <&reset RESET_PCIEB_6>,
+				 <&reset RESET_PCIEB_7>;
+			power-domains = <&pwrc PWRC_A9_PCIE_B_ID>;
+			phys = <&pcie2_phy 0>;
+			phy-names = "pcie";
+			num-lanes = <1>;
+			max-link-speed = <2>;
+			status = "disabled";
+		};
+
+		gpu: gpu@fd000000 {
+			compatible = "amlogic,a9-mali", "arm,mali-valhall-csf";
+			reg = <0x0 0xfd000000 0x0 0x800000>;
+			interrupts = <GIC_SPI 145 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 147 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 146 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "job", "mmu", "gpu";
+			clocks = <&clkc_periphs CLKID_MALI>,
+				 <&clkc_periphs CLKID_MALI_STACK>;
+			clock-names = "core", "stacks";
+			/* The OPP sets the core clock. Nothing scales the stacks. */
+			assigned-clocks = <&clkc_periphs CLKID_MALI_STACK>;
+			assigned-clock-rates = <285714281>;
+			power-domains = <&pwrc PWRC_A9_MALI_TOP_ID>;
+			operating-points-v2 = <&gpu_opp_table>;
+			#cooling-cells = <2>;
+			status = "disabled";
+
+			/* The board sets the voltage, with the supply. */
+			gpu_opp_table: opp-table {
+				compatible = "operating-points-v2";
+
+				opp-285714281 {
+					opp-hz = /bits/ 64 <285714281>;
+				};
+			};
+		};
+
+		usb_d: usb@f3f00000 {
+			compatible = "snps,dwc3";
+			reg = <0x0 0xf3f00000 0x0 0x100000>;
+			interrupts = <GIC_SPI 133 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc_periphs CLKID_SYS_U2DRD>, <&xtal>, <&xtal>;
+			clock-names = "bus_early", "ref", "suspend";
+			resets = <&reset RESET_U2DRD>;
+			power-domains = <&pwrc PWRC_A9_U2DRD_ID>;
+			phys = <&usb2_phy_d>;
+			phy-names = "usb2-phy";
+			phy_type = "utmi";
+			dr_mode = "otg";
+			maximum-speed = "high-speed";
+			snps,dis_enblslpm_quirk;
+			snps,dis_u2_susphy_quirk;
+			snps,dis_u3_susphy_quirk;
+			snps,has-lpm-erratum;
+			snps,incr-burst-type-adjustment = <4>;
+			snps,usb2-gadget-lpm-disable;
+			snps,usb2-lpm-disable;
+			status = "disabled";
+		};
+
 		apb: bus@fe000000 {
 			compatible = "simple-bus";
-			reg = <0x0 0xfe000000 0x0 0x480000>;
+			reg = <0x0 0xfe000000 0x0 0x500000>;
 			#address-cells = <2>;
 			#size-cells = <2>;
-			ranges = <0x0 0x0 0x0 0xfe000000 0x0 0x480000>;
+			ranges = <0x0 0x0 0x0 0xfe000000 0x0 0x500000>;
+
+			/*
+			 * The GP0, HIFI, MCLK, video and DDR PLL parents that
+			 * the binding lists after "rtc" have no driver yet.
+			 */
+			clkc_periphs: clock-controller@200 {
+				compatible = "amlogic,a9-peripherals-clkc";
+				reg = <0x0 0x200 0x0 0x2f8>;
+				#clock-cells = <1>;
+				clocks = <&xtal>,
+					 <&scmi_clk CLKID_FCLK_DIV2>,
+					 <&scmi_clk CLKID_FCLK_DIV3>,
+					 <&scmi_clk CLKID_FCLK_DIV4>,
+					 <&scmi_clk CLKID_FCLK_DIV5>,
+					 <&scmi_clk CLKID_FCLK_DIV7>,
+					 <&scmi_clk CLKID_FCLK_DIV2P5>,
+					 <&scmi_clk CLKID_SYS_CLK>,
+					 <&scmi_clk CLKID_GP1_PLL>,
+					 <&scmi_clk CLKID_GP2_PLL>,
+					 <&scmi_clk CLKID_SYS_PLL_DIV16>,
+					 <&scmi_clk CLKID_CPU_CLK_DIV16>,
+					 <&scmi_clk CLKID_A78_CLK_DIV16>,
+					 <&scmi_clk CLKID_DSU_CLK_DIV16>,
+					 <&scmi_clk CLKID_RTC>,
+					 <&gp0 CLKID_A9_PLL>,
+					 <&hifi0 CLKID_A9_PLL>,
+					 <&hifi1 CLKID_A9_PLL>,
+					 <&mclk0 CLKID_A9_PLL_DCO>,
+					 <&mclk1 CLKID_A9_PLL_DCO>,
+					 <&hdmitx_phy 0>,
+					 <&hdmitx_phy 1>;
+				clock-names = "xtal",
+					      "fdiv2",
+					      "fdiv3",
+					      "fdiv4",
+					      "fdiv5",
+					      "fdiv7",
+					      "fdiv2p5",
+					      "sys",
+					      "gp1",
+					      "gp2",
+					      "sysplldiv16",
+					      "cpudiv16",
+					      "a78div16",
+					      "dsudiv16",
+					      "rtc",
+					      "gp0",
+					      "hifi0",
+					      "hifi1",
+					      "mclk0",
+					      "mclk1",
+					      "hdmiout2",
+					      "hdmipix";
+				/* Every other device needs these clocks before the HDMI PHY */
+				post-init-providers = <&hdmitx_phy>;
+			};
+
+			reset: reset-controller@2000 {
+				compatible = "amlogic,a9-reset", "amlogic,t7-reset";
+				reg = <0x0 0x2000 0x0 0x98>;
+				#reset-cells = <1>;
+			};
+
+			watchdog@2100 {
+				compatible = "amlogic,a9-wdt", "amlogic,t7-wdt";
+				reg = <0x0 0x2100 0x0 0x10>;
+				clocks = <&xtal>;
+			};
 
 			periphs_pinctrl: pinctrl@4000 {
 				compatible = "amlogic,pinctrl-a9";
@@ -174,6 +537,179 @@
 					#gpio-cells = <2>;
 					gpio-ranges = <&periphs_pinctrl 0 (AMLOGIC_GPIO_CC<<8) 2>;
 				};
+
+				func-eth-a-mdio {
+					eth_a_mdio_pins: group-eth-a-mdio-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_Z, 0, 1)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_Z, 1, 1)>;
+						bias-disable;
+						drive-strength-microamp = <3000>;
+					};
+				};
+
+				func-audio {
+					/* Codec clocks, and data to the codec */
+					tdm_1_a_pins: group-tdm-1-a-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_A, 0, 1)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_A, 1, 1)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_A, 2, 1)>;
+						bias-disable;
+					};
+
+					tdm_d2_a_pins: group-tdm-d2-a-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_A, 3, 1)>;
+						bias-disable;
+					};
+
+					tdm_d3_a_pins: group-tdm-d3-a-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_A, 4, 1)>;
+						bias-disable;
+					};
+
+					tdm_d5_a_pins: group-tdm-d5-a-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_A, 6, 1)>;
+						bias-disable;
+					};
+
+					/* Only for &tdm_pads: an output until its driver runs */
+					tdm_d6_a_pins: group-tdm-d6-a-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_A, 7, 1)>;
+						bias-disable;
+					};
+
+					tdm_d6_a_idle_pins: group-tdm-d6-a-idle-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_A, 7, 0)>;
+					};
+				};
+
+				func-eth-a {
+					eth_a_pins: group-eth-a-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_Z, 0, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_Z, 1, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_Z, 2, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_Z, 3, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_Z, 4, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_Z, 5, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_Z, 9, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_Z, 10, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_Z, 11, 1)>;
+						bias-disable;
+						drive-strength-microamp = <3000>;
+					};
+
+					eth_a_rgmii_pins: group-eth-a-rgmii-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_Z, 6, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_Z, 7, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_Z, 8, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_Z, 12, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_Z, 13, 1)>;
+						bias-disable;
+						drive-strength-microamp = <3000>;
+					};
+				};
+
+				func-i2c-d {
+					i2c_d_a_pins: group-i2c-d-a-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_A, 14, 3)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_A, 15, 3)>;
+						bias-disable;
+					};
+				};
+
+				func-hdmitx {
+					hdmitx_hpd_pins: group-hdmitx-hpd-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_H, 6, 1)>;
+						bias-disable;
+					};
+
+					hdmitx_ddc_pins: group-hdmitx-ddc-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_H, 4, 1)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_H, 5, 1)>;
+						bias-disable;
+					};
+				};
+
+				func-emmc {
+					emmc_pins: group-emmc-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_B, 0, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_B, 1, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_B, 2, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_B, 3, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_B, 4, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_B, 5, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_B, 6, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_B, 7, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_B, 8, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_B, 10, 1)>;
+						bias-pull-up;
+						drive-strength-microamp = <3000>;
+					};
+
+					emmc_ds_pins: group-emmc-ds-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_B, 11, 1)>;
+						bias-pull-down;
+						drive-strength-microamp = <3000>;
+					};
+
+					emmc_clk_gate_pins: group-emmc-clk-gate-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_B, 8, 0)>;
+						bias-pull-down;
+						drive-strength-microamp = <3000>;
+					};
+				};
+
+				func-sdio {
+					sdio_pins: group-sdio-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_X, 0, 1)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_X, 1, 1)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_X, 2, 1)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_X, 3, 1)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_X, 4, 1)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_X, 5, 1)>;
+						bias-pull-up;
+						drive-strength-microamp = <3000>;
+					};
+
+					sdio_clk_gate_pins: group-sdio-clk-gate-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_X, 4, 0)>;
+						bias-pull-down;
+						drive-strength-microamp = <3000>;
+					};
+				};
+
+				func-pwm-k {
+					pwm_k_pins: group-pwm-k-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_X, 15, 1)>;
+					};
+				};
+
+				func-uart-a {
+					uart_a_pins: group-uart-a-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_X, 11, 1)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_X, 12, 1)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_X, 13, 1)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_X, 14, 1)>;
+						bias-pull-up;
+					};
+				};
+
+				func-hdmirx {
+					/* SDA, SCL, hot-plug, 5 V detect */
+					hdmirx_pins: group-hdmirx-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_H, 0, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_H, 1, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_H, 2, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_H, 3, 1)>;
+					};
+				};
+
+				func-i2c-g {
+					i2c_g_m_pins: group-i2c-g-m-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_M, 0, 1)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_M, 1, 1)>;
+						bias-disable;
+					};
+				};
 			};
 
 			gpio_intc: interrupt-controller@4080 {
@@ -186,10 +722,932 @@
 					<10 11 12 13 14 15 16 17 18 19 20 21>;
 			};
 
+			/*
+			 * Lanes of the Type-C port A. Bits 8:7: USB 3.0,
+			 * DisplayPort or both; bit 6: plug flipped; bits 5:0:
+			 * their order. 0: nothing attached.
+			 */
+			u3dp_lane_mux: mux-controller@86dc {
+				compatible = "reg-mux";
+				reg = <0x0 0x86dc 0x0 0x4>;
+				#mux-control-cells = <0>;
+				mux-reg-masks = <0x0 0x1ff>;
+				idle-states = <0>;
+			};
+
+			/*
+			 * Connects one pair of lanes to a PHY:
+			 * 0: 2.5G Ethernet, 1: PCIe 2.0, 2: USB 3.0 of port B
+			 */
+			u3_lane_mux: mux-controller@86e0 {
+				compatible = "reg-mux";
+				reg = <0x0 0x86e0 0x0 0x4>;
+				#mux-control-cells = <0>;
+				mux-reg-masks = <0x0 0x3>;
+			};
+
+			gp0: clock-controller@8200 {
+				compatible = "amlogic,a9-gp0-pll";
+				reg = <0x0 0x8200 0x0 0x20>;
+				#clock-cells = <1>;
+				clocks = <&scmi_clk CLKID_GP0_PLL_OSC>;
+				clock-names = "in0";
+			};
+
+			hifi0: clock-controller@8280 {
+				compatible = "amlogic,a9-hifi0-pll";
+				reg = <0x0 0x8280 0x0 0x20>;
+				#clock-cells = <1>;
+				clocks = <&scmi_clk CLKID_HIFI_PLL_OSC>;
+				clock-names = "in0";
+				assigned-clocks = <&hifi0 CLKID_A9_PLL>;
+				assigned-clock-rates = <491520000>;
+			};
+
+			hifi1: clock-controller@82a0 {
+				compatible = "amlogic,a9-hifi1-pll";
+				reg = <0x0 0x82a0 0x0 0x18>;
+				#clock-cells = <1>;
+				clocks = <&xtal>;
+				clock-names = "in0";
+				assigned-clocks = <&hifi1 CLKID_A9_PLL>;
+				assigned-clock-rates = <451584000>;
+			};
+
+			mclk0: clock-controller@8330 {
+				compatible = "amlogic,a9-mclk0-pll";
+				reg = <0x0 0x8330 0x0 0x14>;
+				#clock-cells = <1>;
+				clocks = <&scmi_clk CLKID_MCLK_PLL_OSC>,
+					 <&scmi_clk CLKID_FCLK_50M>;
+				clock-names = "in0", "in1";
+			};
+
+			mclk1: clock-controller@8344 {
+				compatible = "amlogic,a9-mclk1-pll";
+				reg = <0x0 0x8344 0x0 0x14>;
+				#clock-cells = <1>;
+				clocks = <&scmi_clk CLKID_MCLK_PLL_OSC>,
+					 <&scmi_clk CLKID_FCLK_50M>;
+				clock-names = "in0", "in1";
+			};
+
+			hdmitx_phy: phy@8300 {
+				compatible = "amlogic,a9-hdmi-tx-phy";
+				reg = <0x0 0x8300 0x0 0x24>,
+				      <0x0 0x8500 0x0 0x20>;
+				reg-names = "pll", "phy";
+				clocks = <&xtal>;
+				resets = <&reset RESET_HDMITXPHY>;
+				#clock-cells = <1>;
+				#phy-cells = <0>;
+				status = "disabled";
+			};
+
+			pll_temp: temperature-sensor@20000 {
+				compatible = "amlogic,a9-thermal";
+				reg = <0x0 0x20000 0x0 0x50>;
+				clocks = <&clkc_periphs CLKID_SYS_TS_PLL>,
+					 <&clkc_periphs CLKID_TS>;
+				clock-names = "bus", "core";
+				assigned-clocks = <&clkc_periphs CLKID_TS>;
+				assigned-clock-rates = <500000>;
+				#thermal-sensor-cells = <0>;
+				amlogic,secure-monitor = <&sm 3>;
+			};
+
+			core_temp: temperature-sensor@22000 {
+				compatible = "amlogic,a9-thermal";
+				reg = <0x0 0x22000 0x0 0x50>;
+				clocks = <&clkc_periphs CLKID_SYS_TS_CORE>,
+					 <&clkc_periphs CLKID_TS>;
+				clock-names = "bus", "core";
+				assigned-clocks = <&clkc_periphs CLKID_TS>;
+				assigned-clock-rates = <500000>;
+				#thermal-sensor-cells = <0>;
+				amlogic,secure-monitor = <&sm 2>;
+			};
+
+			saradc: adc@26000 {
+				compatible = "amlogic,a9-saradc";
+				reg = <0x0 0x26000 0x0 0x84>;
+				interrupts = <GIC_SPI 181 IRQ_TYPE_EDGE_RISING>;
+				clocks = <&clkc_periphs CLKID_SYS_SARADC>,
+					 <&clkc_periphs CLKID_SARADC>;
+				clock-names = "core", "adc";
+				#io-channel-cells = <1>;
+				status = "disabled";
+			};
+
+			cpu_temp: temperature-sensor@28000 {
+				compatible = "amlogic,a9-thermal";
+				reg = <0x0 0x28000 0x0 0x50>;
+				clocks = <&clkc_periphs CLKID_SYS_TS_A55>,
+					 <&clkc_periphs CLKID_TS>;
+				clock-names = "bus", "core";
+				assigned-clocks = <&clkc_periphs CLKID_TS>;
+				assigned-clock-rates = <500000>;
+				#thermal-sensor-cells = <0>;
+				amlogic,secure-monitor = <&sm 1>;
+			};
+
+			dos_temp: temperature-sensor@2a000 {
+				compatible = "amlogic,a9-thermal";
+				reg = <0x0 0x2a000 0x0 0x50>;
+				clocks = <&clkc_periphs CLKID_SYS_TS_DOS>,
+					 <&clkc_periphs CLKID_TS>;
+				clock-names = "bus", "core";
+				assigned-clocks = <&clkc_periphs CLKID_TS>;
+				assigned-clock-rates = <500000>;
+				#thermal-sensor-cells = <0>;
+				amlogic,secure-monitor = <&sm 4>;
+			};
+
 			clk_msr: clock-measure@48000 {
 				compatible = "amlogic,a9-clk-measure";
 				reg = <0x0 0x48000 0x0 0x1c>;
 			};
+
+			uart_a: serial@78000 {
+				compatible = "amlogic,a9-uart",
+					     "amlogic,meson-s4-uart";
+				reg = <0x0 0x78000 0x0 0x18>;
+				interrupts = <GIC_SPI 168 IRQ_TYPE_EDGE_RISING>;
+				clocks = <&xtal>, <&clkc_periphs CLKID_SYS_UART_A>,
+					 <&xtal>;
+				clock-names = "xtal", "pclk", "baud";
+				pinctrl-0 = <&uart_a_pins>;
+				pinctrl-names = "default";
+				status = "disabled";
+			};
+
+			pwm_h: pwm@58000 {
+				compatible = "amlogic,a9-pwm";
+				reg = <0x0 0x58000 0x0 0x28>;
+				clocks = <&clkc_periphs CLKID_PWM_H>;
+				amlogic,secure-monitor = <&sm 7>;
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+
+			pwm_i: pwm@58200 {
+				compatible = "amlogic,a9-pwm";
+				reg = <0x0 0x58200 0x0 0x28>;
+				clocks = <&clkc_periphs CLKID_PWM_I>;
+				amlogic,secure-monitor = <&sm 8>;
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+
+			pwm_j: pwm@58400 {
+				compatible = "amlogic,a9-pwm";
+				reg = <0x0 0x58400 0x0 0x28>;
+				clocks = <&clkc_periphs CLKID_PWM_J>;
+				amlogic,secure-monitor = <&sm 9>;
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+
+			pwm_k: pwm@58600 {
+				compatible = "amlogic,a9-pwm";
+				reg = <0x0 0x58600 0x0 0x28>;
+				clocks = <&clkc_periphs CLKID_PWM_K>;
+				amlogic,secure-monitor = <&sm 10>;
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+
+			pwm_l: pwm@58800 {
+				compatible = "amlogic,a9-pwm";
+				reg = <0x0 0x58800 0x0 0x28>;
+				clocks = <&clkc_periphs CLKID_PWM_L>;
+				amlogic,secure-monitor = <&sm 11>;
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+
+			pwm_m: pwm@58a00 {
+				compatible = "amlogic,a9-pwm";
+				reg = <0x0 0x58a00 0x0 0x28>;
+				clocks = <&clkc_periphs CLKID_PWM_M>;
+				amlogic,secure-monitor = <&sm 12>;
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+
+			pwm_n: pwm@58c00 {
+				compatible = "amlogic,a9-pwm";
+				reg = <0x0 0x58c00 0x0 0x28>;
+				clocks = <&clkc_periphs CLKID_PWM_N>;
+				amlogic,secure-monitor = <&sm 13>;
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+
+			sd_emmc_a: mmc@88000 {
+				compatible = "amlogic,a9-mmc", "amlogic,meson-axg-mmc";
+				reg = <0x0 0x88000 0x0 0x800>;
+				interrupts = <GIC_SPI 176 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&clkc_periphs CLKID_SYS_SD_EMMC_A>,
+					 <&clkc_periphs CLKID_SD_EMMC_A>,
+					 <&scmi_clk CLKID_FCLK_DIV2>;
+				clock-names = "core", "clkin0", "clkin1";
+				assigned-clocks = <&clkc_periphs CLKID_SD_EMMC_A_SEL>;
+				assigned-clock-parents = <&xtal>;
+				resets = <&reset RESET_SD_EMMC_A>;
+				power-domains = <&pwrc PWRC_A9_SD_EMMC_A_ID>;
+				status = "disabled";
+			};
+
+			sd_emmc_b: mmc@8a000 {
+				compatible = "amlogic,a9-mmc", "amlogic,meson-axg-mmc";
+				reg = <0x0 0x8a000 0x0 0x800>;
+				interrupts = <GIC_SPI 177 IRQ_TYPE_EDGE_RISING>;
+				clocks = <&clkc_periphs CLKID_SYS_SD_EMMC_B>,
+					 <&clkc_periphs CLKID_SD_EMMC_B>,
+					 <&scmi_clk CLKID_FCLK_DIV2>;
+				clock-names = "core", "clkin0", "clkin1";
+				assigned-clocks = <&clkc_periphs CLKID_SD_EMMC_B_SEL>;
+				assigned-clock-parents = <&xtal>;
+				resets = <&reset RESET_SD_EMMC_B>;
+				power-domains = <&pwrc PWRC_A9_SD_EMMC_B_ID>;
+				status = "disabled";
+			};
+
+			sd_emmc_c: mmc@8c000 {
+				compatible = "amlogic,a9-mmc", "amlogic,meson-axg-mmc";
+				reg = <0x0 0x8c000 0x0 0x800>;
+				interrupts = <GIC_SPI 178 IRQ_TYPE_EDGE_RISING>;
+				clocks = <&clkc_periphs CLKID_SYS_SD_EMMC_C>,
+					 <&clkc_periphs CLKID_SD_EMMC_C>,
+					 <&scmi_clk CLKID_FCLK_DIV2>;
+				clock-names = "core", "clkin0", "clkin1";
+				assigned-clocks = <&clkc_periphs CLKID_SD_EMMC_C_SEL>;
+				assigned-clock-parents = <&xtal>;
+				resets = <&reset RESET_SD_EMMC_C>;
+				power-domains = <&pwrc PWRC_A9_SD_EMMC_C_ID>;
+				status = "disabled";
+			};
+
+			npu: npu@98000 {
+				compatible = "amlogic,a9-adla";
+				reg = <0x0 0x98000 0x0 0x2000>;
+				interrupts = <GIC_SPI 260 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&clkc_periphs CLKID_NNA>,
+					 <&clkc_periphs CLKID_SYS_NNA>;
+				clock-names = "core", "bus";
+				assigned-clocks = <&clkc_periphs CLKID_NNA_SEL>,
+						  <&clkc_periphs CLKID_NNA>;
+				assigned-clock-parents = <&scmi_clk CLKID_FCLK_DIV2>;
+				assigned-clock-rates = <0>, <1000000000>;
+				power-domains = <&pwrc PWRC_A9_NNA_4T_ID>;
+				sram = <&adla_sram>;
+				status = "disabled";
+			};
+
+			vdec: video-codec@320000 {
+				compatible = "amlogic,a9-vdec";
+				reg = <0x0 0x320000 0x0 0x10000>;
+				reg-names = "dos";
+				interrupts = <GIC_SPI 88 IRQ_TYPE_EDGE_RISING>;
+				interrupt-names = "vdec";
+				clocks = <&clkc_periphs CLKID_SYS_DOS>,
+					 <&clkc_periphs CLKID_HEVCF>;
+				clock-names = "dos", "vdec_hevcf";
+				resets = <&reset RESET_BRG_HEVCF_DMC_PIPEL>;
+				reset-names = "hevcf_dmc_pipl";
+				power-domains = <&pwrc PWRC_A9_DOS_HEVC_ID>;
+				status = "disabled";
+			};
+
+			tahoe: video-codec@370000 {
+				compatible = "amlogic,a9-tahoe";
+				reg = <0x0 0x370000 0x0 0x10000>;
+				interrupts = <GIC_SPI 259 IRQ_TYPE_EDGE_RISING>;
+				clocks = <&clkc_periphs CLKID_HCODEC>;
+				assigned-clocks = <&clkc_periphs CLKID_HCODEC>;
+				assigned-clock-rates = <666666666>;
+				resets = <&reset RESET_TAHOE_CORE>,
+					 <&reset RESET_TAHOE>,
+					 <&reset RESET_TAHOE_APB>,
+					 <&reset RESET_TAHOE_SYS>;
+				reset-names = "core", "axi", "apb", "sys";
+				power-domains = <&pwrc PWRC_A9_TAHOE_ID>;
+				status = "disabled";
+			};
+
+			hdmirx: hdmi-receiver@400000 {
+				compatible = "amlogic,a9-hdmirx";
+				reg = <0x0 0x400000 0x0 0x18000>;
+				interrupts = <GIC_SPI 284 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&clkc_periphs CLKID_SYS_HDMIRX_APB>,
+					 <&clkc_periphs CLKID_SYS_HDMIRX_PCLK>,
+					 <&clkc_periphs CLKID_HDMIRX_CFG>,
+					 <&clkc_periphs CLKID_HDMIRX_2M>,
+					 <&clkc_periphs CLKID_HDMIRX_5M>,
+					 <&clkc_periphs CLKID_HDMIRX_METER>,
+					 <&clkc_periphs CLKID_HDMIRX_ACR_REF>,
+					 <&clkc_periphs CLKID_HDMIRX_HDCP2X>;
+				clock-names = "apb", "pclk", "cfg", "2m", "5m",
+					      "meter", "acr-ref", "hdcp2x";
+				power-domains = <&pwrc PWRC_A9_HDMIRX_ID>;
+				resets = <&reset RESET_HDMIRX_WRAP_APB>,
+					 <&reset RESET_HDMIRX>;
+				reset-names = "apb", "core";
+				secure-monitor = <&sm>;
+				pinctrl-0 = <&hdmirx_pins>;
+				pinctrl-names = "default";
+				status = "disabled";
+
+				port {
+					hdmirx_out: endpoint {
+						remote-endpoint = <&vdin_in_hdmirx>;
+					};
+				};
+			};
+
+			hwrng: rng@440788 {
+				compatible = "amlogic,meson-s4-rng";
+				reg = <0x0 0x440788 0x0 0x0c>;
+			};
+
+			i2c_g: i2c@3a4600 {
+				compatible = "amlogic,a9-i2c";
+				reg = <0x0 0x3a4600 0x0 0x3c>;
+				interrupts = <GIC_SPI 173 IRQ_TYPE_LEVEL_HIGH>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				clocks = <&clkc_periphs CLKID_SYS_I2C_M_G>;
+				status = "disabled";
+			};
+
+			hdmitx: hdmi@300000 {
+				compatible = "amlogic,a9-hdmi-tx";
+				reg = <0x0 0x300000 0x0 0x10000>,
+				      <0x0 0x310000 0x0 0x10000>;
+				reg-names = "top", "core";
+				interrupts = <GIC_SPI 204 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&clkc_periphs CLKID_SYS_HDMITX_APB>,
+					 <&clkc_periphs CLKID_HDMITX_SYS>,
+					 <&clkc_periphs CLKID_HDMITX_PRIF>,
+					 <&clkc_periphs CLKID_HDMITX_200M>,
+					 <&clkc_periphs CLKID_HDMITX_AUD>,
+					 <&clkc_periphs CLKID_HDMITX0_PIXEL>,
+					 <&clkc_periphs CLKID_HDMITX0_FE>;
+				clock-names = "apb", "sys", "prif", "200m",
+					      "aud", "pixel", "fe";
+				assigned-clocks = <&clkc_periphs CLKID_HDMITX_SYS>,
+						  <&clkc_periphs CLKID_HDMITX_PRIF>,
+						  <&clkc_periphs CLKID_HDMITX_200M>,
+						  <&clkc_periphs CLKID_HDMITX_AUD>;
+				assigned-clock-rates = <125000000>,
+						       <200000000>,
+						       <200000000>,
+						       <200000000>;
+				resets = <&reset RESET_HDMITX_CAPB3>,
+					 <&reset RESET_HDMITX>;
+				reset-names = "apb", "core";
+				phys = <&hdmitx_phy>;
+				power-domains = <&pwrc PWRC_A9_VPU_HDMI_ID>;
+				secure-monitor = <&sm>;
+				pinctrl-0 = <&hdmitx_hpd_pins>, <&hdmitx_ddc_pins>;
+				pinctrl-names = "default";
+				#sound-dai-cells = <0>;
+				status = "disabled";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@0 {
+						reg = <0>;
+
+						hdmitx_in: endpoint {
+							remote-endpoint = <&vpu_out_hdmi>;
+						};
+					};
+
+					hdmitx_out: port@1 {
+						reg = <1>;
+					};
+				};
+			};
+
+			ethmac_a: ethernet@498000 {
+				compatible = "amlogic,meson-axg-dwmac",
+					     "snps,dwmac-4.00";
+				reg = <0x0 0x498000 0x0 0x12ec>,
+				      <0x0 0x494000 0x0 0x2c>;
+				interrupts = <GIC_SPI 75 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-names = "macirq";
+				clocks = <&clkc_periphs CLKID_SYS_ETH>,
+					 <&scmi_clk CLKID_FCLK_DIV2>,
+					 <&scmi_clk CLKID_FCLK_50M>;
+				clock-names = "stmmaceth", "clkin0", "clkin1";
+				rx-fifo-depth = <4096>;
+				tx-fifo-depth = <4096>;
+				power-domains = <&pwrc PWRC_A9_ETH_ID>;
+				status = "disabled";
+
+				ethmac_a_mdio: mdio {
+					compatible = "snps,dwmac-mdio";
+					#address-cells = <1>;
+					#size-cells = <0>;
+				};
+			};
+
+			usb2_phy_a: phy@488000 {
+				compatible = "amlogic,a9-usb2-phy";
+				reg = <0x0 0x488000 0x0 0x100>,
+				      <0x0 0x48e000 0x0 0x64>,
+				      <0x0 0x10330 0x0 0x4>;
+				reg-names = "ctrl", "phy", "trim";
+				clocks = <&clkc_periphs CLKID_SYS_U3DRD_A>,
+					 <&clkc_periphs CLKID_SYS_PERIPH>,
+					 <&xtal>;
+				clock-names = "usb", "apb", "xtal";
+				resets = <&reset RESET_U3DRD_USB2PHY>,
+					 <&reset RESET_U3DRD_COMB>,
+					 <&reset RESET_U3DRD_USB2PHY_APB>;
+				reset-names = "phy", "comb", "apb";
+				power-domains = <&pwrc PWRC_A9_U3DRD_A_ID>;
+				#phy-cells = <0>;
+				status = "disabled";
+			};
+
+			/* The first region lies inside usb2_phy_a's. */
+			usb3_phy_a: phy@488090 {
+				compatible = "amlogic,a9-usb3-phy";
+				reg = <0x0 0x488090 0x0 0x20>,
+				      <0x0 0x48a000 0x0 0x1d4>,
+				      <0x0 0x1034c 0x0 0x4>;
+				reg-names = "cfg", "ctrl", "trim";
+				clocks = <&clkc_periphs CLKID_SYS_U3DRD_A>,
+					 <&clkc_periphs CLKID_SYS_PERIPH>,
+					 <&xtal>,
+					 <&clkc_periphs CLKID_USB_250M>;
+				clock-names = "usb", "apb", "xtal", "usb_250m";
+				assigned-clocks = <&clkc_periphs CLKID_USB_250M>;
+				assigned-clock-rates = <250000000>;
+				resets = <&reset RESET_U3DRD_USB3PHY>,
+					 <&reset RESET_U3DRD_USB3PHY_APB>;
+				reset-names = "phy", "apb";
+				mux-controls = <&u3dp_lane_mux>;
+				amlogic,secure-monitor = <&sm>;
+				power-domains = <&pwrc PWRC_A9_U3DPPHY_U3_ID>;
+				#phy-cells = <0>;
+				orientation-switch;
+				status = "disabled";
+			};
+
+			usb2_phy_d: phy@4a4000 {
+				compatible = "amlogic,a9-usb2-phy";
+				reg = <0x0 0x4a4000 0x0 0x100>,
+				      <0x0 0x4a6000 0x0 0x64>,
+				      <0x0 0x10330 0x0 0x4>;
+				reg-names = "ctrl", "phy", "trim";
+				interrupts = <GIC_SPI 134 IRQ_TYPE_EDGE_RISING>;
+				clocks = <&clkc_periphs CLKID_SYS_U2DRD>,
+					 <&clkc_periphs CLKID_SYS_PERIPH>,
+					 <&xtal>;
+				clock-names = "usb", "apb", "xtal";
+				resets = <&reset RESET_U2DRD_USB2PHY>,
+					 <&reset RESET_U2DRD_COMB>,
+					 <&reset RESET_USB2DRD_PHY_APB>;
+				reset-names = "phy", "comb", "apb";
+				power-domains = <&pwrc PWRC_A9_U2DRD_ID>;
+				#phy-cells = <0>;
+				status = "disabled";
+			};
+
+			usb2_phy_c: phy@4ac000 {
+				compatible = "amlogic,a9-usb2-phy";
+				reg = <0x0 0x4ac000 0x0 0x100>,
+				      <0x0 0x4ae000 0x0 0x64>,
+				      <0x0 0x10330 0x0 0x4>;
+				reg-names = "ctrl", "phy", "trim";
+				clocks = <&clkc_periphs CLKID_SYS_U2H>,
+					 <&clkc_periphs CLKID_SYS_PERIPH>,
+					 <&xtal>,
+					 <&clkc_periphs CLKID_PP>;
+				clock-names = "usb", "apb", "xtal", "pp";
+				assigned-clocks = <&clkc_periphs CLKID_PP>;
+				assigned-clock-rates = <400000000>;
+				resets = <&reset RESET_U2H_USB2PHY>,
+					 <&reset RESET_U2H_COMB>,
+					 <&reset RESET_USB2H_PHY_APB>;
+				reset-names = "phy", "comb", "apb";
+				power-domains = <&pwrc PWRC_A9_U2H_ID>;
+				#phy-cells = <0>;
+				status = "disabled";
+			};
+
+			/*
+			 * One lane for controller B. The pins are shared with
+			 * USB 3.0 port B and HSGMII; the switch is not set here.
+			 */
+			pcie2_phy: phy@4c4000 {
+				compatible = "amlogic,a9-pcie2-phy";
+				reg = <0x0 0x4c4000 0x0 0x800>,
+				      <0x0 0x1034c 0x0 0x4>;
+				reg-names = "phy", "trim";
+				clocks = <&clkc_periphs CLKID_SYS_PCIE_PHY>,
+					 <&clkc_periphs CLKID_SYS_PERIPH>;
+				clock-names = "phy", "apb";
+				resets = <&reset RESET_U3HSG_PCIE2_PHY_APB>,
+					 <&reset RESET_U3HSG_PCIE2_PHY>,
+					 <&reset RESET_U3HSG_PCIE_PIPE>;
+				reset-names = "apb", "phy0", "pipe0";
+				power-domains = <&pwrc PWRC_A9_U3HSG_PCIE2_ID>;
+				#phy-cells = <1>;
+				status = "disabled";
+			};
+
+			/*
+			 * SerDes of ethmac_a, instead of its RGMII pins. A board
+			 * that uses it adds mux-controls for the lane switch.
+			 */
+			hsgmii_phy: phy@4c2000 {
+				compatible = "amlogic,a9-hsgmii-phy";
+				reg = <0x0 0x4c2000 0x0 0x22c>,
+				      <0x0 0x1034c 0x0 0x4>;
+				reg-names = "phy", "trim";
+				clocks = <&clkc_periphs CLKID_SYS_U3HSG>;
+				resets = <&reset RESET_HSG>,
+					 <&reset RESET_U3HSG_HSG>;
+				reset-names = "phy", "apb";
+				power-domains = <&pwrc PWRC_A9_U3HSG_HSG_ID>;
+				#phy-cells = <0>;
+				status = "disabled";
+			};
+
+			usb2_phy_b: phy@4cc000 {
+				compatible = "amlogic,a9-usb2-phy";
+				reg = <0x0 0x4cc000 0x0 0x100>,
+				      <0x0 0x4ce000 0x0 0x64>,
+				      <0x0 0x10330 0x0 0x4>;
+				reg-names = "ctrl", "phy", "trim";
+				clocks = <&clkc_periphs CLKID_SYS_U3DRD_B>,
+					 <&clkc_periphs CLKID_SYS_PERIPH>,
+					 <&xtal>,
+					 <&clkc_periphs CLKID_PP>;
+				clock-names = "usb", "apb", "xtal", "pp";
+				assigned-clocks = <&clkc_periphs CLKID_PP>;
+				assigned-clock-rates = <400000000>;
+				resets = <&reset RESET_U3PHY20>,
+					 <&reset RESET_U3DRDB_APB>,
+					 <&reset RESET_U3PHY20_APB>;
+				reset-names = "phy", "comb", "apb";
+				power-domains = <&pwrc PWRC_A9_U3DRD_B_ID>;
+				#phy-cells = <0>;
+				status = "disabled";
+			};
+
+			/* The first region lies inside usb2_phy_b's. */
+			usb3_phy_b: phy@4cc090 {
+				compatible = "amlogic,a9-usb3-phy";
+				reg = <0x0 0x4cc090 0x0 0x20>,
+				      <0x0 0x4c0000 0x0 0x1d4>,
+				      <0x0 0x1034c 0x0 0x4>;
+				reg-names = "cfg", "ctrl", "trim";
+				clocks = <&clkc_periphs CLKID_SYS_U3DRD_B>,
+					 <&clkc_periphs CLKID_SYS_PERIPH>,
+					 <&xtal>,
+					 <&clkc_periphs CLKID_PP>,
+					 <&clkc_periphs CLKID_USB_250M>;
+				clock-names = "usb", "apb", "xtal", "pp", "usb_250m";
+				assigned-clocks = <&clkc_periphs CLKID_PP>,
+						  <&clkc_periphs CLKID_USB_250M>;
+				assigned-clock-rates = <400000000>, <250000000>;
+				resets = <&reset RESET_U3PHY30>,
+					 <&reset RESET_U3PHY30_APB>;
+				reset-names = "phy", "apb";
+				mux-controls = <&u3_lane_mux>;
+				amlogic,secure-monitor = <&sm>;
+				power-domains = <&pwrc PWRC_A9_U3HSG_U3_ID>;
+				#phy-cells = <0>;
+				status = "disabled";
+			};
+
+			/* Two lanes: x2 for controller A, or x1 for A and for B */
+			pcie3_phy: phy@4d4000 {
+				compatible = "amlogic,a9-pcie3-phy";
+				reg = <0x0 0x4d4000 0x0 0x2000>,
+				      <0x0 0x1034c 0x0 0x4>;
+				reg-names = "phy", "trim";
+				clocks = <&clkc_periphs CLKID_SYS_PCIE_PHY>,
+					 <&clkc_periphs CLKID_SYS_PERIPH>;
+				clock-names = "phy", "apb";
+				resets = <&reset RESET_PCIEA_PHY_APB>,
+					 <&reset RESET_PCIEA_PHY>,
+					 <&reset RESET_PCIEA_PIPE>,
+					 <&reset RESET_PCIEB_PHY>,
+					 <&reset RESET_PCIEB_PIPE>;
+				reset-names = "apb", "phy0", "pipe0",
+					      "phy1", "pipe1";
+				power-domains = <&pwrc PWRC_A9_PCIE3PHY_ID>;
+				#phy-cells = <1>;
+				status = "disabled";
+			};
+
+			/* RGMII and RMII only, up to 1 Gbit/s */
+			ethmac_b: ethernet@4e8000 {
+				compatible = "amlogic,meson-axg-dwmac",
+					     "snps,dwmac-4.00";
+				reg = <0x0 0x4e8000 0x0 0x12ec>,
+				      <0x0 0x4e4000 0x0 0x2c>;
+				interrupts = <GIC_SPI 190 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-names = "macirq";
+				clocks = <&clkc_periphs CLKID_SYS_ETH_1G_MAC>,
+					 <&scmi_clk CLKID_FCLK_DIV2>,
+					 <&scmi_clk CLKID_FCLK_50M>;
+				clock-names = "stmmaceth", "clkin0", "clkin1";
+				rx-fifo-depth = <4096>;
+				tx-fifo-depth = <4096>;
+				power-domains = <&pwrc PWRC_A9_ETH_1G_ID>;
+				status = "disabled";
+
+				ethmac_b_mdio: mdio {
+					compatible = "snps,dwmac-mdio";
+					#address-cells = <1>;
+					#size-cells = <0>;
+				};
+			};
+		};
+
+		isp: isp@ff540000 {
+			compatible = "amlogic,a9-isp";
+			reg = <0x0 0xff540000 0x0 0x17780>,
+			      <0x0 0xff566000 0x0 0x520>;
+			reg-names = "isp", "disp";
+			interrupts = <GIC_SPI 382 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 371 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 372 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 373 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 379 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "fe_rst", "fe_done", "be_done",
+					  "opp_done", "intf";
+			power-domains = <&pwrc PWRC_A9_ISP_ID>,
+					<&pwrc PWRC_A9_OPP_ID>;
+			power-domain-names = "isp", "opp";
+			clocks = <&clkc_periphs CLKID_VAPB>,
+				 <&clkc_periphs CLKID_SYS_MIPI_ISP>,
+				 <&clkc_periphs CLKID_ISP>,
+				 <&clkc_periphs CLKID_DEWARPA>;
+			clock-names = "vapb", "pclk", "isp", "dewarp";
+			/* The adapters set the same rate for the ISP clock */
+			assigned-clocks = <&clkc_periphs CLKID_ISP>,
+					  <&clkc_periphs CLKID_DEWARPA>;
+			assigned-clock-rates = <400000000>, <800000000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+
+			isp_a: camera@0 {
+				reg = <0>;
+
+				port {
+					isp_a_in: endpoint {
+						remote-endpoint = <&adap_a_out>;
+					};
+				};
+			};
+
+			isp_c: camera@2 {
+				reg = <2>;
+
+				port {
+					isp_c_in: endpoint {
+						remote-endpoint = <&adap_c_out>;
+					};
+				};
+			};
+		};
+
+		csi_a: csi@ff558000 {
+			compatible = "amlogic,a9-mipi-csi2";
+			reg = <0x0 0xff558000 0x0 0x68>,
+			      <0x0 0xff559000 0x0 0x300>,
+			      <0x0 0xff55a000 0x0 0x100>;
+			reg-names = "aphy", "dphy", "host";
+			power-domains = <&pwrc PWRC_A9_ISP_ID>;
+			clocks = <&clkc_periphs CLKID_VAPB>,
+				 <&clkc_periphs CLKID_ISP>,
+				 <&clkc_periphs CLKID_CSI_PHY>;
+			clock-names = "vapb", "isp0", "phy0";
+			assigned-clocks = <&clkc_periphs CLKID_CSI_PHY>;
+			assigned-clock-rates = <200000000>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				csi_a_in_port: port@0 {
+					reg = <0>;
+				};
+
+				port@1 {
+					reg = <1>;
+
+					csi_a_out: endpoint {
+						remote-endpoint = <&adap_a_in>;
+					};
+				};
+			};
+		};
+
+		adap_a: adap@ff55b000 {
+			compatible = "amlogic,a9-mipi-adapter";
+			reg = <0x0 0xff55b000 0x0 0xe4>;
+			reg-names = "fd";
+			power-domains = <&pwrc PWRC_A9_ISP_ID>;
+			clocks = <&clkc_periphs CLKID_VAPB>,
+				 <&clkc_periphs CLKID_ISP>;
+			clock-names = "vapb", "isp0";
+			assigned-clocks = <&clkc_periphs CLKID_ISP>;
+			assigned-clock-rates = <400000000>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					adap_a_in: endpoint {
+						remote-endpoint = <&csi_a_out>;
+					};
+				};
+
+				adap_a_out_port: port@1 {
+					reg = <1>;
+
+					adap_a_out: endpoint {
+						remote-endpoint = <&isp_a_in>;
+					};
+				};
+			};
+		};
+
+		csi_c: csi@ff55c000 {
+			compatible = "amlogic,a9-mipi-csi2";
+			reg = <0x0 0xff55c000 0x0 0x68>,
+			      <0x0 0xff55d000 0x0 0x300>,
+			      <0x0 0xff55e000 0x0 0x100>;
+			reg-names = "aphy", "dphy", "host";
+			power-domains = <&pwrc PWRC_A9_ISP_ID>;
+			clocks = <&clkc_periphs CLKID_VAPB>,
+				 <&clkc_periphs CLKID_ISP>,
+				 <&clkc_periphs CLKID_CSI_PHY>;
+			clock-names = "vapb", "isp0", "phy0";
+			assigned-clocks = <&clkc_periphs CLKID_CSI_PHY>;
+			assigned-clock-rates = <200000000>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				csi_c_in_port: port@0 {
+					reg = <0>;
+				};
+
+				port@1 {
+					reg = <1>;
+
+					csi_c_out: endpoint {
+						remote-endpoint = <&adap_c_in>;
+					};
+				};
+			};
+		};
+
+		adap_c: adap@ff55f000 {
+			compatible = "amlogic,a9-mipi-adapter";
+			reg = <0x0 0xff55f000 0x0 0xe4>;
+			reg-names = "fd";
+			power-domains = <&pwrc PWRC_A9_ISP_ID>;
+			clocks = <&clkc_periphs CLKID_VAPB>,
+				 <&clkc_periphs CLKID_ISP>;
+			clock-names = "vapb", "isp0";
+			assigned-clocks = <&clkc_periphs CLKID_ISP>;
+			assigned-clock-rates = <400000000>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					adap_c_in: endpoint {
+						remote-endpoint = <&csi_c_out>;
+					};
+				};
+
+				adap_c_out_port: port@1 {
+					reg = <1>;
+
+					adap_c_out: endpoint {
+						remote-endpoint = <&isp_c_in>;
+					};
+				};
+			};
+		};
+
+		vpu: display-controller@ff500000 {
+			compatible = "amlogic,a9-vpu";
+			reg = <0x0 0xff500000 0x0 0x40000>;
+			reg-names = "vpu";
+			interrupts = <GIC_SPI 197 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&clkc_periphs CLKID_VPU>,
+				 <&clkc_periphs CLKID_VAPB>,
+				 <&clkc_periphs CLKID_SYS_VPU_INTR>,
+				 <&clkc_periphs CLKID_VCLK0>,
+				 <&clkc_periphs CLKID_ENCODER0>;
+			clock-names = "vpu", "vapb", "intr", "vclk", "enc";
+			/*
+			 * VPU and VAPB each have a second source that is not used.
+			 * The pixel clock comes from the HDMI PLL, undivided.
+			 * The VPU rate is rounded up, as its divider rounds down.
+			 */
+			assigned-clocks = <&clkc_periphs CLKID_VPU_0_SEL>,
+					  <&clkc_periphs CLKID_VPU_0>,
+					  <&clkc_periphs CLKID_VPU>,
+					  <&clkc_periphs CLKID_VAPB_0_SEL>,
+					  <&clkc_periphs CLKID_VAPB_0>,
+					  <&clkc_periphs CLKID_VAPB>,
+					  <&clkc_periphs CLKID_VID_PLL_VCLK>,
+					  <&clkc_periphs CLKID_VCLK0_SEL>,
+					  <&clkc_periphs CLKID_ENCODER0_SEL>,
+					  <&clkc_periphs CLKID_HDMITX0_PIXEL_SEL>,
+					  <&clkc_periphs CLKID_HDMITX0_FE_SEL>;
+			assigned-clock-parents = <&scmi_clk CLKID_FCLK_DIV3>,
+						 <0>,
+						 <&clkc_periphs CLKID_VPU_0>,
+						 <&scmi_clk CLKID_FCLK_DIV4>,
+						 <0>,
+						 <&clkc_periphs CLKID_VAPB_0>,
+						 <&hdmitx_phy 1>,
+						 <&clkc_periphs CLKID_VID_PLL_VCLK>,
+						 <&clkc_periphs CLKID_VCLK0_DIV1_EN>,
+						 <&clkc_periphs CLKID_VCLK0_DIV1_EN>,
+						 <&clkc_periphs CLKID_VCLK0_DIV1_EN>;
+			assigned-clock-rates = <0>, <666666667>, <0>,
+					       <0>, <250000000>;
+			power-domains = <&pwrc PWRC_A9_VPU_HDMI_ID>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+
+			/* HDMI output */
+			port@1 {
+				reg = <1>;
+
+				vpu_out_hdmi: endpoint {
+					remote-endpoint = <&hdmitx_in>;
+				};
+			};
+
+			/* Captures the HDMI input. Its registers are the display's. */
+			video-capture {
+				compatible = "amlogic,a9-vdin";
+				interrupts = <GIC_SPI 210 IRQ_TYPE_EDGE_RISING>;
+				clocks = <&clkc_periphs CLKID_VPU>,
+					 <&clkc_periphs CLKID_VAPB>;
+				clock-names = "vpu", "vapb";
+
+				port {
+					vdin_in_hdmirx: endpoint {
+						remote-endpoint = <&hdmirx_out>;
+					};
+				};
+			};
+		};
+
+		ge2d: ge2d@ff560000 {
+			compatible = "amlogic,a9-ge2d";
+			reg = <0x0 0xff560000 0x0 0x400>;
+			interrupts = <GIC_SPI 217 IRQ_TYPE_EDGE_RISING>;
+			clocks = <&clkc_periphs CLKID_GE2D>,
+				 <&clkc_periphs CLKID_SYS_GE2D>,
+				 <&clkc_periphs CLKID_VGE>;
+			clock-names = "core", "bus", "arb";
+			/* VAPB as the display sets it, for boards without one */
+			assigned-clocks = <&clkc_periphs CLKID_VAPB_0_SEL>,
+					  <&clkc_periphs CLKID_VAPB_0>,
+					  <&clkc_periphs CLKID_VAPB>,
+					  <&clkc_periphs CLKID_VGE>;
+			assigned-clock-parents = <&scmi_clk CLKID_FCLK_DIV4>,
+						 <0>,
+						 <&clkc_periphs CLKID_VAPB_0>;
+			assigned-clock-rates = <0>, <250000000>, <0>, <800000000>;
+			resets = <&reset RESET_GE2D>;
+			power-domains = <&pwrc PWRC_A9_GE2D_ID>;
+			status = "disabled";
 		};
 
 		gic: interrupt-controller@ff800000 {
@@ -208,6 +1666,28 @@
 			#address-cells = <2>;
 			#size-cells = <2>;
 			ranges = <0x0 0x0 0x0 0xffa00000 0x0 0x100000>;
+
+			clkc_ao: clock-controller@0 {
+				compatible = "amlogic,a9-aoclkc";
+				reg = <0x0 0x0 0x0 0x58>;
+				#clock-cells = <1>;
+				clocks = <&xtal>,
+					 <&scmi_clk CLKID_FCLK_DIV3>,
+					 <&scmi_clk CLKID_FCLK_DIV4>,
+					 <&scmi_clk CLKID_FCLK_DIV5>,
+					 <&scmi_clk CLKID_SYS_CLK>;
+				clock-names = "xtal",
+					      "fdiv3",
+					      "fdiv4",
+					      "fdiv5",
+					      "sys";
+			};
+
+			reset_ao: reset-controller@2000 {
+				compatible = "amlogic,a9-ao-reset";
+				reg = <0x0 0x2000 0x0 0xc>;
+				#reset-cells = <1>;
+			};
 
 			aobus_pinctrl: pinctrl@4000 {
 				compatible = "amlogic,pinctrl-a9";
@@ -246,6 +1726,68 @@
 					#gpio-cells = <2>;
 					gpio-ranges = <&aobus_pinctrl 0 (AMLOGIC_GPIO_TEST_N<<8) 1>;
 				};
+
+				func-i2c-a {
+					i2c_a_d_pins: group-i2c-a-d-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_D, 6, 1)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_D, 7, 1)>;
+						bias-disable;
+					};
+				};
+
+				func-pwm-e {
+					pwm_e_pins: group-pwm-e-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_AO, 4, 1)>;
+					};
+				};
+
+				func-pwm-g {
+					pwm_g_d_pins: group-pwm-g-d-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_D, 11, 3)>;
+						bias-disable;
+					};
+				};
+
+				func-sdcard {
+					sdcard_pins: group-sdcard-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_C, 0, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_C, 1, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_C, 2, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_C, 3, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_C, 4, 1)>,
+						 <AML_PINMUX(AMLOGIC_GPIO_C, 5, 1)>;
+						bias-pull-up;
+						drive-strength-microamp = <4000>;
+					};
+
+					sdcard_clk_gate_pins: group-sdcard-clk-gate-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_C, 4, 0)>;
+						bias-pull-down;
+						drive-strength-microamp = <4000>;
+					};
+
+					/* For a card without power: nothing may feed it */
+					sdcard_sleep_pins: group-sdcard-sleep-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_C, 4, 0)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_C, 5, 0)>;
+						bias-disable;
+						output-low;
+					};
+
+					sdcard_sleep_dat_pins: group-sdcard-sleep-dat-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_C, 0, 0)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_C, 1, 0)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_C, 2, 0)>,
+							 <AML_PINMUX(AMLOGIC_GPIO_C, 3, 0)>;
+						bias-pull-down;
+					};
+				};
+
+				func-spdif-out {
+					spdif_out_a_d_pins: group-spdif-out-a-d-pins {
+						pinmux = <AML_PINMUX(AMLOGIC_GPIO_D, 13, 2)>;
+					};
+				};
 			};
 
 			gpio_ao_intc: interrupt-controller@4080 {
@@ -259,6 +1801,117 @@
 					394 395 396 397 398 399 400 401 402 403>;
 			};
 
+			rtc: rtc@8000 {
+				compatible = "amlogic,a9-rtc", "amlogic,a4-rtc";
+				reg = <0x0 0x8000 0x0 0x38>;
+				interrupts = <GIC_SPI 404 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&xtal>, <&clkc_ao CLKID_AO_SYS_RTC_DIG>;
+				clock-names = "osc", "sys";
+			};
+
+			i2c_a: i2c@e000 {
+				compatible = "amlogic,a9-i2c";
+				reg = <0x0 0xe000 0x0 0x3c>;
+				interrupts = <GIC_SPI 408 IRQ_TYPE_LEVEL_HIGH>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				clocks = <&clkc_ao CLKID_AO_SYS_I2C_A>;
+				status = "disabled";
+			};
+
+			i2c_b: i2c@e100 {
+				compatible = "amlogic,a9-i2c";
+				reg = <0x0 0xe100 0x0 0x3c>;
+				interrupts = <GIC_SPI 409 IRQ_TYPE_LEVEL_HIGH>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				clocks = <&clkc_ao CLKID_AO_SYS_I2C_B>;
+				status = "disabled";
+			};
+
+			i2c_c: i2c@e200 {
+				compatible = "amlogic,a9-i2c";
+				reg = <0x0 0xe200 0x0 0x3c>;
+				interrupts = <GIC_SPI 410 IRQ_TYPE_LEVEL_HIGH>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				clocks = <&clkc_ao CLKID_AO_SYS_I2C_C>;
+				status = "disabled";
+			};
+
+			i2c_d: i2c@e300 {
+				compatible = "amlogic,a9-i2c";
+				reg = <0x0 0xe300 0x0 0x3c>;
+				interrupts = <GIC_SPI 411 IRQ_TYPE_LEVEL_HIGH>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				clocks = <&clkc_ao CLKID_AO_SYS_I2C_D>;
+				status = "disabled";
+			};
+
+			pwm_a: pwm@10000 {
+				compatible = "amlogic,a9-pwm";
+				reg = <0x0 0x10000 0x0 0x28>;
+				clocks = <&clkc_ao CLKID_AO_PWM_A>;
+				amlogic,secure-monitor = <&sm 0>;
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+
+			pwm_b: pwm@10200 {
+				compatible = "amlogic,a9-pwm";
+				reg = <0x0 0x10200 0x0 0x28>;
+				clocks = <&clkc_ao CLKID_AO_PWM_B>;
+				amlogic,secure-monitor = <&sm 1>;
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+
+			pwm_c: pwm@10400 {
+				compatible = "amlogic,a9-pwm";
+				reg = <0x0 0x10400 0x0 0x28>;
+				clocks = <&clkc_ao CLKID_AO_PWM_C>;
+				amlogic,secure-monitor = <&sm 2>;
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+
+			pwm_d: pwm@10600 {
+				compatible = "amlogic,a9-pwm";
+				reg = <0x0 0x10600 0x0 0x28>;
+				clocks = <&clkc_ao CLKID_AO_PWM_D>;
+				amlogic,secure-monitor = <&sm 3>;
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+
+			pwm_e: pwm@10800 {
+				compatible = "amlogic,a9-pwm";
+				reg = <0x0 0x10800 0x0 0x28>;
+				clocks = <&clkc_ao CLKID_AO_PWM_E>;
+				amlogic,secure-monitor = <&sm 4>;
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+
+			pwm_f: pwm@10a00 {
+				compatible = "amlogic,a9-pwm";
+				reg = <0x0 0x10a00 0x0 0x28>;
+				clocks = <&clkc_ao CLKID_AO_PWM_F>;
+				amlogic,secure-monitor = <&sm 5>;
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+
+			pwm_g: pwm@10c00 {
+				compatible = "amlogic,a9-pwm";
+				reg = <0x0 0x10c00 0x0 0x28>;
+				clocks = <&clkc_ao CLKID_AO_PWM_G>;
+				amlogic,secure-monitor = <&sm 6>;
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+
 			uart_b: serial@1e000 {
 				compatible = "amlogic,a9-uart",
 					     "amlogic,meson-s4-uart";
@@ -267,6 +1920,432 @@
 				clocks = <&xtal>, <&xtal>, <&xtal>;
 				clock-names = "xtal", "pclk", "baud";
 				status = "disabled";
+			};
+
+			audio: bus@e0000 {
+				compatible = "simple-bus";
+				reg = <0x0 0xe0000 0x0 0x2000>;
+				#address-cells = <2>;
+				#size-cells = <2>;
+				ranges = <0x0 0x0 0x0 0xe0000 0x0 0x2000>;
+
+				clkc_audio: clock-controller@0 {
+					compatible = "amlogic,a9-audio-clkc";
+					reg = <0x0 0x0 0x0 0xf4>,
+					      <0x0 0xe80 0x0 0x10>;
+					#clock-cells = <1>;
+					#reset-cells = <1>;
+					clocks = <&clkc_periphs CLKID_SYS_AUDIO>,
+						 <&clkc_audio_ao CLKID_AUD_AO_IRQFIFOCNT2>,
+						 <&xtal>,
+						 <&scmi_clk CLKID_FCLK_DIV3>,
+						 <&scmi_clk CLKID_FCLK_DIV4>,
+						 <&scmi_clk CLKID_FCLK_DIV5>,
+						 <&scmi_clk CLKID_RTC>,
+						 <&hifi0 CLKID_A9_PLL>,
+						 <&hifi1 CLKID_A9_PLL>;
+					clock-names = "pclk",
+						      "regs",
+						      "xtal",
+						      "fdiv3",
+						      "fdiv4",
+						      "fdiv5",
+						      "rtc",
+						      "hifi0",
+						      "hifi1";
+					resets = <&reset RESET_AUDIO>;
+					power-domains = <&pwrc PWRC_A9_AUDIO_ID>;
+				};
+
+				toddr_a: audio-controller@100 {
+					compatible = "amlogic,a9-toddr";
+					reg = <0x0 0x100 0x0 0x34>;
+					#sound-dai-cells = <0>;
+					sound-name-prefix = "TODDR_A";
+					interrupts = <GIC_SPI 264 IRQ_TYPE_EDGE_RISING>;
+					clocks = <&clkc_audio CLKID_AUD_TODDR_A>;
+					resets = <&arb AXG_ARB_TODDR_A>,
+						 <&clkc_audio A9_AUD_RESET_TODDR_A>;
+					reset-names = "arb", "rst";
+					amlogic,fifo-depth = <1024>;
+					status = "disabled";
+				};
+
+				toddr_b: audio-controller@140 {
+					compatible = "amlogic,a9-toddr";
+					reg = <0x0 0x140 0x0 0x34>;
+					#sound-dai-cells = <0>;
+					sound-name-prefix = "TODDR_B";
+					interrupts = <GIC_SPI 265 IRQ_TYPE_EDGE_RISING>;
+					clocks = <&clkc_audio CLKID_AUD_TODDR_B>;
+					resets = <&arb AXG_ARB_TODDR_B>,
+						 <&clkc_audio A9_AUD_RESET_TODDR_B>;
+					reset-names = "arb", "rst";
+					amlogic,fifo-depth = <1024>;
+					status = "disabled";
+				};
+
+				toddr_c: audio-controller@180 {
+					compatible = "amlogic,a9-toddr";
+					reg = <0x0 0x180 0x0 0x34>;
+					#sound-dai-cells = <0>;
+					sound-name-prefix = "TODDR_C";
+					interrupts = <GIC_SPI 266 IRQ_TYPE_EDGE_RISING>;
+					clocks = <&clkc_audio CLKID_AUD_TODDR_C>;
+					resets = <&arb AXG_ARB_TODDR_C>,
+						 <&clkc_audio A9_AUD_RESET_TODDR_C>;
+					reset-names = "arb", "rst";
+					amlogic,fifo-depth = <1024>;
+					status = "disabled";
+				};
+
+				frddr_a: audio-controller@1c0 {
+					compatible = "amlogic,a9-frddr",
+						     "amlogic,sm1-frddr",
+						     "amlogic,axg-frddr";
+					reg = <0x0 0x1c0 0x0 0x34>;
+					#sound-dai-cells = <0>;
+					sound-name-prefix = "FRDDR_A";
+					interrupts = <GIC_SPI 268 IRQ_TYPE_EDGE_RISING>;
+					clocks = <&clkc_audio CLKID_AUD_FRDDR_A>;
+					resets = <&arb AXG_ARB_FRDDR_A>,
+						 <&clkc_audio A9_AUD_RESET_FRDDR_A>;
+					reset-names = "arb", "rst";
+					amlogic,fifo-depth = <1024>;
+					status = "disabled";
+				};
+
+				frddr_b: audio-controller@200 {
+					compatible = "amlogic,a9-frddr",
+						     "amlogic,sm1-frddr",
+						     "amlogic,axg-frddr";
+					reg = <0x0 0x200 0x0 0x34>;
+					#sound-dai-cells = <0>;
+					sound-name-prefix = "FRDDR_B";
+					interrupts = <GIC_SPI 269 IRQ_TYPE_EDGE_RISING>;
+					clocks = <&clkc_audio CLKID_AUD_FRDDR_B>;
+					resets = <&arb AXG_ARB_FRDDR_B>,
+						 <&clkc_audio A9_AUD_RESET_FRDDR_B>;
+					reset-names = "arb", "rst";
+					amlogic,fifo-depth = <1024>;
+					status = "disabled";
+				};
+
+				frddr_c: audio-controller@240 {
+					compatible = "amlogic,a9-frddr",
+						     "amlogic,sm1-frddr",
+						     "amlogic,axg-frddr";
+					reg = <0x0 0x240 0x0 0x34>;
+					#sound-dai-cells = <0>;
+					sound-name-prefix = "FRDDR_C";
+					interrupts = <GIC_SPI 270 IRQ_TYPE_EDGE_RISING>;
+					clocks = <&clkc_audio CLKID_AUD_FRDDR_C>;
+					resets = <&arb AXG_ARB_FRDDR_C>,
+						 <&clkc_audio A9_AUD_RESET_FRDDR_C>;
+					reset-names = "arb", "rst";
+					amlogic,fifo-depth = <1024>;
+					status = "disabled";
+				};
+
+				arb: reset-controller@280 {
+					compatible = "amlogic,meson-sm1-audio-arb";
+					reg = <0x0 0x280 0x0 0x4>;
+					#reset-cells = <1>;
+					clocks = <&clkc_audio_ao CLKID_AUD_AO_DDR_ARB>;
+				};
+
+				tdmin_a: audio-controller@300 {
+					compatible = "amlogic,a9-tdmin";
+					reg = <0x0 0x300 0x0 0x30>;
+					sound-name-prefix = "TDMIN_A";
+					clocks = <&clkc_audio CLKID_AUD_TDMIN_A>,
+						 <&clkc_audio CLKID_AUD_TDMIN_A_SCLK>,
+						 <&clkc_audio CLKID_AUD_TDMIN_A_SCLK_SEL>,
+						 <&clkc_audio CLKID_AUD_TDMIN_A_LRCLK>,
+						 <&clkc_audio CLKID_AUD_TDMIN_A_LRCLK>;
+					clock-names = "pclk", "sclk", "sclk_sel",
+						      "lrclk", "lrclk_sel";
+					resets = <&clkc_audio A9_AUD_RESET_TDMIN_A>;
+					status = "disabled";
+				};
+
+				tdmin_b: audio-controller@340 {
+					compatible = "amlogic,a9-tdmin";
+					reg = <0x0 0x340 0x0 0x30>;
+					sound-name-prefix = "TDMIN_B";
+					clocks = <&clkc_audio CLKID_AUD_TDMIN_B>,
+						 <&clkc_audio CLKID_AUD_TDMIN_B_SCLK>,
+						 <&clkc_audio CLKID_AUD_TDMIN_B_SCLK_SEL>,
+						 <&clkc_audio CLKID_AUD_TDMIN_B_LRCLK>,
+						 <&clkc_audio CLKID_AUD_TDMIN_B_LRCLK>;
+					clock-names = "pclk", "sclk", "sclk_sel",
+						      "lrclk", "lrclk_sel";
+					resets = <&clkc_audio A9_AUD_RESET_TDMIN_B>;
+					status = "disabled";
+				};
+
+				tdmin_c: audio-controller@380 {
+					compatible = "amlogic,a9-tdmin";
+					reg = <0x0 0x380 0x0 0x30>;
+					sound-name-prefix = "TDMIN_C";
+					clocks = <&clkc_audio CLKID_AUD_TDMIN_C>,
+						 <&clkc_audio CLKID_AUD_TDMIN_C_SCLK>,
+						 <&clkc_audio CLKID_AUD_TDMIN_C_SCLK_SEL>,
+						 <&clkc_audio CLKID_AUD_TDMIN_C_LRCLK>,
+						 <&clkc_audio CLKID_AUD_TDMIN_C_LRCLK>;
+					clock-names = "pclk", "sclk", "sclk_sel",
+						      "lrclk", "lrclk_sel";
+					resets = <&clkc_audio A9_AUD_RESET_TDMIN_C>;
+					status = "disabled";
+				};
+
+				spdifout_a: audio-controller@480 {
+					compatible = "amlogic,a9-spdifout";
+					reg = <0x0 0x480 0x0 0x60>;
+					#sound-dai-cells = <0>;
+					sound-name-prefix = "SPDIFOUT_A";
+					clocks = <&clkc_audio CLKID_AUD_SPDIFOUT_A>,
+						 <&clkc_audio CLKID_AUD_SPDIFOUT_A_CLK>;
+					clock-names = "pclk", "mclk";
+					resets = <&clkc_audio A9_AUD_RESET_SPDIFOUT>;
+					status = "disabled";
+				};
+
+				tdmout_a: audio-controller@500 {
+					compatible = "amlogic,a9-tdmout";
+					reg = <0x0 0x500 0x0 0x40>;
+					sound-name-prefix = "TDMOUT_A";
+					clocks = <&clkc_audio CLKID_AUD_TDMOUT_A>,
+						 <&clkc_audio CLKID_AUD_TDMOUT_A_SCLK>,
+						 <&clkc_audio CLKID_AUD_TDMOUT_A_SCLK_SEL>,
+						 <&clkc_audio CLKID_AUD_TDMOUT_A_LRCLK>,
+						 <&clkc_audio CLKID_AUD_TDMOUT_A_LRCLK>;
+					clock-names = "pclk", "sclk", "sclk_sel",
+						      "lrclk", "lrclk_sel";
+					resets = <&clkc_audio A9_AUD_RESET_TDMOUT_A>;
+					status = "disabled";
+				};
+
+				tdmout_b: audio-controller@540 {
+					compatible = "amlogic,a9-tdmout";
+					reg = <0x0 0x540 0x0 0x40>;
+					sound-name-prefix = "TDMOUT_B";
+					clocks = <&clkc_audio CLKID_AUD_TDMOUT_B>,
+						 <&clkc_audio CLKID_AUD_TDMOUT_B_SCLK>,
+						 <&clkc_audio CLKID_AUD_TDMOUT_B_SCLK_SEL>,
+						 <&clkc_audio CLKID_AUD_TDMOUT_B_LRCLK>,
+						 <&clkc_audio CLKID_AUD_TDMOUT_B_LRCLK>;
+					clock-names = "pclk", "sclk", "sclk_sel",
+						      "lrclk", "lrclk_sel";
+					resets = <&clkc_audio A9_AUD_RESET_TDMOUT_B>;
+					status = "disabled";
+				};
+
+				tdmout_c: audio-controller@580 {
+					compatible = "amlogic,a9-tdmout";
+					reg = <0x0 0x580 0x0 0x40>;
+					sound-name-prefix = "TDMOUT_C";
+					clocks = <&clkc_audio CLKID_AUD_TDMOUT_C>,
+						 <&clkc_audio CLKID_AUD_TDMOUT_C_SCLK>,
+						 <&clkc_audio CLKID_AUD_TDMOUT_C_SCLK_SEL>,
+						 <&clkc_audio CLKID_AUD_TDMOUT_C_LRCLK>,
+						 <&clkc_audio CLKID_AUD_TDMOUT_C_LRCLK>;
+					clock-names = "pclk", "sclk", "sclk_sel",
+						      "lrclk", "lrclk_sel";
+					resets = <&clkc_audio A9_AUD_RESET_TDMOUT_C>;
+					status = "disabled";
+				};
+
+				spdifout_b: audio-controller@680 {
+					compatible = "amlogic,a9-spdifout";
+					reg = <0x0 0x680 0x0 0x60>;
+					#sound-dai-cells = <0>;
+					sound-name-prefix = "SPDIFOUT_B";
+					clocks = <&clkc_audio CLKID_AUD_SPDIFOUT_B>,
+						 <&clkc_audio CLKID_AUD_SPDIFOUT_B_CLK>;
+					clock-names = "pclk", "mclk";
+					resets = <&clkc_audio A9_AUD_RESET_SPDIFOUT_B>;
+					status = "disabled";
+				};
+
+				/* TDM output to the HDMI transmitter */
+				tohdmitx: audio-controller@75c {
+					compatible = "amlogic,a9-tohdmitx";
+					reg = <0x0 0x75c 0x0 0x4>;
+					#sound-dai-cells = <1>;
+					sound-name-prefix = "TOHDMITX";
+					clocks = <&clkc_audio_ao CLKID_AUD_AO_IRQFIFOCNT2>;
+					status = "disabled";
+				};
+
+				toddr_d: audio-controller@840 {
+					compatible = "amlogic,a9-toddr";
+					reg = <0x0 0x840 0x0 0x34>;
+					#sound-dai-cells = <0>;
+					sound-name-prefix = "TODDR_D";
+					interrupts = <GIC_SPI 277 IRQ_TYPE_EDGE_RISING>;
+					clocks = <&clkc_audio CLKID_AUD_TODDR_D>;
+					resets = <&arb AXG_ARB_TODDR_D>,
+						 <&clkc_audio A9_AUD_RESET_TODDR_D>;
+					reset-names = "arb", "rst";
+					amlogic,fifo-depth = <1024>;
+					status = "disabled";
+				};
+
+				frddr_d: audio-controller@880 {
+					compatible = "amlogic,a9-frddr",
+						     "amlogic,sm1-frddr",
+						     "amlogic,axg-frddr";
+					reg = <0x0 0x880 0x0 0x34>;
+					#sound-dai-cells = <0>;
+					sound-name-prefix = "FRDDR_D";
+					interrupts = <GIC_SPI 278 IRQ_TYPE_EDGE_RISING>;
+					clocks = <&clkc_audio CLKID_AUD_FRDDR_D>;
+					resets = <&arb AXG_ARB_FRDDR_D>,
+						 <&clkc_audio A9_AUD_RESET_FRDDR_D>;
+					reset-names = "arb", "rst";
+					amlogic,fifo-depth = <1024>;
+					status = "disabled";
+				};
+
+				/* No pin state here may be called "default" */
+				tdm_pads: audio-pads@e40 {
+					compatible = "amlogic,a9-tdm-pads";
+					reg = <0x0 0xe40 0x0 0x40>;
+					clocks = <&clkc_audio CLKID_AUD_TDMIN_A>;
+					status = "disabled";
+				};
+
+				clkc_audio_ao: clock-controller@1000 {
+					compatible = "amlogic,a9-audio-ao-clkc";
+					reg = <0x0 0x1000 0x0 0x68>;
+					#clock-cells = <1>;
+					#reset-cells = <1>;
+					clocks = <&clkc_periphs CLKID_SYS_AUDIO>,
+						 <&xtal>,
+						 <&scmi_clk CLKID_FCLK_DIV3>,
+						 <&scmi_clk CLKID_FCLK_DIV4>,
+						 <&scmi_clk CLKID_FCLK_DIV5>,
+						 <&scmi_clk CLKID_RTC>,
+						 <&hifi0 CLKID_A9_PLL>,
+						 <&hifi1 CLKID_A9_PLL>;
+					clock-names = "pclk",
+						      "xtal",
+						      "fdiv3",
+						      "fdiv4",
+						      "fdiv5",
+						      "rtc",
+						      "hifi0",
+						      "hifi1";
+					resets = <&reset RESET_AUDIO>;
+					power-domains = <&pwrc PWRC_A9_AUDIO_ID>;
+				};
+			};
+		};
+	};
+
+	thermal-zones {
+		cpu-thermal {
+			polling-delay = <1000>;
+			polling-delay-passive = <100>;
+			thermal-sensors = <&cpu_temp>;
+
+			trips {
+				cpu_passive: cpu-passive {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu_hot: cpu-hot {
+					temperature = <90000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				cpu_critical: cpu-critical {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+
+		core-thermal {
+			polling-delay = <1000>;
+			polling-delay-passive = <100>;
+			thermal-sensors = <&core_temp>;
+
+			trips {
+				core_passive: core-passive {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				core_hot: core-hot {
+					temperature = <90000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				core_critical: core-critical {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+
+		pll-thermal {
+			polling-delay = <1000>;
+			polling-delay-passive = <100>;
+			thermal-sensors = <&pll_temp>;
+
+			trips {
+				pll_passive: pll-passive {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				pll_hot: pll-hot {
+					temperature = <90000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				pll_critical: pll-critical {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+
+		dos-thermal {
+			polling-delay = <1000>;
+			polling-delay-passive = <100>;
+			thermal-sensors = <&dos_temp>;
+
+			trips {
+				dos_passive: dos-passive {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				dos_hot: dos-hot {
+					temperature = <90000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+
+				dos_critical: dos-critical {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
 			};
 		};
 	};

@@ -1308,6 +1308,8 @@ static int omap_8250_dma_handle_irq(struct uart_port *port)
 	status = serial_port_in(port, UART_LSR);
 
 	if ((iir & 0x3f) != UART_IIR_THRI) {
+		if (status & (UART_LSR_DR | UART_LSR_BI))
+			serial8250_rx_wake_request(port);
 		if (priv->habit & UART_HAS_EFR2)
 			am654_8250_handle_rx_dma(up, iir, status);
 		else

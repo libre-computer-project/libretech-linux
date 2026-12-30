@@ -105,6 +105,7 @@ static const char * const iio_chan_type_name_spec[] = {
 	[IIO_COVERAGE] = "coverage",
 	[IIO_VOLUMEFLOW] = "volumeflow",
 	[IIO_FREQUENCY] = "frequency",
+	[IIO_GENERIC_DATA] = "data",
 };
 
 static const char * const iio_modifier_names[] = {

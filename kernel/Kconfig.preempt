@@ -119,6 +119,22 @@ config PREEMPT_RT_NEEDS_BH_LOCK
 	  this if you suspect an error with preemptible softirq and want test
 	  the old synchronized behaviour.
 
+config SCHED_SYNC_BATCH_DEFAULT
+	bool "Obey the WF_SYNC wakeup hint by default (SYNC_BATCH)"
+	default PREEMPT_RT
+	help
+	  Sets the boot default of the SYNC_BATCH scheduler feature, which
+	  gives a WF_SYNC waker a window when NEXT_BUDDY is off: no wakeup
+	  preempts it until it has run sched_migration_cost (500 us, a
+	  quarter of that when the wakee was placed on its CPU) since it was
+	  picked. A pipe or AF_UNIX writer then batches messages instead of
+	  being preempted by every reader it wakes.
+	  The feature can still be flipped at runtime through
+	  /sys/kernel/debug/sched/features.
+
+	  Defaults to y on PREEMPT_RT, where lazy preemption otherwise
+	  preempts the waker at nearly every wakeup.
+
 config PREEMPT_COUNT
        bool
 

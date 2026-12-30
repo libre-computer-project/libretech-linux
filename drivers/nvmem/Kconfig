@@ -437,9 +437,11 @@ config NVMEM_ROCKCHIP_EFUSE
 	tristate "Rockchip eFuse Support"
 	depends on ARCH_ROCKCHIP || COMPILE_TEST
 	depends on HAS_IOMEM
+	select SOC_BUS
 	help
 	  This is a simple driver to dump specified values of Rockchip SoC
-	  from eFuse, such as cpu-leakage.
+	  from eFuse, such as cpu-leakage.  It also registers the SoC device
+	  (soc0) with the chip's serial number.
 
 	  This driver can also be built as a module. If so, the module
 	  will be called nvmem_rockchip_efuse.
@@ -448,9 +450,11 @@ config NVMEM_ROCKCHIP_OTP
 	tristate "Rockchip OTP controller support"
 	depends on ARCH_ROCKCHIP || COMPILE_TEST
 	depends on HAS_IOMEM
+	select SOC_BUS
 	help
 	  This is a simple driver to dump specified values of Rockchip SoC
-	  from OTP, such as cpu-leakage.
+	  from OTP, such as cpu-leakage.  On the RK3568 it also registers the
+	  SoC device with the chip's revision and serial number.
 
 	  This driver can also be built as a module. If so, the module
 	  will be called nvmem_rockchip_otp.
@@ -531,9 +535,11 @@ config NVMEM_SUNPLUS_OCOTP
 config NVMEM_SUNXI_SID
 	tristate "Allwinner SoCs SID support"
 	depends on ARCH_SUNXI
+	select SOC_BUS
 	help
 	  This is a driver for the 'security ID' available on various Allwinner
-	  devices.
+	  devices.  It also registers the SoC device (soc0) with the chip's
+	  serial number.
 
 	  This driver can also be built as a module. If so, the module
 	  will be called nvmem_sunxi_sid.
@@ -573,6 +579,18 @@ config NVMEM_VF610_OCOTP
 
 	  This driver can also be build as a module. If so, the module will
 	  be called nvmem-vf610-ocotp.
+
+config NVMEM_ZYNQ_EFUSE
+	tristate "Xilinx Zynq-7000 PS eFuse support"
+	depends on ARCH_ZYNQ || COMPILE_TEST
+	depends on HAS_IOMEM
+	help
+	  This driver provides read-only access to the eFuses of the
+	  Zynq-7000 processing system: the RSA key hash and the boot ROM
+	  security options. It cannot program fuses.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called nvmem-zynq-efuse.
 
 config NVMEM_ZYNQMP
 	tristate "Xilinx ZYNQMP SoC nvmem firmware support"

@@ -434,12 +434,18 @@ static int rk_cipher_tfm_init(struct crypto_skcipher *tfm)
 {
 	struct rk_cipher_ctx *ctx = crypto_skcipher_ctx(tfm);
 	const char *name = crypto_tfm_alg_name(&tfm->base);
-	struct skcipher_alg *alg = crypto_skcipher_alg(tfm);
-	struct rk_crypto_tmp *algt = container_of(alg, struct rk_crypto_tmp, alg.skcipher.base);
 
 	ctx->fallback_tfm = crypto_alloc_skcipher(name, 0, CRYPTO_ALG_NEED_FALLBACK);
 	if (IS_ERR(ctx->fallback_tfm)) {
-		dev_err(algt->dev->dev, "ERROR: Cannot allocate fallback for %s %ld\n",
+		/*
+		 * rk_crypto_diag_dev(), not a device cached in the alg: the
+		 * algs are registered once for all instances of the IP and
+		 * outlive any one of them, so a cached pointer dangles as soon
+		 * as the instance that registered it is removed while another
+		 * is still up (RK3399 has two crypto nodes).
+		 */
+		dev_err(rk_crypto_diag_dev(),
+			"ERROR: Cannot allocate fallback for %s %ld\n",
 			name, PTR_ERR(ctx->fallback_tfm));
 		return PTR_ERR(ctx->fallback_tfm);
 	}
@@ -463,7 +469,7 @@ struct rk_crypto_tmp rk_ecb_aes_alg = {
 	.alg.skcipher.base = {
 		.base.cra_name		= "ecb(aes)",
 		.base.cra_driver_name	= "ecb-aes-rk",
-		.base.cra_priority	= 300,
+		.base.cra_priority	= RK_CRYPTO_PRIORITY,
 		.base.cra_flags		= CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK,
 		.base.cra_blocksize	= AES_BLOCK_SIZE,
 		.base.cra_ctxsize	= sizeof(struct rk_cipher_ctx),
@@ -488,7 +494,7 @@ struct rk_crypto_tmp rk_cbc_aes_alg = {
 	.alg.skcipher.base = {
 		.base.cra_name		= "cbc(aes)",
 		.base.cra_driver_name	= "cbc-aes-rk",
-		.base.cra_priority	= 300,
+		.base.cra_priority	= RK_CRYPTO_PRIORITY,
 		.base.cra_flags		= CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK,
 		.base.cra_blocksize	= AES_BLOCK_SIZE,
 		.base.cra_ctxsize	= sizeof(struct rk_cipher_ctx),
@@ -514,7 +520,7 @@ struct rk_crypto_tmp rk_ecb_des_alg = {
 	.alg.skcipher.base = {
 		.base.cra_name		= "ecb(des)",
 		.base.cra_driver_name	= "ecb-des-rk",
-		.base.cra_priority	= 300,
+		.base.cra_priority	= RK_CRYPTO_PRIORITY,
 		.base.cra_flags		= CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK,
 		.base.cra_blocksize	= DES_BLOCK_SIZE,
 		.base.cra_ctxsize	= sizeof(struct rk_cipher_ctx),
@@ -539,7 +545,7 @@ struct rk_crypto_tmp rk_cbc_des_alg = {
 	.alg.skcipher.base = {
 		.base.cra_name		= "cbc(des)",
 		.base.cra_driver_name	= "cbc-des-rk",
-		.base.cra_priority	= 300,
+		.base.cra_priority	= RK_CRYPTO_PRIORITY,
 		.base.cra_flags		= CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK,
 		.base.cra_blocksize	= DES_BLOCK_SIZE,
 		.base.cra_ctxsize	= sizeof(struct rk_cipher_ctx),
@@ -565,7 +571,7 @@ struct rk_crypto_tmp rk_ecb_des3_ede_alg = {
 	.alg.skcipher.base = {
 		.base.cra_name		= "ecb(des3_ede)",
 		.base.cra_driver_name	= "ecb-des3-ede-rk",
-		.base.cra_priority	= 300,
+		.base.cra_priority	= RK_CRYPTO_PRIORITY,
 		.base.cra_flags		= CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK,
 		.base.cra_blocksize	= DES_BLOCK_SIZE,
 		.base.cra_ctxsize	= sizeof(struct rk_cipher_ctx),
@@ -590,7 +596,7 @@ struct rk_crypto_tmp rk_cbc_des3_ede_alg = {
 	.alg.skcipher.base = {
 		.base.cra_name		= "cbc(des3_ede)",
 		.base.cra_driver_name	= "cbc-des3-ede-rk",
-		.base.cra_priority	= 300,
+		.base.cra_priority	= RK_CRYPTO_PRIORITY,
 		.base.cra_flags		= CRYPTO_ALG_ASYNC | CRYPTO_ALG_NEED_FALLBACK,
 		.base.cra_blocksize	= DES_BLOCK_SIZE,
 		.base.cra_ctxsize	= sizeof(struct rk_cipher_ctx),

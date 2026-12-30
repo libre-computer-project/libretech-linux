@@ -8,6 +8,7 @@
 
 #include <linux/clk.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/limits.h>
 #include <linux/math64.h>
 #include <linux/module.h>
@@ -21,7 +22,9 @@
 #define PWM_CTRL_OUTPUT_EN	(1 << 3)
 
 #define PWM_ENABLE		(1 << 0)
+#define PWM_MODE_MASK		(3 << 1)
 #define PWM_CONTINUOUS		(1 << 1)
+#define PWM_CAPTURE		(3 << 1)
 #define PWM_DUTY_POSITIVE	(1 << 3)
 #define PWM_DUTY_NEGATIVE	(0 << 3)
 #define PWM_INACTIVE_NEGATIVE	(0 << 4)
@@ -50,6 +53,7 @@ struct rockchip_pwm_data {
 	unsigned int prescaler;
 	bool supports_polarity;
 	bool supports_lock;
+	bool supports_capture;
 	u32 enable_conf;
 };
 
@@ -231,9 +235,73 @@ out:
 	return ret;
 }
 
+static int rockchip_pwm_capture(struct pwm_chip *chip, struct pwm_device *pwm,
+				struct pwm_capture *result, unsigned long timeout)
+{
+	struct rockchip_pwm_chip *pc = to_rockchip_pwm_chip(chip);
+	u64 prescaled_ns = (u64)pc->data->prescaler * NSEC_PER_SEC;
+	u64 timeout_us;
+	unsigned long clk_rate;
+	u32 saved_ctrl, saved_period, saved_duty, ctrl, high = 0, low = 0;
+	int ret;
+
+	if (!pc->data->supports_capture)
+		return -ENOTSUPP;
+
+	ret = clk_enable(pc->pclk);
+	if (ret)
+		return ret;
+
+	ret = clk_enable(pc->clk);
+	if (ret) {
+		clk_disable(pc->pclk);
+		return ret;
+	}
+
+	clk_rate = clk_get_rate(pc->clk);
+	if (!clk_rate) {
+		clk_disable(pc->clk);
+		clk_disable(pc->pclk);
+		return -EINVAL;
+	}
+
+	saved_ctrl = readl_relaxed(pc->base + pc->data->regs.ctrl);
+	saved_period = readl_relaxed(pc->base + pc->data->regs.period);
+	saved_duty = readl_relaxed(pc->base + pc->data->regs.duty);
+
+	/* Stop channel, clear HPR/LPR, and enter hardware capture mode */
+	ctrl = (saved_ctrl & ~(PWM_ENABLE | PWM_MODE_MASK)) | PWM_CAPTURE;
+	writel_relaxed(ctrl, pc->base + pc->data->regs.ctrl);
+	writel_relaxed(0, pc->base + pc->data->regs.period);
+	writel_relaxed(0, pc->base + pc->data->regs.duty);
+	writel(ctrl | PWM_ENABLE, pc->base + pc->data->regs.ctrl);
+
+	timeout_us = (timeout > U64_MAX / USEC_PER_MSEC) ?
+		     U64_MAX : (u64)timeout * USEC_PER_MSEC;
+	ret = readl_poll_timeout(pc->base + pc->data->regs.period, high,
+				 high && (low = readl_relaxed(pc->base + pc->data->regs.duty)),
+				 1000, timeout_us);
+
+	writel_relaxed(ctrl & ~PWM_ENABLE, pc->base + pc->data->regs.ctrl);
+	writel_relaxed(saved_period, pc->base + pc->data->regs.period);
+	writel_relaxed(saved_duty, pc->base + pc->data->regs.duty);
+	writel(saved_ctrl, pc->base + pc->data->regs.ctrl);
+
+	clk_disable(pc->clk);
+	clk_disable(pc->pclk);
+
+	if (ret)
+		return ret;
+
+	result->duty_cycle = mul_u64_u64_div_u64(high, prescaled_ns, clk_rate);
+	result->period = mul_u64_u64_div_u64((u64)high + low, prescaled_ns, clk_rate);
+	return 0;
+}
+
 static const struct pwm_ops rockchip_pwm_ops = {
 	.get_state = rockchip_pwm_get_state,
 	.apply = rockchip_pwm_apply,
+	.capture = rockchip_pwm_capture,
 };
 
 static const struct rockchip_pwm_data pwm_data_v1 = {
@@ -259,6 +327,7 @@ static const struct rockchip_pwm_data pwm_data_v2 = {
 	.prescaler = 1,
 	.supports_polarity = true,
 	.supports_lock = false,
+	.supports_capture = true,
 	.enable_conf = PWM_OUTPUT_LEFT | PWM_LP_DISABLE | PWM_ENABLE |
 		       PWM_CONTINUOUS,
 };
@@ -287,6 +356,7 @@ static const struct rockchip_pwm_data pwm_data_v3 = {
 	.prescaler = 1,
 	.supports_polarity = true,
 	.supports_lock = true,
+	.supports_capture = true,
 	.enable_conf = PWM_OUTPUT_LEFT | PWM_LP_DISABLE | PWM_ENABLE |
 		       PWM_CONTINUOUS,
 };

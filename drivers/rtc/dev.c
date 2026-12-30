@@ -470,6 +470,24 @@ static long rtc_dev_ioctl(struct file *file,
 
 done:
 	mutex_unlock(&rtc->ops_lock);
+#ifdef CONFIG_RTC_BUILD_FLOOR
+	/*
+	 * RTC_VL_READ reports a reading earlier than this build as invalid, for
+	 * every driver, its own flags kept; a driver with no RTC_VL_READ then
+	 * answers it. rtc_read_time() refuses such a reading with -EINVAL, as a
+	 * driver whose time is lost does, so -EINVAL here is invalid either way.
+	 */
+	if (cmd == RTC_VL_READ && (!err || err == -ENOTTY)) {
+		unsigned int flags = 0;
+
+		if (!err && get_user(flags, (unsigned int __user *)uarg))
+			return -EFAULT;
+		if (rtc_read_time(rtc, &tm) == -EINVAL) {
+			flags |= RTC_VL_DATA_INVALID;
+			err = put_user(flags, (unsigned int __user *)uarg);
+		}
+	}
+#endif
 	return err;
 }
 

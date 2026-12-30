@@ -555,7 +555,7 @@ void amdgpu_irq_dispatch(struct amdgpu_device *adev,
 	} else if (((client_id == AMDGPU_IRQ_CLIENTID_LEGACY) ||
 		    (client_id == SOC15_IH_CLIENTID_ISP)) &&
 		   adev->irq.virq[src_id]) {
-		generic_handle_domain_irq(adev->irq.domain, src_id);
+		generic_handle_domain_irq_safe(adev->irq.domain, src_id);
 
 	} else if (!adev->irq.client[client_id].sources) {
 		dev_dbg(adev->dev,

@@ -1093,7 +1093,7 @@ static void hisi_ptt_pmu_start(struct perf_event *event, int flags)
 	hwc->state = 0;
 
 	/* Serialize the perf process if user specified several CPUs */
-	spin_lock(&hisi_ptt->pmu_lock);
+	raw_spin_lock(&hisi_ptt->pmu_lock);
 	if (hisi_ptt->trace_ctrl.started) {
 		dev_dbg(dev, "trace has already started\n");
 		goto stop;
@@ -1128,11 +1128,11 @@ static void hisi_ptt_pmu_start(struct perf_event *event, int flags)
 		goto stop;
 	}
 
-	spin_unlock(&hisi_ptt->pmu_lock);
+	raw_spin_unlock(&hisi_ptt->pmu_lock);
 	return;
 stop:
 	event->hw.state |= PERF_HES_STOPPED;
-	spin_unlock(&hisi_ptt->pmu_lock);
+	raw_spin_unlock(&hisi_ptt->pmu_lock);
 }
 
 static void hisi_ptt_pmu_stop(struct perf_event *event, int flags)
@@ -1143,7 +1143,7 @@ static void hisi_ptt_pmu_stop(struct perf_event *event, int flags)
 	if (hwc->state & PERF_HES_STOPPED)
 		return;
 
-	spin_lock(&hisi_ptt->pmu_lock);
+	raw_spin_lock(&hisi_ptt->pmu_lock);
 	if (hisi_ptt->trace_ctrl.started) {
 		hisi_ptt_trace_end(hisi_ptt);
 
@@ -1152,7 +1152,7 @@ static void hisi_ptt_pmu_stop(struct perf_event *event, int flags)
 
 		hisi_ptt_update_aux(hisi_ptt, hisi_ptt->trace_ctrl.buf_index, true);
 	}
-	spin_unlock(&hisi_ptt->pmu_lock);
+	raw_spin_unlock(&hisi_ptt->pmu_lock);
 
 	hwc->state |= PERF_HES_STOPPED;
 	perf_event_update_userpage(event);
@@ -1218,7 +1218,7 @@ static int hisi_ptt_register_pmu(struct hisi_ptt *hisi_ptt)
 		return ret;
 
 	mutex_init(&hisi_ptt->tune_lock);
-	spin_lock_init(&hisi_ptt->pmu_lock);
+	raw_spin_lock_init(&hisi_ptt->pmu_lock);
 
 	hisi_ptt->hisi_ptt_pmu = (struct pmu) {
 		.module		= THIS_MODULE,

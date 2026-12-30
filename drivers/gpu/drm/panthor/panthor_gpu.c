@@ -63,6 +63,17 @@ static void panthor_gpu_coherency_set(struct panthor_device *ptdev)
 		  ptdev->gpu_info.selected_coherency);
 }
 
+static void panthor_gpu_pwr_override_set(struct panthor_device *ptdev)
+{
+	const struct panthor_soc_data *data = ptdev->soc_data;
+
+	if (!data || !data->pwr_override1)
+		return;
+
+	gpu_write(ptdev->gpu->iomem, GPU_PWR_KEY, GPU_PWR_KEY_UNLOCK);
+	gpu_write(ptdev->gpu->iomem, GPU_PWR_OVERRIDE1, data->pwr_override1);
+}
+
 static void panthor_gpu_l2_config_set(struct panthor_device *ptdev)
 {
 	struct panthor_gpu *gpu = ptdev->gpu;
@@ -315,6 +326,9 @@ int panthor_gpu_l2_power_on(struct panthor_device *ptdev)
 			      hweight64(core_mask),
 			      hweight64(ptdev->gpu_info.shader_present));
 	}
+
+	/* A reset may clear the override, so set it before every power up */
+	panthor_gpu_pwr_override_set(ptdev);
 
 	/* Set the desired coherency mode and L2 config before the power up of L2 */
 	panthor_gpu_coherency_set(ptdev);

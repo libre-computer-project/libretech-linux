@@ -183,31 +183,43 @@ int hantro_hevc_dec_prepare_run(struct hantro_ctx *ctx)
 
 	ctrls->decode_params =
 		hantro_get_ctrl(ctx, V4L2_CID_STATELESS_HEVC_DECODE_PARAMS);
-	if (WARN_ON(!ctrls->decode_params))
+	if (WARN_ON(!ctrls->decode_params)) {
+		hantro_abort_prepare_run(ctx);
 		return -EINVAL;
+	}
 
 	ctrls->scaling =
 		hantro_get_ctrl(ctx, V4L2_CID_STATELESS_HEVC_SCALING_MATRIX);
-	if (WARN_ON(!ctrls->scaling))
+	if (WARN_ON(!ctrls->scaling)) {
+		hantro_abort_prepare_run(ctx);
 		return -EINVAL;
+	}
 
 	ctrls->sps =
 		hantro_get_ctrl(ctx, V4L2_CID_STATELESS_HEVC_SPS);
-	if (WARN_ON(!ctrls->sps))
+	if (WARN_ON(!ctrls->sps)) {
+		hantro_abort_prepare_run(ctx);
 		return -EINVAL;
+	}
 
 	ret = hantro_hevc_validate_sps(ctx, ctrls->sps);
-	if (ret)
+	if (ret) {
+		hantro_abort_prepare_run(ctx);
 		return ret;
+	}
 
 	ctrls->pps =
 		hantro_get_ctrl(ctx, V4L2_CID_STATELESS_HEVC_PPS);
-	if (WARN_ON(!ctrls->pps))
+	if (WARN_ON(!ctrls->pps)) {
+		hantro_abort_prepare_run(ctx);
 		return -EINVAL;
+	}
 
 	ret = tile_buffer_reallocate(ctx);
-	if (ret)
+	if (ret) {
+		hantro_abort_prepare_run(ctx);
 		return ret;
+	}
 
 	return 0;
 }
@@ -273,8 +285,10 @@ int hantro_hevc_dec_init(struct hantro_ctx *ctx)
 	hevc_dec->scaling_lists.cpu = dma_alloc_coherent(vpu->dev, SCALING_LIST_SIZE,
 							 &hevc_dec->scaling_lists.dma,
 							 GFP_KERNEL);
-	if (!hevc_dec->scaling_lists.cpu)
+	if (!hevc_dec->scaling_lists.cpu) {
+		hantro_hevc_dec_exit(ctx);
 		return -ENOMEM;
+	}
 
 	hevc_dec->scaling_lists.size = SCALING_LIST_SIZE;
 

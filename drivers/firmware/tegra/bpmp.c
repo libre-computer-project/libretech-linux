@@ -590,7 +590,6 @@ static int tegra_bpmp_ping(struct tegra_bpmp *bpmp)
 	struct mrq_ping_response response;
 	struct mrq_ping_request request;
 	struct tegra_bpmp_message msg;
-	unsigned long flags;
 	ktime_t start, end;
 	int err;
 
@@ -606,11 +605,9 @@ static int tegra_bpmp_ping(struct tegra_bpmp *bpmp)
 	msg.rx.data = &response;
 	msg.rx.size = sizeof(response);
 
-	local_irq_save(flags);
 	start = ktime_get();
-	err = tegra_bpmp_transfer_atomic(bpmp, &msg);
+	err = tegra_bpmp_transfer(bpmp, &msg);
 	end = ktime_get();
-	local_irq_restore(flags);
 
 	if (!err)
 		dev_dbg(bpmp->dev,
@@ -627,7 +624,6 @@ static int tegra_bpmp_get_firmware_tag_old(struct tegra_bpmp *bpmp, char *tag,
 {
 	struct mrq_query_tag_request request;
 	struct tegra_bpmp_message msg;
-	unsigned long flags;
 	dma_addr_t phys;
 	void *virt;
 	int err;
@@ -648,9 +644,7 @@ static int tegra_bpmp_get_firmware_tag_old(struct tegra_bpmp *bpmp, char *tag,
 	msg.tx.data = &request;
 	msg.tx.size = sizeof(request);
 
-	local_irq_save(flags);
-	err = tegra_bpmp_transfer_atomic(bpmp, &msg);
-	local_irq_restore(flags);
+	err = tegra_bpmp_transfer(bpmp, &msg);
 
 	if (err == 0)
 		memcpy(tag, virt, TAG_SZ);

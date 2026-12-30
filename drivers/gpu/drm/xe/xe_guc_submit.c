@@ -1439,7 +1439,20 @@ void xe_guc_submit_wedge(struct xe_guc *guc)
 		/* Forcefully kill any remaining exec queues, signal fences */
 		guc_submit_reset_prepare(guc);
 		xe_guc_submit_stop(guc);
-		xe_guc_softreset(guc);
+		/*
+		 * softreset issues an MMIO H2G. The dominant wedge entry (the
+		 * gt_reset error path) has already dropped force-wake before
+		 * declaring the device wedged, so re-acquire XE_FW_GT around it.
+		 * A failed wake is tolerated: softreset early-returns on a dead
+		 * GuC and its result is best-effort here -- the fence-signalling
+		 * that releases blocked tasks comes from
+		 * xe_guc_submit_pause_abort() below, not from softreset.
+		 */
+		{
+			CLASS(xe_force_wake, fw_ref)(gt_to_fw(guc_to_gt(guc)), XE_FW_GT);
+
+			xe_guc_softreset(guc);
+		}
 		xe_uc_fw_sanitize(&guc->fw);
 		xe_guc_submit_pause_abort(guc);
 	}

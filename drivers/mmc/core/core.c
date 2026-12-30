@@ -19,12 +19,14 @@
 #include <linux/scatterlist.h>
 #include <linux/log2.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
 #include <linux/suspend.h>
 #include <linux/fault-inject.h>
 #include <linux/random.h>
 #include <linux/slab.h>
 #include <linux/of.h>
 #include <linux/overflow.h>
+#include <linux/regulator/consumer.h>
 
 #include <linux/mmc/card.h>
 #include <linux/mmc/host.h>
@@ -147,8 +149,19 @@ void mmc_request_done(struct mmc_host *host, struct mmc_request *mrq)
 	    !host->retune_crc_disable &&
 	    (err == -EILSEQ || (mrq->sbc && mrq->sbc->error == -EILSEQ) ||
 	    (mrq->data && mrq->data->error == -EILSEQ) ||
-	    (mrq->stop && mrq->stop->error == -EILSEQ)))
+	    (mrq->stop && mrq->stop->error == -EILSEQ))) {
+		/* Count CRCs in this speed interval to drive the downgrade ladder */
+		host->crc_storm_cnt++;
 		mmc_retune_needed(host);
+	} else if (mrq->data && mrq->data->error == -ETIMEDOUT &&
+		   host->can_retune && !mmc_op_tuning(cmd->opcode)) {
+		/*
+		 * A data phase that stalled at a tuned speed: the same marginal
+		 * link, weighted heavier (see MMC_DATA_STALL_WEIGHT).
+		 */
+		host->crc_storm_cnt += MMC_DATA_STALL_WEIGHT;
+		mmc_retune_needed(host);
+	}
 
 	if (err && cmd->retries && mmc_host_is_spi(host)) {
 		if (cmd->resp[0] & R1_SPI_ILLEGAL_COMMAND)
@@ -1370,6 +1383,20 @@ void mmc_power_up(struct mmc_host *host, u32 ocr)
 	mmc_delay(host->ios.power_delay_ms);
 }
 
+/*
+ * How long the card's supply takes to fall once it is cut: what the board
+ * declares for it (off-on-delay-us), or the host's power delay if longer.
+ */
+static unsigned int mmc_power_fall_us(struct mmc_host *host)
+{
+	unsigned int us = host->ios.power_delay_ms * USEC_PER_MSEC;
+
+	if (!IS_ERR_OR_NULL(host->supply.vmmc))
+		us = max(us, regulator_get_off_on_delay(host->supply.vmmc));
+
+	return us;
+}
+
 void mmc_power_off(struct mmc_host *host)
 {
 	if (host->ios.power_mode == MMC_POWER_OFF)
@@ -1385,11 +1412,16 @@ void mmc_power_off(struct mmc_host *host)
 	mmc_set_initial_state(host);
 
 	/*
-	 * Some configurations, such as the 802.11 SDIO card in the OLPC
-	 * XO-1.5, require a short delay after poweroff before the card
-	 * can be successfully turned on again.
+	 * Leave the IO at 3.3 V for whoever reads the card next, a bootrom
+	 * after a reboot included, but only once the supply has fallen: IO
+	 * raised to 3.3 V first feeds a card at 1.8 V signalling through its
+	 * CMD and DAT lines, and it never loses its state (on RK3399 not in
+	 * 3 s with the supply off).  The wait also covers configurations such
+	 * as the 802.11 SDIO card in the OLPC XO-1.5, which require a short
+	 * delay after poweroff before the card can be turned on again.
 	 */
-	mmc_delay_us(host->ios.power_off_delay_us);
+	mmc_delay_us(max(mmc_power_fall_us(host), host->ios.power_off_delay_us));
+	mmc_set_initial_signal_voltage(host);
 }
 
 void mmc_power_cycle(struct mmc_host *host, u32 ocr)
@@ -1622,6 +1654,10 @@ static unsigned int mmc_sd_erase_timeout(struct mmc_card *card,
 	/* Must not be less than 1 second */
 	if (erase_timeout < 1000)
 		erase_timeout = 1000;
+
+	/* Some cards take seconds over a small erase now and then */
+	if (mmc_card_sd_slow_erase(card) && erase_timeout < 10000)
+		erase_timeout = 10000;
 
 	return erase_timeout;
 }
@@ -1871,7 +1907,8 @@ EXPORT_SYMBOL(mmc_erase);
 
 bool mmc_card_can_erase(struct mmc_card *card)
 {
-	return (card->csd.cmdclass & CCC_ERASE && card->erase_size);
+	return (card->csd.cmdclass & CCC_ERASE && card->erase_size &&
+		!mmc_card_broken_sd_erase(card));
 }
 EXPORT_SYMBOL(mmc_card_can_erase);
 
@@ -2345,6 +2382,58 @@ void mmc_rescan(struct work_struct *work)
 		mmc_schedule_delayed_work(&host->detect, HZ);
 }
 
+static bool mmc_supply_is_on(struct regulator *supply)
+{
+	return !IS_ERR_OR_NULL(supply) && regulator_is_enabled(supply) > 0;
+}
+
+/* Cut a supply nobody else uses: dropping the only reference switches it off */
+static bool mmc_cut_supply(struct regulator *supply)
+{
+	if (mmc_supply_is_on(supply) && !regulator_enable(supply))
+		regulator_disable(supply);
+
+	return !IS_ERR_OR_NULL(supply) && !regulator_is_enabled(supply);
+}
+
+/*
+ * A reset of the SoC alone, a watchdog's for one, leaves a card powered and in
+ * the mode it was in, and at 1.8 V signalling it may not answer the next
+ * kernel.  mmc_power_up() only takes a reference to a supply that is already
+ * on, so cut it here, once, before the first command.
+ *
+ * A cut that is too short, or that leaves the IO feeding the card through its
+ * CMD and DAT lines, can leave the card half reset.  So do it only for a board
+ * that declares how long its supply takes to fall, and only with the IO supply
+ * off as well.  Whether a supply can be cut shows only by trying.  Try the IO
+ * first: a card with its supply on and its IO off is what every power up goes
+ * through, the other way round is what must not happen.
+ */
+static void mmc_cut_supply_left_on(struct mmc_host *host)
+{
+	struct regulator *vmmc = host->supply.vmmc;
+	unsigned int us;
+
+	if (host->ios.power_mode != MMC_POWER_UNDEFINED ||
+	    !mmc_card_is_removable(host) || !mmc_host_can_uhs(host))
+		return;
+
+	if (!mmc_supply_is_on(vmmc))
+		return;
+
+	if (!regulator_get_off_on_delay(vmmc) &&
+	    !device_property_present(host->parent, "power-off-delay-us"))
+		return;
+
+	if (!mmc_cut_supply(host->supply.vqmmc) || !mmc_cut_supply(vmmc))
+		return;
+
+	us = max(mmc_power_fall_us(host), host->ios.power_off_delay_us);
+	mmc_delay_us(us);
+	pr_info("%s: card supply was left on, cut for %u us\n",
+		mmc_hostname(host), us);
+}
+
 void mmc_start_host(struct mmc_host *host)
 {
 	bool power_up = !(host->caps2 &
@@ -2352,6 +2441,8 @@ void mmc_start_host(struct mmc_host *host)
 
 	host->f_init = max(min(freqs[0], host->f_max), host->f_min);
 	host->rescan_disable = 0;
+
+	mmc_cut_supply_left_on(host);
 
 	if (power_up) {
 		mmc_claim_host(host);

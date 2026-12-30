@@ -1,0 +1,1490 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * MediaTek MT8196 rauru (Google Hylia sku2) — minimal Phase-A boot board DT.
+ *
+ * WIP: a single, flattened board file for serial-console bring-up with a root
+ * on UFS or a USB disk (hylia has no SD slot: cros disables mmc1). No
+ * hylia/navi/sku hierarchy. PMICs: MT6316 @6/@7/@8, MT6363 @4 and MT6373 @5
+ * with their AUXADCs, MT6685 @9 (RTC). UFS, the trackpads, the touchscreen
+ * and P1's VBUS take their real rails.
+ *
+ * Memory map transcribed verbatim from the captured runtime DT
+ * (mediatek/mt8196/rauru-mt8196.dts) — the bootloader-computed banks with the
+ * secure/firmware carveouts already excised.
+ */
+
+/dts-v1/;
+#include "mt8196.dtsi"
+#include "mt8196-pinfunc.h"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/spmi/spmi.h>
+
+/ {
+	model = "Google Hylia sku2 (MT8196 rauru), minimal boot";
+	compatible = "google,hylia-sku2", "google,hylia", "mediatek,mt8196";
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		/*
+		 * No hardcoded bootargs -- depthcharge fills /chosen/bootargs from the
+		 * vboot kernel cmdline (vbutil_kernel --config). A bootargs here
+		 * out-ranks/overrode the vboot cmdline (and its earlycon=mtk8250 is the
+		 * silent one), which made every cmdline diagnostic (earlycon, ramoops
+		 * params, nosmp) ineffective. Cros DTBs leave this empty for depthcharge.
+		 */
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x00 0x80000000 0x00 0x00500000>,
+		      <0x00 0x84b00000 0x00 0x0fb00000>,
+		      <0x00 0x94800000 0x00 0x0b800000>,
+		      <0x00 0xa0200000 0x00 0x01e00000>,
+		      <0x00 0xa3000000 0x00 0x5ce00000>,
+		      <0x01 0x00000000 0x00 0xfff00000>,
+		      <0x02 0x00000000 0x01 0x7ff00000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * Firmware/TrustZone no-map carveouts that fall INSIDE the kept
+		 * /memory banks above. cros excises these via reserved-memory no-map;
+		 * our pruned DT initially dropped them, so the kernel mapped + then
+		 * allocated from TZ/EMI-MPU-protected DRAM and took an SError in
+		 * mm_init (start_kernel, BEFORE postcore_initcall where ramoops
+		 * registers) -> silent early hang, no console, nothing in ramoops.
+		 * secure-region (444M EMI-MPU) and vcp (all of the @0xa0200000 bank)
+		 * are the load-bearing ones; mirror cros exactly.
+		 */
+		adsp-mem-region@90000000     { reg = <0 0x90000000 0 0x600000>;  no-map; };
+		/* AFE DMA buffers (cros mt8196.dtsi afe_dma_mem_reserved). */
+		afe_dma_mem_reserved: snd-dma-mem-region@90600000 {
+			compatible = "shared-dma-pool";
+			reg = <0 0x90600000 0 0x200000>;
+			no-map;
+		};
+		adsp-dma-mem-region@90800000 { reg = <0 0x90800000 0 0x100000>;  no-map; };
+		apu_reserve_memory: apu-reserve-memory@95000000 {
+			compatible = "mediatek,apu-resv-mem";
+			reg = <0 0x95000000 0 0x1400000>;
+			no-map;
+		};
+		gpueb_shared_memory: gpueb-reserved-memory@a0000000 {
+			reg = <0 0xa0000000 0 0x200000>;
+			no-map;
+		};
+		vcp_resv_mem: vcp-reserved-memory@a0200000 { reg = <0 0xa0200000 0 0x1e00000>; no-map; };
+		/*
+		 * Confine the VCP's DMA allocations to [0x182000000, 0x200000000):
+		 * inside VCP_SHARED_WINDOW [0x180000000, 0x200000000) and above the
+		 * statically mapped RTOS image [0x180600000, 0x182000000).
+		 */
+		mm_smmu_vcp_fence: mm-smmu-vcp-fence {
+			iommu-addresses = <&vcp 0x0 0x0 0x1 0x82000000>,
+					  <&vcp 0x2 0x0 0xe 0x00000000>;
+		};
+		mali-protected@a2000000     { reg = <0 0xa2000000 0 0x1000000>; no-map; };
+		secure-region@a3000000       { reg = <0 0xa3000000 0 0x1bc00000>; no-map; };
+
+		/*
+		 * The default CMA pool. With the MM SMMU translating display,
+		 * VCP, decoder and encoder, multimedia buffers no longer need
+		 * contiguous physical memory, so the 128 MiB pool suffices.
+		 * Below 4 GiB, past the secure region; "cma=" still replaces it.
+		 */
+		linux,cma {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0 0x08000000>;
+			alloc-ranges = <0 0xc0000000 0 0x3fe00000>;
+			linux,cma-default;
+		};
+
+		ramoops@ffec4000 {
+			compatible = "ramoops";
+			reg = <0x00 0xffec4000 0x00 0x100000>;
+			record-size = <0x40000>;
+			console-size = <0x40000>;
+			ftrace-size = <0x20000>;
+			pmsg-size = <0x20000>;
+			dump-oops;
+		};
+
+		/* IOVA ranges the APU SMMU keeps out of the remoteproc's DMA space. */
+		apu_smmu_reserve_memory0: apu-smmu-reserve-memory0 {
+			compatible = "mediatek,apu-smmu-resv-mem";
+			iommu-addresses = <&apusys_rv 0x0 0x0 0x0 0x40000000>,
+					  <&apusys_rv 0x0 0x4c000000 0x0 0x4000000>,
+					  <&apusys_rv 0x0 0x6c000000 0x0 0x4000000>;
+		};
+	};
+
+	/*
+	 * System rails the display hangs off (cros ppvar_sys, pp3300_z1): always
+	 * on, no PMIC driver needed.
+	 */
+	ppvar_sys: regulator-ppvar-sys {
+		compatible = "regulator-fixed";
+		regulator-name = "ppvar_sys";
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	pp3300_z1: regulator-pp3300-z1 {
+		compatible = "regulator-fixed";
+		regulator-name = "pp3300_z1";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+		regulator-boot-on;
+		vin-supply = <&ppvar_sys>;
+	};
+
+	/* Panel 3.3 V load switch: GPIO172, active high (cros regulator-pp3300-edp). */
+	pp3300_edp: regulator-pp3300-edp {
+		compatible = "regulator-fixed";
+		regulator-name = "pp3300_edp";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&pio 172 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-names = "default";
+		pinctrl-0 = <&edp_pp3300_en_pins>;
+		vin-supply = <&pp3300_z1>;
+	};
+
+	/* Panel backlight: DISP_PWM0 on GPIO103, enable GPIO216 (cros backlight). */
+	backlight_lcd: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&disp_pwm0 0 500000>;
+		power-supply = <&ppvar_sys>;
+		enable-gpios = <&pio 216 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&backlight_en_pins>;
+		brightness-levels = <0 1023>;
+		num-interpolated-steps = <1023>;
+		default-brightness-level = <576>;
+		post-pwm-on-delay-ms = <10>;
+	};
+
+	/*
+	 * USB P0 VBUS switch: GPIO28, active high (cros regulator-pp5000-usb).
+	 * Its pin group also releases Bluetooth, as cros's does: see
+	 * usb_init_done_pins.
+	 */
+	pp5000_usb: regulator-pp5000-usb {
+		compatible = "regulator-fixed";
+		regulator-name = "pp5000_usb";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&pio 28 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-names = "default";
+		pinctrl-0 = <&usb_init_done_pins>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/*
+	 * mt6363 VIO18 (cros mt6363_vio18, named pp1800_vio18_s3 at 1.8 V in
+	 * the live rauru DT). Stand-in until the MT6363 regulator driver lands.
+	 */
+	mt6363_vio18: regulator-pp1800-vio18-s3 {
+		compatible = "regulator-fixed";
+		regulator-name = "pp1800_vio18_s3";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/*
+	 * Two internal mics, the DMIC0 pair. The cros Hylia DT declares a
+	 * third on DMIC1, but on this board its data line never rises and
+	 * the RT5650 DMIC input sees nothing either, so it is not used.
+	 */
+	dmic_codec: dmic-codec {
+		compatible = "dmic-codec";
+		#sound-dai-cells = <0>;
+		num-channels = <2>;
+		wakeup-delay-ms = <100>;
+	};
+
+	/*
+	 * Sound card (cros mt8196-rauru-hylia.dtsi &sound): RT5650 headset and
+	 * speaker on I2S6 and the AP DMIC0 pair. The DP links (TDM_DPTX to dp_tx,
+	 * I2SOUT3 to the anx7625 bridge) wait for those nodes.
+	 */
+	sound: sound {
+		compatible = "mediatek,mt8196-rt5650-sound";
+		model = "mt8196_rt5650";
+		mediatek,platform = <&afe>;
+		/* without this the machine driver ignores the dai-link nodes */
+		audio-routing = "Headphone Jack", "HPOL",
+				"Headphone Jack", "HPOR",
+				"Ext Spk", "SPOL",
+				"Ext Spk", "SPOR",
+				"IN1P", "Headset Mic";
+
+		dai-link-0 {
+			link-name = "I2SOUT6_BE";
+			mediatek,clk-provider = "cpu";
+
+			codec {
+				sound-dai = <&rt5650>;
+			};
+		};
+
+		dai-link-1 {
+			link-name = "I2SIN6_BE";
+			mediatek,clk-provider = "cpu";
+
+			codec {
+				sound-dai = <&rt5650>;
+			};
+		};
+
+		dai-link-2 {
+			/* UL0 and the DMIC0 pins only; MULTICH would also run DMIC1 */
+			link-name = "AP_DMIC_BE";
+
+			codec {
+				sound-dai = <&dmic_codec>;
+			};
+		};
+	};
+
+	/*
+	 * Not a rail: GPIO30, the touchscreen's report-disable line, as the
+	 * touchscreen's vccio supply (cros mt8196-rauru-hylia.dtsi). Without
+	 * enable-active-high the line is active low (gpiolib-of ignores the
+	 * flag in the phandle): enabled drives GPIO30 low, disabled drives it
+	 * high. i2c-hid enables it on power-up and disables it on power-down,
+	 * so it is low while the touchscreen runs and high in suspend.
+	 */
+	pp1800_tchscr_report_disable: regulator-pp1800-tchscr-report-disable {
+		compatible = "regulator-fixed";
+		regulator-name = "pp1800_tchscr_report_disable";
+		pinctrl-names = "default";
+		pinctrl-0 = <&touch_report_disable_pin>;
+		gpio = <&pio 30 GPIO_ACTIVE_LOW>;
+		regulator-boot-on;
+	};
+};
+
+/*
+ * Buses: rates and pins from cros mt8196-rauru.dtsi. Trackpads on i2c0 from
+ * mt8196-rauru.dtsi and mt8196-rauru-hylia.dtsi: one board carries one of
+ * them, and the others fail to probe.
+ */
+&i2c0 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c0_pins &trackpad_int_pin>;
+	status = "okay";
+
+	/* hylia disables the elan trackpad */
+	trackpad_elan: trackpad@15 {
+		compatible = "elan,ekth3000";
+		reg = <0x15>;
+		interrupts-extended = <&pio 8 IRQ_TYPE_LEVEL_LOW>;
+		vcc-supply = <&mt6373_vcn33_2>;
+		wakeup-source;
+		status = "disabled";
+	};
+
+	/* synaptics */
+	trackpad_synaptics: trackpad@2c {
+		compatible = "hid-over-i2c";
+		reg = <0x2c>;
+		interrupts-extended = <&pio 8 IRQ_TYPE_LEVEL_LOW>;
+		hid-descr-addr = <0x20>;
+		vdd-supply = <&mt6373_vcn33_2>;
+		wakeup-source;
+	};
+
+	/* carewe */
+	trackpad@68 {
+		compatible = "hid-over-i2c";
+		reg = <0x68>;
+		interrupts-extended = <&pio 8 IRQ_TYPE_LEVEL_LOW>;
+		hid-descr-addr = <0x0020>;
+		vdd-supply = <&mt6373_vcn33_2>;
+		post-power-on-delay-ms = <50>;
+		wakeup-source;
+	};
+};
+
+&i2c1 {
+	clock-frequency = <1000000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c1_pins>;
+	status = "okay";
+
+	/*
+	 * The GSC (a Ti50 on hylia; cros: "google,ti50", "google,cr50"). 7.4
+	 * has only google,cr50, whose driver accepts both Ti50 DID_VIDs. The
+	 * driver requests a falling-edge IRQ itself, in 7.4 as in cros, so
+	 * the edge below is cros's value and does not decide the trigger.
+	 */
+	tpm@50 {
+		compatible = "google,cr50";
+		reg = <0x50>;
+		interrupts-extended = <&pio 18 IRQ_TYPE_EDGE_RISING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&gsc_ap_int_pin>;
+	};
+};
+
+&i2c2 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c2_pins>;
+	status = "okay";
+
+	/* cros mt8196-rauru.dtsi, with hylia's vccio-supply */
+	touchscreen: touchscreen@41 {
+		compatible = "ilitek,ili2901";
+		reg = <0x41>;
+		interrupts-extended = <&pio 7 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&touchscreen_pins>;
+		reset-gpios = <&pio 31 GPIO_ACTIVE_LOW>;
+		vcc33-supply = <&mt6373_vtp>;
+		vccio-supply = <&pp1800_tchscr_report_disable>;
+	};
+};
+
+&i2c3 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c3_pins>;
+	status = "okay";
+};
+
+&i2c4 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c4_pins>;
+	status = "okay";
+};
+
+/* The EC HID keyboard bus; hylia has no device on it (mt8196-rauru-hylia.dtsi). */
+&i2c5 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c5_pins>;
+	status = "disabled";
+};
+
+&i2c6 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c6_pins>;
+	status = "okay";
+};
+
+/*
+ * The EC, from cros mt8196-rauru.dtsi. Left out: #thermal-sensor-cells and
+ * #cooling-cells, which the upstream google,cros-ec binding does not have.
+ * The keyboard backlight has no node either: upstream cros_ec_dev creates it
+ * from the EC's EC_FEATURE_PWM_KEYB bit, and upstream has no
+ * google,cros-kbd-led-backlight compatible.
+ */
+&spi1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&spi1_pins>;
+	status = "okay";
+
+	cros_ec: ec@0 {
+		compatible = "google,cros-ec-spi";
+		reg = <0>;
+		interrupts-extended = <&pio 19 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ec_int_pin>;
+		spi-max-frequency = <3000000>;
+
+		/* the battery bus behind the EC; the battery is cros-ec-sbs.dtsi's */
+		i2c_tunnel: i2c-tunnel {
+			compatible = "google,cros-ec-i2c-tunnel";
+			google,remote-bus = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		/*
+		 * hylia's PD controller speaks UCSI (cros mt8196-rauru-hylia.dtsi
+		 * sets this compatible): cros_ec_ucsi binds the node, and with it
+		 * present cros_ec_dev adds no cros_ec_ucsi cell of its own.
+		 * Connectors and roles from mt8196-rauru.dtsi. usb_c1's port@1 to
+		 * the ANX7625 mode switch (anx_typec1) waits for that bridge.
+		 */
+		cros_ec_typec: typec {
+			compatible = "google,cros-ec-ucsi";
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			usb_c0: connector@0 {
+				compatible = "usb-c-connector";
+				reg = <0>;
+				label = "left";
+				power-role = "dual";
+				data-role = "host";
+				try-power-role = "source";
+			};
+
+			usb_c1: connector@1 {
+				compatible = "usb-c-connector";
+				reg = <1>;
+				label = "right";
+				power-role = "dual";
+				data-role = "host";
+				try-power-role = "source";
+			};
+		};
+	};
+};
+
+&afe {
+	memory-region = <&afe_dma_mem_reserved>;
+	pinctrl-names = "aud-gpio-i2s3-off", "aud-gpio-i2s3-on",
+			"aud-gpio-i2s6-off", "aud-gpio-i2s6-on",
+			"aud-gpio-ap-dmic-off", "aud-gpio-ap-dmic-on";
+	pinctrl-0 = <&aud_gpio_i2s3_off>;
+	pinctrl-1 = <&aud_gpio_i2s3_on>;
+	pinctrl-2 = <&aud_gpio_i2s6_off>;
+	pinctrl-3 = <&aud_gpio_i2s6_on>;
+	pinctrl-4 = <&aud_gpio_ap_dmic_off>;
+	pinctrl-5 = <&aud_gpio_ap_dmic_on>;
+	status = "okay";
+};
+
+/* Headset codec (cros mt8196-rauru-hylia.dtsi &i2c3 audio-codec@1a). */
+&i2c3 {
+	rt5650: audio-codec@1a {
+		compatible = "realtek,rt5650";
+		reg = <0x1a>;
+		avdd-supply = <&mt6363_vio18>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&en_codec_pwr_soc_pins>;
+		cbj-sleeve-gpios = <&pio 174 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pio 10 IRQ_TYPE_EDGE_BOTH>;
+		#sound-dai-cells = <0>;
+		realtek,dmic1-data-pin = <2>;
+		realtek,jd-mode = <2>;
+	};
+};
+
+/*
+ * P0: the internal Parade PS5511 hub pair, and Bluetooth behind it. The
+ * ChromeOS boot log of this board (16700000.usb = buses 2 and 3) shows
+ * 1da0:55a1 at 2-1, 1da0:5511 at 3-1 and the MediaTek Bluetooth 13d3:3603 at
+ * 2-1.5. ChromeOS's mt8196-rauru.dtsi puts hub@2/bluetooth@5 under xhci1,
+ * where nothing matches it ("usb 2-1.5: No GPIO consumer reset found" in that
+ * log). Root-hub children match on the xHCI raw port number (usb.c
+ * usb_alloc_dev, raw_port), and this xHCI numbers its SuperSpeed port first
+ * (xhci-mtk-sch.c get_bw_info: USB2 ports follow the USB3 ones), so the USB3
+ * hub is raw port 1 and the USB2 hub raw port 2. Bluetooth's reset line is
+ * GPIO248, active low, as in the cros node; usb_init_done_pins already drives
+ * it high before the hub enumerates.
+ */
+&xhci0 {
+	vbus-supply = <&pp5000_usb>;
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	hub_3_0: hub@1 {
+		compatible = "usb1da0,5511";
+		reg = <1>;
+		peer-hub = <&hub_2_0>;
+	};
+
+	hub_2_0: hub@2 {
+		compatible = "usb1da0,55a1";
+		reg = <2>;
+		peer-hub = <&hub_3_0>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		bluetooth@5 {
+			compatible = "usb13d3,3603";
+			reg = <5>;
+			reset-gpios = <&pio 248 GPIO_ACTIVE_LOW>;
+		};
+	};
+};
+
+/*
+ * P1 (one USB2 port, raw port 1, no SuperSpeed port). The webcam is its only
+ * device: 04f2:b86a "ACER 5MP User Facing" at 1-1 in the ChromeOS boot log and
+ * on ours. It needs no node: no GPIO or supply of its own. Its
+ * VBUS is MT6373 vcn33-1, which cros mt8196-rauru.dtsi names pp3300_ucam (a
+ * user-facing camera rail by name). xhci-mtk switches it on at probe, as in
+ * cros mt8196-rauru.dtsi:1380-1381.
+ */
+&xhci1 {
+	vbus-supply = <&mt6373_vcn33_1>;
+	status = "okay";
+};
+
+&u2phy0 {
+	status = "okay";
+};
+
+&u2phy1 {
+	status = "okay";
+};
+
+&u3phy0 {
+	status = "okay";
+};
+
+/* Wi-Fi (MT7925) on PCIe port 0; its 3.3 V (pp3300_wlan_s3) is always on. */
+&pcie0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pcie0_pins>;
+	status = "okay";
+};
+
+&pcie0_phy {
+	status = "okay";
+};
+
+&uart0 {
+	status = "okay";
+};
+
+/* Internal panel: DVO0 -> eDP TX (4 lanes) -> generic eDP panel on AUX */
+&disp_pwm0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&disp_pwm0_pins>;
+	status = "okay";
+};
+
+/*
+ * Left Type-C port DisplayPort: DP_INTF0 -> DP TX, four lanes into the EC's
+ * Type-C mux, which also handles orientation (ChromeOS "direct-dp"). HPD is
+ * EC_AP_DP_HPD_OD on GPIO32. Left disabled until the DP-TX and DP_INTF
+ * drivers are in; enabling it means enabling dp_intf0, dp_tx and the
+ * OVLSYS0 ext pipe (exdma6-9, blender5-8, outproc1) together.
+ */
+&dp_tx {
+	pinctrl-names = "default";
+	pinctrl-0 = <&dp_hpd_pins>;
+};
+
+&dp_tx_port1 {
+	dp_tx_out: endpoint {
+		data-lanes = <0 1 2 3>;
+	};
+};
+
+&dvo0 {
+	status = "okay";
+};
+
+&edp_tx {
+	pinctrl-names = "default";
+	pinctrl-0 = <&edp_hpd_pins>;
+	swing-level = <3>;
+	status = "okay";
+
+	aux-bus {
+		panel {
+			compatible = "edp-panel";
+			power-supply = <&pp3300_edp>;
+			backlight = <&backlight_lcd>;
+
+			port {
+				panel_in: endpoint {
+					remote-endpoint = <&edp_out>;
+				};
+			};
+		};
+	};
+};
+
+&edp_port1 {
+	edp_out: endpoint {
+		data-lanes = <0 1 2 3>;
+		remote-endpoint = <&panel_in>;
+	};
+};
+
+&gpufreq {
+	memory-region = <&gpueb_shared_memory>;
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+};
+
+/*
+ * cros mt8196.dtsi:2488-2489. No vccq2: cros has none, and for a UFS 3.0+
+ * device ufs_mtk_vreg_fix_vccqx() drops vccq2 anyway.
+ */
+&ufshci {
+	vcc-supply = <&mt6363_vemc>;
+	vccq-supply = <&mt6363_vufs12>;
+	status = "okay";
+};
+
+&mm_smmu {
+	status = "okay";
+};
+
+/*
+ * All OVLSYS0 EXDMA engines share hardware stream ID 144, and arm-smmu-v3
+ * forbids aliasing a stream ID across multiple platform devices. Attach only
+ * exdma2 (matching ChromeOS mt8196.dtsi), which mtk_ovlsys_adaptor_dma_dev_get()
+ * returns as the DRM device's representative DMA device for scanout buffers.
+ */
+&exdma2 {
+	iommus = <&mm_smmu 144>;
+};
+
+&vcp {
+	iommus = <&mm_smmu 160>;
+	memory-region = <&vcp_resv_mem>, <&mm_smmu_vcp_fence>;
+	firmware-name = "mediatek/mt8196/vcp-libre-computer.img";
+	status = "okay";
+};
+
+&vencsys {
+	status = "okay";
+};
+
+&video_encoder {
+	iommus = <&mm_smmu 176>;
+	status = "okay";
+};
+
+&vdecsys_soc {
+	status = "okay";
+};
+
+&vdecsys {
+	status = "okay";
+};
+
+/* LAT reads/writes on stream 179, core reads on stream 177; one domain for both. */
+&video_decoder {
+	iommus = <&mm_smmu 177>, <&mm_smmu 179>;
+	status = "okay";
+};
+
+&vcp_mbox0 {
+	status = "okay";
+};
+
+&vcp_mbox1 {
+	status = "okay";
+};
+
+&vcp_mbox2 {
+	status = "okay";
+};
+
+&vcp_mbox3 {
+	status = "okay";
+};
+
+&vcp_mbox4 {
+	status = "okay";
+};
+
+/* APU: the firmware image and its secure buffers live in this carve-out. */
+&apusys_rv {
+	memory-region = <&apu_reserve_memory>, <&apu_smmu_reserve_memory0>;
+	status = "okay";
+};
+
+&apu_top_3 {
+	memory-region = <&apu_reserve_memory>;
+	status = "okay";
+};
+
+&apu_mailbox {
+	status = "okay";
+};
+
+&apu_smmu {
+	status = "okay";
+};
+
+&apummu {
+	status = "okay";
+};
+
+&apusys_hw_logger {
+	status = "okay";
+};
+
+&mtk_apu_mem_code {
+	status = "okay";
+};
+
+&mtk_apu_mem_data {
+	status = "okay";
+};
+
+&mvpu {
+	status = "okay";
+};
+
+&pio {
+
+	backlight_en_pins: backlight-en-pins {
+		pins-enable {
+			pinmux = <PINMUX_GPIO216__FUNC_GPIO216>;
+			output-low;
+		};
+	};
+
+	disp_pwm0_pins: disp-pwm0-pins {
+		pins-pwm {
+			pinmux = <PINMUX_GPIO103__FUNC_DISP_PWM>;
+		};
+	};
+
+	dp_hpd_pins: dp-hpd-pins {
+		pins-hpd {
+			pinmux = <PINMUX_GPIO32__FUNC_DP_TX_HPD>;
+		};
+	};
+
+	edp_hpd_pins: edp-hpd-pins {
+		pins-edp-hpd {
+			pinmux = <PINMUX_GPIO13__FUNC_EDP_TX_HPD>;
+			bias-disable;
+		};
+	};
+
+	ec_int_pin: ec-int-pins {
+		pins-ec-int {
+			pinmux = <PINMUX_GPIO19__FUNC_GPIO19>;
+			input-enable;
+		};
+	};
+
+	gsc_ap_int_pin: gsc-ap-int-pins {
+		pins-int {
+			pinmux = <PINMUX_GPIO18__FUNC_GPIO18>;
+			input-enable;
+		};
+	};
+
+	touchscreen_pins: touchscreen-pins {
+		pins-int {
+			pinmux = <PINMUX_GPIO7__FUNC_GPIO7>;
+			bias-disable; /* has an external pull-up */
+		};
+
+		pins-reset {
+			pinmux = <PINMUX_GPIO31__FUNC_GPIO31>;
+			drive-strength = <2>;
+		};
+	};
+
+	touch_report_disable_pin: touch-report-disable-pins {
+		pins-disable {
+			pinmux = <PINMUX_GPIO30__FUNC_GPIO30>;
+			output-low;
+		};
+	};
+
+	/*
+	 * cros mt8196-rauru.dtsi usb-init-done-pins. bt-kill is GPIO248, the
+	 * reset-gpios (active low) of cros's bluetooth@5 (usb0489,e111, the
+	 * MT7925's Bluetooth) behind the Parade hub: high releases it.
+	 */
+	usb_init_done_pins: usb-init-done-pins {
+		pins-enable {
+			pinmux = <PINMUX_GPIO28__FUNC_GPIO28>;
+			bias-pull-up;
+		};
+
+		bt-kill {
+			pinmux = <PINMUX_GPIO248__FUNC_GPIO248>;
+			output-high;
+		};
+	};
+
+	trackpad_int_pin: trackpad-int-pins {
+		pins-int {
+			pinmux = <PINMUX_GPIO8__FUNC_GPIO8>;
+			bias-disable; /* has an external pull-up */
+		};
+	};
+
+	i2c0_pins: i2c0-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO100__FUNC_SDA0>,
+				 <PINMUX_GPIO99__FUNC_SCL0>;
+			bias-disable;
+			drive-strength = <4>;
+		};
+	};
+
+	i2c1_pins: i2c1-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO201__FUNC_SDA1>,
+				 <PINMUX_GPIO200__FUNC_SCL1>;
+			bias-disable;
+			drive-strength = <4>;
+		};
+	};
+
+	i2c2_pins: i2c2-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO189__FUNC_SDA2>,
+				 <PINMUX_GPIO188__FUNC_SCL2>;
+			bias-disable;
+			drive-strength = <4>;
+		};
+	};
+
+	i2c3_pins: i2c3-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO124__FUNC_SDA3>,
+				 <PINMUX_GPIO123__FUNC_SCL3>;
+			bias-disable;
+			drive-strength = <4>;
+		};
+	};
+
+	i2c4_pins: i2c4-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO191__FUNC_SDA4>,
+				 <PINMUX_GPIO190__FUNC_SCL4>;
+			bias-disable;
+			drive-strength = <4>;
+		};
+	};
+
+	i2c5_pins: i2c5-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO177__FUNC_SDA5>,
+				 <PINMUX_GPIO176__FUNC_SCL5>;
+			bias-disable;
+			drive-strength = <4>;
+		};
+	};
+
+	i2c6_pins: i2c6-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO105__FUNC_SDA6>,
+				 <PINMUX_GPIO104__FUNC_SCL6>;
+			bias-disable;
+			drive-strength = <4>;
+		};
+	};
+
+	spi1_pins: spi1-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO110__FUNC_SPI1_CLK>,
+				 <PINMUX_GPIO111__FUNC_SPI1_CSB>,
+				 <PINMUX_GPIO112__FUNC_SPI1_MO>,
+				 <PINMUX_GPIO113__FUNC_SPI1_MI>;
+			bias-disable;
+		};
+	};
+
+	edp_pp3300_en_pins: en-edp-pp3300-pins {
+		pins-enable {
+			pinmux = <PINMUX_GPIO172__FUNC_GPIO172>;
+			output-high;
+		};
+	};
+
+	/* cros pcie0-pins: PERST#/WAKE#/CLKREQ# + WIFI_KILL_1V2_L released. */
+	pcie0_pins: pcie0-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO241__FUNC_PCIE_PERSTN>,
+				 <PINMUX_GPIO242__FUNC_PCIE_WAKEN>,
+				 <PINMUX_GPIO243__FUNC_PCIE_CLKREQN>;
+			bias-pull-up;
+		};
+
+		wifi-kill {
+			pinmux = <PINMUX_GPIO249__FUNC_GPIO249>;
+			output-high;
+		};
+	};
+
+	/*
+	 * Audio pins, from cros mt8196.dtsi "AUDIO GPIO standardization". The
+	 * upstream AFE names one state per I2S port (cros splits each into
+	 * i2sin + i2sout): i2s3 = cros i2sin3 + i2sout3, i2s6 = i2sin6 +
+	 * i2sout6. I2S4 (GPIO95-98) has no line name on hylia, so no state.
+	 */
+	aud_gpio_i2s3_off: aud-gpio-i2s3-off-pins {
+		pins-dat {
+			pinmux = <PINMUX_GPIO226__FUNC_GPIO226>,
+				 <PINMUX_GPIO227__FUNC_GPIO227>,
+				 <PINMUX_GPIO229__FUNC_GPIO229>;
+			input-enable;
+			/* PUPD_R1R0 pins: a bare pull-down (arg 1) is -EINVAL */
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+	};
+
+	aud_gpio_i2s3_on: aud-gpio-i2s3-on-pins {
+		pins-dat {
+			pinmux = <PINMUX_GPIO226__FUNC_I2SIN3_BCK>,
+				 <PINMUX_GPIO227__FUNC_I2SIN3_LRCK>,
+				 <PINMUX_GPIO229__FUNC_I2SOUT3_DO>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_gpio_i2s6_off: aud-gpio-i2s6-off-pins {
+		pins-dat {
+			pinmux = <PINMUX_GPIO39__FUNC_GPIO39>,
+				 <PINMUX_GPIO40__FUNC_GPIO40>,
+				 <PINMUX_GPIO41__FUNC_GPIO41>,
+				 <PINMUX_GPIO42__FUNC_GPIO42>,
+				 <PINMUX_GPIO43__FUNC_GPIO43>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	aud_gpio_i2s6_on: aud-gpio-i2s6-on-pins {
+		pins-dat {
+			pinmux = <PINMUX_GPIO39__FUNC_I2S_MCK0>,
+				 <PINMUX_GPIO40__FUNC_I2SIN6_0_BCK>,
+				 <PINMUX_GPIO41__FUNC_I2SIN6_0_LRCK>,
+				 <PINMUX_GPIO42__FUNC_I2SIN6_0_DI>,
+				 <PINMUX_GPIO43__FUNC_I2SOUT6_0_DO>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+	aud_gpio_ap_dmic_off: aud-gpio-ap-dmic-off-pins {
+		pins-dat {
+			pinmux = <PINMUX_GPIO178__FUNC_GPIO178>,
+				 <PINMUX_GPIO179__FUNC_GPIO179>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	aud_gpio_ap_dmic_on: aud-gpio-ap-dmic-on-pins {
+		pins-dat {
+			pinmux = <PINMUX_GPIO178__FUNC_DMIC_CLK>,
+				 <PINMUX_GPIO179__FUNC_DMIC_DAT>;
+			input-schmitt-enable;
+			bias-disable;
+		};
+	};
+
+
+	/* CODEC_PWR_SOC_EN (cros hylia en-codec-pwr-soc-pins). */
+	en_codec_pwr_soc_pins: en-codec-pwr-soc-pins {
+		pins-enable {
+			pinmux = <PINMUX_GPIO174__FUNC_GPIO174>;
+			output-low;
+		};
+	};
+};
+
+#include <arm/cros-ec-keyboard.dtsi>
+#include <arm/cros-ec-sbs.dtsi>
+
+/*
+ * Keyboard matrix: columns and top-row map from cros
+ * mt8196-rauru-hylia.dtsi, keymap (C30BWL) from mt8196-rauru-hylia-sku2.dts.
+ */
+&keyboard_controller {
+	keypad,num-columns = <18>;
+
+	function-row-physmap = <
+		MATRIX_KEY(0x00, 0x02, 0)		/* T1 */
+		MATRIX_KEY(0x03, 0x02, 0)		/* T2 */
+		MATRIX_KEY(0x02, 0x02, 0)		/* T3 */
+		MATRIX_KEY(0x01, 0x02, 0)		/* T4 */
+		MATRIX_KEY(0x04, 0x04, 0)		/* T5 */
+		MATRIX_KEY(0x02, 0x04, 0)		/* T6 */
+		MATRIX_KEY(0x01, 0x04, 0)		/* T7 */
+		MATRIX_KEY(0x02, 0x0b, 0)		/* T8 */
+		MATRIX_KEY(0x01, 0x09, 0)		/* T9 */
+		MATRIX_KEY(0x00, 0x04, 0)		/* T10 */
+		MATRIX_KEY(0x00, 0x01, 0)		/* T11 */
+		MATRIX_KEY(0x01, 0x05, 0)		/* T12 */
+		MATRIX_KEY(0x03, 0x05, 0)		/* T13 */
+		MATRIX_KEY(0x00, 0x0b, 0)		/* T14 */
+	>;
+
+	linux,keymap = <
+		CROS_TOP_ROW_KEYMAP_V30
+		CROS_MAIN_KEYMAP_V30
+
+		MATRIX_KEY(0x00, 0x02, KEY_BACK)		/* T1 */
+		MATRIX_KEY(0x03, 0x02, KEY_REFRESH)		/* T2 */
+		MATRIX_KEY(0x02, 0x02, KEY_ZOOM)		/* T3 */
+		MATRIX_KEY(0x01, 0x02, KEY_SCALE)		/* T4 */
+		MATRIX_KEY(0x04, 0x04, KEY_SYSRQ)		/* T5 */
+		MATRIX_KEY(0x02, 0x04, KEY_BRIGHTNESSDOWN)	/* T6 */
+		MATRIX_KEY(0x01, 0x04, KEY_BRIGHTNESSUP)	/* T7 */
+		MATRIX_KEY(0x02, 0x0b, KEY_KBDILLUMTOGGLE)	/* T8 */
+		MATRIX_KEY(0x01, 0x09, KEY_DICTATE)		/* T9 */
+		MATRIX_KEY(0x00, 0x04, KEY_ACCESSIBILITY)	/* T10 */
+		MATRIX_KEY(0x00, 0x01, KEY_MICMUTE)		/* T11 */
+		MATRIX_KEY(0x01, 0x05, KEY_MUTE)		/* T12 */
+		MATRIX_KEY(0x03, 0x05, KEY_VOLUMEDOWN)		/* T13 */
+		MATRIX_KEY(0x00, 0x0b, KEY_VOLUMEUP)		/* T14 */
+	>;
+};
+
+/*
+ * MT6316 CPU/GPU buck PMICs, readable only. The buck nodes are cros
+ * arch/arm64/boot/dts/mediatek/mt6316.dtsi (the same as the live rauru
+ * DT). cros sets no regulator-min/max-microvolt on any MT6316 buck, so
+ * none is set here either: the regulator core then never applies a voltage
+ * (of_regulator.c sets apply_uV only when both are present) and offers no
+ * voltage change. regulator-always-on keeps the late unused-regulator
+ * sweep off the rails. regulator-allowed-modes (cros: <0 1 2>) is left out,
+ * so no mode change is allowed either. No consumer references a buck yet:
+ * 15_vbuck1 feeds cpu7 and belongs to the MCUPM (FDVFS).
+ * The variants match RG_4PH_CONFIG (register 0x1690) as the ChromeOS
+ * driver logs it on rauru: S6 3 = 3+1 (mt6316c), S7 4 = 4-phase
+ * (mt6316d), S8 106 = 2+2 (mt6316b: neither 3 nor 4), S15 3 = 3+1
+ * (mt6316c).
+ */
+&spmi_p {
+	/* cros mt6316.dtsi:10-32 */
+	pmic@6 {
+		compatible = "mediatek,mt6316c-regulator";
+		reg = <0x6 SPMI_USID>;
+
+		/* cros vbuck1, mt6316.dtsi:18-23 */
+		vbuck124 {
+			regulator-name = "6_vbuck1";
+			regulator-enable-ramp-delay = <256>;
+			regulator-always-on;
+		};
+
+		/* cros vbuck3, mt6316.dtsi:25-30 */
+		vbuck3 {
+			regulator-name = "6_vbuck3";
+			regulator-enable-ramp-delay = <256>;
+			regulator-always-on;
+		};
+	};
+
+	/* cros mt6316.dtsi:34-49 */
+	pmic@7 {
+		compatible = "mediatek,mt6316d-regulator";
+		reg = <0x7 SPMI_USID>;
+
+		/* cros vbuck1, mt6316.dtsi:42-47 */
+		vbuck1234 {
+			regulator-name = "7_vbuck1";
+			regulator-enable-ramp-delay = <256>;
+			regulator-always-on;
+		};
+	};
+
+	/* cros mt6316.dtsi:51-73 */
+	pmic@8 {
+		compatible = "mediatek,mt6316b-regulator";
+		reg = <0x8 SPMI_USID>;
+
+		/* cros vbuck1, mt6316.dtsi:59-64 */
+		vbuck12 {
+			regulator-name = "8_vbuck1";
+			regulator-enable-ramp-delay = <256>;
+			regulator-always-on;
+		};
+
+		/* cros vbuck3, mt6316.dtsi:66-71 */
+		vbuck34 {
+			regulator-name = "8_vbuck3";
+			regulator-enable-ramp-delay = <256>;
+			regulator-always-on;
+		};
+	};
+
+	/* cros mt6316.dtsi:75-96 */
+	pmic@f {
+		compatible = "mediatek,mt6316c-regulator";
+		reg = <0xf SPMI_USID>;
+
+		/* cros vbuck1, mt6316.dtsi:83-88: cpu7 (X925) */
+		vbuck124 {
+			regulator-name = "15_vbuck1";
+			regulator-enable-ramp-delay = <256>;
+			regulator-always-on;
+		};
+
+		/* cros vbuck3, mt6316.dtsi:89-94: no consumer */
+		vbuck3 {
+			regulator-name = "15_vbuck3";
+			regulator-enable-ramp-delay = <256>;
+			regulator-always-on;
+		};
+	};
+};
+
+/*
+ * MT6363 (main) and MT6373 (secondary) PMICs on the M bus, readable only.
+ * Unit addresses from cros mt6363.dtsi:9-11 and mt6373.dtsi:9-11.
+ *
+ * The regulators node lists only the rails cros keeps always-on on hylia
+ * (mt6363.dtsi plus mt8196-rauru.dtsi and mt8196-rauru-hylia.dtsi
+ * overrides). Each one is always-on here with no voltage range, so the
+ * regulator core neither sweeps nor sets it. The driver registers every
+ * other MT6363 rail too, but with no node, so no constraints: the core
+ * can neither switch nor set those (valid_ops_mask 0), and the late
+ * sweep skips them. Making an undescribed rail always-on would enable it
+ * if it were off, so those stay out. The exception are the rails the
+ * ChromeOS late sweep switches off on rauru ("disabling" at 31.7 s): they
+ * are described without always-on and without a range, so the core's
+ * late sweep switches them off here too. Names are cros's; the only labels
+ * are cros's mt6363_vemc and mt6363_vufs12, for the UFS host, which is
+ * the only consumer. No voltage range: the core leaves the voltages
+ * firmware set. cros's regulator-allowed-
+ * modes and regulator-allow-set-load are left out: no mode or load
+ * change.
+ *
+ * regulators@30: the 7.4 driver adds the node's reg as regmap reg_base,
+ * and its defines sit 0x30 below cros's: MT6363_TOP_TRAP 0x6 (7.4) vs
+ * 0x36 (cros), MT6363_RG_BUCK_VS1_VOSEL_ADDR 0x224 vs 0x254.
+ */
+&spmi_m {
+	pmic@4 {
+		compatible = "mediatek,mt6363";
+		reg = <0x4 SPMI_USID>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* cros mt6363.dtsi:17-133 (channels are fixed in the 7.4 driver) */
+		adc {
+			compatible = "mediatek,mt6363-auxadc";
+			#io-channel-cells = <1>;
+		};
+
+		regulators@30 {
+			compatible = "mediatek,mt6363-regulator";
+			reg = <0x30>;
+
+			/* mt6363.dtsi:220-225 */
+			vs1 {
+				regulator-name = "mt6363_vs1";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:178-183 */
+			vs2 {
+				regulator-name = "mt6363_vs2";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:227-232 */
+			vs3 {
+				regulator-name = "mt6363_vs3";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:185-188, always-on rauru.dtsi:606-608 */
+			vbuck1 {
+				regulator-name = "mt6363_vbuck1";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:190-193, always-on rauru.dtsi:610-612 */
+			vbuck2 {
+				regulator-name = "mt6363_vbuck2";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:195-198; unused, swept off as in cros */
+			vbuck3 {
+				regulator-name = "mt6363_vbuck3";
+			};
+
+			/* mt6363.dtsi:200-203, always-on rauru.dtsi:614-616 */
+			vbuck4 {
+				regulator-name = "mt6363_vbuck4";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:205-208; unused, swept off as in cros */
+			vbuck5 {
+				regulator-name = "mt6363_vbuck5";
+			};
+
+			/* mt6363.dtsi:363-368 */
+			va12-1 {
+				regulator-name = "mt6363_va12_1";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:370-375 */
+			va12-2 {
+				regulator-name = "mt6363_va12_2";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:332-337 */
+			va15 {
+				regulator-name = "mt6363_va15";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:300-305 */
+			vaux18 {
+				regulator-name = "mt6363_vaux18";
+				regulator-always-on;
+			};
+
+			/* UFS vcc in cros (mt8196.dtsi:2488); mt6363.dtsi:281-285, rauru.dtsi:638-640 */
+			mt6363_vemc: vemc {
+				regulator-name = "mt6363_vemc";
+				regulator-always-on;
+			};
+
+			/* cros vio075, mt6363.dtsi:351-355 */
+			vio0p75 {
+				regulator-name = "mt6363_vio075";
+				regulator-always-on;
+			};
+
+			/*
+			 * mt6363.dtsi:319-324; rauru.dtsi:386-390's 1.8 V
+			 * min/max is left out. Named mt6363_vio18, not rauru's
+			 * pp1800_vio18_s3: the audio fixed stand-in already
+			 * carries that name.
+			 */
+			vio18 {
+				regulator-name = "mt6363_vio18";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:326-330, always-on rauru.dtsi:650-652 */
+			vm18 {
+				regulator-name = "mt6363_vm18";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:276-279, always-on rauru.dtsi:634-636 */
+			vsram-apu {
+				regulator-name = "mt6363_vsram_apu";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:261-264, always-on rauru.dtsi:626-628 */
+			vsram-cpub {
+				regulator-name = "mt6363_vsram_cpub";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:271-274, always-on rauru.dtsi:630-632 */
+			vsram-cpul {
+				regulator-name = "mt6363_vsram_cpul";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:246-249; unused, swept off as in cros */
+			vsram-digrf {
+				regulator-name = "mt6363_vsram_digrf";
+			};
+
+			/* mt6363.dtsi:251-254, always-on rauru-hylia.dtsi:240-242 */
+			vsram-mdfe {
+				regulator-name = "mt6363_vsram_mdfe";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:256-259, always-on rauru.dtsi:622-624 */
+			vsram-modem {
+				regulator-name = "mt6363_vsram_modem";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:293-298 */
+			vtref18 {
+				regulator-name = "mt6363_vtref18";
+				regulator-always-on;
+			};
+
+			/* UFS vccq in cros (mt8196.dtsi:2489); mt6363.dtsi:357-361, rauru.dtsi:642-644 */
+			mt6363_vufs12: vufs12 {
+				regulator-name = "mt6363_vufs12";
+				regulator-always-on;
+			};
+
+			/* mt6363.dtsi:313-317, always-on rauru.dtsi:646-648 */
+			vufs18 {
+				regulator-name = "mt6363_vufs18";
+				regulator-always-on;
+			};
+		};
+	};
+
+	/*
+	 * Same rules as pmic@4: only the rails cros keeps always-on on hylia
+	 * (mt6373.dtsi plus mt8196-rauru.dtsi), always-on, no range, no
+	 * modes, no labels, no consumer; except the touch rails vcn33-2 and
+	 * vtp and the Bluetooth hub's VBUS vcn33-1, which carry cros's names,
+	 * 3.3 V and labels for their consumers. vcn33-3 (cros pp3300_edp) is
+	 * left out: on hylia the panel is on the GPIO172 switch, so cros has
+	 * no consumer for it and would switch it off, while the board keeps
+	 * it on. vbuck0 (rauru.dtsi:654-656 deletes its always-on), vbuck1
+	 * and vbuck3 are swept off by cros at 31.7 s, so they are described
+	 * without always-on and range, as on pmic@4. vaux18 (cros
+	 * avss18_auxadc_mt6373, also swept off there) stays out: by its name
+	 * it is the analog supply of the MT6373 AUXADC, whose node is enabled
+	 * below. Also left out: vbuck4-ufs (disabled, rauru.dtsi:678-680)
+	 * and every rail cros does not keep on. regulators@30: the same 0x30
+	 * reg_base as MT6363; the driver's defines are cros's minus 0x30.
+	 */
+	pmic@5 {
+		compatible = "mediatek,mt6373";
+		reg = <0x5 SPMI_USID>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* cros mt6373.dtsi:17-66 */
+		adc {
+			compatible = "mediatek,mt6373-auxadc";
+			#io-channel-cells = <1>;
+		};
+
+		regulators@30 {
+			compatible = "mediatek,mt6373-regulator";
+			reg = <0x30>;
+
+			/*
+			 * mt6373.dtsi:96-100 (always-on deleted by
+			 * rauru.dtsi:654-656); unused, swept off as in cros
+			 */
+			vbuck0 {
+				regulator-name = "mt6373_vbuck0";
+			};
+
+			/* mt6373.dtsi:102-105; unused, swept off as in cros */
+			vbuck1 {
+				regulator-name = "mt6373_vbuck1";
+			};
+
+			/* mt6373.dtsi:107-110, always-on rauru.dtsi:658-660 */
+			vbuck2 {
+				regulator-name = "mt6373_vbuck2";
+				regulator-always-on;
+			};
+
+			/* mt6373.dtsi:112-115; unused, swept off as in cros */
+			vbuck3 {
+				regulator-name = "mt6373_vbuck3";
+			};
+
+			/* mt6373.dtsi:117-120, always-on rauru.dtsi:662-664 */
+			vbuck4 {
+				regulator-name = "mt6373_vbuck4";
+				regulator-always-on;
+			};
+
+			/* mt6373.dtsi:127-130, always-on rauru.dtsi:666-668 */
+			vbuck5 {
+				regulator-name = "mt6373_vbuck5";
+				regulator-always-on;
+			};
+
+			/* mt6373.dtsi:132-135, always-on rauru.dtsi:670-672 */
+			vbuck6 {
+				regulator-name = "mt6373_vbuck6";
+				regulator-always-on;
+			};
+
+			/* mt6373.dtsi:137-140, always-on rauru.dtsi:674-676 */
+			vbuck7 {
+				regulator-name = "mt6373_vbuck7";
+				regulator-always-on;
+			};
+
+			/*
+			 * The trackpads' vcc/vdd: mt6373.dtsi:251-254 with
+			 * rauru.dtsi:421-429 (name, 3.3 V, and always-on as
+			 * "HACK: b/333996526"). min = max, so the core sets
+			 * 3.3 V at registration, as in cros.
+			 */
+			/*
+			 * xhci1's VBUS (the Bluetooth hub): mt6373.dtsi:246-249
+			 * with rauru.dtsi:415-419 (cros's name, 3.3 V). Not
+			 * always-on: xhci-mtk enables it.
+			 */
+			mt6373_vcn33_1: vcn33-1 {
+				regulator-name = "pp3300_ucam";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			mt6373_vcn33_2: vcn33-2 {
+				regulator-name = "pp3300_tchpad";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-always-on;
+			};
+
+			/* mt6373.dtsi:203-207 */
+			vio28 {
+				regulator-name = "mt6373_vio28";
+				regulator-always-on;
+			};
+
+			/*
+			 * The touchscreen's vcc33: mt6373.dtsi:214-217 with
+			 * rauru.dtsi:440-446 (name, 3.3 V). Not always-on: the
+			 * touchscreen driver switches it.
+			 */
+			mt6373_vtp: vtp {
+				regulator-name = "pp3300_tchscr";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			/*
+			 * mt6373.dtsi:152-156; name rauru.dtsi:448-452, whose
+			 * 3.07 V min/max is left out.
+			 */
+			vusb {
+				regulator-name = "pp3070_vusb";
+				regulator-always-on;
+			};
+		};
+	};
+};
+
+/*
+ * MT6685 clock IC, SPMI slave 9 on the M bus (cros mt6685.dtsi mfd@9; the
+ * live rauru DT has it, reg <0x09 0x00>, beside MT6363 and MT6373). Only its
+ * RTC is described, enabled as cros mt8196-rauru.dtsi &mt6685_rtc does; no
+ * clock buffers. rtc@588: cros base 0x580 plus RTC_BBPU 0x8
+ * (include/linux/mfd/mt6685/rtc.h; registers.h MT6685_RTC_BBPU_L 0x588).
+ * The interrupt is slave 9's: cros interrupts = <0x9 IRQ_TYPE_NONE>, and its
+ * driver requests IRQF_TRIGGER_HIGH; the arbiter ignores the middle cell.
+ */
+&spmi_m {
+	clock-controller@9 {
+		compatible = "mediatek,mt6685";
+		reg = <0x9 SPMI_USID>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		rtc@588 {
+			compatible = "mediatek,mt6685-rtc";
+			reg = <0x588>;
+			interrupts = <0x9 0 IRQ_TYPE_LEVEL_HIGH>;
+		};
+	};
+};

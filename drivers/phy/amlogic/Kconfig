@@ -49,6 +49,63 @@ config PHY_MESON_G12A_MIPI_DPHY_ANALOG
 	  SoCs.
 	  If unsure, say N.
 
+config PHY_MESON_A9_PCIE
+	tristate "Meson A9 PCI Express PHY driver"
+	default ARCH_MESON
+	depends on OF && (ARCH_MESON || COMPILE_TEST)
+	select GENERIC_PHY
+	help
+	  Enable this to support the Gen2 and Gen3 PCI Express PHYs found in
+	  Amlogic A9 SoCs such as the A311Y3.
+	  If unsure, say N.
+
+config PHY_MESON_A9_HDMI_TX
+	tristate "Meson A9 HDMI TX PHY driver"
+	default ARCH_MESON
+	depends on OF && (ARCH_MESON || COMPILE_TEST)
+	depends on COMMON_CLK
+	select GENERIC_PHY
+	help
+	  Enable this to support the HDMI TX PHY and its PLL found in
+	  Amlogic A9 SoCs such as the A311Y3.
+	  If unsure, say N.
+
+config PHY_MESON_A9_USB2
+	tristate "Meson A9 USB2 PHY driver"
+	default ARCH_MESON
+	depends on OF && (ARCH_MESON || COMPILE_TEST)
+	depends on USB_ROLE_SWITCH || !USB_ROLE_SWITCH
+	select GENERIC_PHY
+	help
+	  Enable this to support the USB 2.0 PHYs found in Amlogic A9 SoCs
+	  such as the A311Y3.
+	  If unsure, say N.
+
+config PHY_MESON_A9_USB3
+	tristate "Meson A9 USB3 PHY driver"
+	default ARCH_MESON
+	depends on OF && (ARCH_MESON || COMPILE_TEST)
+	depends on MESON_SM
+	depends on TYPEC || !TYPEC
+	select GENERIC_PHY
+	select MULTIPLEXER
+	help
+	  Enable this to support the USB 3.0 PHYs found in Amlogic A9 SoCs
+	  such as the A311Y3. The PHY gets its lanes through a register
+	  multiplexer, so MUX_MMIO is needed too.
+	  If unsure, say N.
+
+config PHY_MESON_A9_HSGMII
+	tristate "Meson A9 HSGMII SerDes PHY driver"
+	default ARCH_MESON
+	depends on OF && (ARCH_MESON || COMPILE_TEST)
+	select GENERIC_PHY
+	select MULTIPLEXER
+	help
+	  Enable this to support the SerDes of the 2.5G Ethernet port found
+	  in Amlogic A9 SoCs such as the A311Y3.
+	  If unsure, say N.
+
 config PHY_MESON_G12A_USB2
 	tristate "Meson G12A USB2 PHY driver"
 	default ARCH_MESON
@@ -92,6 +149,27 @@ config PHY_MESON_AXG_MIPI_PCIE_ANALOG
 	help
 	  Enable this to support the Meson MIPI + PCIE analog PHY
 	  found in Meson AXG SoCs.
+	  If unsure, say N.
+
+config PHY_MESON_G12A_MIPI_CSI_DPHY_ANALOG
+	tristate "Meson G12A MIPI CSI Analog D-PHY driver"
+	depends on OF && (ARCH_MESON || COMPILE_TEST)
+	select GENERIC_PHY_MIPI_DPHY
+	select MFD_SYSCON
+	help
+	  Enable this to support the Meson G12A MIPI CSI analog D-PHY
+	  found in G12A, G12B, SM1, and A311D SoCs.
+	  If unsure, say N.
+
+config PHY_MESON_G12A_MIPI_CSI_DPHY
+	tristate "Meson G12A MIPI CSI D-PHY driver"
+	depends on OF && (ARCH_MESON || COMPILE_TEST)
+	select GENERIC_PHY
+	select GENERIC_PHY_MIPI_DPHY
+	select REGMAP_MMIO
+	help
+	  Enable this to support the Meson G12A MIPI CSI D-PHY found in
+	  G12A, G12B, SM1, and A311D SoCs.
 	  If unsure, say N.
 
 config PHY_MESON_AXG_MIPI_DPHY

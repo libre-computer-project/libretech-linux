@@ -4,6 +4,7 @@
 //
 
 #include <linux/clk.h>
+#include <linux/debugfs.h>
 #include <linux/devfreq.h>
 #include <linux/err.h>
 #include <linux/io.h>
@@ -11,7 +12,9 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_qos.h>
 #include <linux/property.h>
+#include <linux/seq_file.h>
 
 #define MBUS_CR				0x0000
 #define MBUS_CR_GET_DRAM_TYPE(x)	(((x) >> 16) & 0x7)
@@ -24,6 +27,11 @@
 #define MBUS_TMR			0x000c
 #define MBUS_TMR_PERIOD(x)		((x) - 1)
 
+#define MBUS_PORT_CFG0(n)		(0x0010 + 0x08 * (n))
+#define MBUS_PORT_CFG0_QOS		(0x3 << 2)
+#define MBUS_PORT_CFG0_QOS_HIGH		(0x2 << 2)
+#define MBUS_PORT_CFG0_QOS_HIGHEST	(0x3 << 2)
+
 #define MBUS_PMU_CFG			0x009c
 #define MBUS_PMU_CFG_PERIOD(x)		(((x) - 1) << 16)
 #define MBUS_PMU_CFG_UNIT		(0x3 << 1)
@@ -33,6 +41,7 @@
 #define MBUS_PMU_CFG_ENABLE		(0x1 << 0)
 
 #define MBUS_PMU_BWCR(n)		(0x00a0 + (0x04 * (n)))
+#define MBUS_PMU_NUM_COUNTERS		6
 
 #define MBUS_TOTAL_BWCR			MBUS_PMU_BWCR(5)
 #define MBUS_TOTAL_BWCR_H616		MBUS_PMU_BWCR(13)
@@ -73,6 +82,23 @@ struct sun8i_a33_mbus_variant {
 	u32					min_dram_divider;
 	u32					max_dram_divider;
 	u32					odt_freq_mhz;
+	/* MBUS ports, and the display engine's (0 ports: leave QoS alone) */
+	u32					num_ports;
+	u32					scanout_port;
+	/*
+	 * The controller has no self-refresh idle timer: with SELFREF_EN set it
+	 * enters self-refresh as soon as it is idle, and every load after a
+	 * short gap waits several microseconds to leave it. A kernel path with
+	 * many cache misses then stalls for milliseconds.
+	 */
+	bool					no_auto_selfref;
+	/*
+	 * Run at the top rate while a CPU latency request of this many
+	 * microseconds or less is active (0: never). At the lowest rate, bulk
+	 * traffic from one CPU delays a wakeup on another by over 1 ms, and a
+	 * realtime stream alone is too little traffic to raise the rate.
+	 */
+	s32					latency_hold_us;
 };
 
 struct sun8i_a33_mbus {
@@ -82,9 +108,12 @@ struct sun8i_a33_mbus {
 	struct clk				*clk_bus;
 	struct clk				*clk_dram;
 	struct clk				*clk_mbus;
+	struct dentry				*debugfs;
 	struct devfreq				*devfreq_dram;
 	struct devfreq_simple_ondemand_data	gov_data;
 	struct devfreq_dev_profile		profile;
+	u32					bw_last[MBUS_PMU_NUM_COUNTERS];
+	u64					bw_total[MBUS_PMU_NUM_COUNTERS];
 	u32					data_width;
 	u32					nominal_bw;
 	u32					odtmap;
@@ -102,11 +131,30 @@ static int pmu_period = 50000;
 module_param(pmu_period, int, 0644);
 MODULE_PARM_DESC(pmu_period, "Bandwidth measurement period (microseconds)");
 
-static u32 sun8i_a33_mbus_get_peak_bw(struct sun8i_a33_mbus *priv)
+static const char * const sun8i_a33_mbus_bw_names[MBUS_PMU_NUM_COUNTERS] = {
+	"cpu", "gpu", "ve", "disp", "other", "total",
+};
+
+static int sun8i_a33_mbus_bw_show(struct seq_file *m, void *data)
 {
-	/* Returns the peak transfer (in KiB) during any single PMU period. */
-	return readl_relaxed(priv->reg_mbus + MBUS_TOTAL_BWCR);
+	struct sun8i_a33_mbus *priv = m->private;
+	unsigned int i;
+
+	seq_printf(m, "dram_freq_mhz=%lu pmu_period_us=%d nominal_kib=%u\n",
+		   priv->devfreq_dram->previous_freq / USEC_PER_SEC,
+		   pmu_period, priv->nominal_bw);
+	seq_puts(m, "master  last_kib  live_kib  accum_kib\n");
+	for (i = 0; i < MBUS_PMU_NUM_COUNTERS; ++i) {
+		u32 live = readl_relaxed(priv->reg_mbus + MBUS_PMU_BWCR(i));
+
+		seq_printf(m, "%-6s  %8u  %8u  %9llu\n",
+			   sun8i_a33_mbus_bw_names[i],
+			   priv->bw_last[i], live, priv->bw_total[i]);
+	}
+
+	return 0;
 }
+DEFINE_SHOW_ATTRIBUTE(sun8i_a33_mbus_bw);
 
 static void sun8i_a33_mbus_restart_pmu_counters(struct sun8i_a33_mbus *priv)
 {
@@ -201,8 +249,12 @@ static int sun8i_a33_mbus_set_dram_freq(struct sun8i_a33_mbus *priv,
 	/* Restore VTF configuration. */
 	writel_relaxed(vtfcr, priv->reg_dram + DRAM_VTFCR);
 
-	/* Enable automatic self-refresh at the lowest frequency only. */
-	if (freq == priv->freq_table[0])
+	/*
+	 * Enable automatic self-refresh at the lowest frequency only, and not
+	 * on a variant whose controller cannot delay it. The other PWRCTL bits
+	 * (power-down, set by the DRAM init) are kept as they are.
+	 */
+	if (freq == priv->freq_table[0] && !priv->variant->no_auto_selfref)
 		pwrctl |= DRAM_PWRCTL_SELFREF_EN;
 	writel_relaxed(pwrctl, priv->reg_dram + DRAM_PWRCTL);
 
@@ -242,12 +294,25 @@ static int sun8i_a33_mbus_get_dram_status(struct device *dev,
 					  struct devfreq_dev_status *stat)
 {
 	struct sun8i_a33_mbus *priv = dev_get_drvdata(dev);
+	unsigned int i;
 
-	stat->busy_time		= sun8i_a33_mbus_get_peak_bw(priv);
+	for (i = 0; i < MBUS_PMU_NUM_COUNTERS; ++i) {
+		u32 bw = readl_relaxed(priv->reg_mbus + MBUS_PMU_BWCR(i));
+
+		priv->bw_last[i] = bw;
+		priv->bw_total[i] += bw;
+	}
+
+	stat->busy_time		= priv->bw_last[MBUS_PMU_NUM_COUNTERS - 1];
 	stat->total_time	= priv->nominal_bw;
 	stat->current_frequency	= priv->devfreq_dram->previous_freq;
 
 	sun8i_a33_mbus_restart_pmu_counters(priv);
+
+	/* Full load makes the governor choose the highest rate allowed. */
+	if (priv->variant->latency_hold_us &&
+	    cpu_latency_qos_limit() <= priv->variant->latency_hold_us)
+		stat->busy_time = stat->total_time;
 
 	dev_dbg(dev, "Using %lu/%lu (%lu%%) at %lu MHz\n",
 		stat->busy_time, stat->total_time,
@@ -255,6 +320,30 @@ static int sun8i_a33_mbus_get_dram_status(struct device *dev,
 		stat->current_frequency / USEC_PER_SEC);
 
 	return 0;
+}
+
+/*
+ * Scanout gets the top arbitration priority: a display FIFO that runs dry
+ * shows on screen, while every other master can wait. Put the display
+ * engine's port alone at QoS HIGHEST and any other port the bootloader left
+ * there at HIGH; bandwidth limits and the rest of each port stay as set.
+ */
+static void sun8i_a33_mbus_set_scanout_priority(struct sun8i_a33_mbus *priv)
+{
+	const struct sun8i_a33_mbus_variant *variant = priv->variant;
+	u32 port, cfg, qos;
+
+	for (port = 0; port < variant->num_ports; ++port) {
+		void __iomem *reg = priv->reg_mbus + MBUS_PORT_CFG0(port);
+
+		cfg = readl_relaxed(reg);
+		qos = cfg & MBUS_PORT_CFG0_QOS;
+		if (port == variant->scanout_port)
+			qos = MBUS_PORT_CFG0_QOS_HIGHEST;
+		else if (qos == MBUS_PORT_CFG0_QOS_HIGHEST)
+			qos = MBUS_PORT_CFG0_QOS_HIGH;
+		writel_relaxed((cfg & ~MBUS_PORT_CFG0_QOS) | qos, reg);
+	}
 }
 
 static int sun8i_a33_mbus_hw_init(struct device *dev,
@@ -306,6 +395,7 @@ static int sun8i_a33_mbus_hw_init(struct device *dev,
 	/* "Master Ready Mask Register" bits must be set or MDFS will block. */
 	writel_relaxed(0xffffffff, priv->reg_mbus + MBUS_MDFSMRMR);
 
+	sun8i_a33_mbus_set_scanout_priority(priv);
 	sun8i_a33_mbus_restart_pmu_counters(priv);
 	sun8i_a33_mbus_update_nominal_bw(priv, ddr_freq / USEC_PER_SEC);
 
@@ -324,8 +414,16 @@ static int __maybe_unused sun8i_a33_mbus_suspend(struct device *dev)
 static int __maybe_unused sun8i_a33_mbus_resume(struct device *dev)
 {
 	struct sun8i_a33_mbus *priv = dev_get_drvdata(dev);
+	int ret;
 
-	return clk_prepare_enable(priv->clk_bus);
+	ret = clk_prepare_enable(priv->clk_bus);
+	if (ret)
+		return ret;
+
+	/* The MBUS may have been reset while the system slept. */
+	sun8i_a33_mbus_set_scanout_priority(priv);
+
+	return 0;
 }
 
 static int sun8i_a33_mbus_probe(struct platform_device *pdev)
@@ -433,6 +531,10 @@ static int sun8i_a33_mbus_probe(struct platform_device *pdev)
 	 */
 	priv->devfreq_dram->suspend_freq = priv->freq_table[0];
 
+	priv->debugfs = debugfs_create_dir("sun8i-a33-mbus", NULL);
+	debugfs_create_file("bandwidth", 0444, priv->debugfs, priv,
+			    &sun8i_a33_mbus_bw_fops);
+
 	return 0;
 
 err_remove_opps:
@@ -448,6 +550,7 @@ static void sun8i_a33_mbus_remove(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	int ret;
 
+	debugfs_remove_recursive(priv->debugfs);
 	devfreq_remove_device(priv->devfreq_dram);
 
 	ret = sun8i_a33_mbus_set_dram_freq(priv, initial_freq);
@@ -463,9 +566,26 @@ static const struct sun8i_a33_mbus_variant sun50i_a64_mbus = {
 	.odt_freq_mhz		= 400,
 };
 
+static const struct sun8i_a33_mbus_variant sun50i_h5_mbus = {
+	.min_dram_divider	= 1,
+	.max_dram_divider	= 4,
+	.odt_freq_mhz		= 400,
+	.num_ports		= 12,
+	.scanout_port		= 10,	/* DE */
+	.no_auto_selfref	= true,
+	.latency_hold_us	= 1000,
+};
+
+static const struct sun8i_a33_mbus_variant sun8i_h3_mbus = {
+	.min_dram_divider	= 1,
+	.max_dram_divider	= 1,
+	.odt_freq_mhz		= 400,
+};
+
 static const struct of_device_id sun8i_a33_mbus_of_match[] = {
+	{ .compatible = "allwinner,sun8i-h3-mbus", .data = &sun8i_h3_mbus },
 	{ .compatible = "allwinner,sun50i-a64-mbus", .data = &sun50i_a64_mbus },
-	{ .compatible = "allwinner,sun50i-h5-mbus", .data = &sun50i_a64_mbus },
+	{ .compatible = "allwinner,sun50i-h5-mbus", .data = &sun50i_h5_mbus },
 	{ },
 };
 MODULE_DEVICE_TABLE(of, sun8i_a33_mbus_of_match);

@@ -397,7 +397,7 @@ static int samsung_pinmux_setup(struct pinctrl_dev *pctldev, unsigned selector,
 		reg += 4;
 	}
 
-	ret = clk_enable(drvdata->pclk);
+	ret = samsung_pclk_enable(drvdata);
 	if (ret) {
 		dev_err(pctldev->dev, "failed to enable clock for setup\n");
 		return ret;
@@ -412,7 +412,7 @@ static int samsung_pinmux_setup(struct pinctrl_dev *pctldev, unsigned selector,
 
 	raw_spin_unlock_irqrestore(&bank->slock, flags);
 
-	clk_disable(drvdata->pclk);
+	samsung_pclk_disable(drvdata);
 
 	return 0;
 }
@@ -457,7 +457,7 @@ static int samsung_pinconf_rw(struct pinctrl_dev *pctldev, unsigned int pin,
 	width = type->fld_width[cfg_type];
 	cfg_reg = type->reg_offset[cfg_type];
 
-	ret = clk_enable(drvdata->pclk);
+	ret = samsung_pclk_enable(drvdata);
 	if (ret) {
 		dev_err(drvdata->dev, "failed to enable clock\n");
 		return ret;
@@ -482,7 +482,7 @@ static int samsung_pinconf_rw(struct pinctrl_dev *pctldev, unsigned int pin,
 
 	raw_spin_unlock_irqrestore(&bank->slock, flags);
 
-	clk_disable(drvdata->pclk);
+	samsung_pclk_disable(drvdata);
 
 	return 0;
 }
@@ -578,7 +578,7 @@ static int samsung_gpio_set(struct gpio_chip *gc, unsigned int offset,
 	unsigned long flags;
 	int ret;
 
-	ret = clk_enable(drvdata->pclk);
+	ret = samsung_pclk_enable(drvdata);
 	if (ret) {
 		dev_err(drvdata->dev, "failed to enable clock\n");
 		return ret;
@@ -588,7 +588,7 @@ static int samsung_gpio_set(struct gpio_chip *gc, unsigned int offset,
 	samsung_gpio_set_value(gc, offset, value);
 	raw_spin_unlock_irqrestore(&bank->slock, flags);
 
-	clk_disable(drvdata->pclk);
+	samsung_pclk_disable(drvdata);
 
 	return 0;
 }
@@ -605,7 +605,7 @@ static int samsung_gpio_get(struct gpio_chip *gc, unsigned offset)
 
 	reg = bank->pctl_base + bank->pctl_offset;
 
-	ret = clk_enable(drvdata->pclk);
+	ret = samsung_pclk_enable(drvdata);
 	if (ret) {
 		dev_err(drvdata->dev, "failed to enable clock\n");
 		return ret;
@@ -615,7 +615,7 @@ static int samsung_gpio_get(struct gpio_chip *gc, unsigned offset)
 	data >>= offset;
 	data &= 1;
 
-	clk_disable(drvdata->pclk);
+	samsung_pclk_disable(drvdata);
 
 	return data;
 }
@@ -665,7 +665,7 @@ static int samsung_gpio_direction_input(struct gpio_chip *gc, unsigned offset)
 	unsigned long flags;
 	int ret;
 
-	ret = clk_enable(drvdata->pclk);
+	ret = samsung_pclk_enable(drvdata);
 	if (ret) {
 		dev_err(drvdata->dev, "failed to enable clock\n");
 		return ret;
@@ -675,7 +675,7 @@ static int samsung_gpio_direction_input(struct gpio_chip *gc, unsigned offset)
 	ret = samsung_gpio_set_direction(gc, offset, true);
 	raw_spin_unlock_irqrestore(&bank->slock, flags);
 
-	clk_disable(drvdata->pclk);
+	samsung_pclk_disable(drvdata);
 
 	return ret;
 }
@@ -689,7 +689,7 @@ static int samsung_gpio_direction_output(struct gpio_chip *gc, unsigned offset,
 	unsigned long flags;
 	int ret;
 
-	ret = clk_enable(drvdata->pclk);
+	ret = samsung_pclk_enable(drvdata);
 	if (ret) {
 		dev_err(drvdata->dev, "failed to enable clock\n");
 		return ret;
@@ -700,7 +700,7 @@ static int samsung_gpio_direction_output(struct gpio_chip *gc, unsigned offset,
 	ret = samsung_gpio_set_direction(gc, offset, false);
 	raw_spin_unlock_irqrestore(&bank->slock, flags);
 
-	clk_disable(drvdata->pclk);
+	samsung_pclk_disable(drvdata);
 
 	return ret;
 }
@@ -1045,7 +1045,7 @@ static int samsung_gpio_set_config(struct gpio_chip *gc, unsigned int offset,
 		return -ENOTSUPP;
 	}
 
-	ret = clk_enable(drvdata->pclk);
+	ret = samsung_pclk_enable(drvdata);
 	if (ret) {
 		dev_err(drvdata->dev, "failed to enable clock\n");
 		return ret;
@@ -1055,7 +1055,7 @@ static int samsung_gpio_set_config(struct gpio_chip *gc, unsigned int offset,
 	samsung_gpio_set_pud(gc, offset, value);
 	raw_spin_unlock_irqrestore(&bank->slock, flags);
 
-	clk_disable(drvdata->pclk);
+	samsung_pclk_disable(drvdata);
 
 	return ret;
 }
@@ -1286,7 +1286,10 @@ static int samsung_pinctrl_probe(struct platform_device *pdev)
 		}
 	}
 
-	drvdata->pclk = devm_clk_get_optional_prepared(dev, "pclk");
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		drvdata->pclk = devm_clk_get_optional_enabled(dev, "pclk");
+	else
+		drvdata->pclk = devm_clk_get_optional_prepared(dev, "pclk");
 	if (IS_ERR(drvdata->pclk)) {
 		ret = PTR_ERR(drvdata->pclk);
 		goto err_put_banks;
@@ -1336,7 +1339,7 @@ static int __maybe_unused samsung_pinctrl_suspend(struct device *dev)
 	struct samsung_pin_bank *bank;
 	int i;
 
-	i = clk_enable(drvdata->pclk);
+	i = samsung_pclk_enable(drvdata);
 	if (i) {
 		dev_err(drvdata->dev,
 			"failed to enable clock for saving state\n");
@@ -1378,7 +1381,7 @@ static int __maybe_unused samsung_pinctrl_suspend(struct device *dev)
 			drvdata->suspend(bank);
 	}
 
-	clk_disable(drvdata->pclk);
+	samsung_pclk_disable(drvdata);
 
 	if (drvdata->retention_ctrl && drvdata->retention_ctrl->enable)
 		drvdata->retention_ctrl->enable(drvdata);
@@ -1405,7 +1408,7 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
 	 * enable clock before the callback, as we don't want to have to deal
 	 * with callback cleanup on clock failures.
 	 */
-	ret = clk_enable(drvdata->pclk);
+	ret = samsung_pclk_enable(drvdata);
 	if (ret) {
 		dev_err(drvdata->dev,
 			"failed to enable clock for restoring state\n");
@@ -1449,7 +1452,7 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
 				writel(bank->pm_save[type], reg + offs[type]);
 	}
 
-	clk_disable(drvdata->pclk);
+	samsung_pclk_disable(drvdata);
 
 	if (drvdata->retention_ctrl && drvdata->retention_ctrl->disable)
 		drvdata->retention_ctrl->disable(drvdata);

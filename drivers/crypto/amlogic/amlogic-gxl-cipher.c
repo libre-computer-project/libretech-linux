@@ -11,6 +11,8 @@
 #include <linux/crypto.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/swab.h>
+#include <linux/unaligned.h>
 #include <crypto/scatterwalk.h>
 #include <linux/scatterlist.h>
 #include <linux/dma-mapping.h>
@@ -19,15 +21,22 @@
 
 static int get_engine_number(struct meson_dev *mc)
 {
-	return atomic_inc_return(&mc->flow) % MAXFLOW;
+	return (unsigned int)atomic_inc_return(&mc->flow) % mc->flow_cnt;
 }
 
 static bool meson_cipher_need_fallback(struct skcipher_request *areq)
 {
+	struct crypto_skcipher *tfm = crypto_skcipher_reqtfm(areq);
+	struct meson_cipher_tfm_ctx *op = crypto_skcipher_ctx(tfm);
 	struct scatterlist *src_sg = areq->src;
 	struct scatterlist *dst_sg = areq->dst;
+	unsigned int blocksize = crypto_skcipher_chunksize(tfm);
+	unsigned int len;
 
-	if (areq->cryptlen == 0)
+	if (op->keymode == MODE_AES_192 && !op->mc->pdata->has_aes192)
+		return true;
+
+	if (areq->cryptlen == 0 || !IS_ALIGNED(areq->cryptlen, blocksize))
 		return true;
 
 	if (sg_nents(src_sg) != sg_nents(dst_sg))
@@ -37,13 +46,20 @@ static bool meson_cipher_need_fallback(struct skcipher_request *areq)
 	if (sg_nents(src_sg) > MAXDESC - 3 || sg_nents(dst_sg) > MAXDESC - 3)
 		return true;
 
+	len = areq->cryptlen;
 	while (src_sg && dst_sg) {
-		if ((src_sg->length % 16) != 0)
+		/* each entry becomes a descriptor: none may be empty */
+		if (!len)
 			return true;
-		if ((dst_sg->length % 16) != 0)
+		if ((src_sg->length % blocksize) != 0)
+			return true;
+		if ((dst_sg->length % blocksize) != 0)
 			return true;
 		if (src_sg->length != dst_sg->length)
 			return true;
+		if (src_sg->length > DESC_MAXLEN)
+			return true;
+		len -= min(len, src_sg->length);
 		if (!IS_ALIGNED(src_sg->offset, sizeof(u32)))
 			return true;
 		if (!IS_ALIGNED(dst_sg->offset, sizeof(u32)))
@@ -95,7 +111,7 @@ static int meson_cipher(struct skcipher_request *areq)
 	struct scatterlist *dst_sg = areq->dst;
 	struct meson_desc *desc;
 	int nr_sgs, nr_sgd;
-	int i, err = 0;
+	int err = 0;
 	unsigned int keyivlen, ivsize, offset, tloffset;
 	dma_addr_t phykeyiv;
 	void *backup_iv = NULL, *bkeyiv;
@@ -115,9 +131,9 @@ static int meson_cipher(struct skcipher_request *areq)
 #endif
 
 	/*
-	 * The hardware expect a list of meson_desc structures.
-	 * The 2 first structures store key
-	 * The third stores IV
+	 * The hardware expects a list of meson_desc structures.
+	 * On GXL the first two load the key and the third the IV, 16 bytes
+	 * each. On G12A and later one descriptor loads all 48 bytes.
 	 */
 	bkeyiv = kzalloc(48, GFP_KERNEL | GFP_DMA);
 	if (!bkeyiv)
@@ -133,9 +149,20 @@ static int meson_cipher(struct skcipher_request *areq)
 			err = -EINVAL;
 			goto theend;
 		}
-		memcpy(bkeyiv + 32, areq->iv, ivsize);
+		if (algt->blockmode == MESON_OPMODE_CTR && mc->pdata->ctr_iv_swap) {
+			u32 *piv = bkeyiv + 32;
+			const u32 *siv = (const u32 *)areq->iv;
+
+			piv[3] = swab32(siv[0]);
+			piv[2] = swab32(siv[1]);
+			piv[1] = swab32(siv[2]);
+			piv[0] = swab32(siv[3]);
+		} else {
+			memcpy(bkeyiv + 32, areq->iv, ivsize);
+		}
 		keyivlen = 48;
-		if (rctx->op_dir == MESON_DECRYPT) {
+		if (algt->blockmode == MESON_OPMODE_CBC &&
+		    rctx->op_dir == MESON_DECRYPT) {
 			backup_iv = kzalloc(ivsize, GFP_KERNEL);
 			if (!backup_iv) {
 				err = -ENOMEM;
@@ -146,8 +173,7 @@ static int meson_cipher(struct skcipher_request *areq)
 						 ivsize, 0);
 		}
 	}
-	if (keyivlen == 24)
-		keyivlen = 32;
+	keyivlen = roundup(keyivlen, mc->pdata->keyiv_desc_len);
 
 	phykeyiv = dma_map_single(mc->dev, bkeyiv, keyivlen,
 				  DMA_TO_DEVICE);
@@ -159,18 +185,16 @@ static int meson_cipher(struct skcipher_request *areq)
 
 	tloffset = 0;
 	eat = 0;
-	i = 0;
 	while (keyivlen > eat) {
 		desc = &mc->chanlist[flow].tl[tloffset];
 		memset(desc, 0, sizeof(struct meson_desc));
-		todo = min(keyivlen - eat, 16u);
-		desc->t_src = cpu_to_le32(phykeyiv + i * 16);
-		desc->t_dst = cpu_to_le32(i * 16);
-		v = (MODE_KEY << 20) | DESC_OWN | 16;
+		todo = mc->pdata->keyiv_desc_len;
+		desc->t_src = cpu_to_le32(phykeyiv + eat);
+		desc->t_dst = cpu_to_le32(eat);
+		v = (MODE_KEY << 20) | DESC_OWN | todo;
 		desc->t_status = cpu_to_le32(v);
 
 		eat += todo;
-		i++;
 		tloffset++;
 	}
 
@@ -220,7 +244,7 @@ static int meson_cipher(struct skcipher_request *areq)
 		desc->t_dst = cpu_to_le32(sg_dma_address(dst_sg));
 		todo = min(len, sg_dma_len(src_sg));
 		v = (op->keymode << 20) | DESC_OWN | todo | (algt->blockmode << 26);
-		if (rctx->op_dir)
+		if (algt->blockmode == MESON_OPMODE_CTR || rctx->op_dir)
 			v |= DESC_ENCRYPTION;
 		len -= todo;
 
@@ -234,12 +258,17 @@ static int meson_cipher(struct skcipher_request *areq)
 
 	reinit_completion(&mc->chanlist[flow].complete);
 	mc->chanlist[flow].status = 0;
-	writel(mc->chanlist[flow].t_phy | 2, mc->base + (flow << 2));
+	writel(mc->chanlist[flow].t_phy | 2,
+	       mc->base + ((mc->pdata->descs_reg + flow) << 2));
 	wait_for_completion_interruptible_timeout(&mc->chanlist[flow].complete,
 						  msecs_to_jiffies(500));
 	if (mc->chanlist[flow].status == 0) {
 		dev_err(mc->dev, "DMA timeout for flow %d\n", flow);
 		err = -EINVAL;
+	} else if (mc->chanlist[flow].status & mc->pdata->status_err) {
+		dev_err_ratelimited(mc->dev, "DMA error for flow %d, status 0x%x\n",
+				    flow, mc->chanlist[flow].status);
+		err = -EIO;
 	}
 
 	dma_unmap_single(mc->dev, phykeyiv, keyivlen, DMA_TO_DEVICE);
@@ -252,7 +281,17 @@ static int meson_cipher(struct skcipher_request *areq)
 	}
 
 	if (areq->iv && ivsize > 0) {
-		if (rctx->op_dir == MESON_DECRYPT) {
+		if (algt->blockmode == MESON_OPMODE_CTR) {
+			u64 nblocks = areq->cryptlen / AES_BLOCK_SIZE;
+			u64 lo = get_unaligned_be64(areq->iv + 8);
+			u64 hi = get_unaligned_be64(areq->iv);
+			u64 new_lo = lo + nblocks;
+
+			if (new_lo < lo)
+				hi++;
+			put_unaligned_be64(hi, areq->iv);
+			put_unaligned_be64(new_lo, areq->iv + 8);
+		} else if (rctx->op_dir == MESON_DECRYPT) {
 			memcpy(areq->iv, backup_iv, ivsize);
 		} else {
 			scatterwalk_map_and_copy(areq->iv, areq->dst,
@@ -376,6 +415,26 @@ int meson_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
 		dev_dbg(mc->dev, "ERROR: Invalid keylen %u\n", keylen);
 		return -EINVAL;
 	}
+	kfree_sensitive(op->key);
+	op->keylen = keylen;
+	op->key = kmemdup(key, keylen, GFP_KERNEL | GFP_DMA);
+	if (!op->key)
+		return -ENOMEM;
+
+	return crypto_skcipher_setkey(op->fallback_tfm, key, keylen);
+}
+
+int meson_des3_setkey(struct crypto_skcipher *tfm, const u8 *key,
+		      unsigned int keylen)
+{
+	struct meson_cipher_tfm_ctx *op = crypto_skcipher_ctx(tfm);
+	int err;
+
+	err = verify_skcipher_des3_key(tfm, key);
+	if (err)
+		return err;
+
+	op->keymode = MODE_TDES_3K;
 	kfree_sensitive(op->key);
 	op->keylen = keylen;
 	op->key = kmemdup(key, keylen, GFP_KERNEL | GFP_DMA);

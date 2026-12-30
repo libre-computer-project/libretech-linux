@@ -75,7 +75,7 @@
 #define GFS2_QD_HASH_SIZE       BIT(GFS2_QD_HASH_SHIFT)
 #define GFS2_QD_HASH_MASK       (GFS2_QD_HASH_SIZE - 1)
 
-/* Lock order: qd_lock -> bucket lock -> qd->lockref.lock -> lru lock */
+/* Lock order: qd_lock -> qd->lockref.lock -> lru lock; qd_lock -> bucket lock */
 /*                     -> sd_bitmap_lock                              */
 static DEFINE_SPINLOCK(qd_lock);
 struct list_lru gfs2_qd_lru;
@@ -308,15 +308,17 @@ static int qd_get(struct gfs2_sbd *sdp, struct kqid qid,
 		return -ENOMEM;
 
 	spin_lock(&qd_lock);
-	spin_lock_bucket(hash);
+	rcu_read_lock();
 	*qdp = qd = gfs2_qd_search_bucket(hash, sdp, qid);
+	rcu_read_unlock();
 	if (qd == NULL) {
 		*qdp = new_qd;
 		list_add(&new_qd->qd_list, &sdp->sd_quota_list);
+		spin_lock_bucket(hash);
 		hlist_bl_add_head_rcu(&new_qd->qd_hlist, &qd_hash_table[hash]);
+		spin_unlock_bucket(hash);
 		atomic_inc(&sdp->sd_quota_count);
 	}
-	spin_unlock_bucket(hash);
 	spin_unlock(&qd_lock);
 
 	if (qd) {

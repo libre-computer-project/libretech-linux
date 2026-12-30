@@ -210,11 +210,10 @@ static bool rnbd_rerun_if_needed(struct rnbd_clt_session *sess)
 	 * try to wake up someone else in round-robin manner.  That of course
 	 * increases latency but queues always have a chance to be executed.
 	 */
-	cpup = get_cpu_ptr(sess->cpu_rr);
-	for (cpu_q = rnbd_get_cpu_qlist(sess, nxt_cpu(*cpup)); cpu_q;
+	cpup = raw_cpu_ptr(sess->cpu_rr);
+	for (cpu_q = rnbd_get_cpu_qlist(sess, nxt_cpu(READ_ONCE(*cpup))); cpu_q;
 	     cpu_q = rnbd_get_cpu_qlist(sess, nxt_cpu(cpu_q->cpu))) {
-		if (!spin_trylock_irqsave(&cpu_q->requeue_lock, flags))
-			continue;
+		spin_lock_irqsave(&cpu_q->requeue_lock, flags);
 		if (!test_bit(cpu_q->cpu, sess->cpu_queues_bm))
 			goto unlock;
 		q = list_first_entry_or_null(&cpu_q->requeue_list,
@@ -244,8 +243,7 @@ unlock:
 	 * on the list.
 	 */
 	if (cpu_q)
-		*cpup = cpu_q->cpu;
-	put_cpu_ptr(sess->cpu_rr);
+		WRITE_ONCE(*cpup, cpu_q->cpu);
 
 	if (q)
 		rnbd_clt_dev_requeue(q);
@@ -1059,7 +1057,7 @@ static bool rnbd_clt_dev_add_to_requeue(struct rnbd_clt_dev *dev,
 	bool added = true;
 	bool need_set;
 
-	cpu_q = get_cpu_ptr(sess->cpu_queues);
+	cpu_q = raw_cpu_ptr(sess->cpu_queues);
 	spin_lock_irqsave(&cpu_q->requeue_lock, flags);
 
 	if (!test_and_set_bit_lock(0, &q->in_list)) {
@@ -1089,7 +1087,6 @@ static bool rnbd_clt_dev_add_to_requeue(struct rnbd_clt_dev *dev,
 	}
 unlock:
 	spin_unlock_irqrestore(&cpu_q->requeue_lock, flags);
-	put_cpu_ptr(sess->cpu_queues);
 
 	return added;
 }

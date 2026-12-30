@@ -39,6 +39,7 @@ struct bpf_key *bpf_lookup_keyring(void)
 
 	bkey->key = bpf_keyring;
 	bkey->has_ref = false;
+	bkey->is_static = false;
 	return bkey;
 }
 

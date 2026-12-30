@@ -9,6 +9,7 @@
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/regmap.h>
@@ -25,7 +26,9 @@
 
 struct mt6370_priv {
 	struct device *dev;
+	struct mutex vbus_lock;
 	struct regulator *vbus;
+	bool vbus_deferred;
 	struct tcpci *tcpci;
 	struct tcpci_data tcpci_data;
 };
@@ -79,7 +82,26 @@ static int mt6370_tcpc_set_vbus(struct tcpci *tcpci, struct tcpci_data *data,
 {
 	struct mt6370_priv *priv = container_of(data, struct mt6370_priv,
 						tcpci_data);
+	struct regulator *vbus;
 	int ret;
+
+	guard(mutex)(&priv->vbus_lock);
+
+	if (!priv->vbus && priv->vbus_deferred) {
+		vbus = regulator_get_optional(priv->dev, "vbus");
+		if (!IS_ERR(vbus)) {
+			priv->vbus = vbus;
+			priv->vbus_deferred = false;
+		} else if (PTR_ERR(vbus) == -EPROBE_DEFER) {
+			return source ? -EPROBE_DEFER : 0;
+		} else {
+			priv->vbus_deferred = false;
+			return PTR_ERR(vbus);
+		}
+	}
+
+	if (!priv->vbus)
+		return 0;
 
 	ret = regulator_is_enabled(priv->vbus);
 	if (ret < 0)
@@ -92,6 +114,14 @@ static int mt6370_tcpc_set_vbus(struct tcpci *tcpci, struct tcpci_data *data,
 		return regulator_enable(priv->vbus);
 
 	return 0;
+}
+
+static void mt6370_put_vbus(void *data)
+{
+	struct mt6370_priv *priv = data;
+
+	if (priv->vbus)
+		regulator_put(priv->vbus);
 }
 
 static irqreturn_t mt6370_irq_handler(int irq, void *dev_id)
@@ -152,9 +182,37 @@ static int mt6370_tcpc_probe(struct platform_device *pdev)
 	priv->tcpci_data.init = mt6370_tcpc_init;
 	priv->tcpci_data.set_vconn = mt6370_tcpc_set_vconn;
 
-	priv->vbus = devm_regulator_get_optional(dev, "vbus");
-	if (!IS_ERR(priv->vbus))
+	ret = devm_mutex_init(dev, &priv->vbus_lock);
+	if (ret)
+		return ret;
+
+	/*
+	 * Register regulator_put before tcpci_register_port so devm LIFO
+	 * unregisters TCPM (stopping set_vbus) before releasing priv->vbus.
+	 */
+	ret = devm_add_action_or_reset(dev, mt6370_put_vbus, priv);
+	if (ret)
+		return ret;
+
+	priv->vbus = regulator_get_optional(dev, "vbus");
+	if (IS_ERR(priv->vbus)) {
+		ret = PTR_ERR(priv->vbus);
+		priv->vbus = NULL;
+		if (ret == -EPROBE_DEFER) {
+			/*
+			 * Break the probe cycle when mt6370-charger consumes
+			 * power-supplies = <&tcpc> while providing vbus-supply:
+			 * bring TCPC up now and resolve vbus lazily in set_vbus.
+			 */
+			priv->vbus_deferred = true;
+			priv->tcpci_data.set_vbus = mt6370_tcpc_set_vbus;
+		} else if (ret != -ENODEV) {
+			return dev_err_probe(dev, ret,
+					     "Failed to get vbus regulator\n");
+		}
+	} else {
 		priv->tcpci_data.set_vbus = mt6370_tcpc_set_vbus;
+	}
 
 	priv->tcpci = tcpci_register_port(dev, &priv->tcpci_data);
 	if (IS_ERR(priv->tcpci))

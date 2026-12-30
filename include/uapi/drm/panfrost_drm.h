@@ -26,8 +26,17 @@ extern "C" {
 #define DRM_PANFROST_JM_CTX_DESTROY		0x0b
 #define DRM_PANFROST_SYNC_BO			0x0c
 #define DRM_PANFROST_QUERY_BO_INFO		0x0d
+/*
+ * Out-of-tree (Libre Computer): SUBMIT_BATCH is not upstream. It takes a
+ * number from the top of the driver range, which upstream allocates from
+ * the bottom, and bumps no driver version: userspace detects it, and its
+ * JM context handle, by probing the ioctl (a NULL jobs pointer gives
+ * EFAULT, an absent ioctl or a refused handle EINVAL).
+ */
+#define DRM_PANFROST_SUBMIT_BATCH		0x3f
 
 #define DRM_IOCTL_PANFROST_SUBMIT		DRM_IOW(DRM_COMMAND_BASE + DRM_PANFROST_SUBMIT, struct drm_panfrost_submit)
+#define DRM_IOCTL_PANFROST_SUBMIT_BATCH		DRM_IOW(DRM_COMMAND_BASE + DRM_PANFROST_SUBMIT_BATCH, struct drm_panfrost_submit_batch)
 #define DRM_IOCTL_PANFROST_WAIT_BO		DRM_IOW(DRM_COMMAND_BASE + DRM_PANFROST_WAIT_BO, struct drm_panfrost_wait_bo)
 #define DRM_IOCTL_PANFROST_CREATE_BO		DRM_IOWR(DRM_COMMAND_BASE + DRM_PANFROST_CREATE_BO, struct drm_panfrost_create_bo)
 #define DRM_IOCTL_PANFROST_MMAP_BO		DRM_IOWR(DRM_COMMAND_BASE + DRM_PANFROST_MMAP_BO, struct drm_panfrost_mmap_bo)
@@ -130,6 +139,27 @@ struct drm_panfrost_wait_bo {
 #define PANFROST_BO_NOEXEC	1
 #define PANFROST_BO_HEAP	2
 #define PANFROST_BO_WB_MMAP	4
+/*
+ * Out-of-tree (Libre Computer): PANFROST_BO_NO_SNOOP is not upstream. It takes
+ * the top bit, while upstream allocates from the bottom, and bumps no driver
+ * version: userspace detects it by creating a small BO with it.
+ *
+ * The GPU accesses such a BO without snooping the CPU caches, although it is
+ * coherent with them otherwise. The BO starts zeroed for both. From then on
+ * userspace has to use DRM_IOCTL_PANFROST_SYNC_BO, which maintains the caches
+ * for such a BO also on a coherent device:
+ *  - PANFROST_BO_SYNC_CPU_CACHE_FLUSH after the CPU wrote to a range and before
+ *    the GPU accesses it,
+ *  - PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE after the GPU wrote to a
+ *    range and before the CPU accesses it. The CPU must not have written to the
+ *    range since its last flush, or the flush overwrites the GPU's data.
+ *
+ * CREATE_BO fails with EINVAL if the kernel does not know the flag, or together
+ * with PANFROST_BO_HEAP, and with EOPNOTSUPP if this GPU does not snoop anyway
+ * or the kernel cannot maintain the caches. The BO cannot be exported as a
+ * dma-buf.
+ */
+#define PANFROST_BO_NO_SNOOP	(1u << 31)
 
 /**
  * struct drm_panfrost_create_bo - ioctl argument for creating Panfrost BOs.
@@ -493,6 +523,51 @@ struct drm_panfrost_jm_ctx_destroy {
 	/**
 	 * @pad: Padding field, must be zero.
 	 */
+	__u32 pad;
+};
+
+/**
+ * struct drm_panfrost_batch_job - Per-job descriptor within a batch.
+ */
+struct drm_panfrost_batch_job {
+	__u64 jc;
+	__u32 requirements;
+	__u32 out_sync;
+};
+
+/**
+ * struct drm_panfrost_submit_batch - Submit multiple jobs with shared BO list.
+ *
+ * Shares a single BO handle array across 1..3 jobs, avoiding redundant
+ * BO lookup and mapping operations.
+ */
+struct drm_panfrost_submit_batch {
+	__u64 jobs;
+	__u32 job_count;
+	__u32 job_stride;
+	__u64 bo_handles;
+	__u32 bo_handle_count;
+	__u32 in_sync_count;
+	__u64 in_syncs;
+	__u32 flags;
+	/**
+	 * @jm_ctx_handle: JM context the jobs run on, as in
+	 * &drm_panfrost_submit.jm_ctx_handle; zero is the file's default
+	 * context. Kernels without it had a must-be-zero pad here and refuse
+	 * a non-zero handle with -EINVAL, which is the probe.
+	 */
+	__u32 jm_ctx_handle;
+	/**
+	 * @bo_read_only_count: how many of the last @bo_handles the jobs only
+	 * read. They wait on those BOs' writers alone and leave a read fence,
+	 * so batches that share a read-only BO (a shader, a texture) do not
+	 * wait on each other; the other handles keep write semantics. Must not
+	 * exceed @bo_handle_count. Appended to the struct: a caller built
+	 * without it passes the shorter struct, which DRM zero-extends (0, every
+	 * BO written), and a kernel without it ignores it (the same).
+	 */
+	__u32 bo_read_only_count;
+	/** @pad: must be zero. */
 	__u32 pad;
 };
 

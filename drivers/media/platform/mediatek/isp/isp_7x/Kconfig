@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_MTK_ISP_71_CAMSYS
+	tristate "MediaTek MT8188 CAMSYS and SENINF (ISP 7.1 capture) driver"
+	depends on ARCH_MEDIATEK
+	depends on VIDEO_DEV
+	depends on OF
+	depends on MTK_SCP
+	select MEDIA_CONTROLLER
+	select MEDIA_CONTROLLER_REQUEST_API
+	select V4L2_FWNODE
+	select VIDEO_V4L2_SUBDEV_API
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Camera capture on the MT8188: the CSI-2 receivers (SENINF) and the
+	  front half of the image processor (CAMSYS), with exposure and
+	  white-balance statistics. Firmware on SCP core 1 builds the register
+	  program for each frame.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk_camsys.
+
+config VIDEO_MTK_ISP_71_IMGSYS
+	tristate "MediaTek MT8188 IMGSYS (ISP 7.1 image processing) driver"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on VIDEO_DEV
+	depends on OF
+	depends on MTK_CMDQ
+	depends on MTK_SCP
+	select MEDIA_CONTROLLER
+	select MEDIA_CONTROLLER_REQUEST_API
+	select VIDEO_V4L2_SUBDEV_API
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Memory-to-memory image processing on the MT8188: raw to YUV,
+	  resize, rotate and warp. Firmware on SCP core 1 builds the register
+	  program for each frame and this driver runs it through the GCE.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mtk_imgsys.

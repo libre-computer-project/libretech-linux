@@ -35,6 +35,8 @@
 #define STK3310_REG_INT				0x04
 #define STK3310_REG_THDH_PS			0x06
 #define STK3310_REG_THDL_PS			0x08
+#define STK3310_REG_THDH_ALS			0x0A
+#define STK3310_REG_THDL_ALS			0x0C
 #define STK3310_REG_FLAG			0x10
 #define STK3310_REG_PS_DATA_MSB			0x11
 #define STK3310_REG_PS_DATA_LSB			0x12
@@ -63,6 +65,7 @@
 #define STK36C61_CHIP_ID_VAL			0x95
 #define STK3310_PSINT_EN			0x01
 #define STK3310_PS_MAX_VAL			0xFFFF
+#define STK3310_ALS_MAX_VAL			0xFFFF
 
 #define STK3310_DRIVER_NAME			"stk3310"
 
@@ -98,6 +101,10 @@ static const struct reg_field stk3310_reg_field_ps_it =
 				REG_FIELD(STK3310_REG_PSCTRL, 0, 3);
 static const struct reg_field stk3310_reg_field_int_ps =
 				REG_FIELD(STK3310_REG_INT, 0, 2);
+static const struct reg_field stk3310_reg_field_int_als =
+				REG_FIELD(STK3310_REG_INT, 3, 3);
+static const struct reg_field stk3310_reg_field_flag_alsint =
+				REG_FIELD(STK3310_REG_FLAG, 5, 5);
 static const struct reg_field stk3310_reg_field_flag_psint =
 				REG_FIELD(STK3310_REG_FLAG, 4, 4);
 static const struct reg_field stk3310_reg_field_flag_nf =
@@ -146,14 +153,19 @@ struct stk3310_data {
 	struct regmap_field *reg_als_it;
 	struct regmap_field *reg_ps_it;
 	struct regmap_field *reg_int_ps;
+	struct regmap_field *reg_int_als;
+	struct regmap_field *reg_flag_alsint;
 	struct regmap_field *reg_flag_psint;
 	struct regmap_field *reg_flag_nf;
 	u32 ps_thdl;
 	u32 ps_thdh;
+	u32 als_thdl;
+	u32 als_thdh;
 	u32 ps_near_level;
 	bool als_enabled;
 	bool ps_enabled;
 	bool ps_int_enabled;
+	bool als_int_enabled;
 };
 
 static const struct iio_event_spec stk3310_events[] = {
@@ -199,6 +211,8 @@ static const struct iio_chan_spec_ext_info stk3310_ext_info[] = {
 		BIT(IIO_CHAN_INFO_RAW) |		\
 		BIT(IIO_CHAN_INFO_SCALE) |		\
 		BIT(IIO_CHAN_INFO_INT_TIME),		\
+	.event_spec = stk3310_events,			\
+	.num_event_specs = ARRAY_SIZE(stk3310_events),	\
 }
 
 #define STK3310_PROXIMITY_CHANNEL {			\
@@ -326,13 +340,23 @@ static int stk3310_read_event(struct iio_dev *indio_dev,
 	if (info != IIO_EV_INFO_VALUE)
 		return -EINVAL;
 
-	/* Only proximity interrupts are implemented at the moment. */
-	if (dir == IIO_EV_DIR_RISING)
-		reg = STK3310_REG_THDH_PS;
-	else if (dir == IIO_EV_DIR_FALLING)
-		reg = STK3310_REG_THDL_PS;
-	else
+	if (chan->type == IIO_PROXIMITY) {
+		if (dir == IIO_EV_DIR_RISING)
+			reg = STK3310_REG_THDH_PS;
+		else if (dir == IIO_EV_DIR_FALLING)
+			reg = STK3310_REG_THDL_PS;
+		else
+			return -EINVAL;
+	} else if (chan->type == IIO_LIGHT) {
+		if (dir == IIO_EV_DIR_RISING)
+			reg = STK3310_REG_THDH_ALS;
+		else if (dir == IIO_EV_DIR_FALLING)
+			reg = STK3310_REG_THDL_ALS;
+		else
+			return -EINVAL;
+	} else {
 		return -EINVAL;
+	}
 
 	mutex_lock(&data->lock);
 	ret = regmap_bulk_read(data->regmap, reg, &buf, sizeof(buf));
@@ -360,31 +384,49 @@ static int stk3310_write_event(struct iio_dev *indio_dev,
 	struct stk3310_data *data = iio_priv(indio_dev);
 	struct i2c_client *client = data->client;
 
-	ret = regmap_field_read(data->reg_ps_gain, &index);
-	if (ret < 0)
-		return ret;
+	if (chan->type == IIO_PROXIMITY) {
+		ret = regmap_field_read(data->reg_ps_gain, &index);
+		if (ret < 0)
+			return ret;
 
-	if (val < 0 || val > stk3310_ps_max[index])
-		return -EINVAL;
+		if (val < 0 || val > stk3310_ps_max[index])
+			return -EINVAL;
 
-	if (dir == IIO_EV_DIR_RISING)
-		reg = STK3310_REG_THDH_PS;
-	else if (dir == IIO_EV_DIR_FALLING)
-		reg = STK3310_REG_THDL_PS;
-	else
+		if (dir == IIO_EV_DIR_RISING)
+			reg = STK3310_REG_THDH_PS;
+		else if (dir == IIO_EV_DIR_FALLING)
+			reg = STK3310_REG_THDL_PS;
+		else
+			return -EINVAL;
+	} else if (chan->type == IIO_LIGHT) {
+		if (val < 0 || val > STK3310_ALS_MAX_VAL)
+			return -EINVAL;
+
+		if (dir == IIO_EV_DIR_RISING)
+			reg = STK3310_REG_THDH_ALS;
+		else if (dir == IIO_EV_DIR_FALLING)
+			reg = STK3310_REG_THDL_ALS;
+		else
+			return -EINVAL;
+	} else {
 		return -EINVAL;
+	}
 
 	buf = cpu_to_be16(val);
 	ret = regmap_bulk_write(data->regmap, reg, &buf, sizeof(buf));
 	if (ret < 0) {
-		dev_err(&client->dev, "failed to set PS threshold!\n");
+		dev_err(&client->dev, "failed to set threshold!\n");
 		return ret;
 	}
 
 	if (reg == STK3310_REG_THDH_PS)
 		data->ps_thdh = val;
-	else
+	else if (reg == STK3310_REG_THDL_PS)
 		data->ps_thdl = val;
+	else if (reg == STK3310_REG_THDH_ALS)
+		data->als_thdh = val;
+	else
+		data->als_thdl = val;
 
 	return 0;
 }
@@ -398,7 +440,12 @@ static int stk3310_read_event_config(struct iio_dev *indio_dev,
 	int ret;
 	struct stk3310_data *data = iio_priv(indio_dev);
 
-	ret = regmap_field_read(data->reg_int_ps, &event_val);
+	if (chan->type == IIO_PROXIMITY)
+		ret = regmap_field_read(data->reg_int_ps, &event_val);
+	else if (chan->type == IIO_LIGHT)
+		ret = regmap_field_read(data->reg_int_als, &event_val);
+	else
+		return -EINVAL;
 	if (ret < 0)
 		return ret;
 
@@ -415,20 +462,23 @@ static int stk3310_write_event_config(struct iio_dev *indio_dev,
 	struct stk3310_data *data = iio_priv(indio_dev);
 	struct i2c_client *client = data->client;
 
-	/* Set INT_PS value */
 	mutex_lock(&data->lock);
-	ret = regmap_field_write(data->reg_int_ps, state);
-	if (ret < 0) {
-		dev_err(&client->dev, "failed to set interrupt mode\n");
-		mutex_unlock(&data->lock);
-		return ret;
+	if (chan->type == IIO_PROXIMITY) {
+		ret = regmap_field_write(data->reg_int_ps, state);
+		if (ret == 0)
+			data->ps_int_enabled = state;
+	} else if (chan->type == IIO_LIGHT) {
+		ret = regmap_field_write(data->reg_int_als, state);
+		if (ret == 0)
+			data->als_int_enabled = state;
+	} else {
+		ret = -EINVAL;
 	}
-
-	data->ps_int_enabled = state;
-
+	if (ret < 0)
+		dev_err(&client->dev, "failed to set interrupt mode\n");
 	mutex_unlock(&data->lock);
 
-	return 0;
+	return ret;
 }
 
 static int stk3310_read_raw(struct iio_dev *indio_dev,
@@ -627,6 +677,7 @@ static int stk3310_init(struct iio_dev *indio_dev)
 
 	data->ps_int_enabled = true;
 	data->ps_thdh = STK3310_PS_MAX_VAL;
+	data->als_thdh = STK3310_ALS_MAX_VAL;
 
 	return 0;
 }
@@ -675,6 +726,8 @@ static int stk3310_regmap_init(struct stk3310_data *data)
 	STK3310_REGFIELD(als_it);
 	STK3310_REGFIELD(ps_it);
 	STK3310_REGFIELD(int_ps);
+	STK3310_REGFIELD(int_als);
+	STK3310_REGFIELD(flag_alsint);
 	STK3310_REGFIELD(flag_psint);
 	STK3310_REGFIELD(flag_nf);
 
@@ -694,29 +747,52 @@ static irqreturn_t stk3310_irq_handler(int irq, void *private)
 static irqreturn_t stk3310_irq_event_handler(int irq, void *private)
 {
 	int ret;
-	unsigned int dir;
+	unsigned int dir, psint = 0, alsint = 0;
 	u64 event;
 
 	struct iio_dev *indio_dev = private;
 	struct stk3310_data *data = iio_priv(indio_dev);
 
-	/* Read FLAG_NF to figure out what threshold has been met. */
 	mutex_lock(&data->lock);
-	ret = regmap_field_read(data->reg_flag_nf, &dir);
+	ret = regmap_field_read(data->reg_flag_psint, &psint);
 	if (ret < 0) {
 		dev_err(&data->client->dev, "register read failed: %d\n", ret);
 		goto out;
 	}
-	event = IIO_UNMOD_EVENT_CODE(IIO_PROXIMITY, 1,
-				     IIO_EV_TYPE_THRESH,
-				     (dir ? IIO_EV_DIR_FALLING :
-					    IIO_EV_DIR_RISING));
-	iio_push_event(indio_dev, event, data->timestamp);
+	ret = regmap_field_read(data->reg_flag_alsint, &alsint);
+	if (ret < 0) {
+		dev_err(&data->client->dev, "register read failed: %d\n", ret);
+		goto out;
+	}
 
-	/* Reset the interrupt flag */
-	ret = regmap_field_write(data->reg_flag_psint, 0);
-	if (ret < 0)
-		dev_err(&data->client->dev, "failed to reset interrupts\n");
+	if (psint) {
+		/* Read FLAG_NF to figure out what threshold has been met. */
+		ret = regmap_field_read(data->reg_flag_nf, &dir);
+		if (ret < 0) {
+			dev_err(&data->client->dev, "register read failed: %d\n", ret);
+			goto out;
+		}
+		event = IIO_UNMOD_EVENT_CODE(IIO_PROXIMITY, 1,
+					     IIO_EV_TYPE_THRESH,
+					     (dir ? IIO_EV_DIR_FALLING :
+						    IIO_EV_DIR_RISING));
+		iio_push_event(indio_dev, event, data->timestamp);
+
+		ret = regmap_field_write(data->reg_flag_psint, 0);
+		if (ret < 0)
+			dev_err(&data->client->dev, "failed to reset ps interrupt\n");
+	}
+
+	if (alsint) {
+		event = IIO_UNMOD_EVENT_CODE(IIO_LIGHT, 0,
+					     IIO_EV_TYPE_THRESH,
+					     IIO_EV_DIR_EITHER);
+		iio_push_event(indio_dev, event, data->timestamp);
+
+		ret = regmap_field_write(data->reg_flag_alsint, 0);
+		if (ret < 0)
+			dev_err(&data->client->dev, "failed to reset als interrupt\n");
+	}
 out:
 	mutex_unlock(&data->lock);
 
@@ -851,6 +927,32 @@ static int stk3310_resume(struct device *dev)
 		ret = regmap_field_write(data->reg_int_ps, STK3310_PSINT_EN);
 		if (ret < 0) {
 			dev_err(dev, "failed to enable ps int at resume.\n");
+			return ret;
+		}
+	}
+
+	if (data->als_thdl != 0x0) {
+		buf = cpu_to_be16(data->als_thdl);
+		ret = regmap_bulk_write(data->regmap, STK3310_REG_THDL_ALS, &buf, sizeof(buf));
+		if (ret < 0) {
+			dev_err(dev, "failed to set reg THDL_ALS at resume.\n");
+			return ret;
+		}
+	}
+
+	if (data->als_thdh != STK3310_ALS_MAX_VAL) {
+		buf = cpu_to_be16(data->als_thdh);
+		ret = regmap_bulk_write(data->regmap, STK3310_REG_THDH_ALS, &buf, sizeof(buf));
+		if (ret < 0) {
+			dev_err(dev, "failed to set reg THDH_ALS at resume.\n");
+			return ret;
+		}
+	}
+
+	if (data->als_int_enabled) {
+		ret = regmap_field_write(data->reg_int_als, 1);
+		if (ret < 0) {
+			dev_err(dev, "failed to enable als int at resume.\n");
 			return ret;
 		}
 	}

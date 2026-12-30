@@ -483,6 +483,12 @@ static void lis3lv02d_joystick_close(struct input_dev *input)
 		pm_runtime_put(lis3->pm_dev);
 }
 
+static void lis302dl_wake_misc(struct lis3lv02d *lis3)
+{
+	wake_up_interruptible(&lis3->misc_wait);
+	kill_fasync(&lis3->async_queue, SIGIO, POLL_IN);
+}
+
 static irqreturn_t lis302dl_interrupt(int irq, void *data)
 {
 	struct lis3lv02d *lis3 = data;
@@ -497,12 +503,25 @@ static irqreturn_t lis302dl_interrupt(int irq, void *data)
 	 */
 	atomic_inc(&lis3->count);
 
-	wake_up_interruptible(&lis3->misc_wait);
-	kill_fasync(&lis3->async_queue, SIGIO, POLL_IN);
+	lis302dl_wake_misc(lis3);
 out:
-	if (atomic_read(&lis3->wake_thread))
-		return IRQ_WAKE_THREAD;
 	return IRQ_HANDLED;
+}
+
+/*
+ * IRQF_ONESHOT keeps this in hard irq context on PREEMPT_RT, where the wakeups
+ * sleep: count the event here and leave them to the thread.
+ */
+static irqreturn_t lis302dl_interrupt1_8b(int irq, void *data)
+{
+	struct lis3lv02d *lis3 = data;
+
+	if (test_bit(0, &lis3->misc_opened))
+		atomic_inc(&lis3->count);
+	else if (!atomic_read(&lis3->wake_thread))
+		return IRQ_HANDLED;
+
+	return IRQ_WAKE_THREAD;
 }
 
 static void lis302dl_interrupt_handle_click(struct lis3lv02d *lis3)
@@ -544,6 +563,12 @@ static irqreturn_t lis302dl_interrupt_thread1_8b(int irq, void *data)
 {
 	struct lis3lv02d *lis3 = data;
 	u8 irq_cfg = lis3->irq_cfg & LIS3_IRQ1_MASK;
+
+	if (test_bit(0, &lis3->misc_opened))
+		lis302dl_wake_misc(lis3);
+
+	if (!atomic_read(&lis3->wake_thread))
+		return IRQ_HANDLED;
 
 	if (irq_cfg == LIS3_IRQ1_CLICK)
 		lis302dl_interrupt_handle_click(lis3);
@@ -1233,7 +1258,8 @@ int lis3lv02d_init_device(struct lis3lv02d *lis3)
 	if (thread_fn)
 		irq_flags |= IRQF_ONESHOT;
 
-	err = request_threaded_irq(lis3->irq, lis302dl_interrupt,
+	err = request_threaded_irq(lis3->irq,
+				thread_fn ? lis302dl_interrupt1_8b : lis302dl_interrupt,
 				thread_fn,
 				irq_flags | IRQF_TRIGGER_RISING,
 				DRIVER_NAME, lis3);

@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2026 Libre Computer
+ *
+ * AML-S905D3-CC-V01 on the open firmware chain (our TF-A, low-16 MiB secure
+ * layout): the control and booted DTB of the aml-s905d3-cc-v01 u-boot target.
+ * V0.1 is not supported on the vendor chain.
+ */
+
+/dts-v1/;
+
+#include "meson-sm1-s905d3-libretech-cc-v01.dtsi"
+#include "meson-g12-lc-firmware.dtsi"
+#include "meson-sm1-lc-scmi.dtsi"
+
+/ {
+	aliases {
+		/* no battery RTC: the vRTC, whose kept time the SC holds, is rtc0 */
+		rtc0 = &vrtc;
+	};
+
+	/*
+	 * `reboot maskrom`: SYSTEM_RESET2 vendor type 0x80000001 ("BootROM
+	 * USB"). The Libre Computer BL31 writes the BootROM's USB override and
+	 * resets, and refuses while the EE watchdog runs; U-Boot also removes
+	 * this entry under wdt_handoff=1. Firmware without it, or a kernel that
+	 * does not read reset-types, makes it a plain reboot.
+	 */
+	psci {
+		reset-types {
+			mode-maskrom = <0x80000001 0>;
+		};
+	};
+};

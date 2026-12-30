@@ -1297,8 +1297,8 @@ struct cgroup *task_get_cgroup1(struct task_struct *tsk, int hierarchy_id)
 {
 	struct cgroup *cgrp = ERR_PTR(-ENOENT);
 	struct cgroup_root *root;
-	unsigned long flags;
 
+	/* No css_set_lock: BPF programs call this from any context */
 	rcu_read_lock();
 	for_each_root(root) {
 		/* cgroup1 only*/
@@ -1306,11 +1306,9 @@ struct cgroup *task_get_cgroup1(struct task_struct *tsk, int hierarchy_id)
 			continue;
 		if (root->hierarchy_id != hierarchy_id)
 			continue;
-		spin_lock_irqsave(&css_set_lock, flags);
-		cgrp = task_cgroup_from_root(tsk, root);
+		cgrp = task_cgroup_from_root_rcu(tsk, root);
 		if (!cgrp || !cgroup_tryget(cgrp))
 			cgrp = ERR_PTR(-ENOENT);
-		spin_unlock_irqrestore(&css_set_lock, flags);
 		break;
 	}
 	rcu_read_unlock();

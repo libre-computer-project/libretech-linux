@@ -305,6 +305,8 @@ static int ntfs_reconfigure(struct fs_context *fc)
 
 	ntfs_debug("Entering with remount");
 
+	/* Mark the volume dirty first if an error made it read-only. */
+	flush_work(&vol->error_work);
 	err = sync_filesystem(sb);
 	if (err) {
 		ntfs_warning(sb, "Failed to sync the filesystem.");
@@ -339,7 +341,7 @@ static int ntfs_reconfigure(struct fs_context *fc)
 					es);
 			return -EROFS;
 		}
-		if (vol->vol_flags & VOLUME_IS_DIRTY) {
+		if (vol->vol_flags & VOLUME_IS_DIRTY || NVolWasDirty(vol)) {
 			ntfs_error(sb, "Volume is dirty and read-only%s", es);
 			return -EROFS;
 		}
@@ -434,7 +436,21 @@ void ntfs_handle_error(struct super_block *sb)
 		return;
 
 	if (vol->on_errors == ON_ERRORS_REMOUNT_RO) {
-		sb->s_flags |= SB_RDONLY;
+		if (!(sb->s_flags & SB_BORN)) {
+			/* Before SB_BORN the mounter holds s_umount. */
+			sb->s_flags |= SB_RDONLY;
+		} else {
+			/*
+			 * NV_EmergencyRO makes the volume refuse modifications
+			 * instead and NV_Errors keeps it from being remounted
+			 * read-write. The error work marks the volume dirty on
+			 * disk.
+			 */
+			NVolSetErrors(vol);
+			if (test_and_set_bit(NV_EmergencyRO, &vol->flags))
+				return;
+			queue_work(ntfs_wq, &vol->error_work);
+		}
 		pr_crit("(device %s): Filesystem has been set read-only\n",
 			sb->s_id);
 	} else if (vol->on_errors == ON_ERRORS_PANIC) {
@@ -453,7 +469,8 @@ void ntfs_handle_error(struct super_block *sb)
  * @vol:	ntfs volume on which to modify the flags
  * @set_bits:	bits to set in the volume information flags
  * @clear_bits:	bits to clear in the volume information flags
- * @dirty_if_errors:	force VOLUME_IS_DIRTY on when NVolErrors() is set
+ * @dirty_if_errors:	force VOLUME_IS_DIRTY on when NVolErrors() or
+ *			NVolWasDirty() is set
  *
  * Internal function.  You probably want to use ntfs_{set,clear}_volume_flags()
  * or ntfs_sync_volume_dirty_state() instead (see below).
@@ -489,7 +506,7 @@ static int ntfs_write_volume_flags(struct ntfs_volume *vol,
 	flags = le16_to_cpu(vol->vol_flags);
 	flags |= le16_to_cpu(set_bits) & le16_to_cpu(VOLUME_FLAGS_MASK);
 	flags &= ~(le16_to_cpu(clear_bits) & le16_to_cpu(VOLUME_FLAGS_MASK));
-	if (dirty_if_errors && NVolErrors(vol))
+	if (dirty_if_errors && (NVolErrors(vol) || NVolWasDirty(vol)))
 		flags |= le16_to_cpu(VOLUME_IS_DIRTY);
 	ntfs_debug("Entering, old flags = 0x%x, new flags = 0x%x.",
 			le16_to_cpu(vol->vol_flags), flags);
@@ -498,8 +515,9 @@ static int ntfs_write_volume_flags(struct ntfs_volume *vol,
 		goto done;
 
 	ctx = ntfs_attr_get_search_ctx(ni, NULL);
-	if (!ctx) {
-		err = -ENOMEM;
+	if (IS_ERR(ctx)) {
+		err = PTR_ERR(ctx);
+		ctx = NULL;
 		goto put_unm_err_out;
 	}
 
@@ -545,8 +563,10 @@ int ntfs_set_volume_flags(struct ntfs_volume *vol, __le16 flags)
  * ntfs_sync_volume_dirty_state - persist the dirty bit per the error state
  * @vol:	ntfs volume whose dirty bit to persist
  *
- * Set VOLUME_IS_DIRTY if errors have been recorded on @vol and clear it
- * otherwise, under the $Volume mrec_lock.
+ * Set VOLUME_IS_DIRTY if errors have been recorded on @vol, or if it was not
+ * shut down cleanly before this mount, and clear it otherwise, under the
+ * $Volume mrec_lock.  The driver does not check a volume that was not shut
+ * down cleanly, so only chkdsk may mark it clean again.
  *
  * The guarantee this provides is eventual, not instantaneous: the runtime
  * error paths record NVolErrors() with a lock-free set_bit(), so a
@@ -557,18 +577,18 @@ int ntfs_set_volume_flags(struct ntfs_volume *vol, __le16 flags)
  * last one, ntfs_put_super(), runs after evict_inodes() on a quiesced
  * filesystem, so a volume that is read-write at unmount time cannot
  * unmount clean.  A volume that is already read-only when the error is
- * recorded (errors=remount-ro flips the superblock on the first error,
- * as does an earlier remount-ro) has no persistence point left and
+ * recorded (an earlier remount-ro) has no persistence point left and
  * keeps whatever on-disk bit it had; that behaviour is unchanged.  The
  * residual window is a crash between the error and the next
- * persistence point.
+ * persistence point.  errors=remount-ro keeps the superblock read-write
+ * and ntfs_error_work() persists the error state right away.
  *
  * This is the single point that persists the in-memory error state to disk.
  * The runtime error paths only record NVolErrors() because they run under a
  * variety of ntfs locks the dirty-bit write cannot be taken under (runlist
  * locks, vol->lcnbmp_lock, vol->mftbmp_lock, mrec_locks); a sync of a
- * volume with recorded errors, a remount to read-only, or the unmount,
- * then persists the flag here.
+ * volume with recorded errors, ntfs_error_work(), a remount to read-only,
+ * or the unmount, then persists the flag here.
  *
  * A hibernated volume is not written from these persistence paths:
  * resuming Windows from a modified image corrupts it, so the dirty bit
@@ -581,6 +601,25 @@ static int ntfs_sync_volume_dirty_state(struct ntfs_volume *vol)
 	if (NVolHibernated(vol))
 		return 0;
 	return ntfs_write_volume_flags(vol, 0, VOLUME_IS_DIRTY, true);
+}
+
+/*
+ * ntfs_error_work - mark the volume dirty on disk after an error
+ * @work:	the error_work of the ntfs volume
+ *
+ * VOLUME_IS_DIRTY is set lazily and may not be on disk yet when the error hits.
+ * A work item because ntfs_error() may be called with mft records locked, and
+ * sb_start_intwrite() waits for a frozen volume to be thawed.
+ */
+static void ntfs_error_work(struct work_struct *work)
+{
+	struct ntfs_volume *vol = container_of(work, struct ntfs_volume,
+					       error_work);
+
+	sb_start_intwrite(vol->sb);
+	if (!ntfs_sync_volume_dirty_state(vol))
+		ntfs_commit_inode(vol->vol_ino);
+	sb_end_intwrite(vol->sb);
 }
 
 int ntfs_write_volume_label(struct ntfs_volume *vol, char *label)
@@ -621,8 +660,9 @@ int ntfs_write_volume_label(struct ntfs_volume *vol, char *label)
 
 	mutex_lock(&vol_ni->mrec_lock);
 	ctx = ntfs_attr_get_search_ctx(vol_ni, NULL);
-	if (!ctx) {
-		ret = -ENOMEM;
+	if (IS_ERR(ctx)) {
+		ret = PTR_ERR(ctx);
+		ctx = NULL;
 		goto out;
 	}
 
@@ -1814,8 +1854,10 @@ iput_volume_failed:
 	}
 
 	ctx = ntfs_attr_get_search_ctx(NTFS_I(vol->vol_ino), m);
-	if (!ctx) {
+	if (IS_ERR(ctx)) {
+		ret = PTR_ERR(ctx);
 		ntfs_error(sb, "Failed to get attribute search context.");
+		ctx = NULL;
 		goto get_ctx_vol_failed;
 	}
 
@@ -1860,9 +1902,10 @@ get_ctx_vol_failed:
 		const char *es1, *es2;
 
 		es2 = es2a;
-		if (vol->vol_flags & VOLUME_IS_DIRTY)
+		if (vol->vol_flags & VOLUME_IS_DIRTY) {
 			es1 = es1a;
-		else if (vol->vol_flags & VOLUME_MODIFIED_BY_CHKDSK) {
+			NVolSetWasDirty(vol);
+		} else if (vol->vol_flags & VOLUME_MODIFIED_BY_CHKDSK) {
 			es1 = es1b;
 			es2 = es2b;
 		} else {
@@ -1893,12 +1936,20 @@ get_ctx_vol_failed:
 			ntfs_error(sb, "Failed to load LogFile. Mounting read-only.");
 		}
 		NVolSetErrors(vol);
+	} else if (!ntfs_is_logfile_clean(vol->logfile_ino, rp)) {
+		NVolSetWasDirty(vol);
+		if (!sb_rdonly(sb) && vol->on_errors == ON_ERRORS_REMOUNT_RO) {
+			sb->s_flags |= SB_RDONLY;
+			ntfs_error(sb,
+				   "LogFile is not clean.  Mounting read-only.  Mount in Windows.");
+		}
 	}
 
 	kvfree(rp);
 	/* Get the root directory inode so we can do path lookups. */
 	vol->root_ino = ntfs_iget(sb, FILE_root);
-	if (IS_ERR(vol->root_ino)) {
+	if (IS_ERR(vol->root_ino) ||
+	    !S_ISDIR(vol->root_ino->i_mode)) {
 		if (!IS_ERR(vol->root_ino))
 			iput(vol->root_ino);
 		ntfs_error(sb, "Failed to load root directory.");
@@ -1964,6 +2015,27 @@ get_ctx_vol_failed:
 		ntfs_error(sb,
 			   "Failed to initialize $BadClus (%d). Mounting read-only. Run fsck.ntfs or chkdsk.",
 			   err);
+	}
+
+	/*
+	 * The journal is not replayed.  Have the volume marked dirty on disk
+	 * before the journal, which may be the only sign of the unclean
+	 * shutdown, is emptied.
+	 */
+	if (!sb_rdonly(sb) && NVolWasDirty(vol)) {
+		ntfs_warning(sb, "Volume was not shut down cleanly.  Run chkdsk.");
+		err = ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY);
+		if (!err && NInoDirty(NTFS_I(vol->vol_ino)))
+			err = __ntfs_write_inode(vol->vol_ino, 1);
+		if (!err)
+			err = blkdev_issue_flush(sb->s_bdev);
+		if (err) {
+			sb->s_flags |= SB_RDONLY;
+			NVolSetErrors(vol);
+			ntfs_error(sb,
+				   "Failed to mark the volume dirty (%d).  Mounting read-only.  Run chkdsk.",
+				   err);
+		}
 	}
 
 	/* If (still) a read-write mount, empty the logfile. */
@@ -2088,6 +2160,10 @@ static void ntfs_put_super(struct super_block *sb)
 	pr_info("Entering %s, dev %s\n", __func__, sb->s_id);
 
 	cancel_work_sync(&vol->precalc_work);
+
+	/* Let a pending error work persist the error state first. */
+	flush_work(&vol->error_work);
+	disable_work_sync(&vol->error_work);
 
 	/*
 	 * Commit all inodes while they are still open in case some of them
@@ -2994,8 +3070,8 @@ static int ntfs_init_fs_context(struct fs_context *fc)
 	*vol = (struct ntfs_volume) {
 		.uid = INVALID_UID,
 		.gid = INVALID_GID,
-		.fmask = 0,
-		.dmask = 0,
+		.fmask = 0177,
+		.dmask = 0077,
 		.mft_zone_multiplier = 1,
 		.on_errors = ON_ERRORS_CONTINUE,
 		.nls_map = load_nls_default(),
@@ -3007,6 +3083,7 @@ static int ntfs_init_fs_context(struct fs_context *fc)
 	init_rwsem(&vol->mftbmp_lock);
 	init_rwsem(&vol->lcnbmp_lock);
 	mutex_init(&vol->volume_label_lock);
+	INIT_WORK(&vol->error_work, ntfs_error_work);
 
 	fc->s_fs_info = vol;
 	fc->ops = &ntfs_context_ops;
@@ -3041,7 +3118,7 @@ static void ntfs_workqueue_destroy(void)
 static const char ntfs_index_ctx_cache_name[] = "ntfs_index_ctx_cache";
 static const char ntfs_attr_ctx_cache_name[] = "ntfs_attr_ctx_cache";
 static const char ntfs_name_cache_name[] = "ntfs_name_cache";
-static const char ntfs_inode_cache_name[] = "ntfs_inode_cache";
+static const char ntfs_inode_cache_name[] = "ntfs_extent_inode_cache";
 static const char ntfs_big_inode_cache_name[] = "ntfs_big_inode_cache";
 
 static int __init init_ntfs_fs(void)

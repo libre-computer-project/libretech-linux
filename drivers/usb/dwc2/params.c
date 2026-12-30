@@ -133,6 +133,13 @@ static void dwc2_set_rk_params(struct dwc2_hsotg *hsotg)
 	p->no_clock_gating = true;
 }
 
+/* the RK3328's core loses a high-speed link after some bus resets */
+static void dwc2_set_rk3328_params(struct dwc2_hsotg *hsotg)
+{
+	dwc2_set_rk_params(hsotg);
+	hsotg->params.link_lost_check = true;
+}
+
 static void dwc2_set_ltq_danube_params(struct dwc2_hsotg *hsotg)
 {
 	struct dwc2_core_params *p = &hsotg->params;
@@ -313,6 +320,7 @@ const struct of_device_id dwc2_of_match_table[] = {
 	{ .compatible = "ingenic,x1700-otg", .data = dwc2_set_x1600_params },
 	{ .compatible = "ingenic,x1830-otg", .data = dwc2_set_x1600_params },
 	{ .compatible = "ingenic,x2000-otg", .data = dwc2_set_x2000_params },
+	{ .compatible = "rockchip,rk3328-usb", .data = dwc2_set_rk3328_params },
 	{ .compatible = "rockchip,rk3066-usb", .data = dwc2_set_rk_params },
 	{ .compatible = "lantiq,danube-usb", .data = &dwc2_set_ltq_danube_params },
 	{ .compatible = "lantiq,ase-usb", .data = &dwc2_set_ltq_ase_params },
@@ -758,15 +766,12 @@ static void dwc2_check_param_tx_fifo_sizes(struct dwc2_hsotg *hsotg)
 	fifo_count = dwc2_hsotg_tx_fifo_count(hsotg);
 	min = hsotg->hw_params.en_multiple_tx_fifo ? 16 : 4;
 
-	for (fifo = 1; fifo <= fifo_count; fifo++)
-		total += hsotg->params.g_tx_fifo_size[fifo];
-
-	if (total > dwc2_hsotg_tx_fifo_total_depth(hsotg) || !total) {
-		dev_warn(hsotg->dev, "%s: Invalid parameter g-tx-fifo-size, setting to default average\n",
-			 __func__);
-		dwc2_set_param_tx_fifo_sizes(hsotg);
-	}
-
+	/*
+	 * Replace each out-of-range size (an unlisted FIFO reads 0) with the
+	 * FIFO's hardware depth BEFORE totalling: the replacement can be far
+	 * larger than the RAM left, and a total checked first would let the
+	 * map overrun the FIFO RAM at the next core init.
+	 */
 	for (fifo = 1; fifo <= fifo_count; fifo++) {
 		dptxfszn = hsotg->hw_params.g_tx_fifo_size[fifo];
 
@@ -776,6 +781,19 @@ static void dwc2_check_param_tx_fifo_sizes(struct dwc2_hsotg *hsotg)
 				 __func__, fifo,
 				 hsotg->params.g_tx_fifo_size[fifo]);
 			hsotg->params.g_tx_fifo_size[fifo] = dptxfszn;
+		}
+		total += hsotg->params.g_tx_fifo_size[fifo];
+	}
+
+	if (total > dwc2_hsotg_tx_fifo_total_depth(hsotg) || !total) {
+		dev_warn(hsotg->dev, "%s: Invalid parameter g-tx-fifo-size, setting to default average\n",
+			 __func__);
+		dwc2_set_param_tx_fifo_sizes(hsotg);
+		/* the average fits the RAM; only a FIFO shallower than it is cut */
+		for (fifo = 1; fifo <= fifo_count; fifo++) {
+			dptxfszn = hsotg->hw_params.g_tx_fifo_size[fifo];
+			if (hsotg->params.g_tx_fifo_size[fifo] > dptxfszn)
+				hsotg->params.g_tx_fifo_size[fifo] = dptxfszn;
 		}
 	}
 }

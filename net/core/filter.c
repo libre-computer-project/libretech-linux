@@ -5116,12 +5116,45 @@ static const struct bpf_func_proto bpf_skb_get_tunnel_opt_proto = {
 
 static struct metadata_dst __percpu *md_dst;
 
+/* The per-CPU metadata serves one skb after the other, each until it is sent.
+ * On PREEMPT_RT another task can run the helper on this CPU meanwhile, also
+ * with bottom halves disabled, and would redirect the first skb to its own
+ * tunnel. Give each skb its own metadata there.
+ */
+static struct metadata_dst *bpf_get_tunnel_md(void)
+{
+	struct metadata_dst *md;
+
+	if (IS_ENABLED(CONFIG_PREEMPT_RT)) {
+		md = metadata_dst_alloc(IP_TUNNEL_OPTS_MAX, METADATA_IP_TUNNEL,
+					GFP_ATOMIC);
+		if (md)
+			md->dst.flags |= DST_BPF_TUNNEL;
+		return md;
+	}
+
+	md = this_cpu_ptr(md_dst);
+	dst_hold(&md->dst);
+	return md;
+}
+
+/* The metadata that bpf_skb_set_tunnel_key() gave to this skb, or NULL */
+static struct metadata_dst *bpf_skb_tunnel_md(const struct sk_buff *skb)
+{
+	struct metadata_dst *md = skb_metadata_dst(skb);
+
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		return md && md->dst.flags & DST_BPF_TUNNEL ? md : NULL;
+
+	return md == this_cpu_ptr(md_dst) ? md : NULL;
+}
+
 BPF_CALL_4(bpf_skb_set_tunnel_key, struct sk_buff *, skb,
 	   const struct bpf_tunnel_key *, from, u32, size, u64, flags)
 {
-	struct metadata_dst *md = this_cpu_ptr(md_dst);
 	u8 compat[sizeof(struct bpf_tunnel_key)];
 	struct ip_tunnel_info *info;
+	struct metadata_dst *md;
 
 	if (unlikely(flags & ~(BPF_F_TUNINFO_IPV6 | BPF_F_ZERO_CSUM_TX |
 			       BPF_F_DONT_FRAGMENT | BPF_F_SEQ_NUMBER |
@@ -5148,9 +5181,12 @@ BPF_CALL_4(bpf_skb_set_tunnel_key, struct sk_buff *, skb,
 		     from->tunnel_ext))
 		return -EINVAL;
 
+	md = bpf_get_tunnel_md();
+	if (unlikely(!md))
+		return -ENOMEM;
+
 	skb_dst_drop(skb);
-	dst_hold((struct dst_entry *) md);
-	skb_dst_set(skb, (struct dst_entry *) md);
+	skb_dst_set(skb, &md->dst);
 
 	info = &md->u.tun_info;
 	memset(info, 0, sizeof(*info));
@@ -5200,17 +5236,16 @@ static const struct bpf_func_proto bpf_skb_set_tunnel_key_proto = {
 BPF_CALL_3(bpf_skb_set_tunnel_opt, struct sk_buff *, skb,
 	   const u8 *, from, u32, size)
 {
-	struct ip_tunnel_info *info = skb_tunnel_info(skb);
-	const struct metadata_dst *md = this_cpu_ptr(md_dst);
+	struct metadata_dst *md = bpf_skb_tunnel_md(skb);
 	IP_TUNNEL_DECLARE_FLAGS(present) = { };
 
-	if (unlikely(info != &md->u.tun_info || (size & (sizeof(u32) - 1))))
+	if (unlikely(!md || (size & (sizeof(u32) - 1))))
 		return -EINVAL;
 	if (unlikely(size > IP_TUNNEL_OPTS_MAX))
 		return -ENOMEM;
 
 	ip_tunnel_set_options_present(present);
-	ip_tunnel_info_opts_set(info, from, size, present);
+	ip_tunnel_info_opts_set(&md->u.tun_info, from, size, present);
 
 	return 0;
 }
@@ -5227,7 +5262,7 @@ static const struct bpf_func_proto bpf_skb_set_tunnel_opt_proto = {
 static const struct bpf_func_proto *
 bpf_get_skb_set_tunnel_proto(enum bpf_func_id which)
 {
-	if (!md_dst) {
+	if (!IS_ENABLED(CONFIG_PREEMPT_RT) && !md_dst) {
 		struct metadata_dst __percpu *tmp;
 
 		tmp = metadata_dst_alloc_percpu(IP_TUNNEL_OPTS_MAX,

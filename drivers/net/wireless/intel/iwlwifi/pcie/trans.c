@@ -3763,7 +3763,7 @@ iwl_trans_pcie_alloc(struct pci_dev *pdev,
 	struct iwl_trans_pcie *trans_pcie, **priv;
 	struct iwl_trans *trans;
 	unsigned int bc_tbl_n_entries;
-	int ret, addr_size;
+	int ret, addr_size, i;
 
 	trans = iwl_trans_alloc(sizeof(struct iwl_trans_pcie), &pdev->dev,
 				&iwl_trans_pcie_ops, mac_cfg);
@@ -3802,6 +3802,8 @@ iwl_trans_pcie_alloc(struct pci_dev *pdev,
 		ret = -ENOMEM;
 		goto out_free_txcmd_pool;
 	}
+	for_each_possible_cpu(i)
+		local_lock_init(&per_cpu_ptr(trans_pcie->txqs.tso_hdr_page, i)->bh_lock);
 
 	if (trans->mac_cfg->device_family >= IWL_DEVICE_FAMILY_BZ)
 		bc_tbl_n_entries = TFD_QUEUE_BC_SIZE_BZ;

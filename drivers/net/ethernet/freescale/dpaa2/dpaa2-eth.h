@@ -9,6 +9,7 @@
 #include <linux/dcbnl.h>
 #include <linux/netdevice.h>
 #include <linux/if_vlan.h>
+#include <linux/local_lock.h>
 #include <linux/fsl/mc.h>
 #include <linux/net_tstamp.h>
 #include <net/devlink.h>
@@ -523,6 +524,7 @@ struct dpaa2_eth_cls_rule {
 
 #define DPAA2_ETH_SGT_CACHE_SIZE	256
 struct dpaa2_eth_sgt_cache {
+	local_lock_t bh_lock;
 	void *buf[DPAA2_ETH_SGT_CACHE_SIZE];
 	u16 count;
 };
@@ -542,6 +544,7 @@ struct dpaa2_eth_trap_data {
 
 #define DPAA2_ETH_ENQUEUE_MAX_FDS	256
 struct dpaa2_eth_fds {
+	local_lock_t bh_lock;
 	struct dpaa2_fd array[DPAA2_ETH_ENQUEUE_MAX_FDS];
 };
 

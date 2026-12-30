@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config VIDEO_AMLOGIC_A9_HDMIRX
+	tristate "Amlogic A9 HDMI receiver"
+	depends on ARCH_MESON || COMPILE_TEST
+	depends on VIDEO_DEV
+	depends on COMMON_CLK && OF && PM
+	depends on DRM_MESON
+	depends on MESON_SM
+	depends on RESET_CONTROLLER
+	depends on SND_SOC
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  HDMI input of the Amlogic A9 family. The driver stores an EDID,
+	  controls hot-plug, detects the timings of signals up to 1080p60
+	  and 2160p30, and captures 1920x1080 progressive as NV12. The
+	  capture engine is a part of the display controller, so capture
+	  needs the display driver.
+
+	  The sound of the source, at up to eight channels, goes to a TDM
+	  input of the audio block. A sound card can use the receiver as
+	  its codec.
+
+	  Without an EDID from user space, a source sees nothing connected.
+
+	  To compile this driver as a module, choose M here. The modules
+	  will be called a9-hdmirx, a9-hdmirx-audio and a9-vdin.

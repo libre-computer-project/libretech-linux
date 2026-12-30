@@ -47,6 +47,14 @@ static const struct scpsys_domain_data scpsys_domain_data_mt8183[] = {
 				    MT8183_TOP_AXI_PROT_EN_CLR,
 				    MT8183_TOP_AXI_PROT_EN_STA1),
 		},
+		/*
+		 * CONSYS powers up from off with its MCU held in reset and its
+		 * A-die rails on (its driver's order). Powered on here at probe
+		 * instead, with the MCU out of reset and the rails still off,
+		 * its ROM later parks after the release; an MCU reset alone does
+		 * not recover it, an off-to-on cycle of this domain does.
+		 */
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
 	},
 	[MT8183_POWER_DOMAIN_MFG_ASYNC] = {
 		.name = "mfg_async",
@@ -299,6 +307,26 @@ static const struct scpsys_domain_data scpsys_domain_data_mt8183[] = {
 				    MT8183_TOP_AXI_PROT_EN_MCU_STA1),
 		},
 		.caps = MTK_SCPD_SRAM_ISO,
+	},
+	/*
+	 * Stock spm_mtcmos_ctrl_md1() (drivers/clk/mediatek/clk-mt6771-pg.c:704
+	 * at 62bb52f13a67). ctl_offs is MD1_PWR_CON (that file :182).
+	 * SRAM_PDN is bit 8 and the ack mask is 0 (:413-414), so the poll
+	 * is a no-op. KEEP_DEFAULT_OFF: scpsys probe does not power it on,
+	 * and with no consumer genpd leaves it off.
+	 * Not in bp_cfg, no mainline field: PROTECTEN bit 7, PROTECTEN bits
+	 * 3 and 4, PROTECTEN_1 bit 6 (:261-268), MD_SRAM_ISO_CON (:171)
+	 * and MD_EXTRA_PWR_CON (:172).
+	 */
+	[MT8183_POWER_DOMAIN_MD1] = {
+		.name = "md1",
+		.sta_mask = PWR_STATUS_MD1,
+		.ctl_offs = 0x0320,
+		.pwr_sta_offs = 0x0180,
+		.pwr_sta2nd_offs = 0x0184,
+		.sram_pdn_bits = BIT(8),
+		.sram_pdn_ack_bits = 0,
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
 	},
 };
 

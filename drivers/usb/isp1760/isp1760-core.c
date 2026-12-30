@@ -176,6 +176,7 @@ static const struct regmap_config isp1760_hc_regmap_conf = {
 	.reg_stride = 4,
 	.val_bits = 32,
 	.fast_io = true,
+	.use_raw_spinlock = true,
 	.max_register = ISP176x_HC_OTG_CTRL_CLEAR,
 	.volatile_table = &isp176x_hc_volatile_table,
 };
@@ -344,6 +345,7 @@ static const struct regmap_config isp1763_hc_regmap_conf = {
 	.reg_stride = 2,
 	.val_bits = 16,
 	.fast_io = true,
+	.use_raw_spinlock = true,
 	.max_register = ISP1763_HC_OTG_CTRL_CLEAR,
 	.volatile_table = &isp1763_hc_volatile_table,
 };
@@ -364,6 +366,7 @@ static const struct regmap_config isp1761_dc_regmap_conf = {
 	.reg_stride = 4,
 	.val_bits = 32,
 	.fast_io = true,
+	.use_raw_spinlock = true,
 	.max_register = ISP176x_DC_TESTMODE,
 	.volatile_table = &isp176x_dc_volatile_table,
 };
@@ -474,6 +477,7 @@ static const struct regmap_config isp1763_dc_regmap_conf = {
 	.reg_stride = 2,
 	.val_bits = 16,
 	.fast_io = true,
+	.use_raw_spinlock = true,
 	.max_register = ISP1763_DC_TESTMODE,
 	.volatile_table = &isp1763_dc_volatile_table,
 };

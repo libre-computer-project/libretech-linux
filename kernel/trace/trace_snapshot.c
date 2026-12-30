@@ -328,20 +328,21 @@ EXPORT_SYMBOL_GPL(tracing_snapshot_cond_enable);
  */
 int tracing_snapshot_cond_disable(struct trace_array *tr)
 {
+	struct cond_snapshot *cond_snapshot;
 	int ret = 0;
 
 	local_irq_disable();
 	arch_spin_lock(&tr->max_lock);
 
-	if (!tr->cond_snapshot)
-		ret = -EINVAL;
-	else {
-		kfree(tr->cond_snapshot);
-		tr->cond_snapshot = NULL;
-	}
+	cond_snapshot = tr->cond_snapshot;
+	tr->cond_snapshot = NULL;
 
 	arch_spin_unlock(&tr->max_lock);
 	local_irq_enable();
+
+	if (!cond_snapshot)
+		ret = -EINVAL;
+	kfree(cond_snapshot);
 
 	tracing_disarm_snapshot(tr);
 

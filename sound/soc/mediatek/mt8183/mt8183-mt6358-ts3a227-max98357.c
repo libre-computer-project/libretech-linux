@@ -22,6 +22,9 @@
 #define RT1015_DEV0_NAME "rt1015.6-0028"
 #define RT1015_DEV1_NAME "rt1015.6-0029"
 
+#define AW881XX_CODEC_DAI "aw881xx-aif"
+#define AW881XX_DEV0_NAME "aw881xx.6-0036"
+#define AW881XX_DEV1_NAME "aw881xx.6-0037"
 enum PINCTRL_PIN_STATE {
 	PIN_STATE_DEFAULT = 0,
 	PIN_TDM_OUT_ON,
@@ -285,6 +288,12 @@ SND_SOC_DAILINK_DEFS(i2s3_rt1015,
 			   COMP_CODEC(RT1015_DEV1_NAME, RT1015_CODEC_DAI)),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+SND_SOC_DAILINK_DEFS(i2s3_aw881xx,
+	DAILINK_COMP_ARRAY(COMP_CPU("I2S3")),
+	DAILINK_COMP_ARRAY(COMP_CODEC(AW881XX_DEV0_NAME, AW881XX_CODEC_DAI),
+			   COMP_CODEC(AW881XX_DEV1_NAME, AW881XX_CODEC_DAI)),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 SND_SOC_DAILINK_DEFS(i2s3_rt1015p,
 	DAILINK_COMP_ARRAY(COMP_CPU("I2S3")),
 	DAILINK_COMP_ARRAY(COMP_CODEC("rt1015p", "HiFi")),
@@ -293,6 +302,15 @@ SND_SOC_DAILINK_DEFS(i2s3_rt1015p,
 SND_SOC_DAILINK_DEFS(i2s5,
 	DAILINK_COMP_ARRAY(COMP_CPU("I2S5")),
 	DAILINK_COMP_ARRAY(COMP_CODEC("bt-sco", "bt-sco-pcm-wb")),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+/*
+ * i500 (Pumpkin MT8183): AFE I2S5 -> it66121 hdmi-codec ("i2s-hifi") BE.
+ * The codec of_node is filled in at probe from "mediatek,hdmi-codec".
+ */
+SND_SOC_DAILINK_DEFS(i2s5_hdmi,
+	DAILINK_COMP_ARRAY(COMP_CPU("I2S5")),
+	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "i2s-hifi")),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
 SND_SOC_DAILINK_DEFS(tdm,
@@ -655,6 +673,33 @@ static struct snd_soc_card mt8183_mt6358_ts3a227_rt1015_card = {
 	.num_dapm_widgets = ARRAY_SIZE(mt8183_mt6358_ts3a227_max98357_dapm_widgets),
 };
 
+/* CHUWI HiPad Plus: two AW881xx on i2c6, I2S3 out, their feedback on I2S0 */
+static struct snd_soc_codec_conf mt8183_mt6358_aw881xx_amp_conf[] = {
+	{
+		.dlc = COMP_CODEC_CONF(AW881XX_DEV0_NAME),
+		.name_prefix = "Left",
+	},
+	{
+		.dlc = COMP_CODEC_CONF(AW881XX_DEV1_NAME),
+		.name_prefix = "Right",
+	},
+};
+
+static struct snd_soc_card mt8183_mt6358_aw881xx_card = {
+	.name = "mt8183_mt6358_aw881xx",
+	/*
+	 * The ALSA driver field holds 15 characters; the card name cut to that
+	 * is "mt8183_mt6358_a", which the AW87339 card truncates to as well,
+	 * and UCM looks a card's profile up by this field.
+	 */
+	.driver_name = "mt8183_aw881xx",
+	.owner = THIS_MODULE,
+	.dai_link = mt8183_mt6358_ts3a227_dai_links,
+	.num_links = ARRAY_SIZE(mt8183_mt6358_ts3a227_dai_links),
+	.codec_conf = mt8183_mt6358_aw881xx_amp_conf,
+	.num_configs = ARRAY_SIZE(mt8183_mt6358_aw881xx_amp_conf),
+};
+
 static struct snd_soc_card mt8183_mt6358_ts3a227_rt1015p_card = {
 	.name = "mt8183_mt6358_ts3a227_rt1015p",
 	.owner = THIS_MODULE,
@@ -664,6 +709,64 @@ static struct snd_soc_card mt8183_mt6358_ts3a227_rt1015p_card = {
 	.num_controls = ARRAY_SIZE(mt8183_mt6358_ts3a227_max98357_snd_controls),
 	.dapm_widgets = mt8183_mt6358_ts3a227_max98357_dapm_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(mt8183_mt6358_ts3a227_max98357_dapm_widgets),
+};
+
+/*
+ * UMIDIGI F3 (MT6771T): the MT6358 codec for the earpiece, the headset and the
+ * microphones, and the Awinic AW87339 analog amplifier on the MT6358's line
+ * output for the speaker -- the stock kernel's speaker path is the MT6358
+ * line-out driver (Speaker_Amp_Change()) plus the amp's mode table
+ * (Ext_Speaker_Amp_Set() -> aw87339_audio_kspk()). The amp has no digital
+ * audio port, so it is an auxiliary device, not a DAI link, and the I2S3 link
+ * the Chromebooks use for their speaker amp is ignored. No TS3A227E -- the F3
+ * detects the headset on the MT6358's own ACCDET, which has no mainline driver
+ * yet, so this card carries no jack.
+ *
+ *
+ * The FE/BE set is the shared one: the F3 uses none of the Chromebooks' extra
+ * wiring (no ec-codec, no hdmi-codec), so "Wake on Voice" and "TDM" stay
+ * ignored, and every analog path runs over "Primary Codec".
+ */
+static const
+struct snd_kcontrol_new mt8183_mt6358_aw87339_snd_controls[] = {
+	SOC_DAPM_PIN_SWITCH("Headphone"),
+	SOC_DAPM_PIN_SWITCH("Headset Mic"),
+	/* The MT6358's own analog outputs, gated per use by UCM. */
+	SOC_DAPM_PIN_SWITCH("Receiver"),
+	SOC_DAPM_PIN_SWITCH("Headphone L"),
+	SOC_DAPM_PIN_SWITCH("Headphone R"),
+	/* The AW87339's, declared in sound/soc/codecs/aw87339.c. */
+	SOC_DAPM_PIN_SWITCH("Speaker"),
+};
+
+static const
+struct snd_soc_dapm_widget mt8183_mt6358_aw87339_dapm_widgets[] = {
+	SND_SOC_DAPM_HP("Headphone", NULL),
+	SND_SOC_DAPM_MIC("Headset Mic", NULL),
+};
+
+/* The MT6358 line output (LOL) is the amp's input. */
+static const
+struct snd_soc_dapm_route mt8183_mt6358_aw87339_dapm_routes[] = {
+	{ "AW87339 IN", NULL, "LINEOUT L" },
+};
+
+/* of_node filled in at probe from the card's "mediatek,speaker-amp". */
+static struct snd_soc_aux_dev mt8183_mt6358_aw87339_aux_dev;
+
+static struct snd_soc_card mt8183_mt6358_aw87339_card = {
+	.name = "mt8183_mt6358_aw87339",
+	.owner = THIS_MODULE,
+	.dai_link = mt8183_mt6358_ts3a227_dai_links,
+	.num_links = ARRAY_SIZE(mt8183_mt6358_ts3a227_dai_links),
+	.controls = mt8183_mt6358_aw87339_snd_controls,
+	.num_controls = ARRAY_SIZE(mt8183_mt6358_aw87339_snd_controls),
+	.dapm_widgets = mt8183_mt6358_aw87339_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(mt8183_mt6358_aw87339_dapm_widgets),
+	.dapm_routes = mt8183_mt6358_aw87339_dapm_routes,
+	.num_dapm_routes = ARRAY_SIZE(mt8183_mt6358_aw87339_dapm_routes),
+	.aux_dev = &mt8183_mt6358_aw87339_aux_dev,
+	.num_aux_devs = 1,
 };
 
 static int
@@ -695,11 +798,16 @@ static struct snd_soc_aux_dev mt8183_mt6358_ts3a227_max98357_headset_dev = {
 	.init = mt8183_mt6358_ts3a227_max98357_headset_init,
 };
 
+#ifdef CONFIG_OF
+/* Forward decl: the bare i500 card is defined below, after probe. */
+static struct snd_soc_card mt8183_mt6358_card;
+#endif
+
 static int
 mt8183_mt6358_ts3a227_max98357_dev_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card;
-	struct device_node *platform_node, *ec_codec, *hdmi_codec;
+	struct device_node *platform_node, *ec_codec, *hdmi_codec, *speaker_amp;
 	struct snd_soc_dai_link *dai_link;
 	struct mt8183_mt6358_ts3a227_max98357_priv *priv;
 	int ret, i;
@@ -721,6 +829,8 @@ mt8183_mt6358_ts3a227_max98357_dev_probe(struct platform_device *pdev)
 	ec_codec = of_parse_phandle(pdev->dev.of_node, "mediatek,ec-codec", 0);
 	hdmi_codec = of_parse_phandle(pdev->dev.of_node,
 				      "mediatek,hdmi-codec", 0);
+	speaker_amp = of_parse_phandle(pdev->dev.of_node,
+				       "mediatek,speaker-amp", 0);
 
 	for_each_card_prelinks(card, i, dai_link) {
 		if (ec_codec && strcmp(dai_link->name, "Wake on Voice") == 0) {
@@ -762,6 +872,19 @@ mt8183_mt6358_ts3a227_max98357_dev_probe(struct platform_device *pdev)
 				dai_link->platforms = i2s3_rt1015_platforms;
 				dai_link->num_platforms =
 					ARRAY_SIZE(i2s3_rt1015_platforms);
+			} else if (card == &mt8183_mt6358_aw881xx_card) {
+				dai_link->be_hw_params_fixup =
+					mt8183_i2s_hw_params_fixup;
+				dai_link->ops = &mt8183_mt6358_i2s_ops;
+				dai_link->cpus = i2s3_aw881xx_cpus;
+				dai_link->num_cpus =
+					ARRAY_SIZE(i2s3_aw881xx_cpus);
+				dai_link->codecs = i2s3_aw881xx_codecs;
+				dai_link->num_codecs =
+					ARRAY_SIZE(i2s3_aw881xx_codecs);
+				dai_link->platforms = i2s3_aw881xx_platforms;
+				dai_link->num_platforms =
+					ARRAY_SIZE(i2s3_aw881xx_platforms);
 			} else if (card == &mt8183_mt6358_ts3a227_rt1015p_card) {
 				dai_link->be_hw_params_fixup =
 					mt8183_rt1015_i2s_hw_params_fixup;
@@ -775,6 +898,16 @@ mt8183_mt6358_ts3a227_max98357_dev_probe(struct platform_device *pdev)
 				dai_link->platforms = i2s3_rt1015p_platforms;
 				dai_link->num_platforms =
 					ARRAY_SIZE(i2s3_rt1015p_platforms);
+			} else if (card == &mt8183_mt6358_aw87339_card) {
+				/*
+				 * The F3's amp is analog: no I2S3 codec. The
+				 * shared I2S3 link carries no cpus/codecs/
+				 * platforms of its own -- every other card
+				 * fills them in above -- so it is ignored and
+				 * skips the platform fix-up below.
+				 */
+				dai_link->ignore = 1;
+				continue;
 			}
 		}
 
@@ -790,6 +923,23 @@ mt8183_mt6358_ts3a227_max98357_dev_probe(struct platform_device *pdev)
 			dai_link->codecs->of_node = hdmi_codec;
 			dai_link->ignore = 0;
 		}
+
+#ifdef CONFIG_OF
+		/*
+		 * i500 bare card: HDMI audio rides AFE I2S5 (not TDM, which the
+		 * ts3a227/da7219 boards use). Enable the Playback_HDMI FE + the
+		 * I2S5 BE and wire the BE codec to the it66121 only when
+		 * "mediatek,hdmi-codec" is present.
+		 */
+		if (hdmi_codec && card == &mt8183_mt6358_card) {
+			if (strcmp(dai_link->name, "I2S5") == 0) {
+				dai_link->codecs->of_node = hdmi_codec;
+				dai_link->ignore = 0;
+			}
+			if (strcmp(dai_link->name, "Playback_HDMI") == 0)
+				dai_link->ignore = 0;
+		}
+#endif
 
 		if (!dai_link->platforms->name)
 			dai_link->platforms->of_node = platform_node;
@@ -813,13 +963,16 @@ mt8183_mt6358_ts3a227_max98357_dev_probe(struct platform_device *pdev)
 
 	priv->pinctrl = devm_pinctrl_get(&pdev->dev);
 	if (IS_ERR(priv->pinctrl)) {
-		dev_err(&pdev->dev, "%s devm_pinctrl_get failed\n",
-			__func__);
 		ret = PTR_ERR(priv->pinctrl);
-		goto out;
+		if (ret == -EPROBE_DEFER)
+			goto out;
+		/* MT6358-internal-codec card declares no audio pins: not fatal. */
+		dev_info(&pdev->dev, "%s no pinctrl (%d), skipping pin setup\n",
+			 __func__, ret);
+		priv->pinctrl = NULL;
 	}
 
-	for (i = 0; i < PIN_STATE_MAX; i++) {
+	for (i = 0; priv->pinctrl && i < PIN_STATE_MAX; i++) {
 		priv->pin_states[i] = pinctrl_lookup_state(priv->pinctrl,
 							   mt8183_pin_str[i]);
 		if (IS_ERR(priv->pin_states[i])) {
@@ -829,7 +982,7 @@ mt8183_mt6358_ts3a227_max98357_dev_probe(struct platform_device *pdev)
 		}
 	}
 
-	if (!IS_ERR(priv->pin_states[PIN_TDM_OUT_OFF])) {
+	if (priv->pinctrl && !IS_ERR(priv->pin_states[PIN_TDM_OUT_OFF])) {
 		ret = pinctrl_select_state(priv->pinctrl,
 					   priv->pin_states[PIN_TDM_OUT_OFF]);
 		if (ret)
@@ -838,7 +991,7 @@ mt8183_mt6358_ts3a227_max98357_dev_probe(struct platform_device *pdev)
 				 __func__, ret);
 	}
 
-	if (!IS_ERR(priv->pin_states[PIN_STATE_DEFAULT])) {
+	if (priv->pinctrl && !IS_ERR(priv->pin_states[PIN_STATE_DEFAULT])) {
 		ret = pinctrl_select_state(priv->pinctrl,
 					   priv->pin_states[PIN_STATE_DEFAULT]);
 		if (ret)
@@ -847,16 +1000,121 @@ mt8183_mt6358_ts3a227_max98357_dev_probe(struct platform_device *pdev)
 				 __func__, ret);
 	}
 
+	if (card == &mt8183_mt6358_aw87339_card) {
+		/*
+		 * The amp is an I2C device, bound by of_node rather than by a
+		 * component name. Without the phandle the card would wait for an
+		 * aux device that never matches, so refuse here instead.
+		 */
+		if (!speaker_amp) {
+			dev_err(&pdev->dev,
+				"'mediatek,speaker-amp' phandle missing\n");
+			ret = -EINVAL;
+			goto out;
+		}
+		mt8183_mt6358_aw87339_aux_dev.dlc.of_node = speaker_amp;
+	}
+
 	ret = devm_snd_soc_register_card(&pdev->dev, card);
 
 out:
 	of_node_put(platform_node);
 	of_node_put(ec_codec);
 	of_node_put(hdmi_codec);
+	of_node_put(speaker_amp);
 	return ret;
 }
 
 #ifdef CONFIG_OF
+/* Genio 500 / i500 (MT6358 internal codec only -- no external amp/jack/HDMI) */
+static struct snd_soc_dai_link mt8183_mt6358_dai_links[] = {
+	/* FE */
+	{
+		.name = "Playback_1",
+		.stream_name = "Playback_1",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.playback_only = 1,
+		.ops = &mt8183_mt6358_ops,
+		SND_SOC_DAILINK_REG(playback1),
+	},
+	{
+		.name = "Playback_3",
+		.stream_name = "Playback_3",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.playback_only = 1,
+		SND_SOC_DAILINK_REG(playback3),
+	},
+	{
+		.name = "Capture_2",
+		.stream_name = "Capture_2",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.capture_only = 1,
+		SND_SOC_DAILINK_REG(capture2),
+	},
+	{
+		.name = "Capture_3",
+		.stream_name = "Capture_3",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.capture_only = 1,
+		.ops = &mt8183_mt6358_ops,
+		SND_SOC_DAILINK_REG(capture3),
+	},
+	{
+		.name = "Capture_Mono_1",
+		.stream_name = "Capture_Mono_1",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.capture_only = 1,
+		SND_SOC_DAILINK_REG(capture_mono),
+	},
+	/*
+	 * i500 HDMI audio FE. Uses the DL2 memif (otherwise unused on this
+	 * card) as a dedicated HDMI PCM; the AFE routes DL2 -> I2S5 via the
+	 * I2S5_CHx mixers. Enabled (ignore=0) at probe iff mediatek,hdmi-codec.
+	 */
+	{
+		.name = "Playback_HDMI",
+		.stream_name = "Playback_HDMI",
+		.trigger = {SND_SOC_DPCM_TRIGGER_PRE, SND_SOC_DPCM_TRIGGER_PRE},
+		.dynamic = 1,
+		.playback_only = 1,
+		.ignore = 1,
+		SND_SOC_DAILINK_REG(playback2),
+	},
+	/* BE -- MT6358 internal codec */
+	{
+		.name = "Primary Codec",
+		.no_pcm = 1,
+		.ignore_suspend = 1,
+		SND_SOC_DAILINK_REG(primary_codec),
+	},
+	/*
+	 * i500 HDMI audio BE: AFE I2S5 -> it66121 hdmi-codec. The codec
+	 * of_node + ignore=0 are set at probe iff mediatek,hdmi-codec.
+	 */
+	{
+		.name = "I2S5",
+		.no_pcm = 1,
+		.playback_only = 1,
+		.ignore_suspend = 1,
+		.ignore = 1,
+		.be_hw_params_fixup = mt8183_i2s_hw_params_fixup,
+		.ops = &mt8183_mt6358_i2s_ops,
+		SND_SOC_DAILINK_REG(i2s5_hdmi),
+	},
+};
+
+static struct snd_soc_card mt8183_mt6358_card = {
+	.name = "mt8183_mt6358",
+	.owner = THIS_MODULE,
+	.dai_link = mt8183_mt6358_dai_links,
+	.num_links = ARRAY_SIZE(mt8183_mt6358_dai_links),
+};
+
 static const struct of_device_id mt8183_mt6358_ts3a227_max98357_dt_match[] = {
 	{
 		.compatible = "mediatek,mt8183_mt6358_ts3a227_max98357",
@@ -873,6 +1131,18 @@ static const struct of_device_id mt8183_mt6358_ts3a227_max98357_dt_match[] = {
 	{
 		.compatible = "mediatek,mt8183_mt6358_ts3a227_rt1015p",
 		.data = &mt8183_mt6358_ts3a227_rt1015p_card,
+	},
+	{
+		.compatible = "mediatek,mt8183_mt6358_aw881xx",
+		.data = &mt8183_mt6358_aw881xx_card,
+	},
+	{
+		.compatible = "mediatek,mt8183-mt6358-sound",
+		.data = &mt8183_mt6358_card,
+	},
+	{
+		.compatible = "mediatek,mt8183-mt6358-aw87339",
+		.data = &mt8183_mt6358_aw87339_card,
 	},
 	{}
 };

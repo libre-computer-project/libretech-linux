@@ -29,6 +29,10 @@ struct pll_mult_range {
 
 #define CLK_MESON_PLL_ROUND_CLOSEST	BIT(0)
 #define CLK_MESON_PLL_NOINIT_ENABLED	BIT(1)
+/* Report 0 Hz while the PLL is off or not locked */
+#define CLK_MESON_PLL_ZERO_IF_OFF	BIT(2)
+/* The PLL is in reset while the rst bit is 0 */
+#define CLK_MESON_PLL_RST_N		BIT(3)
 
 struct meson_clk_pll_data {
 	struct parm en;
@@ -39,6 +43,7 @@ struct meson_clk_pll_data {
 	struct parm rst;
 	struct parm current_en;
 	struct parm l_detect;
+	struct parm l_rst_n;	/* lock detector, 0 is reset */
 	const struct reg_sequence *init_regs;
 	unsigned int init_count;
 	const struct pll_params_table *table;
@@ -48,6 +53,7 @@ struct meson_clk_pll_data {
 };
 
 extern const struct clk_ops meson_clk_pll_ro_ops;
+extern const struct clk_ops meson_clk_pll_boot_ops;
 extern const struct clk_ops meson_clk_pll_ops;
 extern const struct clk_ops meson_clk_pcie_pll_ops;
 

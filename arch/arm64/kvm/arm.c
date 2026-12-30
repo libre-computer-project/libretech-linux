@@ -1560,12 +1560,19 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 
 		trace_kvm_exit(ret, kvm_vcpu_trap_get_class(vcpu), *vcpu_pc(vcpu));
 
+		if (kvm_vcpu_has_pmu(vcpu))
+			kvm_pmu_sync_spi(vcpu);
+
 		/* Exit types that need handling before we can be preempted */
 		handle_exit_early(vcpu, ret);
 
 		kvm_nested_sync_hwstate(vcpu);
 
 		preempt_enable();
+
+		/* This may sleep, and has to be done before L1 runs again */
+		if (unlikely(vcpu->arch.vgic_cpu.nested_deactivate))
+			vgic_v3_finish_nested(vcpu);
 
 		/*
 		 * The ARMv8 architecture doesn't give the hypervisor

@@ -2,12 +2,19 @@
 /*
  * Copyright (c) 2019 BayLibre SAS. All rights reserved.
  * Author: Jerome Brunet <jbrunet@baylibre.com>
+ *
+ * AML-S912-PC on the open firmware chain (our TF-A, low-16 MiB block
+ * with the optional OP-TEE band at its top): the control and booted DTB
+ * of the open-chain u-boot target. The vendor chain boots
+ * meson-gxm-s912-libretech-pc-vendor.dts. Built, never
+ * booted.
  */
 
 /dts-v1/;
 
 #include "meson-gxm.dtsi"
 #include "meson-gx-libretech-pc.dtsi"
+#include "meson-gx-lc-firmware.dtsi"
 
 / {
 	compatible = "libretech,aml-s912-pc", "amlogic,s912",
@@ -63,4 +70,30 @@
 
 &usb2_phy2 {
 	phy-supply = <&typec2_vbus>;
+};
+
+/ {
+	reserved-memory {
+		linux,cma {
+			/*
+			 * 384 MiB, the vendor leaf's value. Its bound was derived
+			 * from the vendor reservations (hwrom@0, secmon@5000000,
+			 * ramoops@7400000); the open block reserves only the low
+			 * 4 MiB, so the largest contiguous run under the 1 GiB
+			 * alloc-ranges ceiling is larger here and 384 MiB stays
+			 * satisfiable on every boot.
+			 */
+			size = <0x0 0x18000000>;
+		};
+	};
+};
+
+#include "meson-gxl-lc-scmi.dtsi"
+
+/ {
+	aliases {
+		/* the battery RTC knows the time off, so it is rtc0; the vRTC wakes */
+		rtc0 = &rtc;
+		rtc1 = &vrtc;
+	};
 };

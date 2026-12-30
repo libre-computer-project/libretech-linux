@@ -8,6 +8,7 @@
 #define __iwl_trans_int_pcie_h__
 
 #include <linux/spinlock.h>
+#include <linux/local_lock.h>
 #include <linux/interrupt.h>
 #include <linux/skbuff.h>
 #include <linux/wait.h>
@@ -662,6 +663,8 @@ void iwl_pcie_disable_ict(struct iwl_trans *trans);
 #define IWL_TRANS_PCIE_MAX_FRAGS(trans_pcie) ((trans_pcie)->txqs.tfd.max_tbs - 3)
 
 struct iwl_tso_hdr_page {
+	/* the lock of the Tx queue does not keep out the other queues */
+	local_lock_t bh_lock;
 	struct page *page;
 	u8 *pos;
 };

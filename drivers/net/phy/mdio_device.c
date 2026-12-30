@@ -104,6 +104,50 @@ void mdio_device_reset(struct mdio_device *mdiodev, int value)
 }
 EXPORT_SYMBOL(mdio_device_reset);
 
+/**
+ * mdio_device_reset_fwnode - reset a device that is not registered yet
+ * @bus: MDIO bus the device is on
+ * @addr: its address
+ * @fwnode: its firmware node, which may name a reset line
+ *
+ * Removing a PHY leaves its reset asserted, and a PHY in reset does not answer
+ * when its ID is read on the next registration.
+ *
+ * Return: 1 if the device was reset, 0 if it has no reset line, or a negative
+ * error code.
+ */
+int mdio_device_reset_fwnode(struct mii_bus *bus, int addr,
+			     struct fwnode_handle *fwnode)
+{
+	struct mdio_device *mdiodev;
+	int ret;
+
+	mdiodev = mdio_device_create(bus, addr);
+	if (IS_ERR(mdiodev))
+		return PTR_ERR(mdiodev);
+
+	device_set_node(&mdiodev->dev, fwnode_handle_get(fwnode));
+
+	ret = mdio_device_register_reset(mdiodev);
+	if (ret)
+		goto out;
+
+	if (mdiodev->reset_gpio || mdiodev->reset_ctrl) {
+		mdio_device_reset(mdiodev, 1);
+		mdio_device_reset(mdiodev, 0);
+		ret = 1;
+	}
+
+	mdio_device_unregister_reset(mdiodev);
+out:
+	device_set_node(&mdiodev->dev, NULL);
+	fwnode_handle_put(fwnode);
+	mdio_device_free(mdiodev);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mdio_device_reset_fwnode);
+
 void mdio_device_free(struct mdio_device *mdiodev)
 {
 	put_device(&mdiodev->dev);

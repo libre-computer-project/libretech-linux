@@ -90,9 +90,9 @@ static u16 hpi_read_word(struct c67x00_device *dev, u16 reg)
 	u16 value;
 	unsigned long flags;
 
-	spin_lock_irqsave(&dev->hpi.lock, flags);
+	raw_spin_lock_irqsave(&dev->hpi.lock, flags);
 	value = hpi_read_word_nolock(dev, reg);
-	spin_unlock_irqrestore(&dev->hpi.lock, flags);
+	raw_spin_unlock_irqrestore(&dev->hpi.lock, flags);
 
 	return value;
 }
@@ -107,9 +107,9 @@ static void hpi_write_word(struct c67x00_device *dev, u16 reg, u16 value)
 {
 	unsigned long flags;
 
-	spin_lock_irqsave(&dev->hpi.lock, flags);
+	raw_spin_lock_irqsave(&dev->hpi.lock, flags);
 	hpi_write_word_nolock(dev, reg, value);
-	spin_unlock_irqrestore(&dev->hpi.lock, flags);
+	raw_spin_unlock_irqrestore(&dev->hpi.lock, flags);
 }
 
 /*
@@ -121,13 +121,13 @@ static void hpi_write_words_le16(struct c67x00_device *dev, u16 addr,
 	unsigned long flags;
 	int i;
 
-	spin_lock_irqsave(&dev->hpi.lock, flags);
+	raw_spin_lock_irqsave(&dev->hpi.lock, flags);
 
 	hpi_write_reg(dev, HPI_ADDR, addr);
 	for (i = 0; i < count; i++)
 		hpi_write_reg(dev, HPI_DATA, le16_to_cpu(*data++));
 
-	spin_unlock_irqrestore(&dev->hpi.lock, flags);
+	raw_spin_unlock_irqrestore(&dev->hpi.lock, flags);
 }
 
 /*
@@ -139,12 +139,12 @@ static void hpi_read_words_le16(struct c67x00_device *dev, u16 addr,
 	unsigned long flags;
 	int i;
 
-	spin_lock_irqsave(&dev->hpi.lock, flags);
+	raw_spin_lock_irqsave(&dev->hpi.lock, flags);
 	hpi_write_reg(dev, HPI_ADDR, addr);
 	for (i = 0; i < count; i++)
 		*data++ = cpu_to_le16(hpi_read_reg(dev, HPI_DATA));
 
-	spin_unlock_irqrestore(&dev->hpi.lock, flags);
+	raw_spin_unlock_irqrestore(&dev->hpi.lock, flags);
 }
 
 static void hpi_set_bits(struct c67x00_device *dev, u16 reg, u16 mask)
@@ -152,10 +152,10 @@ static void hpi_set_bits(struct c67x00_device *dev, u16 reg, u16 mask)
 	u16 value;
 	unsigned long flags;
 
-	spin_lock_irqsave(&dev->hpi.lock, flags);
+	raw_spin_lock_irqsave(&dev->hpi.lock, flags);
 	value = hpi_read_word_nolock(dev, reg);
 	hpi_write_word_nolock(dev, reg, value | mask);
-	spin_unlock_irqrestore(&dev->hpi.lock, flags);
+	raw_spin_unlock_irqrestore(&dev->hpi.lock, flags);
 }
 
 static void hpi_clear_bits(struct c67x00_device *dev, u16 reg, u16 mask)
@@ -163,10 +163,10 @@ static void hpi_clear_bits(struct c67x00_device *dev, u16 reg, u16 mask)
 	u16 value;
 	unsigned long flags;
 
-	spin_lock_irqsave(&dev->hpi.lock, flags);
+	raw_spin_lock_irqsave(&dev->hpi.lock, flags);
 	value = hpi_read_word_nolock(dev, reg);
 	hpi_write_word_nolock(dev, reg, value & ~mask);
-	spin_unlock_irqrestore(&dev->hpi.lock, flags);
+	raw_spin_unlock_irqrestore(&dev->hpi.lock, flags);
 }
 
 static u16 hpi_recv_mbox(struct c67x00_device *dev)
@@ -174,9 +174,9 @@ static u16 hpi_recv_mbox(struct c67x00_device *dev)
 	u16 value;
 	unsigned long flags;
 
-	spin_lock_irqsave(&dev->hpi.lock, flags);
+	raw_spin_lock_irqsave(&dev->hpi.lock, flags);
 	value = hpi_read_reg(dev, HPI_MAILBOX);
-	spin_unlock_irqrestore(&dev->hpi.lock, flags);
+	raw_spin_unlock_irqrestore(&dev->hpi.lock, flags);
 
 	return value;
 }
@@ -185,9 +185,9 @@ static u16 hpi_send_mbox(struct c67x00_device *dev, u16 value)
 {
 	unsigned long flags;
 
-	spin_lock_irqsave(&dev->hpi.lock, flags);
+	raw_spin_lock_irqsave(&dev->hpi.lock, flags);
 	hpi_write_reg(dev, HPI_MAILBOX, value);
-	spin_unlock_irqrestore(&dev->hpi.lock, flags);
+	raw_spin_unlock_irqrestore(&dev->hpi.lock, flags);
 
 	return value;
 }
@@ -197,9 +197,9 @@ u16 c67x00_ll_hpi_status(struct c67x00_device *dev)
 	u16 value;
 	unsigned long flags;
 
-	spin_lock_irqsave(&dev->hpi.lock, flags);
+	raw_spin_lock_irqsave(&dev->hpi.lock, flags);
 	value = hpi_read_reg(dev, HPI_STATUS);
-	spin_unlock_irqrestore(&dev->hpi.lock, flags);
+	raw_spin_unlock_irqrestore(&dev->hpi.lock, flags);
 
 	return value;
 }

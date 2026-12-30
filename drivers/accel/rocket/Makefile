@@ -4,7 +4,11 @@ obj-$(CONFIG_DRM_ACCEL_ROCKET) := rocket.o
 
 rocket-y := \
 	rocket_core.o \
+	rocket_devfreq.o \
 	rocket_device.o \
 	rocket_drv.o \
 	rocket_gem.o \
-	rocket_job.o
+	rocket_job.o \
+	rocket_trace_points.o
+
+CFLAGS_rocket_trace_points.o := -I$(src)

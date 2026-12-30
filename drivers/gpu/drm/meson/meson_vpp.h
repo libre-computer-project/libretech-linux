@@ -27,4 +27,7 @@ void meson_vpp_disable_interlace_vscaler_osd1(struct meson_drm *priv);
 
 void meson_vpp_init(struct meson_drm *priv);
 
+void meson_a9_vpp_write_vd2_coefs(struct meson_drm *priv, bool hsc_soft,
+				  bool vsc_soft);
+
 #endif /* __MESON_VPP_H */

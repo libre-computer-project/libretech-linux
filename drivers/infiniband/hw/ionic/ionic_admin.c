@@ -689,35 +689,36 @@ static void ionic_flush_qs(struct ionic_ibdev *dev)
 	struct ionic_cq *cq, *cq_tmp;
 	LIST_HEAD(flush_list);
 	unsigned long index;
-
-	WARN_ON(!irqs_disabled());
+	unsigned long flags;
 
 	/* Flush qp send and recv */
-	xa_lock(&dev->qp_tbl);
+	xa_lock_irqsave(&dev->qp_tbl, flags);
 	xa_for_each(&dev->qp_tbl, index, qp) {
 		kref_get(&qp->qp_kref);
 		list_add_tail(&qp->ibkill_flush_ent, &flush_list);
 	}
-	xa_unlock(&dev->qp_tbl);
+	xa_unlock_irqrestore(&dev->qp_tbl, flags);
 
 	list_for_each_entry_safe(qp, qp_tmp, &flush_list, ibkill_flush_ent) {
 		ionic_flush_qp(dev, qp);
-		kref_put(&qp->qp_kref, ionic_qp_complete);
+		/* The QP may be freed as soon as the reference is dropped */
 		list_del(&qp->ibkill_flush_ent);
+		kref_put(&qp->qp_kref, ionic_qp_complete);
 	}
 
 	/* Notify completions */
-	xa_lock(&dev->cq_tbl);
+	xa_lock_irqsave(&dev->cq_tbl, flags);
 	xa_for_each(&dev->cq_tbl, index, cq) {
 		kref_get(&cq->cq_kref);
 		list_add_tail(&cq->ibkill_flush_ent, &flush_list);
 	}
-	xa_unlock(&dev->cq_tbl);
+	xa_unlock_irqrestore(&dev->cq_tbl, flags);
 
 	list_for_each_entry_safe(cq, cq_tmp, &flush_list, ibkill_flush_ent) {
 		ionic_notify_flush_cq(cq);
-		kref_put(&cq->cq_kref, ionic_cq_complete);
+		/* The CQ may be freed as soon as the reference is dropped */
 		list_del(&cq->ibkill_flush_ent);
+		kref_put(&cq->cq_kref, ionic_cq_complete);
 	}
 }
 
@@ -727,27 +728,22 @@ static void ionic_kill_ibdev(struct ionic_ibdev *dev, bool fatal_path)
 	bool do_flush = false;
 	int i;
 
-	/* Mark AQs for drain and flush the QPs while irq is disabled */
-	local_irq_save(irqflags);
-
 	/* Mark the admin queue, flushing at most once */
 	for (i = 0; i < dev->lif_cfg.aq_count; i++) {
 		struct ionic_aq *aq = dev->aq_vec[i];
 
-		spin_lock(&aq->lock);
+		spin_lock_irqsave(&aq->lock, irqflags);
 		if (atomic_read(&aq->admin_state) != IONIC_ADMIN_KILLED) {
 			atomic_set(&aq->admin_state, IONIC_ADMIN_KILLED);
 			/* Flush incomplete admin commands */
 			ionic_admin_poll_locked(aq);
 			do_flush = true;
 		}
-		spin_unlock(&aq->lock);
+		spin_unlock_irqrestore(&aq->lock, irqflags);
 	}
 
 	if (do_flush)
 		ionic_flush_qs(dev);
-
-	local_irq_restore(irqflags);
 
 	/* Post a fatal event if requested */
 	if (fatal_path) {
@@ -766,7 +762,7 @@ static void ionic_kill_ibdev(struct ionic_ibdev *dev, bool fatal_path)
 void ionic_kill_rdma_admin(struct ionic_ibdev *dev, bool fatal_path)
 {
 	enum ionic_admin_state old_state;
-	unsigned long irqflags = 0;
+	unsigned long irqflags;
 	int i, rc;
 
 	if (!dev->aq_vec)
@@ -789,17 +785,15 @@ void ionic_kill_rdma_admin(struct ionic_ibdev *dev, bool fatal_path)
 		return;
 
 	/* Pause all the AQs */
-	local_irq_save(irqflags);
 	for (i = 0; i < dev->lif_cfg.aq_count; i++) {
 		struct ionic_aq *aq = dev->aq_vec[i];
 
-		spin_lock(&aq->lock);
+		spin_lock_irqsave(&aq->lock, irqflags);
 		/* pause rdma admin queues to reset lif */
 		if (atomic_read(&aq->admin_state) == IONIC_ADMIN_ACTIVE)
 			atomic_set(&aq->admin_state, IONIC_ADMIN_PAUSED);
-		spin_unlock(&aq->lock);
+		spin_unlock_irqrestore(&aq->lock, irqflags);
 	}
-	local_irq_restore(irqflags);
 
 	rc = ionic_rdma_reset_devcmd(dev);
 	if (unlikely(rc)) {

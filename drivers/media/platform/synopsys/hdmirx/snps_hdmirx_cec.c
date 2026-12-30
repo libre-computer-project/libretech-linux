@@ -76,35 +76,22 @@ static int hdmirx_cec_transmit(struct cec_adapter *adap, u8 attempts,
 	return 0;
 }
 
-static irqreturn_t hdmirx_cec_hardirq(int irq, void *data)
+static void hdmirx_cec_handle_status(struct hdmirx_cec *cec, u32 stat)
 {
-	struct cec_adapter *adap = data;
-	struct hdmirx_cec *cec = cec_get_drvdata(adap);
-	u32 stat = hdmirx_cec_read(cec, CEC_INT_STATUS);
-	irqreturn_t ret = IRQ_HANDLED;
 	u32 val;
-
-	if (!stat)
-		return IRQ_NONE;
-
-	hdmirx_cec_write(cec, CEC_INT_CLEAR, stat);
 
 	if (stat & CECTX_LINE_ERR) {
 		cec->tx_status = CEC_TX_STATUS_ERROR;
 		cec->tx_done = true;
-		ret = IRQ_WAKE_THREAD;
 	} else if (stat & CECTX_DONE) {
 		cec->tx_status = CEC_TX_STATUS_OK;
 		cec->tx_done = true;
-		ret = IRQ_WAKE_THREAD;
 	} else if (stat & CECTX_NACK) {
 		cec->tx_status = CEC_TX_STATUS_NACK;
 		cec->tx_done = true;
-		ret = IRQ_WAKE_THREAD;
 	} else if (stat & CECTX_ARBLOST) {
 		cec->tx_status = CEC_TX_STATUS_ARB_LOST;
 		cec->tx_done = true;
-		ret = IRQ_WAKE_THREAD;
 	}
 
 	if (stat & CECRX_EOM) {
@@ -113,7 +100,7 @@ static irqreturn_t hdmirx_cec_hardirq(int irq, void *data)
 		val = hdmirx_cec_read(cec, CEC_RX_COUNT_STATUS);
 		/* rxbuffer locked status */
 		if ((val & 0x80))
-			return ret;
+			return;
 
 		len = (val & 0xf) + 1;
 		if (len > sizeof(cec->rx_msg.msg))
@@ -126,20 +113,22 @@ static irqreturn_t hdmirx_cec_hardirq(int irq, void *data)
 		}
 
 		cec->rx_msg.len = len;
-		smp_wmb(); /* receive RX msg */
 		cec->rx_done = true;
 		hdmirx_cec_write(cec, CEC_LOCK_CONTROL, 0x1);
-
-		ret = IRQ_WAKE_THREAD;
 	}
-
-	return ret;
 }
 
 static irqreturn_t hdmirx_cec_thread(int irq, void *data)
 {
 	struct cec_adapter *adap = data;
 	struct hdmirx_cec *cec = cec_get_drvdata(adap);
+	u32 stat = hdmirx_cec_read(cec, CEC_INT_STATUS);
+
+	if (!stat)
+		return IRQ_NONE;
+
+	hdmirx_cec_write(cec, CEC_INT_CLEAR, stat);
+	hdmirx_cec_handle_status(cec, stat);
 
 	if (cec->tx_done) {
 		cec->tx_done = false;
@@ -147,7 +136,6 @@ static irqreturn_t hdmirx_cec_thread(int irq, void *data)
 	}
 	if (cec->rx_done) {
 		cec->rx_done = false;
-		smp_rmb(); /* RX msg has been received */
 		cec_received_msg(adap, &cec->rx_msg);
 	}
 
@@ -239,8 +227,7 @@ struct hdmirx_cec *snps_hdmirx_cec_register(struct hdmirx_cec_data *data)
 	irq_set_status_flags(cec->irq, IRQ_NOAUTOEN);
 
 	ret = devm_request_threaded_irq(cec->dev, cec->irq,
-					hdmirx_cec_hardirq,
-					hdmirx_cec_thread, IRQF_ONESHOT,
+					NULL, hdmirx_cec_thread, IRQF_ONESHOT,
 					"rk_hdmirx_cec", cec->adap);
 	if (ret) {
 		dev_err(cec->dev, "cec irq request failed\n");

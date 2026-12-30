@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/amlogic,a9-isp.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic A9 Image Signal Processor
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description:
+  The image signal processor (ISP) of the A9 family has an input stage for each
+  camera receiver. The input stages share the resets, the routing, the
+  interrupts and the image processor, so they are children of one node.
+
+properties:
+  compatible:
+    const: amlogic,a9-isp
+
+  reg:
+    items:
+      - description: input stages, image processor and write DMAs
+      - description: output scalers
+
+  reg-names:
+    items:
+      - const: isp
+      - const: disp
+
+  interrupts:
+    items:
+      - description: start of a frame in the image processor
+      - description: front end of the image processor done
+      - description: back end of the image processor done
+      - description: output scalers done
+      - description: write DMAs of the input stages
+
+  interrupt-names:
+    items:
+      - const: fe_rst
+      - const: fe_done
+      - const: be_done
+      - const: opp_done
+      - const: intf
+
+  power-domains:
+    items:
+      - description: ISP
+      - description: output scalers
+
+  power-domain-names:
+    items:
+      - const: isp
+      - const: opp
+
+  clocks:
+    items:
+      - description: VAPB, the bus that leads to the registers
+      - description: register interface
+      - description: ISP
+      - description: dewarp unit
+
+  clock-names:
+    items:
+      - const: vapb
+      - const: pclk
+      - const: isp
+      - const: dewarp
+
+  '#address-cells':
+    const: 1
+
+  '#size-cells':
+    const: 0
+
+patternProperties:
+  '^camera@[0-3]$':
+    type: object
+    description: Input stage of one camera receiver.
+    additionalProperties: false
+
+    properties:
+      reg:
+        maximum: 3
+        description: Number of the receiver.
+
+      status: true
+
+      port:
+        $ref: /schemas/graph.yaml#/properties/port
+        description: Connection to the MIPI adapter of the receiver.
+
+    required:
+      - reg
+      - port
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - power-domains
+  - power-domain-names
+  - clocks
+  - clock-names
+  - '#address-cells'
+  - '#size-cells'
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/amlogic,a9-peripherals-clkc.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/power/amlogic,a9-pwrc.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        isp@ff540000 {
+            compatible = "amlogic,a9-isp";
+            reg = <0x0 0xff540000 0x0 0x17780>,
+                  <0x0 0xff566000 0x0 0x520>;
+            reg-names = "isp", "disp";
+            interrupts = <GIC_SPI 382 IRQ_TYPE_EDGE_RISING>,
+                         <GIC_SPI 371 IRQ_TYPE_EDGE_RISING>,
+                         <GIC_SPI 372 IRQ_TYPE_EDGE_RISING>,
+                         <GIC_SPI 373 IRQ_TYPE_EDGE_RISING>,
+                         <GIC_SPI 379 IRQ_TYPE_EDGE_RISING>;
+            interrupt-names = "fe_rst", "fe_done", "be_done", "opp_done",
+                              "intf";
+            power-domains = <&pwrc PWRC_A9_ISP_ID>, <&pwrc PWRC_A9_OPP_ID>;
+            power-domain-names = "isp", "opp";
+            clocks = <&clkc_periphs CLKID_VAPB>,
+                     <&clkc_periphs CLKID_SYS_MIPI_ISP>,
+                     <&clkc_periphs CLKID_ISP>,
+                     <&clkc_periphs CLKID_DEWARPA>;
+            clock-names = "vapb", "pclk", "isp", "dewarp";
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            camera@0 {
+                reg = <0>;
+
+                port {
+                    endpoint {
+                        remote-endpoint = <&adap_a_out>;
+                    };
+                };
+            };
+        };
+    };
+...

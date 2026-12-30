@@ -430,7 +430,7 @@ static void scmi_create_protocol_devices(struct fwnode_handle *fwnode,
 					 int prot_id, const char *name)
 {
 	mutex_lock(&info->devreq_mtx);
-	scmi_device_create(fwnode, info->dev, prot_id, name);
+	scmi_device_create(fwnode, info->dev, &info->version, prot_id, name);
 	mutex_unlock(&info->devreq_mtx);
 }
 
@@ -1284,6 +1284,37 @@ static bool scmi_xfer_done_no_timeout(struct scmi_chan_info *cinfo,
 	       ktime_after(ktime_get(), stop);
 }
 
+/* How long to wait for the interrupt of a reply that is already there */
+#define SCMI_LATE_IRQ_TIMEOUT_MS	500
+
+/*
+ * scmi_wait_for_late_irq  - Wait on for a reply whose interrupt is late
+ *
+ * The platform may have answered in time while the CPU that takes the
+ * completion interrupt has interrupts off for longer than the timeout: a
+ * serial console that prints one long record is enough. That is not a platform
+ * that does not answer, so do not fail the command for it. The reply is left
+ * to the interrupt, which would otherwise find no one waiting for it.
+ *
+ * Return: True if the reply has been received.
+ */
+static bool scmi_wait_for_late_irq(struct device *dev,
+				   const struct scmi_desc *desc,
+				   struct scmi_chan_info *cinfo,
+				   struct scmi_xfer *xfer)
+{
+	if (!desc->poll_done_with_irq || !desc->ops->poll_done(cinfo, xfer))
+		return false;
+
+	if (!wait_for_completion_timeout(&xfer->done,
+					 msecs_to_jiffies(SCMI_LATE_IRQ_TIMEOUT_MS)))
+		return false;
+
+	dev_dbg(dev, "late interrupt for the reply to %d\n", xfer->hdr.seq);
+
+	return true;
+}
+
 static int scmi_wait_for_reply(struct device *dev, const struct scmi_desc *desc,
 			       struct scmi_chan_info *cinfo,
 			       struct scmi_xfer *xfer, unsigned int timeout_ms)
@@ -1348,7 +1379,8 @@ static int scmi_wait_for_reply(struct device *dev, const struct scmi_desc *desc,
 	} else {
 		/* And we wait for the response. */
 		if (!wait_for_completion_timeout(&xfer->done,
-						 msecs_to_jiffies(timeout_ms))) {
+						 msecs_to_jiffies(timeout_ms)) &&
+		    !scmi_wait_for_late_irq(dev, desc, cinfo, xfer)) {
 			dev_err(dev, "timed out in resp(caller: %pS)\n",
 				(void *)_RET_IP_);
 			ret = -ETIMEDOUT;
@@ -2816,7 +2848,8 @@ static int scmi_chan_setup(struct scmi_info *info, struct fwnode_handle *fwnode,
 	snprintf(name, sizeof(name), SCMI_TRANSPORT_DEVNAME_PREFIX "_%s_%02X",
 		 idx ? "rx" : "tx", prot_id);
 	/* Create a uniquely named, dedicated transport device for this chan */
-	tdev = scmi_device_create(fwnode, info->dev, prot_id, name);
+	tdev = scmi_device_create(fwnode, info->dev, &info->version, prot_id,
+				  name);
 	if (!tdev) {
 		dev_err(info->dev,
 			"failed to create transport device (%s)\n", name);
@@ -3021,6 +3054,10 @@ static int scmi_device_request_notifier(struct notifier_block *nb,
 	fwnode = idr_find(&info->active_protocols, id_table->protocol_id);
 	rcu_read_unlock();
 	if (!fwnode)
+		return NOTIFY_DONE;
+
+	/* Another vendor's driver for the same (vendor) protocol number */
+	if (!scmi_device_id_vendor_match(id_table, &info->version))
 		return NOTIFY_DONE;
 
 	dev_dbg(info->dev, "%sRequested device (%s) for protocol 0x%x\n",

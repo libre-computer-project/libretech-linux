@@ -241,7 +241,7 @@ static int l2x0_pmu_event_add(struct perf_event *event, int flags)
 	 */
 	if (l2x0_pmu_num_active_counters() == 0)
 		hrtimer_start(&l2x0_pmu_hrtimer, l2x0_pmu_poll_period,
-			      HRTIMER_MODE_REL_PINNED);
+			      HRTIMER_MODE_REL_PINNED_HARD);
 
 	events[idx] = event;
 	hw->idx = idx;
@@ -539,7 +539,8 @@ static __init int l2x0_pmu_init(void)
 	 * at higher frequencies.
 	 */
 	l2x0_pmu_poll_period = ms_to_ktime(1000);
-	hrtimer_setup(&l2x0_pmu_hrtimer, l2x0_pmu_poll, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	hrtimer_setup(&l2x0_pmu_hrtimer, l2x0_pmu_poll, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL_HARD);
 
 	cpumask_set_cpu(0, &pmu_cpu);
 	ret = cpuhp_setup_state_nocalls(CPUHP_AP_PERF_ARM_L2X0_ONLINE,

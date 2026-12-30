@@ -5448,7 +5448,8 @@ static int hci_read_local_codecs_sync(struct hci_dev *hdev)
 /* Read local pairing options if the HCI command is supported */
 static int hci_read_local_pairing_opts_sync(struct hci_dev *hdev)
 {
-	if (!(hdev->commands[41] & 0x08))
+	if (!(hdev->commands[41] & 0x08) ||
+	    hci_test_quirk(hdev, HCI_QUIRK_BROKEN_READ_LOCAL_PAIRING_OPTS))
 		return 0;
 
 	return __hci_cmd_sync_status(hdev, HCI_OP_READ_LOCAL_PAIRING_OPTS,
@@ -5695,6 +5696,9 @@ static const struct {
 			 "HCI WRITE AUTH PAYLOAD TIMEOUT command leads "
 			 "to unexpected SMP errors when pairing "
 			 "and will not be used."),
+	HCI_QUIRK_BROKEN(READ_LOCAL_PAIRING_OPTS,
+			 "HCI Read Local Simple Pairing Options command is "
+			 "advertised, but not supported."),
 	HCI_QUIRK_BROKEN(LE_CODED,
 			 "HCI LE Coded PHY feature bit is set, "
 			 "but its usage is not supported.")

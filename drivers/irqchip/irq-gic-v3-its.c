@@ -1926,19 +1926,10 @@ static int its_vlpi_map(struct irq_data *d, struct its_cmd_info *info)
 	    info->map->vintid >= BIT_ULL(LPI_NRBITS))
 		return -EINVAL;
 
-	if (!its_dev->event_map.vm) {
-		struct its_vlpi_map *maps;
-
-		maps = kzalloc_objs(*maps, its_dev->event_map.nr_lpis,
-				    GFP_ATOMIC);
-		if (!maps)
-			return -ENOMEM;
-
+	if (!its_dev->event_map.vm)
 		its_dev->event_map.vm = info->map->vm;
-		its_dev->event_map.vlpi_maps = maps;
-	} else if (its_dev->event_map.vm != info->map->vm) {
+	else if (its_dev->event_map.vm != info->map->vm)
 		return -EINVAL;
-	}
 
 	/* Get our private copy of the mapping information */
 	its_dev->event_map.vlpi_maps[event] = *info->map;
@@ -2013,10 +2004,8 @@ static int its_vlpi_unmap(struct irq_data *d)
 	 * Drop the refcount and make the device available again if
 	 * this was the last VLPI.
 	 */
-	if (!--its_dev->event_map.nr_vlpis) {
+	if (!--its_dev->event_map.nr_vlpis)
 		its_dev->event_map.vm = NULL;
-		kfree(its_dev->event_map.vlpi_maps);
-	}
 
 	return 0;
 }
@@ -2899,44 +2888,67 @@ static bool allocate_vpe_l2_table(int cpu, u32 id)
 	return true;
 }
 
-static int allocate_vpe_l1_table(void)
-{
-	void __iomem *vlpi_base = gic_data_rdist_vlpi_base();
-	u64 val, gpsz, npg, pa;
-	unsigned int psz = SZ_64K;
-	unsigned int np, epp, esz;
-	struct page *page;
+/*
+ * A CPU sets up its L1 table while it comes up, with interrupts off, where
+ * PREEMPT_RT cannot allocate. Whether it needs a table of its own is only
+ * known then, so hand each CPU the memory beforehand and take back what it
+ * did not use. The boot CPU works out the size, which is the same for all.
+ */
+struct vpe_l1_spare {
+	cpumask_t	*mask;
+	struct page	*page;
+};
 
-	if (!gic_rdists->has_rvpeid)
+static DEFINE_PER_CPU(struct vpe_l1_spare, vpe_l1_spare);
+static int vpe_l1_order = -1;
+
+static void its_free_vpe_l1_spare(unsigned int cpu)
+{
+	struct vpe_l1_spare *spare = per_cpu_ptr(&vpe_l1_spare, cpu);
+
+	if (spare->page)
+		its_free_pages(page_address(spare->page), vpe_l1_order);
+	kfree(spare->mask);
+	spare->page = NULL;
+	spare->mask = NULL;
+}
+
+static void its_alloc_vpe_l1_spare(unsigned int cpu, gfp_t gfp)
+{
+	struct vpe_l1_spare *spare = per_cpu_ptr(&vpe_l1_spare, cpu);
+
+	if (!spare->mask)
+		spare->mask = kzalloc_obj(cpumask_t, gfp);
+	if (!spare->page)
+		spare->page = its_alloc_pages(gfp | __GFP_ZERO, vpe_l1_order);
+}
+
+static int its_vpe_l1_cpu_prepare(unsigned int cpu)
+{
+	if (!gic_rdists->has_rvpeid || vpe_l1_order < 0)
 		return 0;
 
-	/*
-	 * if VPENDBASER.Valid is set, disable any previously programmed
-	 * VPE by setting PendingLast while clearing Valid. This has the
-	 * effect of making sure no doorbell will be generated and we can
-	 * then safely clear VPROPBASER.Valid.
-	 */
-	if (gicr_read_vpendbaser(vlpi_base + GICR_VPENDBASER) & GICR_VPENDBASER_Valid)
-		gicr_write_vpendbaser(GICR_VPENDBASER_PendingLast,
-				      vlpi_base + GICR_VPENDBASER);
+	/* A CPU that was up before still has its table */
+	if (gic_data_rdist_cpu(cpu)->flags & RD_LOCAL_LPI_ENABLED)
+		return 0;
 
-	/*
-	 * If we can inherit the configuration from another RD, let's do
-	 * so. Otherwise, we have to go through the allocation process. We
-	 * assume that all RDs have the exact same requirements, as
-	 * nothing will work otherwise.
-	 */
-	val = inherit_vpe_l1_table_from_rd(&gic_data_rdist()->vpe_table_mask);
-	if (val & GICR_VPROPBASER_4_1_VALID)
-		goto out;
+	/* If this fails, allocate_vpe_l1_table() reports it if it matters */
+	its_alloc_vpe_l1_spare(cpu, GFP_KERNEL);
+	return 0;
+}
 
-	gic_data_rdist()->vpe_table_mask = kzalloc_obj(cpumask_t, GFP_ATOMIC);
-	if (!gic_data_rdist()->vpe_table_mask)
-		return -ENOMEM;
+static int its_vpe_l1_cpu_done(unsigned int cpu)
+{
+	its_free_vpe_l1_spare(cpu);
+	return 0;
+}
 
-	val = inherit_vpe_l1_table_from_its();
-	if (val & GICR_VPROPBASER_4_1_VALID)
-		goto out;
+/* Returns the VPROPBASER value for an L1 table, without the address */
+static u64 compute_vpe_l1_table(void __iomem *vlpi_base, unsigned int *psize,
+				unsigned int *nr_pages)
+{
+	unsigned int psz, np, epp, esz;
+	u64 val, gpsz, npg;
 
 	/* First probe the page size */
 	val = FIELD_PREP(GICR_VPROPBASER_4_1_PAGE_SIZE, GIC_PAGE_SIZE_64K);
@@ -2997,12 +3009,67 @@ static int allocate_vpe_l1_table(void)
 
 	pr_debug("np = %d, npg = %lld, psz = %d, epp = %d, esz = %d\n",
 		 np, npg, psz, epp, esz);
-	page = its_alloc_pages(GFP_ATOMIC | __GFP_ZERO, get_order(np * PAGE_SIZE));
-	if (!page)
+	*psize = psz;
+	*nr_pages = np;
+
+	return val;
+}
+
+static int allocate_vpe_l1_table(void)
+{
+	void __iomem *vlpi_base = gic_data_rdist_vlpi_base();
+	struct vpe_l1_spare *spare = this_cpu_ptr(&vpe_l1_spare);
+	unsigned int psz, np;
+	bool boot_cpu = false;
+	u64 val, pa;
+
+	if (!gic_rdists->has_rvpeid)
+		return 0;
+
+	/*
+	 * if VPENDBASER.Valid is set, disable any previously programmed
+	 * VPE by setting PendingLast while clearing Valid. This has the
+	 * effect of making sure no doorbell will be generated and we can
+	 * then safely clear VPROPBASER.Valid.
+	 */
+	if (gicr_read_vpendbaser(vlpi_base + GICR_VPENDBASER) & GICR_VPENDBASER_Valid)
+		gicr_write_vpendbaser(GICR_VPENDBASER_PendingLast,
+				      vlpi_base + GICR_VPENDBASER);
+
+	if (vpe_l1_order < 0) {
+		boot_cpu = true;
+		compute_vpe_l1_table(vlpi_base, &psz, &np);
+		vpe_l1_order = get_order(np * PAGE_SIZE);
+		its_alloc_vpe_l1_spare(smp_processor_id(), GFP_ATOMIC);
+	}
+
+	/*
+	 * If we can inherit the configuration from another RD, let's do
+	 * so. Otherwise, we have to go through the allocation process. We
+	 * assume that all RDs have the exact same requirements, as
+	 * nothing will work otherwise.
+	 */
+	val = inherit_vpe_l1_table_from_rd(&gic_data_rdist()->vpe_table_mask);
+	if (val & GICR_VPROPBASER_4_1_VALID)
+		goto out;
+
+	if (!spare->mask)
 		return -ENOMEM;
 
-	gic_data_rdist()->vpe_l1_base = page_address(page);
-	pa = virt_to_phys(page_address(page));
+	gic_data_rdist()->vpe_table_mask = spare->mask;
+	spare->mask = NULL;
+
+	val = inherit_vpe_l1_table_from_its();
+	if (val & GICR_VPROPBASER_4_1_VALID)
+		goto out;
+
+	val = compute_vpe_l1_table(vlpi_base, &psz, &np);
+	if (!spare->page || WARN_ON(get_order(np * PAGE_SIZE) != vpe_l1_order))
+		return -ENOMEM;
+
+	gic_data_rdist()->vpe_l1_base = page_address(spare->page);
+	pa = virt_to_phys(page_address(spare->page));
+	spare->page = NULL;
 	WARN_ON(!IS_ALIGNED(pa, psz));
 
 	val |= FIELD_PREP(GICR_VPROPBASER_4_1_ADDR, pa >> 12);
@@ -3020,6 +3087,10 @@ out:
 	pr_debug("CPU%d: VPROPBASER = %llx %*pbl\n",
 		 smp_processor_id(), val,
 		 cpumask_pr_args(gic_data_rdist()->vpe_table_mask));
+
+	/* The other CPUs do this in its_vpe_l1_cpu_done() */
+	if (boot_cpu)
+		its_free_vpe_l1_spare(smp_processor_id());
 
 	return 0;
 }
@@ -3467,6 +3538,7 @@ static bool its_alloc_vpe_table(u32 vpe_id)
 static struct its_device *its_create_device(struct its_node *its, u32 dev_id,
 					    int nvecs, bool alloc_lpis)
 {
+	struct its_vlpi_map *vlpi_maps = NULL;
 	struct its_device *dev;
 	unsigned long *lpi_map = NULL;
 	unsigned long flags;
@@ -3503,17 +3575,26 @@ static struct its_device *its_create_device(struct its_node *its, u32 dev_id,
 		lpi_map = its_lpi_alloc(nvecs, &lpi_base, &nr_lpis);
 		if (lpi_map)
 			col_map = kzalloc_objs(*col_map, nr_lpis);
+		/*
+		 * VLPIs are mapped with the irq descriptor lock held, which
+		 * is too late to allocate.
+		 */
+		if (lpi_map && is_v4(its))
+			vlpi_maps = kvzalloc_objs(*vlpi_maps, nr_lpis);
 	} else {
 		col_map = kzalloc_objs(*col_map, nr_ites);
 		nr_lpis = 0;
 		lpi_base = 0;
 	}
 
-	if (!dev || !itt || !col_map || (!lpi_map && alloc_lpis)) {
+	if (!dev || !itt || !col_map || (!lpi_map && alloc_lpis) ||
+	    (!vlpi_maps && alloc_lpis && is_v4(its))) {
 		kfree(dev);
 		itt_free_pool(itt, sz);
-		bitmap_free(lpi_map);
+		if (lpi_map)
+			its_lpi_free(lpi_map, lpi_base, nr_lpis);
 		kfree(col_map);
+		kvfree(vlpi_maps);
 		return NULL;
 	}
 
@@ -3525,6 +3606,7 @@ static struct its_device *its_create_device(struct its_node *its, u32 dev_id,
 	dev->nr_ites = nr_ites;
 	dev->event_map.lpi_map = lpi_map;
 	dev->event_map.col_map = col_map;
+	dev->event_map.vlpi_maps = vlpi_maps;
 	dev->event_map.lpi_base = lpi_base;
 	dev->event_map.nr_lpis = nr_lpis;
 	raw_spin_lock_init(&dev->event_map.vlpi_lock);
@@ -3548,6 +3630,7 @@ static void its_free_device(struct its_device *its_dev)
 	raw_spin_lock_irqsave(&its_dev->its->lock, flags);
 	list_del(&its_dev->entry);
 	raw_spin_unlock_irqrestore(&its_dev->its->lock, flags);
+	kvfree(its_dev->event_map.vlpi_maps);
 	kfree(its_dev->event_map.col_map);
 	itt_free_pool(its_dev->itt, its_dev->itt_sz);
 	kfree(its_dev);
@@ -5881,6 +5964,19 @@ int __init its_init(struct fwnode_handle *handle, struct rdists *rdists,
 	/* Don't bother with inconsistent systems */
 	if (WARN_ON(!has_v4_1 && rdists->has_rvpeid))
 		rdists->has_rvpeid = false;
+
+	if (rdists->has_rvpeid) {
+		/*
+		 * No teardown for the first: a CPU that was given up on may
+		 * still arrive and use its spare.
+		 */
+		WARN_ON(cpuhp_setup_state_nocalls(CPUHP_BP_PREPARE_DYN,
+						  "irqchip/arm/gicv4.1/vpe-l1:prepare",
+						  its_vpe_l1_cpu_prepare, NULL) < 0);
+		WARN_ON(cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+						  "irqchip/arm/gicv4.1/vpe-l1:online",
+						  its_vpe_l1_cpu_done, NULL) < 0);
+	}
 
 	if (has_v4 & rdists->has_vlpis) {
 		const struct irq_domain_ops *sgi_ops;

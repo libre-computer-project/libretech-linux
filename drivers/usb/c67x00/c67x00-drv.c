@@ -138,7 +138,7 @@ static int c67x00_drv_probe(struct platform_device *pdev)
 		goto map_failed;
 	}
 
-	spin_lock_init(&c67x00->hpi.lock);
+	raw_spin_lock_init(&c67x00->hpi.lock);
 	c67x00->hpi.regstep = pdata->hpi_regstep;
 	c67x00->pdata = dev_get_platdata(&pdev->dev);
 	c67x00->pdev = pdev;

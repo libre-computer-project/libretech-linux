@@ -24,7 +24,7 @@ properties:
     const: 1
 
   clocks:
-    minItems: 27
+    minItems: 20
     items:
       - description: input oscillator
       - description: input fclk div 2
@@ -46,17 +46,21 @@ properties:
       - description: input hifi1 pll
       - description: input mclk0 pll
       - description: input mclk1 pll
-      - description: input video1 pll
-      - description: input video2 pll
-      - description: input hdmi out2 clk
-      - description: input hdmi pixel clk
-      - description: input pixel0 pll
-      - description: input pixel1 pll
-      - description: input ddr pll test clk
-      - description: external input rmii oscillator (optional)
+      # The rest are optional, in any order, and found by name:
+      # vid1, vid2 - video PLLs; hdmiout2, hdmipix - PLL of the HDMI output;
+      # pix0, pix1 - pixel PLLs; ddr_test - DDR PLL test clock;
+      # ext_rmii - external RMII oscillator
+      - description: optional input, see clock-names
+      - description: optional input, see clock-names
+      - description: optional input, see clock-names
+      - description: optional input, see clock-names
+      - description: optional input, see clock-names
+      - description: optional input, see clock-names
+      - description: optional input, see clock-names
+      - description: optional input, see clock-names
 
   clock-names:
-    minItems: 27
+    minItems: 20
     items:
       - const: xtal
       - const: fdiv2
@@ -78,14 +82,14 @@ properties:
       - const: hifi1
       - const: mclk0
       - const: mclk1
-      - const: vid1
-      - const: vid2
-      - const: hdmiout2
-      - const: hdmipix
-      - const: pix0
-      - const: pix1
-      - const: ddr_test
-      - const: ext_rmii
+      - enum: [vid1, vid2, hdmiout2, hdmipix, pix0, pix1, ddr_test, ext_rmii]
+      - enum: [vid1, vid2, hdmiout2, hdmipix, pix0, pix1, ddr_test, ext_rmii]
+      - enum: [vid1, vid2, hdmiout2, hdmipix, pix0, pix1, ddr_test, ext_rmii]
+      - enum: [vid1, vid2, hdmiout2, hdmipix, pix0, pix1, ddr_test, ext_rmii]
+      - enum: [vid1, vid2, hdmiout2, hdmipix, pix0, pix1, ddr_test, ext_rmii]
+      - enum: [vid1, vid2, hdmiout2, hdmipix, pix0, pix1, ddr_test, ext_rmii]
+      - enum: [vid1, vid2, hdmiout2, hdmipix, pix0, pix1, ddr_test, ext_rmii]
+      - enum: [vid1, vid2, hdmiout2, hdmipix, pix0, pix1, ddr_test, ext_rmii]
 
 required:
   - compatible

@@ -13,6 +13,7 @@
 #include "../vdec_drv_base.h"
 #include "../vdec_drv_if.h"
 #include "../vdec_vpu_if.h"
+#include "../../common/mtk_vcodec_fw_vcp.h"
 
 /* the size used to store hevc wrap information */
 #define VDEC_HEVC_WRAP_SZ (532 * SZ_1K)
@@ -864,8 +865,8 @@ static int vdec_hevc_slice_init(struct mtk_vcodec_dec_ctx *ctx)
 
 	inst->ctx = ctx;
 
-	inst->vpu.id = SCP_IPI_VDEC_LAT;
-	inst->vpu.core_id = SCP_IPI_VDEC_CORE;
+	inst->vpu.id = mtk_vcodec_fw_get_vdec_ipi_id(ctx->dev->fw_handler, MTK_VDEC_LAT0);
+	inst->vpu.core_id = mtk_vcodec_fw_get_vdec_ipi_id(ctx->dev->fw_handler, MTK_VDEC_CORE);
 	inst->vpu.ctx = ctx;
 	inst->vpu.codec_type = ctx->current_codec;
 	inst->vpu.capture_type = ctx->capture_fourcc;
@@ -878,8 +879,21 @@ static int vdec_hevc_slice_init(struct mtk_vcodec_dec_ctx *ctx)
 
 	vsi_size = round_up(sizeof(struct vdec_hevc_slice_vsi), VCODEC_DEC_ALIGNED_64);
 	inst->vsi = inst->vpu.vsi;
-	inst->vsi_core =
-		(struct vdec_hevc_slice_vsi *)(((char *)inst->vpu.vsi) + vsi_size);
+	/*
+	 * VCP: the core VSI is VCODEC_VSI_LEN into the shared memory, the same
+	 * for every context; see mtk_vcodec_vcp_get_vsi(). Under LAT0,
+	 * lat_decode writes hevc_slice_params, bs, mv_buf_dma, ube, err_map,
+	 * slice_bc, trans and dec.timeout and reads back
+	 * dec.wdma_end_addr_offset and hevc_slice_params. Under CORE,
+	 * core_decode writes hevc_slice_params (from share_info), fb,
+	 * dec.vdec_fb_va, ube, err_map, slice_bc, trans, wrap, mv_buf_dma and
+	 * dec.timeout and reads only dec.crc, for debugging.
+	 */
+	if (mtk_vcodec_fw_get_type(ctx->dev->fw_handler) == VCP)
+		inst->vsi_core = mtk_vcodec_vcp_get_vsi(ctx->dev->fw_handler, false);
+	else
+		inst->vsi_core =
+			(struct vdec_hevc_slice_vsi *)(((char *)inst->vpu.vsi) + vsi_size);
 
 	inst->resolution_changed = true;
 	inst->realloc_mv_buf = true;

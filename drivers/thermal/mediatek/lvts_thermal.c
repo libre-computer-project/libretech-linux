@@ -104,6 +104,10 @@
 
 #define LVTS_MINIMUM_THRESHOLD		20000
 
+/* Plausible range of a firmware-owned reading, in millicelsius */
+#define LVTS_FW_OWNED_TEMP_MIN		(-40000)
+#define LVTS_FW_OWNED_TEMP_MAX		150000
+
 #define LVTS_MAX_CAL_OFFSETS		3
 #define LVTS_NUM_CAL_OFFSETS_MT7988	3
 #define LVTS_NUM_CAL_OFFSETS_MT8196	2
@@ -160,6 +164,25 @@ struct lvts_data {
 	int gt_calib_bit_offset;
 	unsigned int def_calibration;
 	u16 msr_offset;
+	/*
+	 * The boot firmware has already connected, initialised and calibrated
+	 * the controllers and armed the hardware thermal protection; the
+	 * driver only starts monitoring and registers the zones.
+	 */
+	bool fw_initialized;
+	/*
+	 * The measurement registers never set the valid bit (16), although
+	 * the raw value is updated; a raw value of 0 means no reading yet.
+	 */
+	bool msr_no_valid_bit;
+	/*
+	 * The boot firmware owns the controllers, and its hardware thermal
+	 * reset depends on their setup: the driver writes no LVTS register,
+	 * requests no interrupt and resets nothing. It only reads the
+	 * measurement registers, which carry no valid bit; 0 means no
+	 * reading.
+	 */
+	bool fw_owned;
 };
 
 struct lvts_sensor {
@@ -188,6 +211,7 @@ struct lvts_domain {
 	struct reset_control *reset;
 	struct clk *clk;
 	int num_lvts_ctrl;
+	bool fw_owned;
 	void __iomem *base;
 	size_t calib_len;
 	u8 *calib;
@@ -359,6 +383,32 @@ static int lvts_get_temp(struct thermal_zone_device *tz, int *temp)
 	 * 16	: Valid temperature
 	 * 15-0	: Raw temperature
 	 */
+	if (lvts_data->fw_owned) {
+		int t;
+
+		value = readl(msr) & 0xFFFF;
+		if (!value)
+			return -EAGAIN;
+
+		t = lvts_raw_to_temp(value, lvts_data);
+		if (t < LVTS_FW_OWNED_TEMP_MIN || t > LVTS_FW_OWNED_TEMP_MAX)
+			return -EAGAIN;
+
+		*temp = t;
+
+		return 0;
+	}
+
+	if (lvts_data->msr_no_valid_bit) {
+		value = readl(msr) & 0xFFFF;
+		if (!value)
+			return -EAGAIN;
+
+		*temp = lvts_raw_to_temp(value, lvts_data);
+
+		return 0;
+	}
+
 	rc = readl_poll_timeout(msr, value, value & BIT(16),
 				LVTS_MSR_READ_WAIT_US, LVTS_MSR_READ_TIMEOUT_US);
 
@@ -628,6 +678,11 @@ static irqreturn_t lvts_irq_handler(int irq, void *data)
 static const struct thermal_zone_device_ops lvts_ops = {
 	.get_temp = lvts_get_temp,
 	.set_trips = lvts_set_trips,
+};
+
+/* Firmware-owned controllers: no set_trips, so no threshold or IRQ writes */
+static const struct thermal_zone_device_ops lvts_fw_owned_ops = {
+	.get_temp = lvts_get_temp,
 };
 
 static int lvts_sensor_init(struct device *dev, struct lvts_ctrl *lvts_ctrl,
@@ -1297,13 +1352,14 @@ static int lvts_ctrl_start(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 
 	u32 *sensor_bitmap = lvts_ctrl->mode == LVTS_MSR_IMMEDIATE_MODE ?
 			     sensor_imm_bitmap : sensor_filt_bitmap;
+	bool fw_owned = lvts_ctrl->lvts_data->fw_owned;
 
 	lvts_for_each_valid_sensor(i, lvts_ctrl) {
 
 		int dt_id = lvts_sensors[i].dt_id;
 
 		tz = devm_thermal_of_zone_register(dev, dt_id, &lvts_sensors[i],
-						   &lvts_ops);
+						   fw_owned ? &lvts_fw_owned_ops : &lvts_ops);
 		if (IS_ERR(tz)) {
 			/*
 			 * This thermal zone is not described in the
@@ -1336,6 +1392,10 @@ static int lvts_ctrl_start(struct device *dev, struct lvts_ctrl *lvts_ctrl)
 		 */
 		sensor_map |= sensor_bitmap[i];
 	}
+
+	/* The firmware has already enabled its sensing points */
+	if (fw_owned)
+		return 0;
 
 	/*
 	 * The initialization of the thermal zones give us
@@ -1380,6 +1440,18 @@ static int lvts_domain_init(struct device *dev, struct lvts_domain *lvts_td,
 	if (ret)
 		return ret;
 
+	if (lvts_data->fw_owned) {
+		for (i = 0; i < lvts_td->num_lvts_ctrl; i++) {
+			ret = lvts_ctrl_start(dev, &lvts_td->lvts_ctrl[i]);
+			if (ret) {
+				dev_dbg(dev, "Failed to start controller");
+				return ret;
+			}
+		}
+
+		return lvts_debugfs_init(dev, lvts_td);
+	}
+
 	ret = lvts_domain_reset(dev, lvts_td->reset);
 	if (ret) {
 		dev_dbg(dev, "Failed to reset domain");
@@ -1389,6 +1461,9 @@ static int lvts_domain_init(struct device *dev, struct lvts_domain *lvts_td,
 	for (i = 0; i < lvts_td->num_lvts_ctrl; i++) {
 
 		lvts_ctrl = &lvts_td->lvts_ctrl[i];
+
+		if (lvts_data->fw_initialized)
+			goto start;
 
 		/*
 		 * Initialization steps:
@@ -1431,7 +1506,7 @@ static int lvts_domain_init(struct device *dev, struct lvts_domain *lvts_td,
 			dev_dbg(dev, "Failed to configure controller");
 			return ret;
 		}
-
+start:
 		ret = lvts_ctrl_start(dev, lvts_ctrl);
 		if (ret) {
 			dev_dbg(dev, "Failed to start controller");
@@ -1458,7 +1533,9 @@ static int lvts_probe(struct platform_device *pdev)
 	if (!lvts_data)
 		return -ENODEV;
 
-	lvts_td->clk = devm_clk_get_enabled(dev, NULL);
+	lvts_td->fw_owned = lvts_data->fw_owned;
+
+	lvts_td->clk = devm_clk_get_optional_enabled(dev, NULL);
 	if (IS_ERR(lvts_td->clk))
 		return dev_err_probe(dev, PTR_ERR(lvts_td->clk), "Failed to retrieve clock\n");
 
@@ -1486,6 +1563,19 @@ static int lvts_probe(struct platform_device *pdev)
 	lvts_td->reset = devm_reset_control_get_optional_exclusive(dev, NULL);
 	if (IS_ERR(lvts_td->reset))
 		return dev_err_probe(dev, PTR_ERR(lvts_td->reset), "Failed to get reset control\n");
+
+	if (lvts_data->fw_owned) {
+		golden_temp_offset = lvts_data->temp_offset;
+
+		/* Read only: no interrupt, the thresholds are never set */
+		ret = lvts_domain_init(dev, lvts_td, lvts_data);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to initialize the lvts domain\n");
+
+		platform_set_drvdata(pdev, lvts_td);
+
+		return 0;
+	}
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
@@ -1517,6 +1607,10 @@ static void lvts_remove(struct platform_device *pdev)
 	int i;
 
 	lvts_td = platform_get_drvdata(pdev);
+
+	/* The firmware keeps its controllers running */
+	if (lvts_td->fw_owned)
+		return;
 
 	for (i = 0; i < lvts_td->num_lvts_ctrl; i++)
 		lvts_ctrl_set_enable(&lvts_td->lvts_ctrl[i], false);
@@ -1574,6 +1668,9 @@ static int lvts_suspend(struct device *dev)
 
 	lvts_td = dev_get_drvdata(dev);
 
+	if (lvts_td->fw_owned)
+		return 0;
+
 	for (i = 0; i < lvts_td->num_lvts_ctrl; i++) {
 		lvts_ctrl_monitor_enable(dev, &lvts_td->lvts_ctrl[i], false);
 		usleep_range(100, 200);
@@ -1591,6 +1688,9 @@ static int lvts_resume(struct device *dev)
 	int i, ret;
 
 	lvts_td = dev_get_drvdata(dev);
+
+	if (lvts_td->fw_owned)
+		return 0;
 
 	ret = clk_prepare_enable(lvts_td->clk);
 	if (ret)
@@ -1752,6 +1852,89 @@ static const struct lvts_ctrl_data mt8188_lvts_ap_data_ctrl[] = {
 		},
 		VALID_SENSOR_MAP(1, 1, 0, 0),
 		.offset = 0x300,
+	}
+};
+
+/*
+ * MT8189 calibration: 32-bit eFuse words, the golden temperature in bits 7:0
+ * of word 0 and each sensor's 24-bit value in the low three bytes of its own
+ * word. The words between the controller groups (5, 10, 15, 20) hold
+ * per-controller values that auto RCK does not use.
+ */
+static const struct lvts_ctrl_data mt8189_lvts_mcu_data_ctrl[] = {
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT8189_MCU_BIG_CPU0,
+			  .cal_offsets = { 0x04, 0x05, 0x06 } },
+			{ .dt_id = MT8189_MCU_BIG_CPU1,
+			  .cal_offsets = { 0x08, 0x09, 0x0a } },
+			{ .dt_id = MT8189_MCU_BIG_CPU2,
+			  .cal_offsets = { 0x0c, 0x0d, 0x0e } },
+			{ .dt_id = MT8189_MCU_BIG_CPU3,
+			  .cal_offsets = { 0x10, 0x11, 0x12 } }
+		},
+		VALID_SENSOR_MAP(1, 1, 1, 1),
+		.offset = 0x0,
+		.mode = LVTS_MSR_FILTERED_MODE,
+	},
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT8189_MCU_LITTLE_CPU0,
+			  .cal_offsets = { 0x18, 0x19, 0x1a } },
+			{ .dt_id = MT8189_MCU_LITTLE_CPU1,
+			  .cal_offsets = { 0x1c, 0x1d, 0x1e } },
+			{ .dt_id = MT8189_MCU_LITTLE_CPU2,
+			  .cal_offsets = { 0x20, 0x21, 0x22 } },
+			{ .dt_id = MT8189_MCU_LITTLE_CPU3,
+			  .cal_offsets = { 0x24, 0x25, 0x26 } }
+		},
+		VALID_SENSOR_MAP(1, 1, 1, 1),
+		.offset = 0x100,
+		.mode = LVTS_MSR_FILTERED_MODE,
+	},
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT8189_MCU_LITTLE_CPU4,
+			  .cal_offsets = { 0x2c, 0x2d, 0x2e } },
+			{ .dt_id = MT8189_MCU_LITTLE_CPU5,
+			  .cal_offsets = { 0x30, 0x31, 0x32 } },
+			{ .dt_id = MT8189_MCU_LITTLE_CPU6,
+			  .cal_offsets = { 0x34, 0x35, 0x36 } },
+			{ .dt_id = MT8189_MCU_LITTLE_CPU7,
+			  .cal_offsets = { 0x38, 0x39, 0x3a } }
+		},
+		VALID_SENSOR_MAP(1, 1, 1, 1),
+		.offset = 0x200,
+		.mode = LVTS_MSR_FILTERED_MODE,
+	}
+};
+
+static const struct lvts_ctrl_data mt8189_lvts_ap_data_ctrl[] = {
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT8189_AP_SOC1,
+			  .cal_offsets = { 0x40, 0x41, 0x42 } },
+			{ .dt_id = MT8189_AP_SOC2,
+			  .cal_offsets = { 0x44, 0x45, 0x46 } },
+			{ .dt_id = MT8189_AP_SOC3,
+			  .cal_offsets = { 0x48, 0x49, 0x4a } },
+			{ .dt_id = MT8189_AP_APU,
+			  .cal_offsets = { 0x4c, 0x4d, 0x4e } }
+		},
+		VALID_SENSOR_MAP(1, 1, 1, 1),
+		.offset = 0x0,
+		.mode = LVTS_MSR_FILTERED_MODE,
+	},
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT8189_AP_GPU0,
+			  .cal_offsets = { 0x54, 0x55, 0x56 } },
+			{ .dt_id = MT8189_AP_GPU1,
+			  .cal_offsets = { 0x58, 0x59, 0x5a } }
+		},
+		VALID_SENSOR_MAP(1, 1, 0, 0),
+		.offset = 0x100,
+		.mode = LVTS_MSR_FILTERED_MODE,
 	}
 };
 
@@ -2100,6 +2283,31 @@ static const struct lvts_data mt8188_lvts_ap_data = {
 	.ops = &lvts_platform_ops_mt7988,
 };
 
+static const struct lvts_data mt8189_lvts_mcu_data = {
+	.lvts_ctrl	= mt8189_lvts_mcu_data_ctrl,
+	.num_lvts_ctrl	= ARRAY_SIZE(mt8189_lvts_mcu_data_ctrl),
+	.temp_factor	= LVTS_COEFF_A_MT8195,
+	.temp_offset	= LVTS_COEFF_B_MT8195,
+	.gt_calib_bit_offset = 0,
+	.def_calibration = 35000,
+	.num_cal_offsets = LVTS_NUM_CAL_OFFSETS_MT7988,
+	.fw_initialized	= true,
+	.msr_no_valid_bit = true,
+	.ops = &lvts_platform_ops_mt7988,
+};
+
+static const struct lvts_data mt8189_lvts_ap_data = {
+	.lvts_ctrl	= mt8189_lvts_ap_data_ctrl,
+	.num_lvts_ctrl	= ARRAY_SIZE(mt8189_lvts_ap_data_ctrl),
+	.temp_factor	= LVTS_COEFF_A_MT8195,
+	.temp_offset	= LVTS_COEFF_B_MT8195,
+	.gt_calib_bit_offset = 0,
+	.def_calibration = 35000,
+	.num_cal_offsets = LVTS_NUM_CAL_OFFSETS_MT7988,
+	.fw_initialized	= true,
+	.ops = &lvts_platform_ops_mt7988,
+};
+
 static const struct lvts_data mt8192_lvts_mcu_data = {
 	.lvts_ctrl	= mt8192_lvts_mcu_data_ctrl,
 	.conn_cmd	= default_conn_cmds,
@@ -2170,6 +2378,7 @@ static const struct lvts_data mt8196_lvts_mcu_data = {
 	.num_cal_offsets = LVTS_NUM_CAL_OFFSETS_MT8196,
 	.msr_offset = LVTS_MSR_OFFSET_MT8196,
 	.ops = &lvts_platform_ops_mt8196,
+	.fw_owned = true,
 };
 
 static const struct lvts_data mt8196_lvts_ap_data = {
@@ -2182,6 +2391,7 @@ static const struct lvts_data mt8196_lvts_ap_data = {
 	.num_cal_offsets = LVTS_NUM_CAL_OFFSETS_MT8196,
 	.msr_offset = LVTS_MSR_OFFSET_MT8196,
 	.ops = &lvts_platform_ops_mt8196,
+	.fw_owned = true,
 };
 
 static const struct of_device_id lvts_of_match[] = {
@@ -2190,6 +2400,8 @@ static const struct of_device_id lvts_of_match[] = {
 	{ .compatible = "mediatek,mt8186-lvts", .data = &mt8186_lvts_data },
 	{ .compatible = "mediatek,mt8188-lvts-mcu", .data = &mt8188_lvts_mcu_data },
 	{ .compatible = "mediatek,mt8188-lvts-ap", .data = &mt8188_lvts_ap_data },
+	{ .compatible = "mediatek,mt8189-lvts-mcu", .data = &mt8189_lvts_mcu_data },
+	{ .compatible = "mediatek,mt8189-lvts-ap", .data = &mt8189_lvts_ap_data },
 	{ .compatible = "mediatek,mt8192-lvts-mcu", .data = &mt8192_lvts_mcu_data },
 	{ .compatible = "mediatek,mt8192-lvts-ap", .data = &mt8192_lvts_ap_data },
 	{ .compatible = "mediatek,mt8195-lvts-mcu", .data = &mt8195_lvts_mcu_data },

@@ -133,8 +133,8 @@ static void pet_eud(struct eud_chip *chip)
 		/* Detach & Attach pet for EUD */
 		writel(0, chip->base + EUD_REG_SW_ATTACH_DET);
 		/* Delay to make sure detach pet is done before attach pet */
-		ret = readl_poll_timeout(chip->base + EUD_REG_SW_ATTACH_DET,
-					reg, (reg == 0), 1, 100);
+		ret = readl_poll_timeout_atomic(chip->base + EUD_REG_SW_ATTACH_DET,
+						reg, (reg == 0), 1, 100);
 		if (ret) {
 			dev_err(chip->dev, "Detach pet failed\n");
 			return;

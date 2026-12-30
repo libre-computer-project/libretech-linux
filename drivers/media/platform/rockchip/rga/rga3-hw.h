@@ -9,7 +9,8 @@
 #include <linux/bits.h>
 #include <linux/types.h>
 
-#define RGA3_CMDBUF_SIZE 0xb8
+#define RGA3_CMDBUF_SIZE 0xc0	/* registers 0x100 to 0x1bc: the engine's step in a chain */
+#define RGA3_CHAIN_DEPTH 8	/* commands per chain; the command buffer is a page */
 
 #define RGA3_MIN_WIDTH 128
 #define RGA3_MIN_HEIGHT 128
@@ -115,12 +116,19 @@
 
 /* RGA masks */
 /* SYS_CTRL */
+#define RGA3_FRMEND_AUTO_RSTN_EN BIT(11)
 #define RGA3_CCLK_SRESET BIT(4)
 #define RGA3_ACLK_SRESET BIT(3)
+#define RGA3_LGC_CLK_ON BIT(2)
 #define RGA3_CMD_MODE BIT(1)
 
 /* CMD_CTRL */
+#define RGA3_CMD_INCR_NUM GENMASK(12, 3)	/* commands in the chain, minus one */
 #define RGA3_CMD_LINE_START_PULSE BIT(0)
+
+/* CMD_STATE */
+#define RGA3_CMD_CNT_CUR GENMASK(27, 16)
+#define RGA3_CMD_WORKING BIT(0)
 
 /* VERSION_NUM */
 #define RGA3_VERSION_NUM_MAJOR GENMASK(31, 28)
@@ -128,7 +136,9 @@
 
 /* INT_* */
 #define RGA3_INT_FRM_DONE BIT(0)
+#define RGA3_INT_MMU BIT(1)
 #define RGA3_INT_DMA_READ_BUS_ERR BIT(2)
+#define RGA3_INT_CMD_LINE_FINISH BIT(3)
 #define RGA3_INT_WIN0_FBC_DEC_ERR BIT(5)
 #define RGA3_INT_WIN0_HOR_ERR BIT(6)
 #define RGA3_INT_WIN0_VER_ERR BIT(7)
@@ -141,6 +151,18 @@
 #define RGA3_INT_WIN0_HOR_FIFO_RD_ERR BIT(19)
 #define RGA3_INT_WIN0_VER_FIFO_WR_ERR BIT(20)
 #define RGA3_INT_WIN0_VER_FIFO_RD_ERR BIT(21)
+
+/*
+ * What ends a chain early: the BSP's set for window 0 and the output. It leaves
+ * out the output's vertical error, and so does this.
+ */
+#define RGA3_INT_ERROR (RGA3_INT_MMU | RGA3_INT_DMA_READ_BUS_ERR | \
+			RGA3_INT_WIN0_FBC_DEC_ERR | \
+			RGA3_INT_WIN0_HOR_ERR | RGA3_INT_WIN0_VER_ERR | \
+			RGA3_INT_WR_HOR_ERR | RGA3_INT_WR_BUS_ERR | \
+			RGA3_INT_WIN0_IN_FIFO_WR_ERR | RGA3_INT_WIN0_IN_FIFO_RD_ERR | \
+			RGA3_INT_WIN0_HOR_FIFO_WR_ERR | RGA3_INT_WIN0_HOR_FIFO_RD_ERR | \
+			RGA3_INT_WIN0_VER_FIFO_WR_ERR | RGA3_INT_WIN0_VER_FIFO_RD_ERR)
 
 /* RO_SRST */
 #define RGA3_RO_SRST_DONE GENMASK(5, 0)

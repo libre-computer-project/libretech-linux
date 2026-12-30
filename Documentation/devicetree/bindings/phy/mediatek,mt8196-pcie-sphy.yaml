@@ -37,6 +37,11 @@ properties:
   "#phy-cells":
     const: 0
 
+  clocks:
+    items:
+      - description: PHY MCU bus clock
+      - description: PHY reference clock
+
   nvmem-cells:
     items:
       - description: Internal resistor selection of TX Bias Current

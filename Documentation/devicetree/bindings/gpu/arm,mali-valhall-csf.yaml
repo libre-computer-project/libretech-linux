@@ -18,6 +18,7 @@ properties:
     oneOf:
       - items:
           - enum:
+              - amlogic,a9-mali           # G625
               - mediatek,mt8196-mali
               - nxp,imx95-mali            # G310
               - rockchip,rk3588-mali
@@ -58,6 +59,12 @@ properties:
   nvmem-cell-names:
     items:
       - const: shader-present
+
+  interconnects:
+    maxItems: 1
+    description:
+      Path from the GPU to DRAM; the driver votes bandwidth on it while the
+      GPU is powered for work.
 
   mali-supply: true
 
@@ -107,6 +114,28 @@ required:
 additionalProperties: false
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: amlogic,a9-mali
+    then:
+      properties:
+        clocks:
+          minItems: 2
+          maxItems: 2
+        clock-names:
+          items:
+            - const: core
+            - const: stacks
+        nvmem-cells: false
+        nvmem-cell-names: false
+        power-domains:
+          maxItems: 1
+        power-domain-names: false
+      required:
+        - clock-names
+        - power-domains
   - if:
       properties:
         compatible:

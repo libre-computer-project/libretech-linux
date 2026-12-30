@@ -1440,11 +1440,24 @@ void dpcm_be_disconnect(struct snd_soc_pcm_runtime *fe, int stream)
 	snd_pcm_stream_unlock_irq(substream);
 
 	while (!list_empty(&deleted_dpcms)) {
+		struct snd_soc_pcm_runtime *be;
+
 		dpcm = list_first_entry(&deleted_dpcms, struct snd_soc_dpcm,
 					list_fe);
+		be = dpcm->be;
 		list_del(&dpcm->list_fe);
 		dpcm_remove_debugfs_state(dpcm);
 		kfree(dpcm);
+
+		/*
+		 * dpcm_be_connect() forces a BE nonatomic for a nonatomic FE.
+		 * Once no FE is left on the BE, give it back its own setting,
+		 * or an atomic FE can never connect to it again.
+		 */
+		if (be->pcm &&
+		    list_empty(&be->dpcm[SNDRV_PCM_STREAM_PLAYBACK].fe_clients) &&
+		    list_empty(&be->dpcm[SNDRV_PCM_STREAM_CAPTURE].fe_clients))
+			be->pcm->nonatomic = be->dai_link->nonatomic;
 	}
 }
 
@@ -2899,6 +2912,32 @@ static int soc_get_playback_capture(struct snd_soc_pcm_runtime *rtd,
 	return 0;
 }
 
+static struct lock_class_key dpcm_be_stream_lock_key;
+static struct lock_class_key dpcm_be_stream_mutex_key;
+
+/*
+ * A back end's stream lock is taken only inside its front end's (the BE
+ * trigger, under the FE stream lock), at SINGLE_DEPTH_NESTING. When the front
+ * end is in a link group, snd_pcm_action_group() already holds the other
+ * members at that subclass, and every stream lock comes from the same
+ * snd_pcm_group_init() call site, so lockdep reports the back end as
+ * recursive locking although front ends always come first. Give the back
+ * ends a class of their own: ordering among them is still checked.
+ */
+static void dpcm_be_set_stream_lock_class(struct snd_pcm *pcm)
+{
+	struct snd_pcm_substream *s;
+	int stream;
+
+	for_each_pcm_streams(stream)
+		for (s = pcm->streams[stream].substream; s; s = s->next) {
+			lockdep_set_class(&s->self_group.lock,
+					  &dpcm_be_stream_lock_key);
+			lockdep_set_class(&s->self_group.mutex,
+					  &dpcm_be_stream_mutex_key);
+		}
+}
+
 static int soc_create_pcm(struct snd_pcm **pcm,
 			  struct snd_soc_pcm_runtime *rtd,
 			  int playback, int capture)
@@ -2919,6 +2958,8 @@ static int soc_create_pcm(struct snd_pcm **pcm,
 
 		ret = snd_pcm_new_internal(rtd->card->snd_card, new_name, rtd->id,
 				playback, capture, pcm);
+		if (!ret)
+			dpcm_be_set_stream_lock_class(*pcm);
 	} else {
 		if (rtd->dai_link->dynamic)
 			snprintf(new_name, sizeof(new_name), "%s (*)",

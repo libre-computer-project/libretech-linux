@@ -6,6 +6,8 @@
  *  Detlev Casanova <detlev.casanova@collabora.com>
  */
 
+#include <linux/dma-buf.h>
+#include <linux/iopoll.h>
 #include <media/v4l2-h264.h>
 #include <media/v4l2-mem2mem.h>
 
@@ -75,6 +77,8 @@ struct rkvdec_h264_priv_tbl {
 	struct rkvdec_h264_scaling_list scaling_list;
 	struct rkvdec_sps_pps param_set[256];
 	struct rkvdec_rps rps;
+	/* the entropy workaround's picture, only used on the VDPU346 */
+	u8 entropy[SZ_4K] __aligned(128);
 };
 
 struct rkvdec_h264_ctx {
@@ -200,9 +204,114 @@ static void rkvdec_write_regs(struct rkvdec_ctx *ctx)
 	rkvdec_memcpy_toio(rkvdec->regs + OFFSET_CODEC_ADDR_REGS,
 			   &h264_ctx->regs.h264_addr,
 			   sizeof(h264_ctx->regs.h264_addr));
-	rkvdec_memcpy_toio(rkvdec->regs + OFFSET_POC_HIGHBIT_REGS,
-			   &h264_ctx->regs.h264_highpoc,
-			   sizeof(h264_ctx->regs.h264_highpoc));
+	/* The VDPU346 has no such registers in Rockchip's MPP */
+	if (!(rkvdec->variant->quirks & RKVDEC_QUIRK_VDPU346))
+		rkvdec_memcpy_toio(rkvdec->regs + OFFSET_POC_HIGHBIT_REGS,
+				   &h264_ctx->regs.h264_highpoc,
+				   sizeof(h264_ctx->regs.h264_highpoc));
+}
+
+/*
+ * On the RK3566 and RK3568 a switch between CABAC and CAVLC from one H.264
+ * picture to the next fails in hardware. Rockchip's vendor kernel decodes one
+ * fixed intra macroblock before every H.264 picture to avoid it
+ * (mpp_rkvdec2_hack_rk3568.c). The data, its layout and the register values
+ * below are from there; what each value does is not documented there.
+ */
+#define ENTROPY_RPS_OFFSET	128
+#define ENTROPY_PPS_OFFSET	256
+#define ENTROPY_RLC_OFFSET	384
+#define ENTROPY_OUT_OFFSET	512
+#define ENTROPY_COLMV_OFFSET	640
+
+static const u8 entropy_stream[] = {
+	0x00, 0x00, 0x01, 0x65, 0x88, 0x81, 0x00, 0x9f,
+	0xfe, 0x6f, 0x5f, 0x32, 0xc5, 0x42, 0x54, 0x26,
+	0x81, 0xd5, 0xe9, 0x71, 0x10,
+};
+
+static const u8 entropy_pps[] = {
+	0xff, 0x3f, 0x80, 0x14, 0x40, 0x00, 0x04, 0x40, 0x07,
+};
+
+static const u8 entropy_pps1[] = {
+	0xff, 0x3f, 0x42,
+};
+
+static const struct {
+	u16 offset;
+	u32 value;
+} entropy_regs[] = {
+	{ 0x020, 0x00000000 }, { 0x024, 0x00000001 },
+	{ 0x02c, 0x00000072 },	/* with the interrupt off */
+	{ 0x030, 0x00000102 }, { 0x034, 0x01048201 },
+	{ 0x038, 0x00000000 }, { 0x03c, 0x00000001 },
+	{ 0x040, 0x00000030 }, { 0x044, 0x00003fff },
+	{ 0x048, 0x00000001 }, { 0x04c, 0x00000001 },
+	{ 0x050, 0x00000010 }, { 0x054, 0x00000006 },
+	{ 0x058, 0x00000000 }, { 0x05c, 0x00000000 },
+	{ 0x060, 0xffffdfff }, { 0x064, 0x3ffbfbff },
+	{ 0x068, 0x800fffff }, { 0x080, 0x000000ff },
+};
+
+static void rkvdec_h264_init_entropy(struct rkvdec_h264_priv_tbl *tbl)
+{
+	memcpy(tbl->entropy, entropy_stream, sizeof(entropy_stream));
+	memcpy(tbl->entropy + ENTROPY_PPS_OFFSET, entropy_pps, sizeof(entropy_pps));
+	memcpy(tbl->entropy + ENTROPY_PPS_OFFSET + 32, entropy_pps1, sizeof(entropy_pps1));
+}
+
+static void rkvdec_h264_run_entropy(struct rkvdec_ctx *ctx)
+{
+	const u32 done = VDPU381_STA_INT_IRQ_RAW | VDPU381_STA_INT_DEC_RDY_STA |
+			 VDPU381_STA_INT_CABU_END;
+	struct rkvdec_h264_ctx *h264_ctx = ctx->priv;
+	struct rkvdec_dev *rkvdec = ctx->dev;
+	void __iomem *regs = rkvdec->regs;
+	dma_addr_t tbl = h264_ctx->priv_tbl.dma;
+	dma_addr_t fix = tbl + offsetof(struct rkvdec_h264_priv_tbl, entropy);
+	u32 status;
+	int i;
+
+	for (i = 0; i < VDPU381_CACHE_COUNT; i++)
+		writel_relaxed(VDPU381_CACHE_CLR, rkvdec->cache + VDPU381_REG_CACHE_CLR(i));
+
+	for (i = 0; i < ARRAY_SIZE(entropy_regs); i++)
+		writel_relaxed(entropy_regs[i].value, regs + entropy_regs[i].offset);
+
+	/* swreg64 to swreg112, the codec parameters */
+	for (i = 0x100; i <= 0x1c0; i += 4)
+		writel_relaxed(0, regs + i);
+
+	writel_relaxed(fix, regs + 0x200);
+	writel_relaxed(fix + ENTROPY_RLC_OFFSET, regs + 0x204);
+	writel_relaxed(fix + ENTROPY_OUT_OFFSET, regs + 0x208);
+	writel_relaxed(fix + ENTROPY_COLMV_OFFSET, regs + 0x20c);
+	writel_relaxed(0, regs + 0x210);
+
+	/* The vendor has fixed SRAM addresses here; use this context's buffers */
+	for (i = 0; i < rkvdec_rcb_buf_count(ctx); i++)
+		writel_relaxed(rkvdec_rcb_buf_dma_addr(ctx, i), regs + 0x214 + i * 4);
+
+	writel_relaxed(0, regs + 0x280);
+	writel_relaxed(fix + ENTROPY_PPS_OFFSET, regs + 0x284);
+	writel_relaxed(0, regs + 0x288);
+	writel_relaxed(fix + ENTROPY_RPS_OFFSET, regs + 0x28c);
+	for (i = 0x290; i <= 0x310; i += 4)
+		writel_relaxed(fix + ENTROPY_COLMV_OFFSET, regs + i);
+	writel_relaxed(tbl + offsetof(struct rkvdec_h264_priv_tbl, cabac_table), regs + 0x314);
+	writel_relaxed(0, regs + VDPU381_REG_STA_INT);
+
+	writel(VDPU381_DEC_E_BIT, regs + VDPU381_REG_DEC_E);
+
+	/* The vendor waits about as long, and also goes on without the result */
+	if (readl_poll_timeout_atomic(regs + VDPU381_REG_STA_INT, status,
+				      (status & done) == done, 2, 100))
+		dev_warn_ratelimited(rkvdec->dev,
+				     "H.264 entropy workaround not finished, status %#x\n",
+				     status);
+
+	writel(0, regs + VDPU381_REG_STA_INT);
 }
 
 static void config_registers(struct rkvdec_ctx *ctx,
@@ -248,7 +357,9 @@ static void config_registers(struct rkvdec_ctx *ctx,
 		!!(dec_params->flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC);
 
 	/* Set input stream length */
-	regs->common.reg016_stream_len = vb2_get_plane_payload(&src_buf->vb2_buf, 0);
+	regs->common.reg016_stream_len =
+		rkvdec_stream_len(&src_buf->vb2_buf, 0,
+				  vb2_get_plane_payload(&src_buf->vb2_buf, 0));
 
 	/* Set max slice number */
 	regs->common.reg017_slice_number.slice_num = MAX_SLICE_NUMBER;
@@ -277,6 +388,14 @@ static void config_registers(struct rkvdec_ctx *ctx,
 	regs->common.reg026_block_gating_en.sram_auto_gating_e = 1;
 	regs->common.reg026_block_gating_en.cru_auto_gating_e = 1;
 	regs->common.reg026_block_gating_en.reg_cfg_gating_en = 1;
+
+	if (ctx->dev->variant->quirks & RKVDEC_QUIRK_VDPU346) {
+		regs->common.reg026_block_gating_en.busifd_auto_gating_e = 1;
+		regs->common.reg024_cabac_error_en_lowbits.cabac_err_en_lowbits =
+			VDPU346_H264_CABAC_ERR_EN_LOW;
+		regs->common.reg025_cabac_error_en_highbits.cabac_err_en_highbits =
+			VDPU346_H264_CABAC_ERR_EN_HIGH;
+	}
 
 	/* Set timeout threshold */
 	pixels = dst_fmt->height * dst_fmt->width;
@@ -398,6 +517,8 @@ static int rkvdec_h264_start(struct rkvdec_ctx *ctx)
 	h264_ctx->priv_tbl.cpu = priv_tbl;
 	memcpy(priv_tbl->cabac_table, rkvdec_h264_cabac_table,
 	       sizeof(rkvdec_h264_cabac_table));
+	if (rkvdec->variant->quirks & RKVDEC_QUIRK_H264_ENTROPY)
+		rkvdec_h264_init_entropy(priv_tbl);
 
 	ctx->priv = h264_ctx;
 	return 0;
@@ -415,6 +536,67 @@ static void rkvdec_h264_stop(struct rkvdec_ctx *ctx)
 	dma_free_coherent(rkvdec->dev, h264_ctx->priv_tbl.size,
 			  h264_ctx->priv_tbl.cpu, h264_ctx->priv_tbl.dma);
 	kfree(h264_ctx);
+}
+
+/* Monochrome by the SPS set last. It is set before the buffers are allocated. */
+static bool rkvdec_h264_maps_capture(struct rkvdec_ctx *ctx)
+{
+	struct v4l2_ctrl *ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
+						V4L2_CID_STATELESS_H264_SPS);
+	bool mono;
+
+	if (!ctrl)
+		return false;
+
+	v4l2_ctrl_lock(ctrl);
+	mono = !ctrl->p_cur.p_h264_sps->chroma_format_idc;
+	v4l2_ctrl_unlock(ctrl);
+
+	return mono;
+}
+
+/*
+ * The hardware leaves the chroma of a monochrome (4:0:0) picture unwritten.
+ * The CAPTURE format has chroma, so set it to grey, the middle of its range.
+ */
+static void rkvdec_h264_grey_chroma(struct rkvdec_ctx *ctx,
+				    const struct rkvdec_h264_run *run)
+{
+	/* four samples of 128, or of 512 packed in 10 bits each (NV15) */
+	static const u8 grey8[] = { 0x80, 0x80, 0x80, 0x80, 0x80 };
+	static const u8 grey10[] = { 0x00, 0x02, 0x08, 0x20, 0x80 };
+	const struct v4l2_pix_format_mplane *fmt = &ctx->decoded_fmt.fmt.pix_mp;
+	struct vb2_buffer *vb = &run->base.bufs.dst->vb2_buf;
+	unsigned int luma = fmt->plane_fmt[0].bytesperline * fmt->height;
+	struct dma_buf *dbuf = NULL;
+	unsigned int i;
+	u8 line[320];
+	u8 *vaddr;
+
+	if (run->sps->chroma_format_idc)
+		return;
+
+	vaddr = vb2_plane_vaddr(vb, 0);
+	if (!vaddr) {
+		dev_warn_once(ctx->dev->dev,
+			      "no mapping to set the chroma of a monochrome picture\n");
+		return;
+	}
+
+	if (vb->memory == VB2_MEMORY_DMABUF) {
+		dbuf = vb->planes[0].dbuf;
+		if (dma_buf_begin_cpu_access(dbuf, DMA_BIDIRECTIONAL))
+			return;
+	}
+
+	for (i = 0; i < sizeof(line); i++)
+		line[i] = run->sps->bit_depth_luma_minus8 ? grey10[i % 5] : grey8[i % 5];
+	/* a line of NV15 is a multiple of 80 bytes, so the pattern goes on */
+	for (i = 0; i < luma / 2; i += sizeof(line))
+		memcpy(vaddr + luma + i, line, min(sizeof(line), luma / 2 - i));
+
+	if (dbuf)
+		dma_buf_end_cpu_access(dbuf, DMA_BIDIRECTIONAL);
 }
 
 static int rkvdec_h264_run(struct rkvdec_ctx *ctx)
@@ -439,11 +621,17 @@ static int rkvdec_h264_run(struct rkvdec_ctx *ctx)
 	lookup_ref_buf_idx(ctx, &run);
 	assemble_hw_rps(&reflist_builder, &run, &h264_ctx->reflists, &tbl->rps);
 
+	if (rkvdec->variant->quirks & RKVDEC_QUIRK_H264_ENTROPY)
+		rkvdec_h264_run_entropy(ctx);
+
 	config_registers(ctx, &run);
+	rkvdec_h264_grey_chroma(ctx, &run);
 
 	rkvdec_run_postamble(ctx, &run.base);
 
 	rkvdec_schedule_watchdog(rkvdec, h264_ctx->regs.common.reg032_timeout_threshold);
+
+	rkvdec_vdpu381_config_cache(rkvdec);
 
 	/* Start decoding! */
 	writel(VDPU381_DEC_E_BIT, rkvdec->regs + VDPU381_REG_DEC_E);
@@ -453,8 +641,15 @@ static int rkvdec_h264_run(struct rkvdec_ctx *ctx)
 
 static int rkvdec_h264_try_ctrl(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
-	if (ctrl->id == V4L2_CID_STATELESS_H264_SPS)
+	if (ctrl->id == V4L2_CID_STATELESS_H264_SPS) {
+		if (rkvdec_h264_is_mbaff_422(ctrl->p_new.p_h264_sps))
+			return -EINVAL;
+		if (rkvdec_h264_is_lossless(ctrl->p_new.p_h264_sps))
+			return -EINVAL;
 		return rkvdec_h264_validate_sps(ctx, ctrl->p_new.p_h264_sps);
+	}
+	if (ctrl->id == V4L2_CID_STATELESS_H264_PPS)
+		return rkvdec_h264_validate_pps(ctrl->p_new.p_h264_pps);
 
 	return 0;
 }
@@ -466,4 +661,5 @@ const struct rkvdec_coded_fmt_ops rkvdec_vdpu381_h264_fmt_ops = {
 	.stop = rkvdec_h264_stop,
 	.run = rkvdec_h264_run,
 	.try_ctrl = rkvdec_h264_try_ctrl,
+	.maps_capture = rkvdec_h264_maps_capture,
 };

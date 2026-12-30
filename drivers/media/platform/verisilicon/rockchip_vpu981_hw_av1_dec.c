@@ -1279,36 +1279,6 @@ static void rockchip_vpu981_av1_dec_set_prob(struct hantro_ctx *ctx)
 	hantro_write_addr(vpu, AV1_PROP_TABLE, av1_dec->prob_tbl.dma);
 }
 
-static void
-rockchip_vpu981_av1_dec_init_scaling_function(const u8 *values, const u8 *scaling,
-					      u8 num_points, u8 *scaling_lut)
-{
-	int i, point;
-
-	if (num_points == 0) {
-		memset(scaling_lut, 0, 256);
-		return;
-	}
-
-	for (point = 0; point < num_points - 1; point++) {
-		int x;
-		s32 delta_y = scaling[point + 1] - scaling[point];
-		s32 delta_x = values[point + 1] - values[point];
-		s64 delta =
-		    delta_x ? delta_y * ((65536 + (delta_x >> 1)) /
-					 delta_x) : 0;
-
-		for (x = 0; x < delta_x; x++) {
-			scaling_lut[values[point] + x] =
-			    scaling[point] +
-			    (s32)((x * delta + 32768) >> 16);
-		}
-	}
-
-	for (i = values[num_points - 1]; i < 256; i++)
-		scaling_lut[i] = scaling[num_points - 1];
-}
-
 static void rockchip_vpu981_av1_dec_set_fgs(struct hantro_ctx *ctx)
 {
 	struct hantro_av1_dec_hw_ctx *av1_dec = &ctx->av1_dec;
@@ -1397,7 +1367,7 @@ static void rockchip_vpu981_av1_dec_set_fgs(struct hantro_ctx *ctx)
 	hantro_reg_write(vpu, &av1_chroma_scaling_from_luma, scaling_from_luma);
 	hantro_reg_write(vpu, &av1_random_seed, film_grain->grain_seed);
 
-	rockchip_vpu981_av1_dec_init_scaling_function(film_grain->point_y_value,
+	v4l2_av1_init_scaling_function(film_grain->point_y_value,
 						      film_grain->point_y_scaling,
 						      film_grain->num_y_points,
 						      fgmem->scaling_lut_y);
@@ -1409,10 +1379,10 @@ static void rockchip_vpu981_av1_dec_set_fgs(struct hantro_ctx *ctx)
 		memcpy(fgmem->scaling_lut_cr, fgmem->scaling_lut_y,
 		       sizeof(*fgmem->scaling_lut_y) * 256);
 	} else {
-		rockchip_vpu981_av1_dec_init_scaling_function
+		v4l2_av1_init_scaling_function
 		    (film_grain->point_cb_value, film_grain->point_cb_scaling,
 		     film_grain->num_cb_points, fgmem->scaling_lut_cb);
-		rockchip_vpu981_av1_dec_init_scaling_function
+		v4l2_av1_init_scaling_function
 		    (film_grain->point_cr_value, film_grain->point_cr_scaling,
 		     film_grain->num_cr_points, fgmem->scaling_lut_cr);
 	}
@@ -1432,12 +1402,12 @@ static void rockchip_vpu981_av1_dec_set_fgs(struct hantro_ctx *ctx)
 	grain_min = 0 - grain_center;
 	grain_max = (256 << (bitdepth - 8)) - 1 - grain_center;
 
-	rockchip_av1_generate_luma_grain_block(luma_grain_block, bitdepth,
+	v4l2_av1_generate_luma_grain_block(luma_grain_block, bitdepth,
 					       film_grain->num_y_points, grain_scale_shift,
 					       ar_coeff_lag, ar_coeffs_y, ar_coeff_shift,
 					       grain_min, grain_max, film_grain->grain_seed);
 
-	rockchip_av1_generate_chroma_grain_block(luma_grain_block, cb_grain_block,
+	v4l2_av1_generate_chroma_grain_block(luma_grain_block, cb_grain_block,
 						 cr_grain_block, bitdepth,
 						 film_grain->num_y_points,
 						 film_grain->num_cb_points,
@@ -2273,8 +2243,33 @@ int rockchip_vpu981_av1_dec_run(struct hantro_ctx *ctx)
 	return 0;
 
 prepare_error:
-	hantro_end_prepare_run(ctx);
-	hantro_irq_done(vpu, VB2_BUF_STATE_ERROR);
+	/*
+	 * Finish nothing here. This used to be
+	 *
+	 *	hantro_end_prepare_run(ctx);
+	 *	hantro_irq_done(vpu, VB2_BUF_STATE_ERROR);
+	 *	return ret;
+	 *
+	 * which was correct only while device_run()'s ->run() failure exit went
+	 * to hantro_job_finish_no_pm(): that touched neither the PM reference
+	 * nor the clocks, so the hantro_job_finish() reached through
+	 * hantro_irq_done() balanced them exactly once. b2ec5c6dcfd37 routed
+	 * that exit through hantro_job_finish() instead, and this path then
+	 * unwound the same job twice -- two pm_runtime_put_autosuspend() for
+	 * one get (a usage-count underflow, so the device suspends underneath a
+	 * later job that believes it is resumed), two clk_bulk_disable() for
+	 * one enable (WARN_ON in the clk core, clocks gated under a live job),
+	 * and two v4l2_m2m_buf_done_and_job_finish().
+	 *
+	 * hantro_irq_done() reached hantro_job_finish() at all only because
+	 * hantro_end_prepare_run() one line earlier had just armed the watchdog
+	 * it cancels. Both are dropped: this is now an ordinary non-zero return
+	 * under the contract documented at device_run(), and device_run() does
+	 * the single unwind. hantro_abort_prepare_run() releases the control
+	 * request hantro_start_prepare_run() bound, without arming a watchdog
+	 * for a job that is about to be finished.
+	 */
+	hantro_abort_prepare_run(ctx);
 	return ret;
 }
 

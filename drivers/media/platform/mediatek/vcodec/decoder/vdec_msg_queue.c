@@ -279,6 +279,20 @@ static void vdec_msg_queue_core_work(struct work_struct *work)
 	}
 }
 
+/*
+ * The context cannot decode a frame without these buffers. Returning the
+ * frame with VB2_BUF_STATE_ERROR is not enough: userspace reads that as one
+ * damaged picture and may show it (GStreamer passes it on, marked
+ * corrupted). Put both queues in error instead, so that every DQBUF fails
+ * with -EIO until STREAMOFF.
+ */
+static int vdec_msg_queue_init_failed(struct mtk_vcodec_dec_ctx *ctx, int err)
+{
+	vb2_queue_error(v4l2_m2m_get_src_vq(ctx->m2m_ctx));
+	vb2_queue_error(v4l2_m2m_get_dst_vq(ctx->m2m_ctx));
+	return err;
+}
+
 int vdec_msg_queue_init(struct vdec_msg_queue *msg_queue,
 			struct mtk_vcodec_dec_ctx *ctx, core_decode_cb_t core_decode,
 			int private_size)
@@ -306,7 +320,7 @@ int vdec_msg_queue_init(struct vdec_msg_queue *msg_queue,
 	if (err) {
 		mtk_v4l2_vdec_err(ctx, "failed to allocate wdma_addr buf");
 		msg_queue->wdma_addr.size = 0;
-		return -ENOMEM;
+		return vdec_msg_queue_init_failed(ctx, -ENOMEM);
 	}
 	msg_queue->wdma_rptr_addr = msg_queue->wdma_addr.dma_addr;
 	msg_queue->wdma_wptr_addr = msg_queue->wdma_addr.dma_addr;
@@ -368,5 +382,5 @@ int vdec_msg_queue_init(struct vdec_msg_queue *msg_queue,
 
 mem_alloc_err:
 	vdec_msg_queue_deinit(msg_queue, ctx);
-	return err;
+	return vdec_msg_queue_init_failed(ctx, err);
 }

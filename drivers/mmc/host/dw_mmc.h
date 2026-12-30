@@ -136,6 +136,11 @@ struct dw_mci_dma_slave {
  * @rstc: Reset controller for this host.
  * @detect_delay_ms: Delay in mS before detecting cards after interrupt.
  * @phase_map: The map for recording in and out phases for each timing
+ * @dto_tcbcnt: TCBCNT (bytes the CIU has moved) when the data watch was
+ *	last armed; the watchdog only fails a multi-block transfer when it
+ *	has not advanced.
+ * @dto_interval_ms: the interval the data watch was armed with, for its
+ *	re-arm while the transfer still progresses.
  *
  * Locking
  * =======
@@ -240,6 +245,8 @@ struct dw_mci {
 	unsigned long		wd_events;
 	unsigned long		wd_states;
 	u64			wd_deadline_ns;
+	u32			dto_tcbcnt;
+	unsigned int		dto_interval_ms;
 
 #ifdef CONFIG_FAULT_INJECTION
 	struct fault_attr	fail_data_crc;
@@ -518,9 +525,15 @@ extern int dw_mci_runtime_resume(struct device *device);
  * @set_ios: handle bus specific extensions.
  * @parse_dt: parse implementation specific device tree properties.
  * @execute_tuning: implementation specific tuning procedure.
+ * @lower_bus_clock: step the card clock down one rung within the current bus
+ *	mode after a persistent data-CRC storm (mmc_host_ops->lower_bus_clock);
+ *	return 0 if lowered (the core re-tunes at the new rate), <0 if the
+ *	ladder is exhausted so the core drops the bus grade instead.
  * @set_data_timeout: implementation specific timeout.
  * @get_drto_clks: implementation specific cycle count for data read timeout.
  * @hw_reset: implementation specific HW reset.
+ * @eye_ops: eye-scan timing primitives (drivers/mmc/core/eye.c); set on the
+ *	mmc_host before it is added, so the core creates debugfs eye/.
  *
  * Provide controller implementation specific extensions. The usage of this
  * data structure is fully optional and usage of each member in this structure
@@ -534,6 +547,7 @@ struct dw_mci_drv_data {
 	void		(*set_ios)(struct dw_mci *host, struct mmc_ios *ios);
 	int		(*parse_dt)(struct dw_mci *host);
 	int		(*execute_tuning)(struct dw_mci *host, u32 opcode);
+	int		(*lower_bus_clock)(struct dw_mci *host);
 	int		(*prepare_hs400_tuning)(struct dw_mci *host,
 						struct mmc_ios *ios);
 	int		(*switch_voltage)(struct dw_mci *host,
@@ -542,5 +556,6 @@ struct dw_mci_drv_data {
 					  unsigned int timeout_ns);
 	u32		(*get_drto_clks)(struct dw_mci *host);
 	void		(*hw_reset)(struct dw_mci *host);
+	const struct mmc_eye_ops *eye_ops;
 };
 #endif /* _DW_MMC_H_ */

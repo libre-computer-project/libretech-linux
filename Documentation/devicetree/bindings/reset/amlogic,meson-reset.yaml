@@ -21,11 +21,15 @@ properties:
           - amlogic,meson-s4-reset # Reset Controller on S4 and compatible SoCs
           - amlogic,c3-reset # Reset Controller on C3 and compatible SoCs
           - amlogic,t7-reset
+          - amlogic,a9-ao-reset # Always-on domain Reset Controller on A9
       - items:
           - enum:
               - amlogic,a4-reset
               - amlogic,a5-reset
           - const: amlogic,meson-s4-reset
+      - items:
+          - const: amlogic,a9-reset
+          - const: amlogic,t7-reset
 
   reg:
     maxItems: 1

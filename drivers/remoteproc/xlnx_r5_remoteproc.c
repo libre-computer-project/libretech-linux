@@ -10,6 +10,7 @@
 #include <linux/mailbox_client.h>
 #include <linux/mailbox/zynqmp-ipi-message.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
@@ -81,6 +82,7 @@ struct zynqmp_sram_bank {
  * @mbox_cl: mailbox client
  * @tx_chan: mailbox tx channel
  * @rx_chan: mailbox rx channel
+ * @rx_chan_lock: makes a work that runs before @rx_chan is set wait for it
  */
 struct mbox_info {
 	unsigned char rx_mc_buf[MBOX_CLIENT_BUF_MAX];
@@ -90,6 +92,7 @@ struct mbox_info {
 	struct mbox_client mbox_cl;
 	struct mbox_chan *tx_chan;
 	struct mbox_chan *rx_chan;
+	struct mutex rx_chan_lock;
 };
 
 /**
@@ -237,6 +240,12 @@ static void handle_event_notified(struct work_struct *work)
 	r5_core = ipi->r5_core;
 	report = r5_core->crash_report;
 
+	/* received and processed interrupt ack */
+	scoped_guard(mutex, &ipi->rx_chan_lock) {
+		if (mbox_send_message(ipi->rx_chan, NULL) < 0)
+			dev_err(ipi->mbox_cl.dev, "ack failed to mbox rx_chan\n");
+	}
+
 	/* report crash only if expected */
 	if (report && report->crashed) {
 		if (rproc->state == RPROC_ATTACHED || rproc->state == RPROC_RUNNING) {
@@ -264,8 +273,8 @@ static void handle_event_notified(struct work_struct *work)
  * @cl: mailbox client
  * @msg: message pointer
  *
- * Receive data from ipi buffer, ack interrupt and then
- * it will schedule the R5 notification work.
+ * Receive data from ipi buffer and schedule the R5 notification work,
+ * which acks the interrupt.
  */
 static void zynqmp_r5_mb_rx_cb(struct mbox_client *cl, void *msg)
 {
@@ -289,10 +298,7 @@ static void zynqmp_r5_mb_rx_cb(struct mbox_client *cl, void *msg)
 		memcpy(buf_msg->data, ipi_msg->data, len);
 	}
 
-	/* received and processed interrupt ack */
-	if (mbox_send_message(ipi->rx_chan, NULL) < 0)
-		dev_err(cl->dev, "ack failed to mbox rx_chan\n");
-
+	/* The work acks the message: hard irq cannot on PREEMPT_RT */
 	schedule_work(&ipi->mbox_work);
 }
 
@@ -301,11 +307,13 @@ static void zynqmp_r5_mb_rx_cb(struct mbox_client *cl, void *msg)
  *			    this is used for each individual R5 core
  *
  * @cdev: child node device
+ * @r5_core: the R5 core
  *
  * Function to setup mailboxes related properties
  * return : NULL if failed else pointer to mbox_info
  */
-static struct mbox_info *zynqmp_r5_setup_mbox(struct device *cdev)
+static struct mbox_info *zynqmp_r5_setup_mbox(struct device *cdev,
+					      struct zynqmp_r5_core *r5_core)
 {
 	struct mbox_client *mbox_cl;
 	struct mbox_info *ipi;
@@ -318,6 +326,9 @@ static struct mbox_info *zynqmp_r5_setup_mbox(struct device *cdev)
 	if (!ipi)
 		return NULL;
 
+	/* A message can arrive as soon as the rx channel is requested */
+	ipi->r5_core = r5_core;
+	mutex_init(&ipi->rx_chan_lock);
 	INIT_WORK(&ipi->mbox_work, handle_event_notified);
 
 	mbox_cl = &ipi->mbox_cl;
@@ -337,7 +348,8 @@ static struct mbox_info *zynqmp_r5_setup_mbox(struct device *cdev)
 		return NULL;
 	}
 
-	ipi->rx_chan = mbox_request_channel_byname(mbox_cl, "rx");
+	scoped_guard(mutex, &ipi->rx_chan_lock)
+		ipi->rx_chan = mbox_request_channel_byname(mbox_cl, "rx");
 	if (IS_ERR(ipi->rx_chan)) {
 		mbox_free_channel(ipi->tx_chan);
 		ipi->rx_chan = NULL;
@@ -356,6 +368,9 @@ static void zynqmp_r5_free_mbox(struct mbox_info *ipi)
 	if (!ipi)
 		return;
 
+	/* The work uses both channels, and the rx callback queues the work */
+	disable_work_sync(&ipi->mbox_work);
+
 	if (ipi->tx_chan) {
 		mbox_free_channel(ipi->tx_chan);
 		ipi->tx_chan = NULL;
@@ -365,8 +380,6 @@ static void zynqmp_r5_free_mbox(struct mbox_info *ipi)
 		mbox_free_channel(ipi->rx_chan);
 		ipi->rx_chan = NULL;
 	}
-
-	cancel_work_sync(&ipi->mbox_work);
 
 	kfree(ipi);
 }
@@ -1381,11 +1394,9 @@ static int zynqmp_r5_cluster_init(struct zynqmp_r5_cluster *cluster)
 		 * If mailbox nodes are disabled using "status" property then
 		 * setting up mailbox channels will fail.
 		 */
-		ipi = zynqmp_r5_setup_mbox(&child_pdev->dev);
-		if (ipi) {
+		ipi = zynqmp_r5_setup_mbox(&child_pdev->dev, r5_cores[i]);
+		if (ipi)
 			r5_cores[i]->ipi = ipi;
-			ipi->r5_core = r5_cores[i];
-		}
 
 		/*
 		 * If two child nodes are available in dts in lockstep mode,

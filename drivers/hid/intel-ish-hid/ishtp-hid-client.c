@@ -305,6 +305,19 @@ do_get_report:
 				report += sizeof(*report) + payload_len;
 			}
 			break;
+
+		case HOSTIF_RAW_REQUEST:
+			/* only ever an answer to ishtp-ev620.c */
+			if (!(recv_msg->hdr.command & ~CMD_MASK)) {
+				++client_data->bad_recv_cnt;
+				report_bad_packet(hid_ishtp_cl, recv_msg, cur_pos,
+						  payload_len);
+				ish_hw_reset(ishtp_get_ishtp_device(hid_ishtp_cl));
+				break;
+			}
+			ishtp_ev620_rx(client_data, recv_msg,
+				       sizeof(struct hostif_msg) + payload_len);
+			break;
 		default:
 			++client_data->bad_recv_cnt;
 			report_bad_packet(hid_ishtp_cl, recv_msg, cur_pos,
@@ -698,6 +711,7 @@ static int hid_ishtp_cl_init(struct ishtp_cl *hid_ishtp_cl, bool reset)
 	client_data->suspended = false;
 	wake_up_interruptible(&client_data->ishtp_resume_wait);
 	hid_ishtp_trace(client_data,  "%s successful init\n", __func__);
+	ishtp_ev620_kick(client_data);
 	return 0;
 
 err_cl_disconnect:
@@ -765,6 +779,8 @@ static void hid_ishtp_cl_resume_handler(struct work_struct *work)
 		if (ishtp_get_connection_state(hid_ishtp_cl) == ISHTP_CL_CONNECTED) {
 			client_data->suspended = false;
 			wake_up_interruptible(&client_data->ishtp_resume_wait);
+			/* the sensor may have lost power while suspended */
+			ishtp_ev620_kick(client_data);
 		}
 	} else {
 		hid_ishtp_trace(client_data, "hid client: wait for resume timed out");
@@ -813,8 +829,13 @@ static int hid_ishtp_cl_probe(struct ishtp_cl_device *cl_device)
 
 	ishtp_hid_print_trace = ishtp_trace_callback(cl_device);
 
+	/* not fatal: without it the EV620 is just never loaded */
+	if (ishtp_ev620_init(client_data))
+		dev_warn(ishtp_device(cl_device), "EV620 loader not set up\n");
+
 	rv = hid_ishtp_cl_init(hid_ishtp_cl, false);
 	if (rv) {
+		ishtp_ev620_stop(client_data);
 		ishtp_cl_free(hid_ishtp_cl);
 		return rv;
 	}
@@ -840,6 +861,7 @@ static void hid_ishtp_cl_remove(struct ishtp_cl_device *cl_device)
 			hid_ishtp_cl);
 
 	dev_dbg(ishtp_device(cl_device), "%s\n", __func__);
+	ishtp_ev620_stop(client_data);
 	ishtp_put_device(cl_device);
 	ishtp_hid_remove(client_data);
 	hid_ishtp_cl_deinit(hid_ishtp_cl);

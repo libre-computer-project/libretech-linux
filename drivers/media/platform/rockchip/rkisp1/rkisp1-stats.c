@@ -355,6 +355,10 @@ rkisp1_stats_send_measurement(struct rkisp1_stats *stats, u32 isp_ris)
 
 	cur_stat_buf = (struct rkisp1_stat_buffer *)
 			vb2_plane_vaddr(&cur_buf->vb.vb2_buf, 0);
+
+	/* The buffer may hold the measurements of an older frame. */
+	cur_stat_buf->meas_type = 0;
+
 	if (isp_ris & RKISP1_CIF_ISP_AWB_DONE)
 		stats->ops->get_awb_meas(stats, cur_stat_buf);
 

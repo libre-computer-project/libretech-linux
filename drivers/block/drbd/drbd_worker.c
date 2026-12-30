@@ -1820,8 +1820,8 @@ void drbd_start_resync(struct drbd_device *device, enum drbd_conns side)
 		}
 		drbd_pause_after(device);
 		/* Forget potentially stale cached per resync extent bit-counts.
-		 * Open coded drbd_rs_cancel_all(device), we already have IRQs
-		 * disabled, and know the disk state is ok. */
+		 * Open coded drbd_rs_cancel_all(device), we already hold
+		 * req_lock, and know the disk state is ok. */
 		spin_lock(&device->al_lock);
 		lc_reset(device->resync);
 		device->resync_locked = 0;

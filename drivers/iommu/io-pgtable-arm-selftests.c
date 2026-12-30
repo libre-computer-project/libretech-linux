@@ -198,8 +198,80 @@ static void arm_lpae_do_selftests(struct kunit *test)
 	kunit_info(test, "completed with %d PASS %d FAIL\n", pass, fail);
 }
 
+#define PTE_SH_MASK		GENMASK_ULL(9, 8)
+#define PTE_SH_OS		(2ULL << 8)
+#define PTE_SH_IS		(3ULL << 8)
+
+/* The entry that maps @size at address 0 with @prot */
+static u64 arm_lpae_leaf(struct kunit *test, struct io_pgtable_ops *ops,
+			 size_t size, int prot)
+{
+	struct arm_lpae_io_pgtable_walk_data wd = {};
+	size_t mapped = 0;
+
+	KUNIT_ASSERT_EQ(test, 0, ops->map_pages(ops, 0, SZ_1G, size, 1, prot,
+						GFP_KERNEL, &mapped));
+	KUNIT_ASSERT_EQ(test, 0, ops->pgtable_walk(ops, 0, &wd));
+	KUNIT_ASSERT_EQ(test, size, ops->unmap_pages(ops, 0, size, 1, NULL));
+
+	return wd.ptes[size == SZ_4K ? 3 : 2];
+}
+
+/*
+ * IOMMU_DEVONLY takes a Mali mapping from the Outer to the Inner shareable
+ * domain and changes nothing else. All other formats ignore it.
+ */
+static void arm_lpae_test_devonly(struct kunit *test)
+{
+	static const enum io_pgtable_fmt fmts[] = {
+		ARM_MALI_LPAE, ARM_64_LPAE_S1, ARM_64_LPAE_S2,
+	};
+	static const size_t sizes[] = { SZ_4K, SZ_2M };
+	static const int more[] = { 0, IOMMU_NOEXEC };
+	struct device *dev = kunit_device_register(test, "io-pgtable-devonly");
+	int i, j, k;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	for (i = 0; i < ARRAY_SIZE(fmts); i++) {
+		struct io_pgtable_cfg cfg = {
+			.pgsize_bitmap = SZ_4K | SZ_2M,
+			.ias = 40,
+			.oas = 40,
+			.coherent_walk = true,
+			.tlb = &dummy_tlb_ops,
+			.iommu_dev = dev,
+		};
+		struct io_pgtable_ops *ops;
+
+		cfg_cookie = &cfg;
+		ops = alloc_io_pgtable_ops(fmts[i], &cfg, &cfg);
+		KUNIT_ASSERT_NOT_NULL(test, ops);
+
+		for (j = 0; j < ARRAY_SIZE(sizes); j++) {
+			for (k = 0; k < ARRAY_SIZE(more); k++) {
+				int prot = IOMMU_READ | IOMMU_WRITE |
+					   IOMMU_CACHE | more[k];
+				u64 was = arm_lpae_leaf(test, ops, sizes[j], prot);
+				u64 now = arm_lpae_leaf(test, ops, sizes[j],
+							prot | IOMMU_DEVONLY);
+
+				KUNIT_EXPECT_EQ(test, was & PTE_SH_MASK,
+						fmts[i] == ARM_MALI_LPAE ?
+						PTE_SH_OS : PTE_SH_IS);
+				KUNIT_EXPECT_EQ(test, now & PTE_SH_MASK, PTE_SH_IS);
+				KUNIT_EXPECT_EQ(test, now & ~PTE_SH_MASK,
+						was & ~PTE_SH_MASK);
+			}
+		}
+
+		free_io_pgtable_ops(ops);
+	}
+}
+
 static struct kunit_case io_pgtable_arm_test_cases[] = {
 	KUNIT_CASE(arm_lpae_do_selftests),
+	KUNIT_CASE(arm_lpae_test_devonly),
 	{},
 };
 

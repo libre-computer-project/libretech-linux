@@ -1870,12 +1870,15 @@ static int ethtool_set_wol(struct net_device *dev, char __user *useraddr)
 		return -EINVAL;
 
 	if (wol.wolopts == cur_wol.wolopts &&
-	    !memcmp(wol.sopass, cur_wol.sopass, sizeof(wol.sopass)))
+	    !memcmp(wol.sopass, cur_wol.sopass, sizeof(wol.sopass))) {
+		ethtool_wol_mark_user(dev);
 		return 0;
+	}
 
 	ret = dev->ethtool_ops->set_wol(dev, &wol);
 	if (ret)
 		return ret;
+	ethtool_wol_mark_user(dev);
 
 	dev->ethtool->wol_enabled = !!wol.wolopts;
 	ethtool_notify(dev, ETHTOOL_MSG_WOL_NTF);

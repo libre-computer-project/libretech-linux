@@ -357,6 +357,8 @@ static const struct regmap_config pcie_kirin_regmap_conf = {
 	.reg_bits = 32,
 	.val_bits = 32,
 	.reg_stride = 4,
+	/* The MSI and INTx paths get here with a raw lock held */
+	.use_raw_spinlock = true,
 };
 
 static int kirin_pcie_get_gpio_enable(struct kirin_pcie *pcie,

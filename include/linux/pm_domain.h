@@ -129,6 +129,16 @@ struct dev_pm_domain_list {
  *				powered on during boot, genpd will prevent it
  *				from being powered off until the ->sync_state
  *				callback is invoked for it.
+ *
+ * GENPD_FLAG_SUPPLY_SLEEPS:	The supply of the PM domain is behind a bus that
+ *				does not work in the "noirq" phases of a system
+ *				sleep, such as I2C or SPI with an interrupt. A PM
+ *				domain that is off before the "noirq" phase of
+ *				suspend is then left off by the "noirq" phase of
+ *				resume, until a device in it is runtime resumed.
+ *				If it is on, ->power_off() and ->power_on() are
+ *				called with ->sync_off set, and must leave the
+ *				supply on and expect it on.
  */
 #define GENPD_FLAG_PM_CLK	 (1U << 0)
 #define GENPD_FLAG_IRQ_SAFE	 (1U << 1)
@@ -142,6 +152,7 @@ struct dev_pm_domain_list {
 #define GENPD_FLAG_NO_SYNC_STATE (1U << 9)
 #define GENPD_FLAG_NO_STAY_ON	 (1U << 10)
 #define GENPD_FLAG_POWER_UNKNOWN (1U << 11)
+#define GENPD_FLAG_SUPPLY_SLEEPS (1U << 12)
 
 enum gpd_status {
 	GENPD_STATE_ON = 0,	/* PM domain is on */
@@ -224,6 +235,7 @@ struct generic_pm_domain {
 	cpumask_var_t cpus;		/* A cpumask of the attached CPUs */
 	bool synced_poweroff;		/* A consumer needs a synced poweroff */
 	bool stay_on;			/* Stay powered-on during boot. */
+	bool sync_off;			/* Off by a system sleep, not on since. */
 	enum genpd_sync_state sync_state; /* How sync_state is managed. */
 	int (*power_off)(struct generic_pm_domain *domain);
 	int (*power_on)(struct generic_pm_domain *domain);
@@ -304,6 +316,7 @@ struct generic_pm_domain_data {
 	unsigned int opp_token;
 	bool hw_mode;
 	bool rpm_always_on;
+	bool sync_suspended;		/* Counted in suspended_count */
 	void *data;
 };
 

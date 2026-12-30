@@ -23,7 +23,7 @@
 struct uniphier_aidet_priv {
 	struct irq_domain *domain;
 	void __iomem *reg_base;
-	spinlock_t lock;
+	raw_spinlock_t lock;
 	u32 saved_vals[UNIPHIER_AIDET_NR_IRQS / 32];
 };
 
@@ -33,12 +33,12 @@ static void uniphier_aidet_reg_update(struct uniphier_aidet_priv *priv,
 	unsigned long flags;
 	u32 tmp;
 
-	spin_lock_irqsave(&priv->lock, flags);
+	raw_spin_lock_irqsave(&priv->lock, flags);
 	tmp = readl_relaxed(priv->reg_base + reg);
 	tmp &= ~mask;
 	tmp |= mask & val;
 	writel_relaxed(tmp, priv->reg_base + reg);
-	spin_unlock_irqrestore(&priv->lock, flags);
+	raw_spin_unlock_irqrestore(&priv->lock, flags);
 }
 
 static void uniphier_aidet_detconf_update(struct uniphier_aidet_priv *priv,
@@ -183,7 +183,7 @@ static int uniphier_aidet_probe(struct platform_device *pdev)
 	if (IS_ERR(priv->reg_base))
 		return PTR_ERR(priv->reg_base);
 
-	spin_lock_init(&priv->lock);
+	raw_spin_lock_init(&priv->lock);
 
 	priv->domain = irq_domain_create_hierarchy(
 					parent_domain, 0,

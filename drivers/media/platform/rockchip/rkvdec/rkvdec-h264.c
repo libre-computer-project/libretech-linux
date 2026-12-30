@@ -277,7 +277,7 @@ static void config_registers(struct rkvdec_ctx *ctx,
 	regs->h26x.rlcwrite_base = rlc_addr;
 
 	rlc_len = vb2_get_plane_payload(&src_buf->vb2_buf, 0);
-	regs->common.stream_len = rlc_len;
+	regs->common.stream_len = rkvdec_stream_len(&src_buf->vb2_buf, 0, rlc_len);
 
 	/* config cabac table */
 	offset = offsetof(struct rkvdec_h264_priv_tbl, cabac_table);
@@ -415,8 +415,7 @@ static int rkvdec_h264_run(struct rkvdec_ctx *ctx)
 
 	schedule_delayed_work(&rkvdec->watchdog_work, msecs_to_jiffies(2000));
 
-	writel(1, rkvdec->regs + RKVDEC_REG_PREF_LUMA_CACHE_COMMAND);
-	writel(1, rkvdec->regs + RKVDEC_REG_PREF_CHR_CACHE_COMMAND);
+	rkvdec_config_cache(rkvdec);
 
 	/* Start decoding! */
 	writel(RKVDEC_INTERRUPT_DEC_E | RKVDEC_CONFIG_DEC_CLK_GATE_E |
@@ -428,8 +427,22 @@ static int rkvdec_h264_run(struct rkvdec_ctx *ctx)
 
 static int rkvdec_h264_try_ctrl(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
-	if (ctrl->id == V4L2_CID_STATELESS_H264_SPS)
+	if (ctrl->id == V4L2_CID_STATELESS_H264_SPS) {
+		/*
+		 * The CAPTURE format has a chroma plane, and for 4:0:0
+		 * config_registers() puts the motion vectors there, right
+		 * behind the luma.
+		 */
+		if (!ctrl->p_new.p_h264_sps->chroma_format_idc)
+			return -EINVAL;
+		if (rkvdec_h264_is_mbaff_422(ctrl->p_new.p_h264_sps))
+			return -EINVAL;
+		if (rkvdec_h264_is_lossless(ctrl->p_new.p_h264_sps))
+			return -EINVAL;
 		return rkvdec_h264_validate_sps(ctx, ctrl->p_new.p_h264_sps);
+	}
+	if (ctrl->id == V4L2_CID_STATELESS_H264_PPS)
+		return rkvdec_h264_validate_pps(ctrl->p_new.p_h264_pps);
 
 	return 0;
 }

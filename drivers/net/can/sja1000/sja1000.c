@@ -586,9 +586,24 @@ out:
 }
 EXPORT_SYMBOL_GPL(sja1000_interrupt);
 
+/* what PREEMPT_RT runs in place of a primary handler with IRQF_ONESHOT */
+static irqreturn_t sja1000_threaded_interrupt(int irq, void *dev_id)
+{
+	irqreturn_t ret;
+
+	local_bh_disable();
+	ret = sja1000_interrupt(irq, dev_id);
+	if (ret == IRQ_WAKE_THREAD)
+		ret = sja1000_reset_interrupt(irq, dev_id);
+	local_bh_enable();
+
+	return ret;
+}
+
 static int sja1000_open(struct net_device *dev)
 {
 	struct sja1000_priv *priv = netdev_priv(dev);
+	bool threaded = IS_ENABLED(CONFIG_PREEMPT_RT) && (priv->irq_flags & IRQF_ONESHOT);
 	int err;
 
 	/* set chip into reset mode */
@@ -601,8 +616,10 @@ static int sja1000_open(struct net_device *dev)
 
 	/* register interrupt handler, if not done by the device driver */
 	if (!(priv->flags & SJA1000_CUSTOM_IRQ_HANDLER)) {
-		err = request_threaded_irq(dev->irq, sja1000_interrupt,
-					   sja1000_reset_interrupt,
+		err = request_threaded_irq(dev->irq,
+					   threaded ? NULL : sja1000_interrupt,
+					   threaded ? sja1000_threaded_interrupt :
+						      sja1000_reset_interrupt,
 					   priv->irq_flags, dev->name, (void *)dev);
 		if (err) {
 			close_candev(dev);

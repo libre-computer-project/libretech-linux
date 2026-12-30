@@ -13,6 +13,7 @@
 #include "../vdec_drv_base.h"
 #include "../vdec_drv_if.h"
 #include "../vdec_vpu_if.h"
+#include "../../common/mtk_vcodec_fw_vcp.h"
 
 #define AV1_MAX_FRAME_BUF_COUNT		(V4L2_AV1_TOTAL_REFS_PER_FRAME + 1)
 #define AV1_TILE_BUF_SIZE		64
@@ -21,6 +22,9 @@
 #define AV1_REF_NO_SCALE		BIT(AV1_REF_SCALE_SHIFT)
 #define AV1_REF_INVALID_SCALE		-1
 #define AV1_CDF_TABLE_BUFFER_SIZE	16384
+/* the VCP firmware's default CDF and IQ tables */
+#define AV1_CDF_TABLE_SIZE		0xfe80
+#define AV1_IQ_TABLE_SIZE		0x12200
 #define AV1_PRIMARY_REF_NONE		7
 
 #define AV1_INVALID_IDX			-1
@@ -668,6 +672,24 @@ struct vdec_av1_slice_vsi {
 };
 
 /**
+ * struct vdec_av1_slice_vcp_vsi - the VSI as the MT8196 VCP firmware lays it out
+ * @vsi:	the fields this driver exchanges, at the same offsets as on SCP
+ * @tile_group:	the tile group, which only secure playback passes here
+ * @reserved:	reserved
+ *
+ * The VCP firmware adds the tile group and four words after the SCP layout
+ * (ChromeOS moved the tile group into the VSI for secure playback). Without
+ * secure playback the driver writes the tiles into the tile buffer itself
+ * (vdec_av1_slice_setup_tile_buffer()), so the tail is never read or
+ * written here; this struct only gives the firmware's VSI size.
+ */
+struct vdec_av1_slice_vcp_vsi {
+	struct vdec_av1_slice_vsi vsi;
+	struct vdec_av1_slice_tile_group tile_group;
+	u32 reserved[4];
+};
+
+/**
  * struct vdec_av1_slice_pfc - per-frame context that contains a local vsi.
  *                             pass it from lat to core
  * @vsi:        local vsi. copy to/from remote vsi before/after decoding
@@ -678,6 +700,12 @@ struct vdec_av1_slice_pfc {
 	struct vdec_av1_slice_vsi vsi;
 	u64 ref_idx[V4L2_AV1_REFS_PER_FRAME];
 	int seq;
+	/*
+	 * The frame's film-grain control, copied at LAT time: by the time the
+	 * core stage returns the capture buffer the context's controls already
+	 * hold a later frame's values.
+	 */
+	struct v4l2_ctrl_av1_film_grain film_grain;
 };
 
 /**
@@ -739,6 +767,22 @@ struct vdec_av1_slice_instance {
 
 static int vdec_av1_slice_core_decode(struct vdec_lat_buf *lat_buf);
 
+/*
+ * mono_chrome: the hardware writes no chroma (mtk_vdec_mono_chroma_fill). The
+ * block chroma plane it would write is coded width x coded height / 2 (5/4 of
+ * that for MT2110T), after bytesperline x coded height in a single-plane
+ * capture.
+ */
+static void vdec_av1_slice_mono_fill(struct mtk_vcodec_dec_ctx *ctx, u32 bitdepth)
+{
+	struct mtk_q_data *q = &ctx->q_data[MTK_Q_DATA_DST];
+	size_t bpl = bitdepth == 10 ? q->coded_width * 5 / 4 : q->coded_width;
+
+	mtk_vdec_mono_chroma_fill(ctx, bitdepth,
+				  (size_t)q->bytesperline[0] * q->coded_height,
+				  bpl * q->coded_height / 2);
+}
+
 static inline int vdec_av1_slice_get_msb(u32 n)
 {
 	if (n == 0)
@@ -770,12 +814,23 @@ static int vdec_av1_slice_init_cdf_table(struct vdec_av1_slice_instance *instanc
 	u8 *remote_cdf_table;
 	struct mtk_vcodec_dec_ctx *ctx;
 	struct vdec_av1_slice_init_vsi *vsi;
+	u32 size;
 	int ret;
 
 	ctx = instance->ctx;
 	vsi = instance->vpu.vsi;
-	remote_cdf_table = mtk_vcodec_fw_map_dm_addr(ctx->dev->fw_handler,
-						     (u32)vsi->cdf_table_addr);
+	if (mtk_vcodec_fw_get_type(ctx->dev->fw_handler) == VCP) {
+		/* after the two VSIs; copied out under the LAT0 lock */
+		size = AV1_CDF_TABLE_SIZE;
+		remote_cdf_table = mtk_vcodec_vcp_get_table(ctx->dev->fw_handler,
+							    VCODEC_AV1_TABLE_START, size);
+		if (!remote_cdf_table)
+			remote_cdf_table = ERR_PTR(-EINVAL);
+	} else {
+		size = vsi->cdf_table_size;
+		remote_cdf_table = mtk_vcodec_fw_map_dm_addr(ctx->dev->fw_handler,
+							     (u32)vsi->cdf_table_addr);
+	}
 	if (IS_ERR(remote_cdf_table)) {
 		mtk_vdec_err(ctx, "failed to map cdf table\n");
 		return PTR_ERR(remote_cdf_table);
@@ -785,13 +840,13 @@ static int vdec_av1_slice_init_cdf_table(struct vdec_av1_slice_instance *instanc
 
 	if (instance->cdf_table.va)
 		mtk_vcodec_mem_free(ctx, &instance->cdf_table);
-	instance->cdf_table.size = vsi->cdf_table_size;
+	instance->cdf_table.size = size;
 
 	ret = mtk_vcodec_mem_alloc(ctx, &instance->cdf_table);
 	if (ret)
 		return ret;
 
-	memcpy(instance->cdf_table.va, remote_cdf_table, vsi->cdf_table_size);
+	memcpy(instance->cdf_table.va, remote_cdf_table, size);
 
 	return 0;
 }
@@ -801,12 +856,24 @@ static int vdec_av1_slice_init_iq_table(struct vdec_av1_slice_instance *instance
 	u8 *remote_iq_table;
 	struct mtk_vcodec_dec_ctx *ctx;
 	struct vdec_av1_slice_init_vsi *vsi;
+	u32 size;
 	int ret;
 
 	ctx = instance->ctx;
 	vsi = instance->vpu.vsi;
-	remote_iq_table = mtk_vcodec_fw_map_dm_addr(ctx->dev->fw_handler,
-						    (u32)vsi->iq_table_addr);
+	if (mtk_vcodec_fw_get_type(ctx->dev->fw_handler) == VCP) {
+		/* after the two VSIs; copied out under the LAT0 lock */
+		size = AV1_IQ_TABLE_SIZE;
+		remote_iq_table = mtk_vcodec_vcp_get_table(ctx->dev->fw_handler,
+							   VCODEC_AV1_TABLE_START +
+							   AV1_CDF_TABLE_SIZE, size);
+		if (!remote_iq_table)
+			remote_iq_table = ERR_PTR(-EINVAL);
+	} else {
+		size = vsi->iq_table_size;
+		remote_iq_table = mtk_vcodec_fw_map_dm_addr(ctx->dev->fw_handler,
+							    (u32)vsi->iq_table_addr);
+	}
 	if (IS_ERR(remote_iq_table)) {
 		mtk_vdec_err(ctx, "failed to map iq table\n");
 		return PTR_ERR(remote_iq_table);
@@ -816,13 +883,13 @@ static int vdec_av1_slice_init_iq_table(struct vdec_av1_slice_instance *instance
 
 	if (instance->iq_table.va)
 		mtk_vcodec_mem_free(ctx, &instance->iq_table);
-	instance->iq_table.size = vsi->iq_table_size;
+	instance->iq_table.size = size;
 
 	ret = mtk_vcodec_mem_alloc(ctx, &instance->iq_table);
 	if (ret)
 		return ret;
 
-	memcpy(instance->iq_table.va, remote_iq_table, vsi->iq_table_size);
+	memcpy(instance->iq_table.va, remote_iq_table, size);
 
 	return 0;
 }
@@ -1574,6 +1641,17 @@ static int vdec_av1_slice_setup_pfc(struct vdec_av1_slice_instance *instance,
 	if (IS_ERR(ctrl_seq))
 		return PTR_ERR(ctrl_seq);
 
+	{
+		const struct v4l2_ctrl_av1_film_grain *fg =
+			vdec_av1_get_ctrl_ptr(instance->ctx,
+					      V4L2_CID_STATELESS_AV1_FILM_GRAIN);
+
+		if (IS_ERR(fg))
+			memset(&pfc->film_grain, 0, sizeof(pfc->film_grain));
+		else
+			pfc->film_grain = *fg;
+	}
+
 	/* setup vsi information */
 	vdec_av1_slice_setup_seq(&vsi->frame.seq, ctrl_seq);
 	vdec_av1_slice_setup_uh(instance, &vsi->frame, ctrl_fh);
@@ -1792,15 +1870,22 @@ static int vdec_av1_slice_setup_core_buffer(struct vdec_av1_slice_instance *inst
 					    struct vdec_fb *fb,
 					    struct vdec_lat_buf *lat_buf)
 {
+	struct mtk_q_data *dst_q = &instance->ctx->q_data[MTK_Q_DATA_DST];
 	struct vb2_buffer *vb;
 	struct vb2_queue *vq;
-	int w, h, plane, size;
+	int plane, size;
 	int i;
 
-	plane = instance->ctx->q_data[MTK_Q_DATA_DST].fmt->num_planes;
-	w = vsi->frame.uh.upscaled_width;
-	h = vsi->frame.uh.frame_height;
-	size = ALIGN(w, VCODEC_DEC_ALIGNED_64) * ALIGN(h, VCODEC_DEC_ALIGNED_64);
+	/*
+	 * A single-plane capture keeps its CbCr after the BUFFER's luma
+	 * (bytesperline x coded height), the layout the format describes and
+	 * the reader (MDP3, the client) assumes -- not after the current
+	 * frame's aligned size, which is smaller for a down-sized frame (AV1
+	 * spatial layers, frame-size changes) and put the chroma where no
+	 * reader looks.
+	 */
+	plane = dst_q->fmt->num_planes;
+	size = dst_q->bytesperline[0] * dst_q->coded_height;
 
 	/* frame buffer */
 	vsi->fb.y.dma_addr = fb->base_y.dma_addr;
@@ -1827,11 +1912,12 @@ static int vdec_av1_slice_setup_core_buffer(struct vdec_av1_slice_instance *inst
 			continue;
 		}
 
-		vref->y.dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
+		/* a linear-capture reference lives in the buffer's MM21 shadow */
+		vref->y.dma_addr = mtk_vdec_cap_plane_addr(vb, 0);
 		if (plane == 1)
 			vref->c.dma_addr = vref->y.dma_addr + size;
 		else
-			vref->c.dma_addr = vb2_dma_contig_plane_dma_addr(vb, 1);
+			vref->c.dma_addr = mtk_vdec_cap_plane_addr(vb, 1);
 	}
 	vsi->tile.dma_addr = lat_buf->tile_addr.dma_addr;
 	vsi->tile.size = lat_buf->tile_addr.size;
@@ -1878,6 +1964,7 @@ static int vdec_av1_slice_init(struct mtk_vcodec_dec_ctx *ctx)
 {
 	struct vdec_av1_slice_instance *instance;
 	struct vdec_av1_slice_init_vsi *vsi;
+	size_t vsi_size;
 	int ret;
 
 	instance = kzalloc_obj(*instance);
@@ -1885,8 +1972,9 @@ static int vdec_av1_slice_init(struct mtk_vcodec_dec_ctx *ctx)
 		return -ENOMEM;
 
 	instance->ctx = ctx;
-	instance->vpu.id = SCP_IPI_VDEC_LAT;
-	instance->vpu.core_id = SCP_IPI_VDEC_CORE;
+	instance->vpu.id = mtk_vcodec_fw_get_vdec_ipi_id(ctx->dev->fw_handler, MTK_VDEC_LAT0);
+	instance->vpu.core_id = mtk_vcodec_fw_get_vdec_ipi_id(ctx->dev->fw_handler,
+							      MTK_VDEC_CORE);
 	instance->vpu.ctx = ctx;
 	instance->vpu.codec_type = ctx->current_codec;
 
@@ -1904,7 +1992,19 @@ static int vdec_av1_slice_init(struct mtk_vcodec_dec_ctx *ctx)
 		goto error_vsi;
 	}
 	instance->init_vsi = vsi;
-	instance->core_vsi = mtk_vcodec_fw_map_dm_addr(ctx->dev->fw_handler, (u32)vsi->core_vsi);
+	/*
+	 * VCP: every context shares the core VSI; see
+	 * mtk_vcodec_vcp_get_vsi(). Both stages copy a whole per-frame
+	 * vdec_av1_slice_vsi into their VSI before each message; LAT copies
+	 * trans and state back under LAT0, core reads trans.dma_addr_end and
+	 * the CRCs under CORE. The reference slots, CDFs, motion vectors and
+	 * segment maps live in the instance and its buffers, not in the VSI.
+	 */
+	if (mtk_vcodec_fw_get_type(ctx->dev->fw_handler) == VCP)
+		instance->core_vsi = mtk_vcodec_vcp_get_vsi(ctx->dev->fw_handler, false);
+	else
+		instance->core_vsi = mtk_vcodec_fw_map_dm_addr(ctx->dev->fw_handler,
+							       (u32)vsi->core_vsi);
 
 	if (!instance->core_vsi) {
 		mtk_vdec_err(ctx, "failed to get AV1 core vsi\n");
@@ -1912,9 +2012,13 @@ static int vdec_av1_slice_init(struct mtk_vcodec_dec_ctx *ctx)
 		goto error_vsi;
 	}
 
-	if (vsi->vsi_size != sizeof(struct vdec_av1_slice_vsi))
+	if (mtk_vcodec_fw_get_type(ctx->dev->fw_handler) == VCP)
+		vsi_size = sizeof(struct vdec_av1_slice_vcp_vsi);
+	else
+		vsi_size = sizeof(struct vdec_av1_slice_vsi);
+	if (vsi->vsi_size != vsi_size)
 		mtk_vdec_err(ctx, "remote vsi size 0x%x mismatch! expected: 0x%zx\n",
-			     vsi->vsi_size, sizeof(struct vdec_av1_slice_vsi));
+			     vsi->vsi_size, vsi_size);
 
 	instance->irq_enabled = 1;
 	instance->inneracing_mode = IS_VDEC_INNER_RACING(instance->ctx->dev->dec_capability);
@@ -2179,7 +2283,14 @@ static int vdec_av1_slice_core_decode(struct vdec_lat_buf *lat_buf)
 		/* update remote vsi if decode timeout */
 		if (ret) {
 			mtk_vdec_err(ctx, "AV1 frame %d core timeout\n", pfc->seq);
-			WRITE_ONCE(instance->vsi->state.timeout, 1);
+			/*
+			 * VCP: the LAT VSI is shared and may hold another
+			 * context's frame, and this runs under CORE, not LAT0.
+			 */
+			if (mtk_vcodec_fw_get_type(ctx->dev->fw_handler) == VCP)
+				WRITE_ONCE(instance->core_vsi->state.timeout, 1);
+			else
+				WRITE_ONCE(instance->vsi->state.timeout, 1);
 		}
 		vpu_dec_core_end(&instance->vpu);
 	}
@@ -2190,11 +2301,24 @@ static int vdec_av1_slice_core_decode(struct vdec_lat_buf *lat_buf)
 		goto err;
 	}
 
+	/* 4:0:0: the hardware wrote no chroma */
+	if (pfc->vsi.frame.seq.mono_chrome)
+		vdec_av1_slice_mono_fill(ctx, pfc->vsi.frame.seq.bitdepth);
+
 	mtk_vdec_debug(ctx, "core dma_addr_end 0x%pad\n",
 		       &instance->core_vsi->trans.dma_addr_end);
 	vdec_msg_queue_update_ube_rptr(&ctx->msg_queue, instance->core_vsi->trans.dma_addr_end);
 
+	/* this frame's film grain and size, for a linear-capture MDP3 pass */
+	ctx->cap_fg = &pfc->film_grain;
+	ctx->cap_w = pfc->vsi.frame.uh.upscaled_width;
+	ctx->cap_h = pfc->vsi.frame.uh.frame_height;
+	ctx->cap_max_w = pfc->vsi.frame.seq.max_frame_width;
 	ctx->dev->vdec_pdata->cap_to_disp(ctx, 0, lat_buf->src_buf_req);
+	ctx->cap_fg = NULL;
+	ctx->cap_w = 0;
+	ctx->cap_h = 0;
+	ctx->cap_max_w = 0;
 
 	return 0;
 

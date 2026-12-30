@@ -139,6 +139,13 @@ enum ufs_mtk_host_caps {
 	UFS_MTK_CAP_RTFF_MTCMOS                = 1 << 9,
 
 	UFS_MTK_CAP_MCQ_BROKEN_RTC             = 1 << 10,
+
+	/*
+	 * REG_UFS_DEBUG_SEL / REG_UFS_PROBE carries no UniPro link state on
+	 * this IP, so ufs_mtk_wait_link_state() can never observe the state it
+	 * waits for. Set from the compatible's of_device_id data.
+	 */
+	UFS_MTK_CAP_BROKEN_LINK_STATE_PROBE    = 1 << 11,
 };
 
 struct ufs_mtk_crypt_cfg {

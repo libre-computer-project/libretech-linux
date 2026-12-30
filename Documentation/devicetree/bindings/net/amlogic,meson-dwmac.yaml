@@ -127,6 +127,17 @@ allOf:
             - 2800
             - 3000
 
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: amlogic,meson-axg-dwmac
+    then:
+      properties:
+        phys: false
+        phy-names: false
+
 properties:
   compatible:
     additionalItems: true
@@ -142,6 +153,7 @@ properties:
     contains:
       enum:
         - snps,dwmac-3.70a
+        - snps,dwmac-4.00
         - snps,dwmac
 
   reg:
@@ -160,6 +172,15 @@ properties:
 
   power-domains:
     maxItems: 1
+
+  phys:
+    maxItems: 1
+    description:
+      SerDes of the 2.5G MAC of the A9. Needed when phy-mode is "sgmii" or
+      "2500base-x".
+
+  phy-names:
+    const: serdes
 
 required:
   - compatible

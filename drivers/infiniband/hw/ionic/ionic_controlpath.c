@@ -2633,35 +2633,33 @@ static void ionic_reset_qp(struct ionic_ibdev *dev, struct ionic_qp *qp)
 	struct ionic_cq *cq;
 	int i;
 
-	local_irq_save(irqflags);
-
 	if (qp->ibqp.send_cq) {
 		cq = to_ionic_vcq_cq(qp->ibqp.send_cq, qp->udma_idx);
-		spin_lock(&cq->lock);
+		spin_lock_irqsave(&cq->lock, irqflags);
 		ionic_clean_cq(cq, qp->qpid);
-		spin_unlock(&cq->lock);
+		spin_unlock_irqrestore(&cq->lock, irqflags);
 	}
 
 	if (qp->ibqp.recv_cq) {
 		cq = to_ionic_vcq_cq(qp->ibqp.recv_cq, qp->udma_idx);
-		spin_lock(&cq->lock);
+		spin_lock_irqsave(&cq->lock, irqflags);
 		ionic_clean_cq(cq, qp->qpid);
-		spin_unlock(&cq->lock);
+		spin_unlock_irqrestore(&cq->lock, irqflags);
 	}
 
 	if (qp->has_sq) {
-		spin_lock(&qp->sq_lock);
+		spin_lock_irqsave(&qp->sq_lock, irqflags);
 		qp->sq_flush = false;
 		qp->sq_flush_rcvd = false;
 		qp->sq_msn_prod = 0;
 		qp->sq_msn_cons = 0;
 		qp->sq.prod = 0;
 		qp->sq.cons = 0;
-		spin_unlock(&qp->sq_lock);
+		spin_unlock_irqrestore(&qp->sq_lock, irqflags);
 	}
 
 	if (!qp->srq) {
-		spin_lock(&qp->rq.lock);
+		spin_lock_irqsave(&qp->rq.lock, irqflags);
 		qp->rq.flush = false;
 		qp->rq.q.prod = 0;
 		qp->rq.q.cons = 0;
@@ -2671,10 +2669,8 @@ static void ionic_reset_qp(struct ionic_ibdev *dev, struct ionic_qp *qp)
 			qp->rq.meta[i].next = IONIC_META_LAST;
 		}
 		qp->rq.meta_head = &qp->rq.meta[0];
-		spin_unlock(&qp->rq.lock);
+		spin_unlock_irqrestore(&qp->rq.lock, irqflags);
 	}
-
-	local_irq_restore(irqflags);
 }
 
 static bool ionic_qp_cur_state_is_ok(enum ib_qp_state q_state,

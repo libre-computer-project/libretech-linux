@@ -65,6 +65,17 @@ static void irqfd_resampler_notify(struct kvm_kernel_irqfd_resampler *resampler)
 		eventfd_signal(irqfd->resamplefd);
 }
 
+static void irqfd_resampler_notify_work(struct irq_work *work)
+{
+	struct kvm_kernel_irqfd_resampler *resampler =
+		container_of(work, struct kvm_kernel_irqfd_resampler, notify_work);
+	int idx;
+
+	idx = srcu_read_lock(&resampler->kvm->irq_srcu);
+	irqfd_resampler_notify(resampler);
+	srcu_read_unlock(&resampler->kvm->irq_srcu, idx);
+}
+
 /*
  * Since resampler irqfds share an IRQ source ID, we de-assert once
  * then notify all of the resampler irqfds using this GSI.  We can't
@@ -84,6 +95,15 @@ irqfd_resampler_ack(struct kvm_irq_ack_notifier *kian)
 	kvm_set_irq(kvm, KVM_IRQFD_RESAMPLE_IRQ_SOURCE_ID,
 		    resampler->notifier.gsi, 0, false);
 
+	/*
+	 * arm64 gets here with interrupts off, right after the guest exits.
+	 * eventfd_signal() takes a spinlock_t, which sleeps on PREEMPT_RT.
+	 */
+	if (IS_ENABLED(CONFIG_PREEMPT_RT) && !preemptible()) {
+		irq_work_queue(&resampler->notify_work);
+		return;
+	}
+
 	idx = srcu_read_lock(&kvm->irq_srcu);
 	irqfd_resampler_notify(resampler);
 	srcu_read_unlock(&kvm->irq_srcu, idx);
@@ -97,6 +117,10 @@ irqfd_resampler_shutdown(struct kvm_kernel_irqfd *irqfd)
 
 	mutex_lock(&kvm->irqfds.resampler_lock);
 
+	/* Let the signal of an earlier ack reach this irqfd's resamplefd */
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		irq_work_sync(&resampler->notify_work);
+
 	list_del_rcu(&irqfd->resampler_link);
 
 	if (list_empty(&resampler->list)) {
@@ -104,8 +128,11 @@ irqfd_resampler_shutdown(struct kvm_kernel_irqfd *irqfd)
 		kvm_unregister_irq_ack_notifier(kvm, &resampler->notifier);
 		/*
 		 * synchronize_srcu_expedited(&kvm->irq_srcu) already called
-		 * in kvm_unregister_irq_ack_notifier().
+		 * in kvm_unregister_irq_ack_notifier(), so nothing queues
+		 * notify_work any more.
 		 */
+		if (IS_ENABLED(CONFIG_PREEMPT_RT))
+			irq_work_sync(&resampler->notify_work);
 		kvm_set_irq(kvm, KVM_IRQFD_RESAMPLE_IRQ_SOURCE_ID,
 			    resampler->notifier.gsi, 0, false);
 		kfree(resampler);
@@ -442,6 +469,7 @@ kvm_irqfd_assign(struct kvm *kvm, struct kvm_irqfd *args)
 			INIT_LIST_HEAD(&resampler->list);
 			resampler->notifier.gsi = irqfd->gsi;
 			resampler->notifier.irq_acked = irqfd_resampler_ack;
+			init_irq_work(&resampler->notify_work, irqfd_resampler_notify_work);
 			INIT_LIST_HEAD(&resampler->link);
 
 			list_add_rcu(&resampler->link, &kvm->irqfds.resampler_list);

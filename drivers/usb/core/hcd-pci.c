@@ -324,11 +324,19 @@ void usb_hcd_pci_remove(struct pci_dev *dev)
 
 	/* Fake an interrupt request in order to give the driver a chance
 	 * to test whether the controller hardware has been removed (e.g.,
-	 * cardbus physical eject).
+	 * cardbus physical eject). The handler takes a spinlock_t, which
+	 * sleeps on PREEMPT_RT. A real one runs in a thread there, with
+	 * interrupts on and softirqs off.
 	 */
-	local_irq_disable();
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		local_bh_disable();
+	else
+		local_irq_disable();
 	usb_hcd_irq(0, hcd);
-	local_irq_enable();
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		local_bh_enable();
+	else
+		local_irq_enable();
 
 	/* Note: dev_set_drvdata must be called while holding the rwsem */
 	if (dev->class == CL_EHCI) {

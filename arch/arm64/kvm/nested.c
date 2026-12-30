@@ -34,6 +34,7 @@ int kvm_init_nested(struct kvm *kvm)
 					      S2_MMU_PER_VM,
 					      GFP_KERNEL_ACCOUNT);
 	kvm->arch.nested_mmus_size = 0;
+	raw_spin_lock_init(&kvm->arch.nested_mmus_lock);
 	atomic_set(&kvm->arch.vncr_tlb_count, 0);
 	spin_lock_init(&kvm->arch.guest_s2_tracking_lock);
 
@@ -112,6 +113,7 @@ int kvm_vcpu_init_nested(struct kvm_vcpu *vcpu)
 			kvm_nested_s2_ptdump_create_debugfs(&tmp[i], i + kvm->arch.nested_mmus_size);
 
 		guard(write_lock)(&kvm->mmu_lock);
+		guard(raw_spinlock)(&kvm->arch.nested_mmus_lock);
 
 		for (i = 0; i < S2_MMU_PER_VCPU; i++) {
 			tmp[i].s2_mmu_idx = i + kvm->arch.nested_mmus_size;
@@ -603,7 +605,8 @@ static u8 pgshift_level_to_ttl(u16 shift, s8 level)
  */
 static u8 get_guest_mapping_ttl(struct kvm_s2_mmu *mmu, u64 addr)
 {
-	size_t tg0_size = vtcr_to_tg0_pgsize(kvm_s2_mmu_to_kvm(mmu), mmu->tlb_vtcr);
+	size_t tg0_size = vtcr_to_tg0_pgsize(kvm_s2_mmu_to_kvm(mmu),
+					    READ_ONCE(mmu->tlb_vtcr));
 	u64 tmp, sz = 0;
 	kvm_pte_t pte;
 	u8 ttl, level;
@@ -701,7 +704,7 @@ unsigned long compute_tlb_inval_range(struct kvm_s2_mmu *mmu, u64 val)
 
 	if (!max_size) {
 		/* Compute the maximum extent of the invalidation */
-		switch (vtcr_to_tg0_pgsize(kvm, mmu->tlb_vtcr)) {
+		switch (vtcr_to_tg0_pgsize(kvm, READ_ONCE(mmu->tlb_vtcr))) {
 		case SZ_4K:
 			max_size = SZ_1G;
 			break;
@@ -751,7 +754,7 @@ void kvm_s2_mmu_iterate_by_vmid(struct kvm *kvm, u16 vmid,
 		if (!kvm_s2_mmu_valid(mmu))
 			continue;
 
-		if (vmid == get_vmid(mmu->tlb_vttbr))
+		if (vmid == get_vmid(READ_ONCE(mmu->tlb_vttbr)))
 			tlbi_callback(mmu, info);
 	}
 
@@ -764,7 +767,7 @@ struct kvm_s2_mmu *lookup_s2_mmu(struct kvm_vcpu *vcpu)
 	bool nested_stage2_enabled;
 	u64 vttbr, vtcr, hcr;
 
-	lockdep_assert_held_write(&kvm->mmu_lock);
+	lockdep_assert_held(&kvm->arch.nested_mmus_lock);
 
 	vttbr = vcpu_read_sys_reg(vcpu, VTTBR_EL2);
 	vtcr = vcpu_read_sys_reg(vcpu, VTCR_EL2);
@@ -813,7 +816,7 @@ static struct kvm_s2_mmu *get_s2_mmu_nested(struct kvm_vcpu *vcpu)
 	struct kvm_s2_mmu *s2_mmu;
 	int i;
 
-	lockdep_assert_held_write(&vcpu->kvm->mmu_lock);
+	lockdep_assert_held(&kvm->arch.nested_mmus_lock);
 
 	s2_mmu = lookup_s2_mmu(vcpu);
 	if (s2_mmu)
@@ -849,9 +852,11 @@ static struct kvm_s2_mmu *get_s2_mmu_nested(struct kvm_vcpu *vcpu)
 	 * if the guest didn't screw that one up, as this is not very
 	 * forgiving...
 	 */
-	s2_mmu->tlb_vttbr = vcpu_read_sys_reg(vcpu, VTTBR_EL2) & ~VTTBR_CNP_BIT;
-	s2_mmu->tlb_vtcr = vcpu_read_sys_reg(vcpu, VTCR_EL2);
-	s2_mmu->nested_stage2_enabled = vcpu_read_sys_reg(vcpu, HCR_EL2) & HCR_EL2_VM;
+	WRITE_ONCE(s2_mmu->tlb_vttbr,
+		   vcpu_read_sys_reg(vcpu, VTTBR_EL2) & ~VTTBR_CNP_BIT);
+	WRITE_ONCE(s2_mmu->tlb_vtcr, vcpu_read_sys_reg(vcpu, VTCR_EL2));
+	WRITE_ONCE(s2_mmu->nested_stage2_enabled,
+		   vcpu_read_sys_reg(vcpu, HCR_EL2) & HCR_EL2_VM);
 
 out:
 	atomic_inc(&s2_mmu->refcnt);
@@ -968,7 +973,7 @@ void kvm_vcpu_load_hw_mmu(struct kvm_vcpu *vcpu)
 			vcpu->arch.hw_mmu = &vcpu->kvm->arch.mmu;
 	} else {
 		if (!vcpu->arch.hw_mmu) {
-			scoped_guard(write_lock, &vcpu->kvm->mmu_lock)
+			scoped_guard(raw_spinlock, &vcpu->kvm->arch.nested_mmus_lock)
 				vcpu->arch.hw_mmu = get_s2_mmu_nested(vcpu);
 		}
 
@@ -1755,8 +1760,9 @@ static void kvm_map_l1_vncr(struct kvm_vcpu *vcpu)
 	struct vncr_tlb *vt = vcpu->arch.vncr_tlb;
 	pgprot_t prot;
 
-	guard(preempt)();
+	/* mmu_lock is a sleeping lock on PREEMPT_RT, so it has to come first */
 	guard(read_lock)(&vcpu->kvm->mmu_lock);
+	guard(preempt)();
 
 	/*
 	 * The request to map VNCR may have raced against some other
@@ -2171,7 +2177,8 @@ void check_nested_vcpu_requests(struct kvm_vcpu *vcpu)
 		write_lock(&vcpu->kvm->mmu_lock);
 		if (mmu->pending_unmap) {
 			kvm_stage2_unmap_range(mmu, 0, kvm_phys_size(mmu), true);
-			mmu->pending_unmap = false;
+			scoped_guard(raw_spinlock, &vcpu->kvm->arch.nested_mmus_lock)
+				mmu->pending_unmap = false;
 		}
 		write_unlock(&vcpu->kvm->mmu_lock);
 	}

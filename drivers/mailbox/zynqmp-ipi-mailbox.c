@@ -20,6 +20,7 @@
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/spinlock.h>
 
 /* IPI agent ID any */
 #define IPI_ID_ANY 0xFFUL
@@ -81,6 +82,8 @@ MODULE_PARM_DESC(tx_poll_period, "Poll period waiting for ack after send.");
  * @resp_buf_size: response buffer size
  * @rx_buf: receive buffer to pass received message to client
  * @chan_type: channel type
+ * @rx_lock: makes @rx_unacked agree with the state in the firmware
+ * @rx_unacked: the client was given a message and has not acked it yet
  */
 struct zynqmp_ipi_mchan {
 	int is_opened;
@@ -90,6 +93,8 @@ struct zynqmp_ipi_mchan {
 	size_t req_buf_size;
 	size_t resp_buf_size;
 	unsigned int chan_type;
+	raw_spinlock_t rx_lock;
+	bool rx_unacked;
 };
 
 struct zynqmp_ipi_mbox;
@@ -163,6 +168,38 @@ static void zynqmp_ipi_fw_call(struct zynqmp_ipi_mbox *ipi_mbox,
 }
 
 /**
+ * zynqmp_ipi_rx_new - Check for a message the client was not given yet
+ *
+ * @ipi_mbox: IPI mailbox
+ *
+ * All mailboxes of an agent share one interrupt, and a client may ack a
+ * message long after its callback. Do not report it again in between.
+ *
+ * Return: true if there is a new message for an open rx channel. Its
+ * notification is then disabled until the ack.
+ */
+static bool zynqmp_ipi_rx_new(struct zynqmp_ipi_mbox *ipi_mbox)
+{
+	struct zynqmp_ipi_mchan *mchan = &ipi_mbox->mchans[IPI_MB_CHNL_RX];
+	struct arm_smccc_res res;
+	int ret;
+
+	guard(raw_spinlock_irqsave)(&mchan->rx_lock);
+
+	if (mchan->rx_unacked)
+		return false;
+
+	zynqmp_ipi_fw_call(ipi_mbox, SMC_IPI_MAILBOX_STATUS_ENQUIRY,
+			   IPI_SMC_ENQUIRY_DIRQ_MASK, &res);
+	ret = (int)(res.a0 & 0xFFFFFFFF);
+	if (ret <= 0 || !(ret & IPI_MB_STATUS_RECV_PENDING) || !mchan->is_opened)
+		return false;
+
+	mchan->rx_unacked = true;
+	return true;
+}
+
+/**
  * zynqmp_ipi_interrupt - Interrupt handler for IPI notification
  *
  * @irq:  Interrupt number
@@ -179,31 +216,23 @@ static irqreturn_t zynqmp_ipi_interrupt(int irq, void *data)
 	struct zynqmp_ipi_mbox *ipi_mbox;
 	struct zynqmp_ipi_mchan *mchan;
 	struct zynqmp_ipi_message *msg;
-	u64 arg0, arg3;
-	struct arm_smccc_res res;
-	int ret, i, status = IRQ_NONE;
+	int i, status = IRQ_NONE;
 
 	(void)irq;
-	arg0 = SMC_IPI_MAILBOX_STATUS_ENQUIRY;
-	arg3 = IPI_SMC_ENQUIRY_DIRQ_MASK;
 	for (i = 0; i < pdata->num_mboxes; i++) {
 		ipi_mbox = &pdata->ipi_mboxes[i];
 		mchan = &ipi_mbox->mchans[IPI_MB_CHNL_RX];
 		chan = &ipi_mbox->mbox.chans[IPI_MB_CHNL_RX];
-		zynqmp_ipi_fw_call(ipi_mbox, arg0, arg3, &res);
-		ret = (int)(res.a0 & 0xFFFFFFFF);
-		if (ret > 0 && ret & IPI_MB_STATUS_RECV_PENDING) {
-			if (mchan->is_opened) {
-				msg = mchan->rx_buf;
-				if (msg) {
-					msg->len = mchan->req_buf_size;
-					memcpy_fromio(msg->data, mchan->req_buf,
-						      msg->len);
-				}
-				mbox_chan_received_data(chan, (void *)msg);
-				status = IRQ_HANDLED;
-			}
+		if (!zynqmp_ipi_rx_new(ipi_mbox))
+			continue;
+
+		msg = mchan->rx_buf;
+		if (msg) {
+			msg->len = mchan->req_buf_size;
+			memcpy_fromio(msg->data, mchan->req_buf, msg->len);
 		}
+		mbox_chan_received_data(chan, (void *)msg);
+		status = IRQ_HANDLED;
 	}
 	return status;
 }
@@ -339,8 +368,11 @@ static int zynqmp_ipi_send_data(struct mbox_chan *chan, void *data)
 		if (msg && msg->len && mchan->resp_buf)
 			memcpy_toio(mchan->resp_buf, msg->data, msg->len);
 		arg0 = SMC_IPI_MAILBOX_ACK;
-		zynqmp_ipi_fw_call(ipi_mbox, arg0, IPI_SMC_ACK_EIRQ_MASK,
-				   &res);
+		scoped_guard(raw_spinlock_irqsave, &mchan->rx_lock) {
+			zynqmp_ipi_fw_call(ipi_mbox, arg0,
+					   IPI_SMC_ACK_EIRQ_MASK, &res);
+			mchan->rx_unacked = false;
+		}
 	}
 	return 0;
 }
@@ -381,10 +413,17 @@ static int zynqmp_ipi_startup(struct mbox_chan *chan)
 
 	/* If it is RX channel, enable the IPI notification interrupt */
 	if (mchan->chan_type == IPI_MB_CHNL_RX) {
+		guard(raw_spinlock_irqsave)(&mchan->rx_lock);
+
+		/* The last client may have left without an ack */
+		mchan->rx_unacked = false;
+		/* A message can be waiting already, so be ready for it first */
+		mchan->is_opened = 1;
 		arg0 = SMC_IPI_MAILBOX_ENABLE_IRQ;
 		zynqmp_ipi_fw_call(ipi_mbox, arg0, 0, &res);
+	} else {
+		mchan->is_opened = 1;
 	}
-	mchan->is_opened = 1;
 
 	return ret;
 }
@@ -557,6 +596,8 @@ static int zynqmp_ipi_mbox_probe(struct zynqmp_ipi_mbox *ipi_mbox,
 	chans[IPI_MB_CHNL_RX].con_priv = &ipi_mbox->mchans[IPI_MB_CHNL_RX];
 	ipi_mbox->mchans[IPI_MB_CHNL_TX].chan_type = IPI_MB_CHNL_TX;
 	ipi_mbox->mchans[IPI_MB_CHNL_RX].chan_type = IPI_MB_CHNL_RX;
+	raw_spin_lock_init(&ipi_mbox->mchans[IPI_MB_CHNL_TX].rx_lock);
+	raw_spin_lock_init(&ipi_mbox->mchans[IPI_MB_CHNL_RX].rx_lock);
 	ret = devm_mbox_controller_register(mdev, mbox);
 	if (ret)
 		dev_err(mdev,

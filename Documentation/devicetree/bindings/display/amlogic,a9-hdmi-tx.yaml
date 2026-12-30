@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/amlogic,a9-hdmi-tx.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic A9 HDMI Transmitter
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description:
+  The HDMI transmitter of the Amlogic A9 SoC takes the picture from an encoder
+  of the VPU, adds the HDMI packets and drives the HDMI PHY. It has its own DDC
+  controller and hot-plug detection. It is not a Synopsys DesignWare controller
+  like the one in the older Meson SoCs.
+
+allOf:
+  - $ref: /schemas/sound/dai-common.yaml#
+
+properties:
+  compatible:
+    const: amlogic,a9-hdmi-tx
+
+  reg:
+    items:
+      - description: Amlogic wrapper (clock gates, resets, interrupts, hot plug)
+      - description: Transmitter core, with byte-wide registers
+
+  reg-names:
+    items:
+      - const: top
+      - const: core
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    items:
+      - description: Register bus clock
+      - description: Transmitter system clock
+      - description: Packet interface clock
+      - description: Fixed 200 MHz clock
+      - description: Audio clock
+      - description: Pixel clock
+      - description: Front end clock
+
+  clock-names:
+    items:
+      - const: apb
+      - const: sys
+      - const: prif
+      - const: 200m
+      - const: aud
+      - const: pixel
+      - const: fe
+
+  resets:
+    items:
+      - description: Register bus reset
+      - description: Transmitter reset
+
+  reset-names:
+    items:
+      - const: apb
+      - const: core
+
+  phys:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 1
+
+  secure-monitor:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The secure monitor, which opens the registers of the transmitter core.
+
+  "#sound-dai-cells":
+    const: 0
+
+  ports:
+    $ref: /schemas/graph.yaml#/properties/ports
+
+    properties:
+      port@0:
+        $ref: /schemas/graph.yaml#/properties/port
+        description: Input, connected to the HDMI port of the VPU
+
+      port@1:
+        $ref: /schemas/graph.yaml#/properties/port
+        description: Output, connected to the HDMI connector
+
+    required:
+      - port@0
+      - port@1
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - clocks
+  - clock-names
+  - resets
+  - reset-names
+  - phys
+  - power-domains
+  - secure-monitor
+  - ports
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/amlogic,a9-peripherals-clkc.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/power/amlogic,a9-pwrc.h>
+
+    hdmi@fe300000 {
+        compatible = "amlogic,a9-hdmi-tx";
+        reg = <0xfe300000 0x10000>, <0xfe310000 0x10000>;
+        reg-names = "top", "core";
+        interrupts = <GIC_SPI 204 IRQ_TYPE_LEVEL_HIGH>;
+        clocks = <&clkc_periphs CLKID_SYS_HDMITX_APB>,
+                 <&clkc_periphs CLKID_HDMITX_SYS>,
+                 <&clkc_periphs CLKID_HDMITX_PRIF>,
+                 <&clkc_periphs CLKID_HDMITX_200M>,
+                 <&clkc_periphs CLKID_HDMITX_AUD>,
+                 <&clkc_periphs CLKID_HDMITX0_PIXEL>,
+                 <&clkc_periphs CLKID_HDMITX0_FE>;
+        clock-names = "apb", "sys", "prif", "200m", "aud", "pixel", "fe";
+        resets = <&reset 17>, <&reset 29>;
+        reset-names = "apb", "core";
+        phys = <&hdmi_phy>;
+        power-domains = <&pwrc PWRC_A9_VPU_HDMI_ID>;
+        secure-monitor = <&sm>;
+        #sound-dai-cells = <0>;
+        pinctrl-0 = <&hdmitx_hpd_pins>, <&hdmitx_ddc_pins>;
+        pinctrl-names = "default";
+
+        ports {
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            port@0 {
+                reg = <0>;
+
+                hdmi_tx_in: endpoint {
+                    remote-endpoint = <&hdmi_tx_out>;
+                };
+            };
+
+            port@1 {
+                reg = <1>;
+
+                hdmi_tx_tmds_out: endpoint {
+                    remote-endpoint = <&hdmi_connector_in>;
+                };
+            };
+        };
+    };

@@ -32,6 +32,7 @@
 #include <linux/clk.h>
 #include <linux/regmap.h>
 #include <linux/mfd/syscon.h>
+#include <linux/mutex.h>
 #include <linux/string_helpers.h>
 
 #include <dt-bindings/pinctrl/rockchip.h>
@@ -317,9 +318,9 @@ static inline const struct rockchip_pin_group *pinctrl_name_to_group(
 					const struct rockchip_pinctrl *info,
 					const char *name)
 {
-	int i;
+	unsigned int i, n = smp_load_acquire(&info->ngroups);
 
-	for (i = 0; i < info->ngroups; i++) {
+	for (i = 0; i < n; i++) {
 		if (!strcmp(info->groups[i].name, name))
 			return &info->groups[i];
 	}
@@ -365,7 +366,7 @@ static int rockchip_get_groups_count(struct pinctrl_dev *pctldev)
 {
 	struct rockchip_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
 
-	return info->ngroups;
+	return smp_load_acquire(&info->ngroups);
 }
 
 static const char *rockchip_get_group_name(struct pinctrl_dev *pctldev,
@@ -382,13 +383,135 @@ static int rockchip_get_group_pins(struct pinctrl_dev *pctldev,
 {
 	struct rockchip_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
 
-	if (selector >= info->ngroups)
+	if (selector >= smp_load_acquire(&info->ngroups))
 		return -EINVAL;
 
 	*pins = info->groups[selector].pins;
 	*npins = info->groups[selector].npins;
 
 	return 0;
+}
+
+#define ROCKCHIP_DYN_GROUPS	64
+#define ROCKCHIP_DYN_FUNCTIONS	32
+
+static int rockchip_pinctrl_parse_groups(struct device_node *np,
+					 struct rockchip_pin_group *grp,
+					 struct rockchip_pinctrl *info,
+					 u32 index);
+
+/*
+ * A DT overlay applied after probe can add a pin group, and the function
+ * node holding it, that the tables built at probe do not have. Add it in a
+ * spare slot. An entry is complete before the count that makes it visible
+ * is published; a function's group-name array is replaced by a larger copy
+ * and the old one is kept, so a lockless reader holding it stays valid.
+ * Names are copied, because the overlay's nodes go when it is removed. The
+ * group then stays in the table, and a group of the same name added later
+ * reuses it.
+ */
+static const struct rockchip_pin_group *
+rockchip_pinctrl_add_group(struct rockchip_pinctrl *info, struct device_node *np)
+{
+	struct device *dev = info->dev;
+	const struct rockchip_pin_group *found;
+	struct rockchip_pmx_func *func = NULL;
+	struct rockchip_pin_group *grp;
+	struct device_node *parent, *pctl;
+	const char **names, *gname, *fname;
+	unsigned int i, ng, nf;
+	bool new_func = false;
+	int ret;
+
+	parent = of_get_parent(np);
+	if (!parent)
+		return ERR_PTR(-EINVAL);
+	pctl = of_get_parent(parent);
+	of_node_put(pctl);
+	/* a function node has no compatible; a GPIO bank node has one */
+	if (pctl != dev->of_node || of_property_present(parent, "compatible")) {
+		of_node_put(parent);
+		return ERR_PTR(-EINVAL);
+	}
+
+	guard(mutex)(&info->dyn_lock);
+
+	found = pinctrl_name_to_group(info, np->name);
+	if (found)
+		goto out;
+
+	ng = info->ngroups;
+	nf = info->nfunctions;
+	for (i = 0; i < nf; i++) {
+		if (!strcmp(info->functions[i].name, parent->name)) {
+			func = &info->functions[i];
+			break;
+		}
+	}
+	if (ng >= info->groups_cap || (!func && nf >= info->functions_cap) ||
+	    (func && func->ngroups == U8_MAX)) {
+		found = ERR_PTR(-ENOSPC);
+		goto out;
+	}
+
+	gname = devm_kstrdup_const(dev, np->name, GFP_KERNEL);
+	if (!gname) {
+		found = ERR_PTR(-ENOMEM);
+		goto out;
+	}
+
+	grp = &info->groups[ng];
+	ret = rockchip_pinctrl_parse_groups(np, grp, info, ng);
+	if (ret) {
+		found = ERR_PTR(ret);
+		goto out;
+	}
+	grp->name = gname;
+
+	if (!func) {
+		fname = devm_kstrdup_const(dev, parent->name, GFP_KERNEL);
+		if (!fname) {
+			found = ERR_PTR(-ENOMEM);
+			goto out;
+		}
+		func = &info->functions[nf];
+		func->name = fname;
+		func->groups = NULL;
+		func->ngroups = 0;
+		func->groups_cap = 0;
+		new_func = true;
+	}
+
+	if (func->ngroups == func->groups_cap) {
+		unsigned int cap = min_t(unsigned int, U8_MAX,
+					 max(2U * func->groups_cap, 4U));
+
+		names = devm_kcalloc(dev, cap, sizeof(*names), GFP_KERNEL);
+		if (!names) {
+			found = ERR_PTR(-ENOMEM);
+			goto out;
+		}
+		if (func->ngroups)
+			memcpy(names, func->groups,
+			       func->ngroups * sizeof(*names));
+		names[func->ngroups] = gname;
+		func->groups_cap = cap;
+		smp_store_release(&func->groups, names);
+	} else {
+		func->groups[func->ngroups] = gname;
+	}
+
+	smp_store_release(&info->ngroups, ng + 1);
+	smp_store_release(&func->ngroups, func->ngroups + 1);
+	if (new_func)
+		smp_store_release(&info->nfunctions, nf + 1);
+
+	dev_info(dev, "added pin group %s (function %s) after probe\n",
+		 gname, func->name);
+	found = grp;
+out:
+	of_node_put(parent);
+	return found;
 }
 
 static int rockchip_dt_node_to_map(struct pinctrl_dev *pctldev,
@@ -409,8 +532,12 @@ static int rockchip_dt_node_to_map(struct pinctrl_dev *pctldev,
 	 */
 	grp = pinctrl_name_to_group(info, np->name);
 	if (!grp) {
-		dev_err(dev, "unable to find group for node %pOFn\n", np);
-		return -EINVAL;
+		grp = rockchip_pinctrl_add_group(info, np);
+		if (IS_ERR(grp)) {
+			dev_err(dev, "unable to find group for node %pOFn: %pe\n",
+				np, grp);
+			return PTR_ERR(grp);
+		}
 	}
 
 	map_num += grp->npins;
@@ -1161,6 +1288,8 @@ static const struct rockchip_mux_route_data rk3328_mux_route_data[] = {
 	RK_MUXROUTE_SAME(1, RK_PB6, 2, 0x50, BIT(16 + 10) | BIT(10)), /* gmac-m1-optimized_rxd3 */
 	RK_MUXROUTE_SAME(2, RK_PC3, 2, 0x50, BIT(16 + 3)), /* pdm_sdi0m0 */
 	RK_MUXROUTE_SAME(1, RK_PC7, 3, 0x50, BIT(16 + 3) | BIT(3)), /* pdm_sdi0m1 */
+	RK_MUXROUTE_SAME(2, RK_PB2, 1, 0x50, BIT(16 + 4) | BIT(16 + 5)), /* spi_rxdm0 */
+	RK_MUXROUTE_SAME(3, RK_PD0, 2, 0x50, BIT(16 + 4) | BIT(16 + 5) | BIT(4)), /* spi_rxdm1 */
 	RK_MUXROUTE_SAME(3, RK_PA2, 4, 0x50, BIT(16 + 4) | BIT(16 + 5) | BIT(5)), /* spi_rxdm2 */
 	RK_MUXROUTE_SAME(1, RK_PD0, 1, 0x50, BIT(16 + 6)), /* i2s2_sdim0 */
 	RK_MUXROUTE_SAME(3, RK_PA2, 6, 0x50, BIT(16 + 6) | BIT(6)), /* i2s2_sdim1 */
@@ -3843,6 +3972,118 @@ static int rk3328_calc_schmitt_reg_and_bit(struct rockchip_pin_bank *bank,
 	return 0;
 }
 
+#define RK3328_SLEW_RATE_PINS_PER_REG		16
+#define RK3328_SLEW_RATE_BANK_STRIDE		8
+#define RK3328_SLEW_RATE_GRF_OFFSET		0x300
+
+static int rk3328_calc_slew_rate_reg_and_bit(struct rockchip_pin_bank *bank,
+					     int pin_num,
+					     struct regmap **regmap,
+					     int *reg, u8 *bit)
+{
+	struct rockchip_pinctrl *info = bank->drvdata;
+
+	*regmap = info->regmap_base;
+	*reg = RK3328_SLEW_RATE_GRF_OFFSET;
+
+	*reg += bank->bank_num * RK3328_SLEW_RATE_BANK_STRIDE;
+	*reg += ((pin_num / RK3328_SLEW_RATE_PINS_PER_REG) * 4);
+	*bit = pin_num % RK3328_SLEW_RATE_PINS_PER_REG;
+
+	return 0;
+}
+
+#define RK3399_SLEW_RATE_GRF_OFFSET		0xe080
+#define RK3399_SCHMITT_PMUGRF_GPIO0_OFFSET	0x0120
+#define RK3399_SCHMITT_PMUGRF_GPIO1_OFFSET	0x0130
+#define RK3399_SCHMITT_GRF_OFFSET		0xe0c0
+
+static int rk3399_calc_slew_rate_reg_and_bit(struct rockchip_pin_bank *bank,
+					     int pin_num,
+					     struct regmap **regmap,
+					     int *reg, u8 *bit)
+{
+	struct rockchip_pinctrl *info = bank->drvdata;
+
+	/* GPIO0, GPIO1, and GPIO3A/B/C have no slew-rate register in TRM */
+	if (bank->bank_num < 2 || (bank->bank_num == 3 && pin_num < 24))
+		return -ENOTSUPP;
+
+	*regmap = info->regmap_base;
+	*reg = RK3399_SLEW_RATE_GRF_OFFSET + (bank->bank_num - 2) * 0x10;
+	*reg += (pin_num / 8) * 4;
+	*bit = pin_num % 8;
+
+	return 0;
+}
+
+static int rk3399_calc_schmitt_reg_and_bit(struct rockchip_pin_bank *bank,
+					   int pin_num,
+					   struct regmap **regmap,
+					   int *reg, u8 *bit)
+{
+	struct rockchip_pinctrl *info = bank->drvdata;
+
+	if (bank->bank_num == 0) {
+		if (pin_num >= 16)
+			return -ENOTSUPP;
+		*regmap = info->regmap_pmu;
+		*reg = RK3399_SCHMITT_PMUGRF_GPIO0_OFFSET + (pin_num / 8) * 4;
+		*bit = (pin_num % 8) * 2;
+	} else if (bank->bank_num == 1) {
+		*regmap = info->regmap_pmu;
+		*reg = RK3399_SCHMITT_PMUGRF_GPIO1_OFFSET + (pin_num / 8) * 4;
+		*bit = (pin_num % 8) * 2;
+	} else {
+		*regmap = info->regmap_base;
+		*reg = RK3399_SCHMITT_GRF_OFFSET + (bank->bank_num - 2) * 0x10;
+		*reg += (pin_num / 8) * 4;
+		*bit = pin_num % 8;
+	}
+
+	return 0;
+}
+
+static int rockchip_get_slew_rate(struct rockchip_pin_bank *bank, int pin_num)
+{
+	struct rockchip_pinctrl *info = bank->drvdata;
+	struct rockchip_pin_ctrl *ctrl = info->ctrl;
+	struct regmap *regmap;
+	int reg, ret;
+	u8 bit;
+	u32 data;
+
+	ret = ctrl->slew_rate_calc_reg(bank, pin_num, &regmap, &reg, &bit);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(regmap, reg, &data);
+	if (ret)
+		return ret;
+
+	return (data >> bit) & 0x1;
+}
+
+static int rockchip_set_slew_rate(struct rockchip_pin_bank *bank,
+				  int pin_num, int rate)
+{
+	struct rockchip_pinctrl *info = bank->drvdata;
+	struct rockchip_pin_ctrl *ctrl = info->ctrl;
+	struct regmap *regmap;
+	int reg, ret;
+	u8 bit;
+	u32 data, rmask;
+
+	ret = ctrl->slew_rate_calc_reg(bank, pin_num, &regmap, &reg, &bit);
+	if (ret)
+		return ret;
+
+	data = BIT(bit + 16) | ((rate ? 1 : 0) << bit);
+	rmask = BIT(bit + 16) | BIT(bit);
+
+	return regmap_update_bits(regmap, reg, rmask, data);
+}
+
 #define RK3568_SCHMITT_BITS_PER_PIN		2
 #define RK3568_SCHMITT_PINS_PER_REG		8
 #define RK3568_SCHMITT_BANK_STRIDE		0x10
@@ -3907,6 +4148,9 @@ static int rockchip_get_schmitt(struct rockchip_pin_bank *bank, int pin_num)
 		if ((bank->bank_num == 0 && pin_num == 24) ||  bank->bank_num == 4)
 			return data & 0x3;
 
+	if (ctrl->type == RK3399 && bank->bank_num < 2)
+		return (data & 0x3) ? 1 : 0;
+
 	return data & 0x1;
 }
 
@@ -3956,6 +4200,12 @@ static int rockchip_set_schmitt(struct rockchip_pin_bank *bank,
 		data |= ((enable ? 0x3 : 0) << bit);
 	}
 
+	if (ctrl->type == RK3399 && bank->bank_num < 2) {
+		data = 0x3 << (bit + 16);
+		rmask = data | (data >> 16);
+		data |= ((enable ? 0x1 : 0) << bit);
+	}
+
 	return regmap_update_bits(regmap, reg, rmask, data);
 }
 
@@ -3967,7 +4217,7 @@ static int rockchip_pmx_get_funcs_count(struct pinctrl_dev *pctldev)
 {
 	struct rockchip_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
 
-	return info->nfunctions;
+	return smp_load_acquire(&info->nfunctions);
 }
 
 static const char *rockchip_pmx_get_func_name(struct pinctrl_dev *pctldev,
@@ -3983,9 +4233,11 @@ static int rockchip_pmx_get_groups(struct pinctrl_dev *pctldev,
 				unsigned * const num_groups)
 {
 	struct rockchip_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
+	struct rockchip_pmx_func *func = &info->functions[selector];
 
-	*groups = info->functions[selector].groups;
-	*num_groups = info->functions[selector].ngroups;
+	/* count first: a runtime add publishes the array, then the count */
+	*num_groups = smp_load_acquire(&func->ngroups);
+	*groups = smp_load_acquire(&func->groups);
 
 	return 0;
 }
@@ -4195,6 +4447,15 @@ static int rockchip_pinconf_set(struct pinctrl_dev *pctldev, unsigned int pin,
 			if (rc < 0)
 				return rc;
 			break;
+		case PIN_CONFIG_SLEW_RATE:
+			if (!info->ctrl->slew_rate_calc_reg)
+				return -ENOTSUPP;
+
+			rc = rockchip_set_slew_rate(bank,
+						    pin - bank->pin_base, arg);
+			if (rc < 0)
+				return rc;
+			break;
 		default:
 			return -ENOTSUPP;
 			break;
@@ -4266,6 +4527,16 @@ static int rockchip_pinconf_get(struct pinctrl_dev *pctldev, unsigned int pin,
 			return -ENOTSUPP;
 
 		rc = rockchip_get_schmitt(bank, pin - bank->pin_base);
+		if (rc < 0)
+			return rc;
+
+		arg = rc;
+		break;
+	case PIN_CONFIG_SLEW_RATE:
+		if (!info->ctrl->slew_rate_calc_reg)
+			return -ENOTSUPP;
+
+		rc = rockchip_get_slew_rate(bank, pin - bank->pin_base);
 		if (rc < 0)
 			return rc;
 
@@ -4389,6 +4660,7 @@ static int rockchip_pinctrl_parse_functions(struct device_node *np,
 	/* Initialise function */
 	func->name = np->name;
 	func->ngroups = of_get_child_count(np);
+	func->groups_cap = func->ngroups;
 	if (func->ngroups <= 0)
 		return 0;
 
@@ -4420,12 +4692,20 @@ static int rockchip_pinctrl_parse_dt(struct platform_device *pdev,
 	dev_dbg(dev, "nfunctions = %d\n", info->nfunctions);
 	dev_dbg(dev, "ngroups = %d\n", info->ngroups);
 
+	ret = devm_mutex_init(dev, &info->dyn_lock);
+	if (ret)
+		return ret;
+
+	/* spare slots for groups an overlay adds after probe */
+	info->functions_cap = info->nfunctions + ROCKCHIP_DYN_FUNCTIONS;
+	info->groups_cap = info->ngroups + ROCKCHIP_DYN_GROUPS;
+
 	info->functions = devm_kzalloc_objs(dev, *info->functions,
-					    info->nfunctions);
+					    info->functions_cap);
 	if (!info->functions)
 		return -ENOMEM;
 
-	info->groups = devm_kzalloc_objs(dev, *info->groups, info->ngroups);
+	info->groups = devm_kzalloc_objs(dev, *info->groups, info->groups_cap);
 	if (!info->groups)
 		return -ENOMEM;
 
@@ -5339,6 +5619,7 @@ static struct rockchip_pin_ctrl rk3328_pin_ctrl = {
 		.pull_calc_reg		= rk3228_calc_pull_reg_and_bit,
 		.drv_calc_reg		= rk3228_calc_drv_reg_and_bit,
 		.schmitt_calc_reg	= rk3328_calc_schmitt_reg_and_bit,
+		.slew_rate_calc_reg	= rk3328_calc_slew_rate_reg_and_bit,
 };
 
 static struct rockchip_pin_bank rk3368_pin_banks[] = {
@@ -5429,6 +5710,8 @@ static struct rockchip_pin_ctrl rk3399_pin_ctrl = {
 		.niomux_routes		= ARRAY_SIZE(rk3399_mux_route_data),
 		.pull_calc_reg		= rk3399_calc_pull_reg_and_bit,
 		.drv_calc_reg		= rk3399_calc_drv_reg_and_bit,
+		.slew_rate_calc_reg	= rk3399_calc_slew_rate_reg_and_bit,
+		.schmitt_calc_reg	= rk3399_calc_schmitt_reg_and_bit,
 };
 
 static struct rockchip_pin_bank rk3506_pin_banks[] = {

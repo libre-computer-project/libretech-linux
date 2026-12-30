@@ -17,7 +17,12 @@ allOf:
 properties:
   compatible:
     items:
-      - const: rockchip,rk3399-cdn-dp
+      - enum:
+          - rockchip,rk3399-cdn-dp
+          # Libre Computer: the same controller with Type-C DP alt mode
+          # through the Type-C API (a usb-c-connector graph, no extcon), so
+          # that a driver needing an extcon does not match it
+          - libretech,rk3399-cdn-dp
 
   reg:
     maxItems: 1

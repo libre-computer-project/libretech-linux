@@ -1429,9 +1429,13 @@ static u64 __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 	/*
 	 * We've trapped, so everything is live on the CPU. As we will
 	 * be switching contexts behind everybody's back, disable
-	 * interrupts while holding the mmu lock.
+	 * interrupts while holding the mmu lock. Do that explicitly:
+	 * on PREEMPT_RT write_lock_irqsave() leaves them enabled.
 	 */
-	guard(write_lock_irqsave)(&vcpu->kvm->mmu_lock);
+	guard(write_lock)(&vcpu->kvm->mmu_lock);
+	guard(irqsave)();
+	/* Keeps the MMU found below assigned to this context until we are done */
+	guard(raw_spinlock)(&vcpu->kvm->arch.nested_mmus_lock);
 
 	/*
 	 * If HCR_EL2.{E2H,TGE} == {1,1}, the MMU context is already
@@ -1588,11 +1592,14 @@ int __kvm_at_s1e2(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 
 	/*
 	 * We've trapped, so everything is live on the CPU. As we will be
-	 * switching context behind everybody's back, disable interrupts...
+	 * switching context behind everybody's back, disable interrupts,
+	 * which write_lock_irqsave() does not do on PREEMPT_RT.
 	 */
-	scoped_guard(write_lock_irqsave, &vcpu->kvm->mmu_lock) {
+	scoped_guard(write_lock, &vcpu->kvm->mmu_lock) {
 		u64 val, hcr, orig_tcr2;
 		bool fail;
+
+		guard(irqsave)();
 
 		val = hcr = read_sysreg(hcr_el2);
 		val &= ~HCR_EL2_TGE;

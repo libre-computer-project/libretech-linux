@@ -9,11 +9,35 @@
 #include <drm/drm_bridge.h>
 #include <drm/drm_bridge_connector.h>
 #include <drm/drm_crtc.h>
+#include <drm/drm_print.h>
 
 #include "msm_drv.h"
 #include "msm_kms.h"
 #include "dp_audio.h"
 #include "dp_drm.h"
+
+/*
+ * Refuse to enable an external link that failed to train (see
+ * msm_dp_display_prepare_link()): otherwise every retry of the same mode
+ * re-enables the DPU interface with no pixel clock and times out in
+ * commit-done. Disabling commits still pass. The flag clears on the next
+ * HPD event.
+ */
+static int msm_dp_bridge_atomic_check(struct drm_bridge *bridge,
+				      struct drm_bridge_state *bridge_state,
+				      struct drm_crtc_state *crtc_state,
+				      struct drm_connector_state *conn_state)
+{
+	struct msm_dp *dp = to_dp_bridge(bridge)->msm_dp_display;
+
+	if ((bridge->ops & DRM_BRIDGE_OP_HPD) && dp->link_train_failed &&
+	    crtc_state->active) {
+		drm_dbg_dp(dp->drm_dev, "link failed to train, refusing enable\n");
+		return -ENOTCONN;
+	}
+
+	return 0;
+}
 
 /**
  * msm_dp_bridge_get_modes - callback to add drm modes via drm_mode_probed_add()
@@ -95,10 +119,22 @@ static enum drm_mode_status msm_dp_bridge_mode_valid(struct drm_bridge *drm_brid
 	return msm_dp_display_mode_valid(dp, info, mode);
 }
 
+static int msm_dp_audio_startup(struct drm_bridge *bridge,
+				struct drm_connector *connector)
+{
+	struct msm_dp *msm_dp_display = to_dp_bridge(bridge)->msm_dp_display;
+
+	if (!msm_dp_display->power_on)
+		return -ENOTSUPP;
+
+	return 0;
+}
+
 static const struct drm_bridge_funcs msm_dp_bridge_ops = {
 	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
 	.atomic_destroy_state   = drm_atomic_helper_bridge_destroy_state,
 	.atomic_create_state           = drm_atomic_helper_bridge_create_state,
+	.atomic_check           = msm_dp_bridge_atomic_check,
 	.atomic_pre_enable      = msm_dp_bridge_atomic_pre_enable,
 	.atomic_enable          = msm_dp_bridge_atomic_enable,
 	.atomic_disable         = msm_dp_bridge_atomic_disable,
@@ -111,6 +147,7 @@ static const struct drm_bridge_funcs msm_dp_bridge_ops = {
 	.hpd_notify   = msm_dp_bridge_hpd_notify,
 	.debugfs_init = msm_dp_bridge_debugfs_init,
 
+	.dp_audio_startup = msm_dp_audio_startup,
 	.dp_audio_prepare = msm_dp_audio_prepare,
 	.dp_audio_shutdown = msm_dp_audio_shutdown,
 };

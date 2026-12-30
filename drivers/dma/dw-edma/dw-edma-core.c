@@ -953,7 +953,7 @@ static inline irqreturn_t dw_edma_interrupt_emulated(void *data)
 		 * cannot reliably detect such events by status registers alone, so
 		 * always perform the core-specific deassert sequence.
 		 */
-		generic_handle_irq(db_irq);
+		generic_handle_irq_safe(db_irq);
 		return IRQ_HANDLED;
 	}
 	return IRQ_NONE;

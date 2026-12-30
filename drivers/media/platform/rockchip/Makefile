@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
+obj-y += iep/
+obj-y += iep2/
 obj-y += rga/
 obj-y += rkcif/
 obj-y += rkisp1/
+obj-y += rkjpegd/
 obj-y += rkvdec/
+obj-y += rkisp2/
+obj-y += rkvenc/

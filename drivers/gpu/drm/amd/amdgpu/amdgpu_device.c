@@ -35,6 +35,7 @@
 #include <linux/iommu.h>
 #include <linux/pci.h>
 #include <linux/pci-p2pdma.h>
+#include <linux/dmi.h>
 #include <linux/apple-gmux.h>
 #include <linux/nospec.h>
 
@@ -612,6 +613,26 @@ int amdgpu_device_supports_baco(struct amdgpu_device *adev)
 	return amdgpu_asic_supports_baco(adev);
 }
 
+/*
+ * BLOCKED-EXTERNAL (closed PSP/SMU BACO firmware): on Gigabyte TRX50 AI TOP
+ * boards, Navi48 (Radeon AI PRO R9700, GC 12.0.1) fails to
+ * exit BACO on runtime-PM resume or BACO reset -- the GPU drops off the PCIe
+ * bus ("device lost from bus", "Failed to exit BACO state", config reads
+ * 0xffffffff) until a power cycle. Scope the quirk to TRX50 AI TOP via DMI
+ * (mirroring xe_pm.c's BMG D3cold deny-list) rather than disabling runpm and
+ * BACO on every GC 12.0.1 system.
+ */
+bool amdgpu_device_navi48_baco_broken(struct amdgpu_device *adev)
+{
+	const char *product_name;
+
+	if (amdgpu_ip_version(adev, GC_HWIP, 0) != IP_VERSION(12, 0, 1))
+		return false;
+
+	product_name = dmi_get_system_info(DMI_PRODUCT_NAME);
+	return product_name && strstr(product_name, "TRX50 AI TOP");
+}
+
 void amdgpu_device_detect_runtime_pm_mode(struct amdgpu_device *adev)
 {
 	int bamaco_support;
@@ -620,6 +641,12 @@ void amdgpu_device_detect_runtime_pm_mode(struct amdgpu_device *adev)
 	if (amdgpu_device_is_removable(adev)) {
 		dev_info(adev->dev,
 			 "Runtime PM disabled for externally attached device\n");
+		return;
+	}
+
+	if (amdgpu_device_navi48_baco_broken(adev)) {
+		dev_info(adev->dev,
+			 "Navi48: runtime PM disabled (BACO resume unreliable on TRX50 AI TOP)\n");
 		return;
 	}
 
@@ -3344,6 +3371,34 @@ static int amdgpu_device_ip_reinit_late_sriov(struct amdgpu_device *adev)
 }
 
 /**
+ * amdgpu_device_ip_reset_abort - unwind IP state after a failed GPU reset
+ *
+ * @adev: amdgpu_device pointer
+ *
+ * A GPU reset suspends IP blocks in amdgpu_device_pre_asic_reset() and resumes
+ * them once the ASIC is back.  If the reset fails, the resume half never runs
+ * and any state an IP block parked across the reset window - a lock held from
+ * its suspend callback, most notably DM's dc_lock - is leaked, wedging every
+ * later reset attempt.  Give each IP block a chance to unwind that state.
+ *
+ * This runs on a GPU that just failed to reset, so callbacks must only touch
+ * software state.
+ */
+static void amdgpu_device_ip_reset_abort(struct amdgpu_device *adev)
+{
+	int i;
+
+	for (i = adev->num_ip_blocks - 1; i >= 0; i--) {
+		if (!adev->ip_blocks[i].status.valid)
+			continue;
+		if (!adev->ip_blocks[i].version->funcs->reset_abort)
+			continue;
+
+		adev->ip_blocks[i].version->funcs->reset_abort(&adev->ip_blocks[i]);
+	}
+}
+
+/**
  * amdgpu_device_ip_resume_phase1 - run resume for hardware IPs
  *
  * @adev: amdgpu_device pointer
@@ -3841,6 +3896,7 @@ int amdgpu_device_init(struct amdgpu_device *adev,
 	 */
 	mutex_init(&adev->firmware.mutex);
 	mutex_init(&adev->pm.mutex);
+	mutex_init(&adev->pm.p2p_lock);
 	mutex_init(&adev->gfx.gpu_clock_mutex);
 	mutex_init(&adev->srbm_mutex);
 	mutex_init(&adev->gfx.pipe_reserve_mutex);
@@ -4904,7 +4960,16 @@ static int amdgpu_device_reset_sriov(struct amdgpu_device *adev,
 	/* need to be called during full access so we can't do it later like
 	 * bare-metal does.
 	 */
-	amdgpu_amdkfd_post_reset(adev);
+	/*
+	 * hw_reset_done=false: reaching here does imply the VF reinit succeeded
+	 * (every step above early-returns on error, including the IB ring
+	 * tests), but MES-hang containment and its module pin have only been
+	 * characterised on bare metal. Passing false keeps SRIOV behaviour
+	 * exactly as it is today -- recovery there stays a reboot -- rather than
+	 * extending an opt-in built for one bare-metal ASIC to virtual
+	 * functions on no evidence.
+	 */
+	amdgpu_amdkfd_post_reset(adev, false);
 	amdgpu_virt_release_full_gpu(adev, true);
 
 	/* Aldebaran and gfx_11_0_3 support ras in SRIOV, so need resume ras during reset */
@@ -5502,7 +5567,6 @@ static inline void amdgpu_device_stop_pending_resets(struct amdgpu_device *adev)
 
 	if (con && adev->ras_enabled)
 		cancel_work(&con->recovery_work);
-
 }
 
 static int amdgpu_device_health_check(struct list_head *device_list_handle)
@@ -5742,16 +5806,24 @@ static int amdgpu_device_sched_resume(struct list_head *device_list,
 	return r;
 }
 
+/*
+ * @hw_reset_done: a real HW ASIC reset was performed on this device list AND it
+ * succeeded. False means the hardware was NOT reset -- either it was skipped
+ * (guilty job already signalled) or this is a path that cannot vouch for it.
+ * KFD uses this to decide whether it may drop an MES-hang containment halt;
+ * see kfd_dqm_rearm_contained_mes(). Do not pass true speculatively.
+ */
 static void amdgpu_device_gpu_resume(struct amdgpu_device *adev,
 			      struct list_head *device_list,
-			      bool   need_emergency_restart)
+			      bool   need_emergency_restart,
+			      bool   hw_reset_done)
 {
 	struct amdgpu_device *tmp_adev = NULL;
 
 	list_for_each_entry(tmp_adev, device_list, reset_list) {
 		/* unlock kfd: SRIOV would do it separately */
 		if (!need_emergency_restart && !amdgpu_sriov_vf(tmp_adev))
-			amdgpu_amdkfd_post_reset(tmp_adev);
+			amdgpu_amdkfd_post_reset(tmp_adev, hw_reset_done);
 
 		/* kfd_post_reset will do nothing if kfd device is not initialized,
 		 * need to bring up kfd here if it's not be initialized before
@@ -5786,11 +5858,13 @@ int amdgpu_device_gpu_recover(struct amdgpu_device *adev,
 			      struct amdgpu_job *job,
 			      struct amdgpu_reset_context *reset_context)
 {
+	struct amdgpu_device *tmp_adev;
 	struct list_head device_list;
 	bool job_signaled = false;
 	struct amdgpu_hive_info *hive = NULL;
 	int r = 0;
 	bool need_emergency_restart = false;
+	bool hw_reset_done = false;
 	/* save the pasid here as the job may be freed before the end of the reset */
 	int pasid = job ? job->pasid : -EINVAL;
 
@@ -5860,7 +5934,8 @@ int amdgpu_device_gpu_recover(struct amdgpu_device *adev,
 	amdgpu_device_halt_activities(adev, job, reset_context, &device_list,
 				      hive, need_emergency_restart);
 	if (need_emergency_restart) {
-		amdgpu_device_gpu_resume(adev, &device_list, need_emergency_restart);
+		amdgpu_device_gpu_resume(adev, &device_list, need_emergency_restart,
+					 false);
 		goto reset_unlock;
 	}
 	/*
@@ -5877,12 +5952,39 @@ int amdgpu_device_gpu_recover(struct amdgpu_device *adev,
 
 	r = amdgpu_device_asic_reset(adev, &device_list, reset_context);
 	if (r)
-		goto reset_unlock;
+		goto reset_abort;
+	/*
+	 * The only place that may claim the hardware was really reset: the ASIC
+	 * reset ran and reported success. Deliberately NOT set on the
+	 * post_resume path above -- a guilty job that had already signalled
+	 * means no reset was performed at all, so MES is in whatever state it
+	 * was in, and KFD must not drop an MES-hang containment halt.
+	 *
+	 * amdgpu_device_asic_reset() can return 0 with a device's own failure
+	 * left in asic_reset_res, which amdgpu_device_sched_resume() reports
+	 * and clears.  That now runs after amdgpu_device_gpu_resume(), so a
+	 * device with a recorded failure must not be vouched for here.
+	 */
+	hw_reset_done = true;
+	list_for_each_entry(tmp_adev, &device_list, reset_list)
+		if (tmp_adev->asic_reset_res)
+			hw_reset_done = false;
 post_resume:
-	amdgpu_device_gpu_resume(adev, &device_list, need_emergency_restart);
+	amdgpu_device_gpu_resume(adev, &device_list, need_emergency_restart,
+				 hw_reset_done);
 	r = amdgpu_device_sched_resume(&device_list, reset_context, job_signaled);
 	if (r)
-		goto reset_unlock;
+		goto reset_abort;
+	goto reset_unlock;
+reset_abort:
+	/*
+	 * The reset failed, so the IP blocks suspended on the way in are never
+	 * going to be resumed.  Let them unwind whatever they parked across the
+	 * reset window before we drop the reset lock, or the next recovery
+	 * attempt deadlocks against it.
+	 */
+	list_for_each_entry(tmp_adev, &device_list, reset_list)
+		amdgpu_device_ip_reset_abort(tmp_adev);
 reset_unlock:
 	amdgpu_device_recovery_put_reset_lock(adev, &device_list);
 	amdgpu_ras_post_reset(adev, &device_list);
@@ -6438,6 +6540,8 @@ out:
 		dev_info(adev->dev, "PCIe error recovery succeeded\n");
 	} else {
 		dev_err(adev->dev, "PCIe error recovery failed, err:%d\n", r);
+		list_for_each_entry(tmp_adev, &device_list, reset_list)
+			amdgpu_device_ip_reset_abort(tmp_adev);
 		if (hive) {
 			list_for_each_entry(tmp_adev, &device_list, reset_list)
 				amdgpu_device_unset_mp1_state(tmp_adev);
@@ -6493,7 +6597,15 @@ void amdgpu_pci_resume(struct pci_dev *pdev)
 		list_add_tail(&adev->reset_list, &device_list);
 	}
 	amdgpu_device_sched_resume(&device_list, NULL, NULL);
-	amdgpu_device_gpu_resume(adev, &device_list, false);
+	/*
+	 * hw_reset_done=false: the slot reset happened in amdgpu_pci_slot_reset()
+	 * and its result is not checked here (this function ignores
+	 * amdgpu_device_sched_resume()'s return value entirely), so this path
+	 * cannot vouch for the hardware. PCIe error recovery therefore does not
+	 * re-arm KFD after an MES-hang containment; that stays a reboot, or a
+	 * deliberate amdgpu_gpu_recover.
+	 */
+	amdgpu_device_gpu_resume(adev, &device_list, false, false);
 	amdgpu_device_recovery_put_reset_lock(adev, &device_list);
 	adev->pcie_reset_ctx.reset_prepared = false;
 

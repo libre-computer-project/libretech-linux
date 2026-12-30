@@ -7,18 +7,21 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
-#include <linux/clk-provider.h>
 #include <linux/device.h>
 #include <linux/ethtool.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/ioport.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_net.h>
 #include <linux/mfd/syscon.h>
+#include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/stmmac.h>
 
+#include "stmmac.h"
+#include "dwmac_dma.h"
 #include "stmmac_platform.h"
 
 #define PRG_ETH0			0x0
@@ -36,11 +39,10 @@
  */
 #define PRG_ETH0_TXDLY_MASK		GENMASK(6, 5)
 
-/* divider for the result of m250_sel */
-#define PRG_ETH0_CLK_M250_DIV_SHIFT	7
-#define PRG_ETH0_CLK_M250_DIV_WIDTH	3
+/* divider for the result of m250_sel, 2 to 7 */
+#define PRG_ETH0_CLK_M250_DIV_MASK	GENMASK(9, 7)
 
-#define PRG_ETH0_RGMII_TX_CLK_EN	10
+#define PRG_ETH0_RGMII_TX_CLK_EN	BIT(10)
 
 #define PRG_ETH0_INVERTED_RMII_CLK	BIT(11)
 #define PRG_ETH0_TX_AND_PHY_REF_CLK	BIT(12)
@@ -89,123 +91,24 @@ struct meson8b_dwmac {
 
 	const struct meson8b_dwmac_data	*data;
 	phy_interface_t			phy_mode;
-	struct clk			*rgmii_tx_clk;
+	u32				tx_clk_div;
 	u32				tx_delay_ns;
 	u32				rx_delay_ps;
 	struct clk			*timing_adj_clk;
-};
-
-struct meson8b_dwmac_clk_configs {
-	struct clk_mux		m250_mux;
-	struct clk_divider	m250_div;
-	struct clk_fixed_factor	fixed_div2;
-	struct clk_gate		rgmii_tx_en;
+	bool				timing_adj_on;
+	struct phy			*serdes_phy;
 };
 
 static void meson8b_dwmac_mask_bits(struct meson8b_dwmac *dwmac, u32 reg,
 				    u32 mask, u32 value)
 {
-	u32 data;
+	u32 old, data;
 
-	data = readl(dwmac->regs + reg);
-	data &= ~mask;
-	data |= (value & mask);
+	old = readl(dwmac->regs + reg);
+	data = (old & ~mask) | (value & mask);
 
-	writel(data, dwmac->regs + reg);
-}
-
-static struct clk *meson8b_dwmac_register_clk(struct meson8b_dwmac *dwmac,
-					      const char *name_suffix,
-					      const struct clk_parent_data *parents,
-					      int num_parents,
-					      const struct clk_ops *ops,
-					      struct clk_hw *hw)
-{
-	struct clk_init_data init = { };
-	char clk_name[32];
-
-	snprintf(clk_name, sizeof(clk_name), "%s#%s", dev_name(dwmac->dev),
-		 name_suffix);
-
-	init.name = clk_name;
-	init.ops = ops;
-	init.flags = CLK_SET_RATE_PARENT;
-	init.parent_data = parents;
-	init.num_parents = num_parents;
-
-	hw->init = &init;
-
-	return devm_clk_register(dwmac->dev, hw);
-}
-
-static int meson8b_init_rgmii_tx_clk(struct meson8b_dwmac *dwmac)
-{
-	struct clk *clk;
-	struct device *dev = dwmac->dev;
-	static const struct clk_parent_data mux_parents[] = {
-		{ .fw_name = "clkin0", },
-		{ .index = -1, },
-	};
-	static const struct clk_div_table div_table[] = {
-		{ .div = 2, .val = 2, },
-		{ .div = 3, .val = 3, },
-		{ .div = 4, .val = 4, },
-		{ .div = 5, .val = 5, },
-		{ .div = 6, .val = 6, },
-		{ .div = 7, .val = 7, },
-		{ /* end of array */ }
-	};
-	struct meson8b_dwmac_clk_configs *clk_configs;
-	struct clk_parent_data parent_data = { };
-
-	clk_configs = devm_kzalloc_obj(dev, *clk_configs);
-	if (!clk_configs)
-		return -ENOMEM;
-
-	clk_configs->m250_mux.reg = dwmac->regs + PRG_ETH0;
-	clk_configs->m250_mux.shift = __ffs(PRG_ETH0_CLK_M250_SEL_MASK);
-	clk_configs->m250_mux.mask = PRG_ETH0_CLK_M250_SEL_MASK >>
-				     clk_configs->m250_mux.shift;
-	clk = meson8b_dwmac_register_clk(dwmac, "m250_sel", mux_parents,
-					 ARRAY_SIZE(mux_parents), &clk_mux_ops,
-					 &clk_configs->m250_mux.hw);
-	if (WARN_ON(IS_ERR(clk)))
-		return PTR_ERR(clk);
-
-	parent_data.hw = &clk_configs->m250_mux.hw;
-	clk_configs->m250_div.reg = dwmac->regs + PRG_ETH0;
-	clk_configs->m250_div.shift = PRG_ETH0_CLK_M250_DIV_SHIFT;
-	clk_configs->m250_div.width = PRG_ETH0_CLK_M250_DIV_WIDTH;
-	clk_configs->m250_div.table = div_table;
-	clk_configs->m250_div.flags = CLK_DIVIDER_ALLOW_ZERO |
-				      CLK_DIVIDER_ROUND_CLOSEST;
-	clk = meson8b_dwmac_register_clk(dwmac, "m250_div", &parent_data, 1,
-					 &clk_divider_ops,
-					 &clk_configs->m250_div.hw);
-	if (WARN_ON(IS_ERR(clk)))
-		return PTR_ERR(clk);
-
-	parent_data.hw = &clk_configs->m250_div.hw;
-	clk_configs->fixed_div2.mult = 1;
-	clk_configs->fixed_div2.div = 2;
-	clk = meson8b_dwmac_register_clk(dwmac, "fixed_div2", &parent_data, 1,
-					 &clk_fixed_factor_ops,
-					 &clk_configs->fixed_div2.hw);
-	if (WARN_ON(IS_ERR(clk)))
-		return PTR_ERR(clk);
-
-	parent_data.hw = &clk_configs->fixed_div2.hw;
-	clk_configs->rgmii_tx_en.reg = dwmac->regs + PRG_ETH0;
-	clk_configs->rgmii_tx_en.bit_idx = PRG_ETH0_RGMII_TX_CLK_EN;
-	clk = meson8b_dwmac_register_clk(dwmac, "rgmii_tx_en", &parent_data, 1,
-					 &clk_gate_ops,
-					 &clk_configs->rgmii_tx_en.hw);
-	if (WARN_ON(IS_ERR(clk)))
-		return PTR_ERR(clk);
-
-	dwmac->rgmii_tx_clk = clk;
-
-	return 0;
+	if (data != old)
+		writel(data, dwmac->regs + reg);
 }
 
 static int meson8b_set_phy_mode(struct meson8b_dwmac *dwmac)
@@ -234,12 +137,30 @@ static int meson8b_set_phy_mode(struct meson8b_dwmac *dwmac)
 	return 0;
 }
 
+static bool meson8b_dwmac_mode_is_serdes(phy_interface_t interface)
+{
+	return interface == PHY_INTERFACE_MODE_SGMII ||
+	       interface == PHY_INTERFACE_MODE_2500BASEX;
+}
+
+/* The A9 datasheet gives the same clock settings for the SerDes modes. */
+static bool meson8b_dwmac_needs_tx_clk(struct meson8b_dwmac *dwmac)
+{
+	return phy_interface_mode_is_rgmii(dwmac->phy_mode) ||
+	       meson8b_dwmac_mode_is_serdes(dwmac->phy_mode);
+}
+
 static int meson_axg_set_phy_mode(struct meson8b_dwmac *dwmac)
 {
 	int phy_intf_sel;
 
-	phy_intf_sel = stmmac_get_phy_intf_sel(dwmac->phy_mode);
+	if (meson8b_dwmac_mode_is_serdes(dwmac->phy_mode))
+		phy_intf_sel = PHY_INTF_SEL_SGMII;
+	else
+		phy_intf_sel = stmmac_get_phy_intf_sel(dwmac->phy_mode);
+
 	if (phy_intf_sel != PHY_INTF_SEL_RGMII &&
+	    phy_intf_sel != PHY_INTF_SEL_SGMII &&
 	    phy_intf_sel != PHY_INTF_SEL_RMII) {
 		dev_err(dwmac->dev, "fail to set phy-mode %s\n",
 			phy_modes(dwmac->phy_mode));
@@ -271,10 +192,77 @@ static int meson8b_devm_clk_prepare_enable(struct meson8b_dwmac *dwmac,
 					meson8b_clk_disable_unprepare, clk);
 }
 
+/*
+ * The mux, divider and gate of the transmit clock are in PRG_ETH0. They are not
+ * registered as clocks: the register can be in a power domain that is off while
+ * the interface is down. The clock core would then read it, which is an abort
+ * on the A9, and would not write it again after the domain lost its contents.
+ *
+ * So pick the parent rate and the divider once, and let meson8b_init_prg_eth()
+ * write them. A fixed divider by 2 follows, hence 250MHz for a clock of 125MHz.
+ */
+static int meson8b_init_rgmii_tx_clk(struct meson8b_dwmac *dwmac)
+{
+	const unsigned long rate = 250 * 1000 * 1000;
+	unsigned long parent_rate, diff, best_diff = ULONG_MAX, best_rate = 0;
+	struct clk *clk;
+	long rounded;
+	u32 div;
+	int ret;
+
+	if (!meson8b_dwmac_needs_tx_clk(dwmac))
+		return 0;
+
+	clk = devm_clk_get(dwmac->dev, "clkin0");
+	if (IS_ERR(clk))
+		return dev_err_probe(dwmac->dev, PTR_ERR(clk),
+				     "failed to get the RGMII TX parent clock\n");
+
+	parent_rate = clk_get_rate(clk);
+
+	for (div = 2; div <= 7; div++) {
+		/* no need to touch a parent that fits */
+		if (parent_rate == rate * div) {
+			dwmac->tx_clk_div = div;
+			best_rate = parent_rate;
+			break;
+		}
+
+		rounded = clk_round_rate(clk, rate * div);
+		if (rounded <= 0)
+			continue;
+
+		diff = abs_diff(DIV_ROUND_UP((unsigned long)rounded, div), rate);
+		if (diff < best_diff) {
+			best_diff = diff;
+			best_rate = rounded;
+			dwmac->tx_clk_div = div;
+		}
+	}
+
+	if (!best_rate) {
+		dev_err(dwmac->dev, "no rate for the RGMII TX clock\n");
+		return -EINVAL;
+	}
+
+	if (best_rate != parent_rate) {
+		ret = clk_set_rate(clk, best_rate);
+		if (ret) {
+			dev_err(dwmac->dev, "failed to set RGMII TX clock\n");
+			return ret;
+		}
+	}
+
+	ret = meson8b_devm_clk_prepare_enable(dwmac, clk);
+	if (ret)
+		dev_err(dwmac->dev, "failed to enable the RGMII TX clock\n");
+
+	return ret;
+}
+
 static int meson8b_init_rgmii_delays(struct meson8b_dwmac *dwmac)
 {
 	u32 tx_dly_config, rx_adj_config, cfg_rxclk_dly, delay_config;
-	int ret;
 
 	rx_adj_config = 0;
 	cfg_rxclk_dly = 0;
@@ -300,6 +288,8 @@ static int meson8b_init_rgmii_delays(struct meson8b_dwmac *dwmac)
 		break;
 	case PHY_INTERFACE_MODE_RGMII_ID:
 	case PHY_INTERFACE_MODE_RMII:
+	case PHY_INTERFACE_MODE_SGMII:
+	case PHY_INTERFACE_MODE_2500BASEX:
 		delay_config = 0;
 		cfg_rxclk_dly = 0;
 		break;
@@ -309,7 +299,9 @@ static int meson8b_init_rgmii_delays(struct meson8b_dwmac *dwmac)
 		return -EINVAL;
 	}
 
-	if (delay_config & PRG_ETH0_ADJ_ENABLE) {
+	if (delay_config & PRG_ETH0_ADJ_ENABLE && !dwmac->timing_adj_on) {
+		int ret;
+
 		if (!dwmac->timing_adj_clk) {
 			dev_err(dwmac->dev,
 				"The timing-adjustment clock is mandatory for the RX delay re-timing\n");
@@ -324,6 +316,7 @@ static int meson8b_init_rgmii_delays(struct meson8b_dwmac *dwmac)
 				"Failed to enable the timing-adjustment clock\n");
 			return ret;
 		}
+		dwmac->timing_adj_on = true;
 	}
 
 	meson8b_dwmac_mask_bits(dwmac, PRG_ETH0, PRG_ETH0_TXDLY_MASK |
@@ -337,34 +330,25 @@ static int meson8b_init_rgmii_delays(struct meson8b_dwmac *dwmac)
 	return 0;
 }
 
-static int meson8b_init_prg_eth(struct meson8b_dwmac *dwmac)
+static void meson8b_init_prg_eth(struct meson8b_dwmac *dwmac)
 {
-	int ret;
-
-	if (phy_interface_mode_is_rgmii(dwmac->phy_mode)) {
-		/* only relevant for RMII mode -> disable in RGMII mode */
-		meson8b_dwmac_mask_bits(dwmac, PRG_ETH0,
-					PRG_ETH0_INVERTED_RMII_CLK, 0);
-
-		/* Configure the 125MHz RGMII TX clock, the IP block changes
+	if (meson8b_dwmac_needs_tx_clk(dwmac)) {
+		/* The inversion is only relevant for RMII mode -> disable.
+		 *
+		 * Configure the 125MHz RGMII TX clock, the IP block changes
 		 * the output automatically (= without us having to configure
 		 * a register) based on the line-speed (125MHz for Gbit speeds,
 		 * 25MHz for 100Mbit/s and 2.5MHz for 10Mbit/s).
 		 */
-		ret = clk_set_rate(dwmac->rgmii_tx_clk, 125 * 1000 * 1000);
-		if (ret) {
-			dev_err(dwmac->dev,
-				"failed to set RGMII TX clock\n");
-			return ret;
-		}
-
-		ret = meson8b_devm_clk_prepare_enable(dwmac,
-						      dwmac->rgmii_tx_clk);
-		if (ret) {
-			dev_err(dwmac->dev,
-				"failed to enable the RGMII TX clock\n");
-			return ret;
-		}
+		meson8b_dwmac_mask_bits(dwmac, PRG_ETH0,
+					PRG_ETH0_INVERTED_RMII_CLK |
+					PRG_ETH0_CLK_M250_SEL_MASK |
+					PRG_ETH0_CLK_M250_DIV_MASK,
+					FIELD_PREP(PRG_ETH0_CLK_M250_DIV_MASK,
+						   dwmac->tx_clk_div));
+		meson8b_dwmac_mask_bits(dwmac, PRG_ETH0,
+					PRG_ETH0_RGMII_TX_CLK_EN,
+					PRG_ETH0_RGMII_TX_CLK_EN);
 	} else {
 		/* invert internal clk_rmii_i to generate 25/2.5 tx_rx_clk */
 		meson8b_dwmac_mask_bits(dwmac, PRG_ETH0,
@@ -375,6 +359,160 @@ static int meson8b_init_prg_eth(struct meson8b_dwmac *dwmac)
 	/* enable TX_CLK and PHY_REF_CLK generator */
 	meson8b_dwmac_mask_bits(dwmac, PRG_ETH0, PRG_ETH0_TX_AND_PHY_REF_CLK,
 				PRG_ETH0_TX_AND_PHY_REF_CLK);
+}
+
+/* Write all that this driver sets in the glue registers */
+static int meson8b_dwmac_init_glue(struct meson8b_dwmac *dwmac)
+{
+	int ret;
+
+	ret = meson8b_init_rgmii_delays(dwmac);
+	if (ret)
+		return ret;
+
+	ret = dwmac->data->set_phy_mode(dwmac);
+	if (ret)
+		return ret;
+
+	meson8b_init_prg_eth(dwmac);
+
+	return 0;
+}
+
+/*
+ * Called at each runtime resume, with the power domain and the bus clocks on.
+ * The glue registers have lost their contents if the domain was off.
+ */
+static int meson8b_dwmac_clks_config(void *priv, bool enabled)
+{
+	return enabled ? meson8b_dwmac_init_glue(priv) : 0;
+}
+
+/*
+ * meson8b_dwmac_fix_reset - DMA reset with PRG_ETH0 re-initialization
+ *
+ * U-Boot may leave the MAC DMA and PRG_ETH0 glue registers in a dirty state
+ * (pending TX descriptors, wrong clock/PHY mode bits). The standard DMA soft
+ * reset only clears the MAC/DMA core but not the Amlogic-specific PRG_ETH0
+ * register, which controls PHY mode, TX clock, and reference clock enables.
+ *
+ * Without this, a corrupted PRG_ETH0 persists through every reset for TX timeout
+ * recovery, which does not suspend the device, causing an infinite TX timeout
+ * loop.
+ *
+ * This callback is invoked by stmmac_reset() on every DMA init -- both the
+ * initial dev_open and any subsequent TX timeout reset. It re-writes the
+ * meson-specific glue registers to a known-good state before issuing the
+ * standard DMA soft reset.
+ */
+static int meson8b_dwmac_fix_reset(struct stmmac_priv *priv)
+{
+	struct meson8b_dwmac *dwmac = priv->plat->bsp_priv;
+	void __iomem *ioaddr = priv->ioaddr;
+	u32 value;
+	int ret;
+
+	/* Re-initialize the Amlogic-specific PHY mode and clock registers */
+	ret = meson8b_dwmac_init_glue(dwmac);
+	if (ret)
+		return ret;
+
+	/* Standard DMA soft reset */
+	value = readl(ioaddr + DMA_BUS_MODE);
+	value |= DMA_BUS_MODE_SFT_RESET;
+	writel(value, ioaddr + DMA_BUS_MODE);
+
+	return readl_poll_timeout(ioaddr + DMA_BUS_MODE, value,
+				  !(value & DMA_BUS_MODE_SFT_RESET),
+				  10000, 200000);
+}
+
+static int meson8b_dwmac_serdes_powerup(struct net_device *ndev, void *bsp_priv)
+{
+	struct meson8b_dwmac *dwmac = bsp_priv;
+	int ret;
+
+	ret = phy_init(dwmac->serdes_phy);
+	if (ret)
+		return ret;
+
+	ret = phy_power_on(dwmac->serdes_phy);
+	if (ret)
+		phy_exit(dwmac->serdes_phy);
+
+	return ret;
+}
+
+static void meson8b_dwmac_serdes_powerdown(struct net_device *ndev,
+					   void *bsp_priv)
+{
+	struct meson8b_dwmac *dwmac = bsp_priv;
+
+	phy_power_off(dwmac->serdes_phy);
+	phy_exit(dwmac->serdes_phy);
+}
+
+static void meson8b_dwmac_serdes_interfaces(struct stmmac_priv *priv,
+					    void *bsp_priv,
+					    unsigned long *interfaces)
+{
+	__set_bit(PHY_INTERFACE_MODE_SGMII, interfaces);
+	__set_bit(PHY_INTERFACE_MODE_2500BASEX, interfaces);
+}
+
+static void meson8b_dwmac_serdes_fix_mac_speed(void *bsp_priv,
+					       phy_interface_t interface,
+					       int speed, unsigned int mode)
+{
+	struct meson8b_dwmac *dwmac = bsp_priv;
+	struct stmmac_priv *priv = netdev_priv(dev_get_drvdata(dwmac->dev));
+
+	/*
+	 * Without in-band signalling the PCS has to take the speed from the
+	 * MAC configuration register instead of from its negotiation.
+	 */
+	if (!phylink_autoneg_inband(mode))
+		stmmac_pcs_ctrl_ane(priv, false, true);
+}
+
+/*
+ * The SerDes makes the transmit clock of the MAC and reads the speed from the
+ * MAC configuration register. stmmac calls this after it wrote that register
+ * and before it enables the MAC, which is when the SerDes has to lock again.
+ */
+static int meson8b_dwmac_serdes_set_clk_tx_rate(void *bsp_priv,
+						struct clk *clk_tx_i,
+						phy_interface_t interface,
+						int speed)
+{
+	struct meson8b_dwmac *dwmac = bsp_priv;
+	int ret;
+
+	ret = phy_set_mode_ext(dwmac->serdes_phy, PHY_MODE_ETHERNET, interface);
+	if (ret)
+		return ret;
+
+	return phy_set_speed(dwmac->serdes_phy, speed);
+}
+
+static int meson8b_dwmac_serdes_setup(struct meson8b_dwmac *dwmac,
+				      struct plat_stmmacenet_data *plat_dat)
+{
+	if (!meson8b_dwmac_mode_is_serdes(dwmac->phy_mode))
+		return 0;
+
+	dwmac->serdes_phy = devm_phy_get(dwmac->dev, "serdes");
+	if (IS_ERR(dwmac->serdes_phy))
+		return dev_err_probe(dwmac->dev, PTR_ERR(dwmac->serdes_phy),
+				     "%s needs a SerDes\n",
+				     phy_modes(dwmac->phy_mode));
+
+	plat_dat->flags |= STMMAC_FLAG_SERDES_SUPPORTS_2500M;
+	plat_dat->get_interfaces = meson8b_dwmac_serdes_interfaces;
+	plat_dat->serdes_powerup = meson8b_dwmac_serdes_powerup;
+	plat_dat->serdes_powerdown = meson8b_dwmac_serdes_powerdown;
+	plat_dat->fix_mac_speed = meson8b_dwmac_serdes_fix_mac_speed;
+	plat_dat->set_clk_tx_rate = meson8b_dwmac_serdes_set_clk_tx_rate;
 
 	return 0;
 }
@@ -394,6 +532,20 @@ static int meson8b_dwmac_probe(struct platform_device *pdev)
 	if (IS_ERR(plat_dat))
 		return PTR_ERR(plat_dat);
 
+	/*
+	 * Which WoL engine a board uses is a board fact: the MAC PMT block
+	 * and the PHY's magic-packet detector are independent engines with
+	 * independent wake IRQs (GIC SPI 8 vs GPIOZ_14 on gpio_intc), so the
+	 * choice is a DT property, not a compiled-in pin. Mirrors
+	 * dwmac-mediatek.c's "mediatek,mac-wol" shape: "amlogic,mac-wol" on
+	 * the eth node selects the MAC engine; absent = today's behaviour
+	 * byte for byte (PHY WoL, no board changes unless it opts in).
+	 */
+	if (of_property_read_bool(pdev->dev.of_node, "amlogic,mac-wol"))
+		plat_dat->flags &= ~STMMAC_FLAG_USE_PHY_WOL;
+	else
+		plat_dat->flags |= STMMAC_FLAG_USE_PHY_WOL;
+
 	dwmac = devm_kzalloc_obj(&pdev->dev, *dwmac);
 	if (!dwmac)
 		return -ENOMEM;
@@ -408,6 +560,10 @@ static int meson8b_dwmac_probe(struct platform_device *pdev)
 
 	dwmac->dev = &pdev->dev;
 	dwmac->phy_mode = plat_dat->phy_interface;
+
+	ret = meson8b_dwmac_serdes_setup(dwmac, plat_dat);
+	if (ret)
+		return ret;
 
 	/* use 2ns as fallback since this value was previously hardcoded */
 	if (of_property_read_u32(pdev->dev.of_node, "amlogic,tx-delay-ns",
@@ -443,23 +599,69 @@ static int meson8b_dwmac_probe(struct platform_device *pdev)
 	if (IS_ERR(dwmac->timing_adj_clk))
 		return PTR_ERR(dwmac->timing_adj_clk);
 
-	ret = meson8b_init_rgmii_delays(dwmac);
-	if (ret)
-		return ret;
-
 	ret = meson8b_init_rgmii_tx_clk(dwmac);
 	if (ret)
 		return ret;
 
-	ret = dwmac->data->set_phy_mode(dwmac);
-	if (ret)
-		return ret;
-
-	ret = meson8b_init_prg_eth(dwmac);
+	ret = meson8b_dwmac_init_glue(dwmac);
 	if (ret)
 		return ret;
 
 	plat_dat->bsp_priv = dwmac;
+	plat_dat->clks_config = meson8b_dwmac_clks_config;
+	plat_dat->fix_soc_reset = meson8b_dwmac_fix_reset;
+
+	/*
+	 * SM1 (S905D3): interrupt 50 us after a received packet instead of
+	 * the core's 246, and hold the interrupt off for 100 us while packets
+	 * keep coming.  Measured on the S905D3 at 1 Gbit/s: round trip 459 to
+	 * 237 us, receive CPU at line rate 23.6% to 19.3%, about 3 points more
+	 * at 100 and 400 Mbit/s.  G12B (A311D) the same, measured twice at
+	 * 1 Gbit/s: round trip 1520 to 1269 us, receive CPU at line rate
+	 * 15.8% to 11.4%, 1 to 2.5 points more at 100 and 400 Mbit/s.  GXL
+	 * S905X the same, measured twice at 100 Mbit/s: round trip 1616 to
+	 * about 1398 us, receive CPU at line rate 23.6% to 13.6%, about 6.5
+	 * points more at 50 Mbit/s and up to 1.2 at 10.  GXL S805X the same,
+	 * measured twice at 100 Mbit/s: round trip about 700 to 506 us,
+	 * receive CPU at line rate 21.4% to about 17%, about 1.3 points more
+	 * at 10 Mbit/s and no more at 50.  The other SoCs on this glue (S905D
+	 * included) keep the defaults until they are measured.  ethtool -C
+	 * and the sysfs napi_defer_hard_irqs / gro_flush_timeout still
+	 * override.
+	 */
+	if (of_machine_is_compatible("amlogic,sm1") ||
+	    of_machine_is_compatible("amlogic,g12b") ||
+	    of_machine_is_compatible("amlogic,s905x") ||
+	    of_machine_is_compatible("amlogic,s805x")) {
+		plat_dat->rx_riwt_usec = 50;
+		plat_dat->sw_irq_defer = 1;
+		plat_dat->sw_irq_flush_ns = 100 * NSEC_PER_USEC;
+	}
+
+	/*
+	 * G12B (A311D): DMA bursts of 32 beats (x8) each way instead of the
+	 * core's 8.  At 8 the transmit DMA loses the bus to receive, and the
+	 * A311D sends about 840 Mbit/s both ways at once at 1 Gbit/s against
+	 * two different peers; at 32 it sends 896 and receives 937, one way
+	 * at a time and the round trip unchanged.  A longer receive burst does
+	 * most of it; a burst of 4 starves receive.
+	 *
+	 * SM1 (S905D3): bursts of 16.  Both ways at once the median send rose
+	 * from 729 and 759 Mbit/s to 774 and 805 in two runs, and receive from
+	 * about 904 to 917, with nothing measured worse in both; 32 beat the
+	 * default's best round in one run only.
+	 *
+	 * The other SoCs on this glue keep the default until they are
+	 * measured, and a device tree's snps,pbl / snps,txpbl / snps,rxpbl
+	 * still wins.
+	 */
+	if (!of_property_present(pdev->dev.of_node, "snps,pbl") &&
+	    !plat_dat->dma_cfg->txpbl && !plat_dat->dma_cfg->rxpbl) {
+		if (of_machine_is_compatible("amlogic,g12b"))
+			plat_dat->dma_cfg->pbl = 32;
+		else if (of_machine_is_compatible("amlogic,sm1"))
+			plat_dat->dma_cfg->pbl = 16;
+	}
 
 	return stmmac_dvr_probe(&pdev->dev, plat_dat, &stmmac_res);
 }

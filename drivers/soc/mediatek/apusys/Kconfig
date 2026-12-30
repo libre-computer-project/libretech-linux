@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config MTK_APUSYS_SUPPORT
+	tristate "MediaTek APUSYS driver"
+	depends on ARM || ARM64
+	depends on PM
+	depends on RPMSG || !RPMSG
+	depends on MAILBOX
+	select PM_GENERIC_DOMAINS
+	select SYNC_FILE
+	select REGMAP
+	select MTK_APU_MBOX
+	help
+	  Enable Mediatek APUSYS feature for centralize control.
+	  Middleware and APU scheduler will control memory,
+	  QoS, and normal/deadline command queue in central layer.
+	  Support multiple, multicore APU command scheduling and
+	  execution in low level driver.

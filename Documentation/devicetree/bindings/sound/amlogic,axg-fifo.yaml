@@ -13,6 +13,7 @@ properties:
   compatible:
     oneOf:
       - enum:
+          - amlogic,a9-toddr
           - amlogic,axg-toddr
           - amlogic,axg-frddr
       - items:
@@ -24,6 +25,10 @@ properties:
           - enum:
               - amlogic,g12a-frddr
               - amlogic,sm1-frddr
+          - const: amlogic,axg-frddr
+      - items:
+          - const: amlogic,a9-frddr
+          - const: amlogic,sm1-frddr
           - const: amlogic,axg-frddr
 
   reg:
@@ -67,6 +72,7 @@ allOf:
         compatible:
           contains:
             enum:
+              - amlogic,a9-toddr
               - amlogic,g12a-toddr
               - amlogic,sm1-toddr
               - amlogic,g12a-frddr

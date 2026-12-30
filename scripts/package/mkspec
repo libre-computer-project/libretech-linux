@@ -27,10 +27,12 @@ fi
 with_debuginfo_rpm=0
 # manually generate -debuginfo package
 with_debuginfo_manual=0
-# debuginfo package generation uses find-debuginfo.sh under the hood,
-# which only works on uncompressed modules that contain debuginfo
+# debuginfo package generation through rpm's machinery uses find-debuginfo.sh
+# under the hood, which only works on uncompressed modules that contain
+# debuginfo; the manual package below reads the object tree's own uncompressed
+# .ko files, so compressed modules take the manual path (vmlinux and the
+# modules' debug info, which a livepatch build needs, are kept either way)
 if grep -q CONFIG_DEBUG_INFO=y include/config/auto.conf &&
-   (! grep -q CONFIG_MODULE_COMPRESS=y include/config/auto.conf) &&
    (! grep -q CONFIG_DEBUG_INFO_SPLIT=y include/config/auto.conf); then
 	# If module signing is enabled (which may be required to boot with
 	# lockdown enabled), the find-debuginfo.sh machinery cannot be used
@@ -45,7 +47,8 @@ if grep -q CONFIG_DEBUG_INFO=y include/config/auto.conf &&
 	# Manually generate the debug info package if using rpm 4.20.0. If not
 	# using rpm 4.20.0, avoid generating a -debuginfo package altogether,
 	# as it is not safe.
-	if grep -q CONFIG_MODULE_SIG=y include/config/auto.conf; then
+	if grep -q CONFIG_MODULE_SIG=y include/config/auto.conf ||
+	   grep -q CONFIG_MODULE_COMPRESS=y include/config/auto.conf; then
 		rpm_ver_str=$(rpm --version 2>/dev/null)
 		# Split the version on spaces
 		IFS=' '
@@ -68,7 +71,7 @@ echo "%define with_debuginfo_rpm $with_debuginfo_rpm"
 cat<<EOF
 %define ARCH ${ARCH}
 %define KERNELRELEASE ${KERNELRELEASE}
-%define pkg_release $("${srctree}/scripts/build-version")
+%define pkg_release ${KRPM_PKGRELEASE:-$("${srctree}/scripts/build-version")}
 EOF
 
 cat "${srctree}/scripts/package/kernel.spec"

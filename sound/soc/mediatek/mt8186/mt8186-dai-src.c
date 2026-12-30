@@ -497,6 +497,16 @@ static int mtk_afe_src_en_connect(struct snd_soc_dapm_widget *source,
 		__func__, source->name, sink->name,
 		src_priv->dl_rate, src_priv->ul_rate);
 
+	/*
+	 * A codec-to-codec link from the output side gives ul_rate in its
+	 * own PRE_PMU, after this is read. That link's widget has no register,
+	 * so it sorts ahead of this supply in the same power-up step, and
+	 * ul_rate is set by the time the supply's PRE_PMU programs the block.
+	 */
+	if (snd_soc_dapm_widget_name_cmp(sink, "HW_SRC_1_Out") == 0 ||
+	    snd_soc_dapm_widget_name_cmp(sink, "HW_SRC_2_Out") == 0)
+		return src_priv->dl_rate > 0;
+
 	return (src_priv->dl_rate > 0 && src_priv->ul_rate > 0) ? 1 : 0;
 }
 
@@ -543,6 +553,24 @@ static const struct snd_soc_dapm_route mtk_dai_src_routes[] = {
 	{"HW_SRC_2_Out", NULL, "HW SRC 2 Out Endpoint"},
 };
 
+/*
+ * The output side has nothing to give until a stream feeds the input side,
+ * so its endpoint is a pin enabled only while dl_rate is set. Without this,
+ * a codec-to-codec link from the output would power its sink whenever that
+ * sink's own path is complete.
+ */
+static const char *mtk_dai_src_out_pin(struct snd_soc_dai *dai)
+{
+	return dai->id == MT8186_DAI_SRC_1 ? "HW SRC 1 Out Endpoint" :
+					     "HW SRC 2 Out Endpoint";
+}
+
+static int mtk_dai_src_probe(struct snd_soc_dai *dai)
+{
+	return snd_soc_dapm_disable_pin(snd_soc_component_to_dapm(dai->component),
+					mtk_dai_src_out_pin(dai));
+}
+
 /* dai ops */
 static int mtk_dai_src_hw_params(struct snd_pcm_substream *substream,
 				 struct snd_pcm_hw_params *params,
@@ -582,6 +610,15 @@ static int mtk_dai_src_hw_params(struct snd_pcm_substream *substream,
 
 	regmap_update_bits(afe->regmap, GENERAL_ASRC_MODE, mask << sft, rate_reg << sft);
 
+	/*
+	 * Only a playback stream opens the output side. The capture side can
+	 * be called from a codec-to-codec link's power-up, which holds the
+	 * DAPM lock that the pin calls take.
+	 */
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		return snd_soc_dapm_enable_pin(snd_soc_component_to_dapm(dai->component),
+					       mtk_dai_src_out_pin(dai));
+
 	return 0;
 }
 
@@ -596,15 +633,26 @@ static int mtk_dai_src_hw_free(struct snd_pcm_substream *substream,
 	dev_dbg(afe->dev, "%s(), id %d, stream %d\n",
 		__func__, id, substream->stream);
 
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+	/*
+	 * The output side can have two users at once: a capture back end and
+	 * a codec-to-codec link. The rate stays until the last one goes.
+	 */
+	if (snd_soc_dai_stream_active(dai, substream->stream) > 1)
+		return 0;
+
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		src_priv->dl_rate = 0;
-	else
-		src_priv->ul_rate = 0;
+		return snd_soc_dapm_disable_pin(snd_soc_component_to_dapm(dai->component),
+						mtk_dai_src_out_pin(dai));
+	}
+
+	src_priv->ul_rate = 0;
 
 	return 0;
 }
 
 static const struct snd_soc_dai_ops mtk_dai_src_ops = {
+	.probe = mtk_dai_src_probe,
 	.hw_params = mtk_dai_src_hw_params,
 	.hw_free = mtk_dai_src_hw_free,
 };

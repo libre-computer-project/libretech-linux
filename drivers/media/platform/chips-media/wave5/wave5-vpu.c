@@ -63,7 +63,7 @@ static void wave5_vpu_handle_irq(void *dev_id)
 	wave5_vdi_write_register(dev, W5_VPU_VINT_REASON_CLR, irq_reason);
 	wave5_vdi_write_register(dev, W5_VPU_VINT_CLEAR, 0x1);
 
-	spin_lock_irqsave(&dev->irq_spinlock, flags);
+	raw_spin_lock_irqsave(&dev->irq_spinlock, flags);
 	list_for_each_entry_safe(inst, tmp, &dev->instances, list) {
 
 		if (irq_reason & BIT(INT_WAVE5_INIT_SEQ) ||
@@ -99,7 +99,7 @@ static void wave5_vpu_handle_irq(void *dev_id)
 			}
 		}
 	}
-	spin_unlock_irqrestore(&dev->irq_spinlock, flags);
+	raw_spin_unlock_irqrestore(&dev->irq_spinlock, flags);
 
 	if (dev->irq < 0)
 		up(&dev->irq_sem);
@@ -290,7 +290,7 @@ static int wave5_vpu_probe(struct platform_device *pdev)
 	mutex_init(&dev->dev_lock);
 	mutex_init(&dev->hw_lock);
 	mutex_init(&dev->irq_lock);
-	spin_lock_init(&dev->irq_spinlock);
+	raw_spin_lock_init(&dev->irq_spinlock);
 	dev_set_drvdata(&pdev->dev, dev);
 	dev->dev = &pdev->dev;
 

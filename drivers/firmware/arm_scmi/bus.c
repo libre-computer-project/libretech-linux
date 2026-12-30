@@ -19,6 +19,9 @@
 
 #define SCMI_UEVENT_MODALIAS_FMT	SCMI_MODULE_PREFIX "%02x:%s"
 
+/* scmi_device_id's vendor strings are BASE discovery's short names */
+static_assert(SCMI_VENDOR_SIZE == SCMI_SHORT_NAME_MAX_SIZE);
+
 BLOCKING_NOTIFIER_HEAD(scmi_requested_devices_nh);
 EXPORT_SYMBOL_GPL(scmi_requested_devices_nh);
 
@@ -272,7 +275,8 @@ static int __scmi_dev_match_by_id_table(struct scmi_device *scmi_dev,
 	for (; id_table->protocol_id && id_table->name[0]; id_table++)
 		if (id_table->protocol_id == scmi_dev->protocol_id &&
 		    !(skip_transport && scmi_device_is_transport(scmi_dev)) &&
-		    !strcmp(id_table->name, scmi_dev->name))
+		    !strcmp(id_table->name, scmi_dev->name) &&
+		    scmi_device_id_vendor_match(id_table, scmi_dev->version))
 			return 1;
 	return 0;
 }
@@ -492,7 +496,8 @@ static void __scmi_device_destroy(struct scmi_device *scmi_dev)
 
 static struct scmi_device *
 __scmi_device_create(struct fwnode_handle *fwnode, struct device *parent,
-		     int protocol, const char *name)
+		     const struct scmi_base_info *rev, int protocol,
+		     const char *name)
 {
 	int id, retval;
 	struct scmi_device *scmi_dev;
@@ -516,6 +521,7 @@ __scmi_device_create(struct fwnode_handle *fwnode, struct device *parent,
 		return NULL;
 
 	scmi_dev->protocol_id = protocol;
+	scmi_dev->version = rev;
 
 	/*
 	 * Reserve the singleton SystemPower protocol device using the device
@@ -566,7 +572,8 @@ free_dev:
 
 static struct scmi_device *
 _scmi_device_create(struct fwnode_handle *fwnode, struct device *parent,
-		    int protocol, const char *name)
+		    const struct scmi_base_info *rev, int protocol,
+		    const char *name)
 {
 	struct scmi_device *sdev;
 
@@ -575,7 +582,7 @@ _scmi_device_create(struct fwnode_handle *fwnode, struct device *parent,
 	    !fwnode_property_present(fwnode, "#power-domain-cells"))
 		return NULL;
 
-	sdev = __scmi_device_create(fwnode, parent, protocol, name);
+	sdev = __scmi_device_create(fwnode, parent, rev, protocol, name);
 	if (!sdev)
 		pr_err("(%pfwf) Failed to create device - protocol 0x%x (%s)\n",
 		       fwnode, protocol, name);
@@ -588,6 +595,9 @@ _scmi_device_create(struct fwnode_handle *fwnode, struct device *parent,
  *
  * @fwnode: A reference to the device node to use for the new device(s)
  * @parent: The parent device to use identifying a specific SCMI instance
+ * @rev: The BASE discovery of that SCMI instance, kept by the new device(s)
+ *	 for vendor matching; when no @name is provided, a requested device
+ *	 whose id names a vendor @rev does not report is not created
  * @protocol: The SCMI protocol to be associated with this device
  * @name: The requested-name of the device to be created; this is optional
  *	  and if no @name is provided, all the devices currently known to
@@ -605,8 +615,9 @@ _scmi_device_create(struct fwnode_handle *fwnode, struct device *parent,
  *	   for this fwnode, or that no device was requested when @name is NULL.
  */
 struct scmi_device *scmi_device_create(struct fwnode_handle *fwnode,
-				       struct device *parent, int protocol,
-				       const char *name)
+				       struct device *parent,
+				       const struct scmi_base_info *rev,
+				       int protocol, const char *name)
 {
 	struct list_head *phead;
 	struct scmi_requested_dev *rdev;
@@ -618,7 +629,7 @@ struct scmi_device *scmi_device_create(struct fwnode_handle *fwnode,
 		return NULL;
 
 	if (name)
-		return _scmi_device_create(fwnode, parent, protocol, name);
+		return _scmi_device_create(fwnode, parent, rev, protocol, name);
 
 	/*
 	 * Always create devices for standard protocols, even if the device-ids
@@ -629,7 +640,7 @@ struct scmi_device *scmi_device_create(struct fwnode_handle *fwnode,
 		if (scmi_std_id_table[i].protocol_id != protocol)
 			continue;
 
-		sdev = _scmi_device_create(fwnode, parent, protocol,
+		sdev = _scmi_device_create(fwnode, parent, rev, protocol,
 					   scmi_std_id_table[i].name);
 		if (sdev)
 			scmi_dev = sdev;
@@ -645,7 +656,11 @@ struct scmi_device *scmi_device_create(struct fwnode_handle *fwnode,
 
 	/* Walk the list of requested devices for protocol and create them */
 	list_for_each_entry(rdev, phead, node) {
-		sdev = _scmi_device_create(fwnode, parent,
+		/* Another vendor's driver for the same protocol number */
+		if (!scmi_device_id_vendor_match(rdev->id_table, rev))
+			continue;
+
+		sdev = _scmi_device_create(fwnode, parent, rev,
 					   rdev->id_table->protocol_id,
 					   rdev->id_table->name);
 		if (sdev)

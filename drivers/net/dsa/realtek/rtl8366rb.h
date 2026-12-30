@@ -89,11 +89,15 @@ static inline int rtl8366rb_setup_leds(struct realtek_priv *priv)
  * struct rtl8366rb - RTL8366RB-specific data
  * @max_mtu: per-port max MTU setting
  * @pvid_enabled: if PVID is set for respective port
+ * @irq_lock: held while an interrupt of the switch is configured
+ * @irq_mask: enabled interrupts, written when @irq_lock is released
  * @leds: per-port and per-ledgroup led info
  */
 struct rtl8366rb {
 	unsigned int max_mtu[RTL8366RB_NUM_PORTS];
 	bool pvid_enabled[RTL8366RB_NUM_PORTS];
+	struct mutex irq_lock;
+	u32 irq_mask;
 #if IS_ENABLED(CONFIG_NET_DSA_REALTEK_RTL8366RB_LEDS)
 	struct rtl8366rb_led leds[RTL8366RB_NUM_PORTS][RTL8366RB_NUM_LEDGROUPS];
 #endif

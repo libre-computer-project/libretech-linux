@@ -10,6 +10,7 @@
 
 #include "mt7921.h"
 #include "mcu.h"
+#include "regd.h"
 #include "../mt76_connac2_mac.h"
 
 static const struct usb_device_id mt7921u_device_table[] = {
@@ -267,8 +268,7 @@ static int mt7921u_suspend(struct usb_interface *intf, pm_message_t state)
 	struct mt76_connac_pm *pm = &dev->pm;
 	int err;
 
-	pm->suspended = true;
-	flush_work(&dev->reset_work);
+	mt7921_regd_suspend(dev);
 
 	err = mt76_connac_mcu_set_hif_suspend(&dev->mt76, true, true);
 	if (err)
@@ -321,6 +321,10 @@ static int mt7921u_resume(struct usb_interface *intf)
 		goto failed;
 
 	err = mt76_connac_mcu_set_hif_suspend(&dev->mt76, false, true);
+	if (err < 0)
+		goto failed;
+
+	mt7921_regd_resume(dev);
 failed:
 	pm->suspended = false;
 

@@ -38,7 +38,7 @@ Topology
     :align: center
 
 
-The driver has 4 video devices:
+The driver has 4 video devices, and a fifth one on RK3399:
 
 - rkisp1_mainpath: capture device for retrieving images, usually in higher
   resolution.
@@ -46,6 +46,8 @@ The driver has 4 video devices:
 - rkisp1_stats: a metadata capture device that sends statistics.
 - rkisp1_params: a metadata output device that receives parameters
   configurations from userspace.
+- rkisp1_dmarx: an output device that feeds raw frames from memory to the ISP
+  in place of a sensor (RK3399 only).
 
 The driver has 3 subdevices:
 
@@ -68,6 +70,24 @@ The mainpath can capture both bayer and YUV formats but it is not able to
 capture RGB formats.
 Both capture videos support
 the ``V4L2_CAP_IO_MC`` :ref:`capability <device-capabilities>`.
+
+
+rkisp1_dmarx - Memory Input Video Node
+--------------------------------------
+This output device feeds raw Bayer frames from memory to the sink pad 0 of the
+isp entity. Its link is disabled by default: disable the link from rkisp1_csi or
+from the sensor and enable this one to use it. The format has to match the
+format of the isp sink pad, where the 16-bit Bayer formats correspond to the
+12-bit media bus formats. They carry their 12 bits in the most significant bits
+of each sample. The samples are big-endian: the pixel format is the one of the
+little-endian format with bit 31 set, as for ``V4L2_PIX_FMT_Y16_BE``.
+
+A frame starts when the device and at least one capture device are streaming and
+an input buffer is queued, and only after the previous frame has been processed
+completely. An input buffer and the image, statistics and parameters buffers of
+its frame have the same sequence number. To get every frame on both capture
+devices, start both of them before the first input buffer is queued. A capture
+device without a queued buffer drops the frame.
 
 
 rkisp1_resizer_mainpath, rkisp1_resizer_selfpath - Resizers Subdevices Nodes

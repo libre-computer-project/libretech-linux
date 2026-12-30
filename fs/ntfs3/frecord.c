@@ -107,7 +107,9 @@ void ni_clear(struct ntfs_inode *ni)
 	    !(ni->mi.sbi->flags & NTFS_FLAGS_LOG_REPLAYING))
 		ni_delete_all(ni);
 
-	al_destroy(ni);
+	/* The list belongs to the file, a stream only uses it. */
+	if (is_ni_base(ni))
+		al_destroy(ni);
 
 	for (node = rb_first(&ni->mi_tree); node;) {
 		struct rb_node *next = rb_next(node);
@@ -3167,6 +3169,30 @@ static bool ni_update_parent(struct ntfs_inode *ni, struct NTFS_DUP_INFO *dup,
 }
 
 /*
+ * ni_update_ads_valid - Save the valid size of a stream in its attribute.
+ *
+ * ni_update_parent() does it for the data of the file itself.
+ */
+static void ni_update_ads_valid(struct ntfs_inode *ni)
+{
+	struct mft_inode *mi;
+	struct ATTRIB *attr;
+	__le64 valid;
+
+	attr = ni_find_attr(ni, NULL, NULL, ATTR_DATA, ni->file.ads.name,
+			    ni->file.ads.len, NULL, &mi);
+	if (!attr || !attr->non_res)
+		return;
+
+	valid = cpu_to_le64(min_t(u64, ni->i_valid,
+				  le64_to_cpu(attr->nres.data_size)));
+	if (attr->nres.valid_size != valid) {
+		attr->nres.valid_size = valid;
+		mi->dirty = true;
+	}
+}
+
+/*
  * ni_write_inode - Write MFT base record and all subrecords to disk.
  */
 int ni_write_inode(struct inode *inode, int sync, const char *hint)
@@ -3180,14 +3206,11 @@ int ni_write_inode(struct inode *inode, int sync, const char *hint)
 	struct rb_node *node, *next;
 	struct NTFS_DUP_INFO dup;
 
-	if (is_bad_inode(inode) || sb_rdonly(sb))
-		return 0;
-
-	if (!is_ni_base(ni))
+	if (is_bad_inode(inode) || sb_rdonly(sb) || !ni->base)
 		return 0;
 
 	/* Avoid any operation if inode is bad. */
-	if (unlikely(is_bad_ni(ni)))
+	if (unlikely(is_bad_ni(ni->base)))
 		return -EINVAL;
 
 	if (unlikely(ntfs3_forced_shutdown(sb)))
@@ -3197,6 +3220,14 @@ int ni_write_inode(struct inode *inode, int sync, const char *hint)
 		/* 'ni' is under modification, skip for now. */
 		mark_inode_dirty_sync(inode);
 		return 0;
+	}
+
+	if (!is_ni_base(ni)) {
+		/* The attribute of a stream is in the records of its file. */
+		if (!is_bad_ni(ni))
+			ni_update_ads_valid(ni);
+		ni = ni->base;
+		inode = &ni->vfs_inode;
 	}
 
 	if (!ni->mi.mrec)

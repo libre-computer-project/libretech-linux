@@ -12,6 +12,8 @@ maintainers:
 properties:
   compatible:
     enum:
+      - amlogic,a9-tdmin
+      - amlogic,a9-tdmout
       - amlogic,g12a-tdmout
       - amlogic,sm1-tdmout
       - amlogic,axg-tdmout
@@ -55,6 +57,8 @@ allOf:
         compatible:
           contains:
             enum:
+              - amlogic,a9-tdmin
+              - amlogic,a9-tdmout
               - amlogic,g12a-tdmin
               - amlogic,sm1-tdmin
               - amlogic,g12a-tdmout

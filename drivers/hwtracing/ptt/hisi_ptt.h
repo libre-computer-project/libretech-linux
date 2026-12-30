@@ -222,7 +222,7 @@ struct hisi_ptt {
 	void __iomem *iobase;
 	struct pci_dev *pdev;
 	struct mutex tune_lock;
-	spinlock_t pmu_lock;
+	raw_spinlock_t pmu_lock;
 	int trace_irq;
 	u32 upper_bdf;
 	u32 lower_bdf;

@@ -227,7 +227,7 @@ static void nct6694_irq_enable(struct irq_data *data)
 	struct nct6694 *nct6694 = irq_data_get_irq_chip_data(data);
 	irq_hw_number_t hwirq = irqd_to_hwirq(data);
 
-	guard(spinlock_irqsave)(&nct6694->irq_lock);
+	guard(raw_spinlock_irqsave)(&nct6694->irq_lock);
 
 	nct6694->irq_enable |= BIT(hwirq);
 }
@@ -237,7 +237,7 @@ static void nct6694_irq_disable(struct irq_data *data)
 	struct nct6694 *nct6694 = irq_data_get_irq_chip_data(data);
 	irq_hw_number_t hwirq = irqd_to_hwirq(data);
 
-	guard(spinlock_irqsave)(&nct6694->irq_lock);
+	guard(raw_spinlock_irqsave)(&nct6694->irq_lock);
 
 	nct6694->irq_enable &= ~BIT(hwirq);
 }
@@ -312,7 +312,7 @@ static int nct6694_usb_probe(struct usb_interface *iface,
 	ida_init(&nct6694->canfd_ida);
 	ida_init(&nct6694->wdt_ida);
 
-	spin_lock_init(&nct6694->irq_lock);
+	raw_spin_lock_init(&nct6694->irq_lock);
 
 	ret = devm_mutex_init(dev, &nct6694->access_lock);
 	if (ret)

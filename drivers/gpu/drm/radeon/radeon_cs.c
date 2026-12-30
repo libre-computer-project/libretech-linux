@@ -712,7 +712,9 @@ int radeon_cs_ioctl(struct drm_device *dev, void *data, struct drm_file *filp)
 		return r;
 	}
 
-	trace_radeon_cs(&parser);
+	/* Not in the event: this may sleep on PREEMPT_RT */
+	if (trace_radeon_cs_enabled())
+		trace_radeon_cs(&parser, radeon_fence_count_emitted(rdev, parser.ring));
 
 	r = radeon_cs_ib_chunk(rdev, &parser);
 	if (r) {

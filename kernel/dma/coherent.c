@@ -356,8 +356,12 @@ static int rmem_dma_device_init(struct reserved_mem *rmem, struct device *dev)
 		rmem->priv = mem;
 	}
 
-	/* Warn if the device potentially can't use the reserved memory */
-	if (mem->device_base + rmem->size - 1 >
+	/*
+	 * Warn if the device potentially can't use the reserved memory. Compare
+	 * the address the device will be handed, translated through its
+	 * dma-ranges, not the CPU physical address.
+	 */
+	if (dma_get_device_base(dev, mem) + rmem->size - 1 >
 	    min_not_zero(dev->coherent_dma_mask, dev->bus_dma_limit))
 		dev_warn(dev, "reserved memory is beyond device's set DMA address range\n");
 

@@ -120,10 +120,13 @@ static const unsigned int vruntime_shift[] = {
 	[DRM_SCHED_PRIORITY_LOW]    = 7,
 };
 
+/*
+ * Advance the virtual clock of the run queue to the first waiting entity. The
+ * clock never goes back, so it stays valid while the tree is empty.
+ */
 static ktime_t
 drm_sched_rq_get_min_vruntime(struct drm_sched_rq *rq)
 {
-	ktime_t vruntime = 0;
 	struct rb_node *rb;
 
 	lockdep_assert_held(&rq->lock);
@@ -132,30 +135,69 @@ drm_sched_rq_get_min_vruntime(struct drm_sched_rq *rq)
 	if (rb) {
 		struct drm_sched_entity *entity =
 			rb_entry(rb, typeof(*entity), rb_tree_node);
-		struct drm_sched_entity_stats *stats = entity->stats;
 
-		spin_lock(&stats->lock);
-		vruntime = stats->vruntime;
-		spin_unlock(&stats->lock);
+		if (ktime_after(entity->oldest_job_waiting, rq->min_vruntime))
+			rq->min_vruntime = entity->oldest_job_waiting;
 	}
 
-	return vruntime;
+	return rq->min_vruntime;
 }
 
+/*
+ * Add the GPU time of the jobs which finished since the last call. Return the
+ * position of the entity, which includes the jobs still in the hardware.
+ */
+static ktime_t
+drm_sched_entity_charge_runtime(struct drm_sched_entity *entity)
+{
+	struct drm_sched_entity_stats *stats = entity->stats;
+	ktime_t runtime = stats->runtime;
+
+	lockdep_assert_held(&stats->lock);
+
+	stats->vruntime = ktime_add_ns(stats->vruntime,
+				       ktime_to_ns(ktime_sub(runtime,
+							     stats->prev_runtime)) <<
+				       vruntime_shift[entity->priority]);
+	stats->prev_runtime = runtime;
+
+	return ktime_add_ns(stats->vruntime,
+			    ktime_to_ns(stats->inflight) <<
+			    vruntime_shift[entity->priority]);
+}
+
+/*
+ * An entity leaves the tree because its queue ran empty. It pays for the jobs
+ * which finished meanwhile and keeps its virtual runtime, so that whatever it
+ * is ahead of the others is still there if it comes back at once, and is worked
+ * off by the clock of the run queue if it sleeps.
+ */
 static void
 drm_sched_entity_save_vruntime(struct drm_sched_entity *entity,
-			       ktime_t min_vruntime)
+			       struct drm_sched_rq *rq)
 {
 	struct drm_sched_entity_stats *stats = entity->stats;
 	ktime_t vruntime;
 
+	lockdep_assert_held(&rq->lock);
+
 	spin_lock(&stats->lock);
-	vruntime = stats->vruntime;
-	if (min_vruntime && vruntime > min_vruntime)
-		vruntime = ktime_sub(vruntime, min_vruntime);
-	else
-		vruntime = 0;
-	stats->vruntime = vruntime;
+	vruntime = drm_sched_entity_charge_runtime(entity);
+	spin_unlock(&stats->lock);
+
+	/*
+	 * With nobody waiting there is nobody to be ahead of. Without this an
+	 * entity which ran alone would have to wait for a new one to catch up.
+	 */
+	if (RB_EMPTY_ROOT(&rq->rb_tree_root.rb_root) &&
+	    ktime_after(vruntime, rq->min_vruntime))
+		rq->min_vruntime = vruntime;
+
+	vruntime = drm_sched_rq_get_min_vruntime(rq);
+
+	spin_lock(&stats->lock);
+	stats->rq = rq;
+	stats->rq_min_vruntime = vruntime;
 	spin_unlock(&stats->lock);
 }
 
@@ -168,12 +210,27 @@ drm_sched_entity_restore_vruntime(struct drm_sched_entity *entity,
 	struct drm_gpu_scheduler *sched = entity->rq->sched;
 	enum drm_sched_priority prio = entity->priority;
 	unsigned long avg_us, sched_avg_us;
-	ktime_t vruntime;
+	ktime_t vruntime, prev;
 
 	BUILD_BUG_ON(DRM_SCHED_PRIORITY_NORMAL < DRM_SCHED_PRIORITY_HIGH);
 
 	spin_lock(&stats->lock);
-	vruntime = stats->vruntime;
+	prev = drm_sched_entity_charge_runtime(entity);
+	vruntime = prev;
+
+	/* Every run queue has its own clock. */
+	if (stats->rq && stats->rq != entity->rq)
+		vruntime = ktime_add(ktime_sub(vruntime,
+					       stats->rq_min_vruntime),
+				     min_vruntime);
+	stats->rq = entity->rq;
+
+	/* From here on relative to the clock, sleeping earns no credit. */
+	if (ktime_after(vruntime, min_vruntime))
+		vruntime = ktime_sub(vruntime, min_vruntime);
+	else
+		vruntime = 0;
+
 	avg_us = ewma_drm_sched_avgtime_read(&stats->avg_job_us);
 	/*
 	 * Unlocked read of the scheduler average is fine since it is just
@@ -215,7 +272,7 @@ drm_sched_entity_restore_vruntime(struct drm_sched_entity *entity,
 	 */
 	vruntime = ktime_add(min_vruntime, vruntime);
 
-	stats->vruntime = vruntime;
+	stats->vruntime = ktime_add(stats->vruntime, ktime_sub(vruntime, prev));
 	spin_unlock(&stats->lock);
 
 	return vruntime;
@@ -224,19 +281,13 @@ drm_sched_entity_restore_vruntime(struct drm_sched_entity *entity,
 static ktime_t drm_sched_entity_update_vruntime(struct drm_sched_entity *entity)
 {
 	struct drm_sched_entity_stats *stats = entity->stats;
-	ktime_t runtime, prev;
+	ktime_t vruntime;
 
 	spin_lock(&stats->lock);
-	prev = stats->prev_runtime;
-	runtime = stats->runtime;
-	stats->prev_runtime = runtime;
-	runtime = ktime_add_ns(stats->vruntime,
-			       ktime_to_ns(ktime_sub(runtime, prev)) <<
-			       vruntime_shift[entity->priority]);
-	stats->vruntime = runtime;
+	vruntime = drm_sched_entity_charge_runtime(entity);
 	spin_unlock(&stats->lock);
 
-	return runtime;
+	return vruntime;
 }
 
 static ktime_t drm_sched_entity_get_job_ts(struct drm_sched_entity *entity)
@@ -276,11 +327,11 @@ drm_sched_rq_add_entity(struct drm_sched_entity *entity, ktime_t ts)
 		list_add_tail(&entity->list, &rq->entities);
 	}
 
-	if (drm_sched_policy == DRM_SCHED_POLICY_FAIR) {
+	if (sched->policy == DRM_SCHED_POLICY_FAIR) {
 		ts = drm_sched_rq_get_min_vruntime(rq);
 		ts = drm_sched_entity_restore_vruntime(entity, ts,
 						       rq->head_prio);
-	} else if (drm_sched_policy == DRM_SCHED_POLICY_RR) {
+	} else if (sched->policy == DRM_SCHED_POLICY_RR) {
 		ts = entity->rr_ts;
 	}
 
@@ -342,6 +393,7 @@ void drm_sched_rq_pop_entity(struct drm_sched_entity *entity)
 {
 	struct drm_sched_rq *rq = entity->rq;
 	struct drm_sched_job *next_job;
+	int policy;
 
 	lockdep_assert_held(&entity->lock);
 
@@ -353,6 +405,7 @@ void drm_sched_rq_pop_entity(struct drm_sched_entity *entity)
 		return;
 
 	spin_lock(&rq->lock);
+	policy = rq->sched->policy;
 
 	/*
 	 * Update the entity's location in the min heap according to
@@ -362,9 +415,9 @@ void drm_sched_rq_pop_entity(struct drm_sched_entity *entity)
 	if (next_job) {
 		ktime_t ts;
 
-		if (drm_sched_policy == DRM_SCHED_POLICY_FAIR)
+		if (policy == DRM_SCHED_POLICY_FAIR)
 			ts = drm_sched_entity_get_job_ts(entity);
-		else if (drm_sched_policy == DRM_SCHED_POLICY_FIFO)
+		else if (policy == DRM_SCHED_POLICY_FIFO)
 			ts = next_job->submit_ts;
 		else
 			ts = drm_sched_rq_next_rr_ts(rq, entity);
@@ -373,12 +426,8 @@ void drm_sched_rq_pop_entity(struct drm_sched_entity *entity)
 	} else {
 		drm_sched_rq_remove_fifo_locked(entity, rq);
 
-		if (drm_sched_policy == DRM_SCHED_POLICY_FAIR) {
-			ktime_t min_vruntime;
-
-			min_vruntime = drm_sched_rq_get_min_vruntime(rq);
-			drm_sched_entity_save_vruntime(entity, min_vruntime);
-		}
+		if (policy == DRM_SCHED_POLICY_FAIR)
+			drm_sched_entity_save_vruntime(entity, rq);
 	}
 
 	spin_unlock(&rq->lock);

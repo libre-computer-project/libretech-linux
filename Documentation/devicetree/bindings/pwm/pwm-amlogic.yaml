@@ -35,6 +35,7 @@ properties:
           - const: amlogic,meson8b-pwm
         deprecated: true
       - enum:
+          - amlogic,a9-pwm
           - amlogic,meson8-pwm-v2
           - amlogic,meson-s4-pwm
       - items:
@@ -67,8 +68,29 @@ properties:
   power-domains:
     maxItems: 1
 
+  amlogic,secure-monitor:
+    description:
+      The secure monitor that writes the registers of this PWM. The registers
+      can be read directly.
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - items:
+          - description: phandle to the secure monitor
+          - description: index of this PWM in the secure monitor call
+
   "#pwm-cells":
     const: 3
+
+  amlogic,reserved-channels:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Channels that firmware drives, for example to set a supply's voltage.
+      The operating system must not request, change or stop them.
+    minItems: 1
+    maxItems: 2
+    uniqueItems: true
+    items:
+      maximum: 1
 
 required:
   - compatible
@@ -147,6 +169,24 @@ allOf:
       required:
         - clocks
 
+  # One output per block, written through the secure monitor
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: amlogic,a9-pwm
+    then:
+      properties:
+        clocks:
+          maxItems: 1
+        clock-names: false
+      required:
+        - clocks
+        - amlogic,secure-monitor
+    else:
+      properties:
+        amlogic,secure-monitor: false
+
   - if:
       properties:
         compatible:
@@ -174,11 +214,20 @@ examples:
       reg = <0x1000 0x10>;
       clocks = <&xtal>, <0>, <&fdiv4>, <&fdiv5>;
       #pwm-cells = <3>;
+      amlogic,reserved-channels = <1>;
     };
   - |
     pwm@1000 {
       compatible = "amlogic,meson-s4-pwm";
       reg = <0x1000 0x10>;
       clocks = <&pwm_src_a>, <&pwm_src_b>;
+      #pwm-cells = <3>;
+    };
+  - |
+    pwm@10c00 {
+      compatible = "amlogic,a9-pwm";
+      reg = <0x10c00 0x28>;
+      clocks = <&pwm_src_g>;
+      amlogic,secure-monitor = <&sm 6>;
       #pwm-cells = <3>;
     };

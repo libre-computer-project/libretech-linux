@@ -29,6 +29,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
+#include <linux/swait.h>
 
 /* register offsets */
 #define ICSCR	0x00	/* slave ctrl */
@@ -149,7 +150,7 @@ struct rcar_i2c_priv {
 	int msgs_left;
 	struct clk *clk;
 
-	wait_queue_head_t wait;
+	struct swait_queue_head wait;
 
 	int pos;
 	u32 icccr;
@@ -491,6 +492,10 @@ static bool rcar_i2c_dma(struct rcar_i2c_priv *priv)
 	unsigned char *buf;
 	int len;
 
+	/* The handler of Gen2 is not threaded, see rcar_i2c_gen2_hardirq() */
+	if (IS_ENABLED(CONFIG_PREEMPT_RT) && priv->devtype < I2C_RCAR_GEN3)
+		return false;
+
 	/* Do various checks to see if DMA is feasible at all */
 	if (!(priv->flags & ID_P_NOT_ATOMIC) || IS_ERR(chan) || msg->len < RCAR_MIN_DMA_LEN ||
 	    !(msg->flags & I2C_M_DMA_SAFE) || (read && priv->flags & ID_P_NO_RXDMA))
@@ -731,15 +736,8 @@ static bool rcar_i2c_slave_irq(struct rcar_i2c_priv *priv)
  * R-Car Gen3 seems to have this fixed but earlier versions than R-Car Gen2 are
  * likely affected. Therefore, we have different interrupt handler entries.
  */
-static irqreturn_t rcar_i2c_irq(int irq, struct rcar_i2c_priv *priv, u32 msr)
+static irqreturn_t rcar_i2c_master_irq(struct rcar_i2c_priv *priv, u32 msr)
 {
-	if (!msr) {
-		if (rcar_i2c_slave_irq(priv))
-			return IRQ_HANDLED;
-
-		return IRQ_NONE;
-	}
-
 	/* Arbitration lost */
 	if (msr & MAL) {
 		priv->flags |= ID_DONE | ID_ARBLOST;
@@ -772,15 +770,26 @@ out:
 		rcar_i2c_write(priv, ICMIER, 0);
 		rcar_i2c_write(priv, ICMSR, 0);
 		if (priv->flags & ID_P_NOT_ATOMIC)
-			wake_up(&priv->wait);
+			swake_up_one(&priv->wait);
 	}
 
 	return IRQ_HANDLED;
 }
 
-static irqreturn_t rcar_i2c_gen2_irq(int irq, void *ptr)
+static irqreturn_t rcar_i2c_irq(int irq, struct rcar_i2c_priv *priv, u32 msr)
 {
-	struct rcar_i2c_priv *priv = ptr;
+	if (!msr) {
+		if (rcar_i2c_slave_irq(priv))
+			return IRQ_HANDLED;
+
+		return IRQ_NONE;
+	}
+
+	return rcar_i2c_master_irq(priv, msr);
+}
+
+static u32 rcar_i2c_gen2_get_msr(struct rcar_i2c_priv *priv)
+{
 	u32 msr;
 
 	/* Clear START or STOP immediately, except for REPSTART after read */
@@ -792,7 +801,37 @@ static irqreturn_t rcar_i2c_gen2_irq(int irq, void *ptr)
 	if (priv->flags & ID_P_NOT_ATOMIC)
 		msr &= rcar_i2c_read(priv, ICMIER);
 
-	return rcar_i2c_irq(irq, priv, msr);
+	return msr;
+}
+
+static irqreturn_t rcar_i2c_gen2_irq(int irq, void *ptr)
+{
+	struct rcar_i2c_priv *priv = ptr;
+
+	return rcar_i2c_irq(irq, priv, rcar_i2c_gen2_get_msr(priv));
+}
+
+/*
+ * PREEMPT_RT: a transfer must not wait for a thread, see above, so all of it is
+ * handled here. It must not take a spinlock_t: it does not use DMA, and the
+ * waiter is on a simple wait queue. The backend of a local target may take one,
+ * so that part has a thread. The interrupt is masked until that thread is done, so
+ * a transfer started meanwhile may still be late to clear START.
+ */
+static irqreturn_t rcar_i2c_gen2_hardirq(int irq, void *ptr)
+{
+	struct rcar_i2c_priv *priv = ptr;
+	u32 msr = rcar_i2c_gen2_get_msr(priv);
+
+	if (msr)
+		return rcar_i2c_master_irq(priv, msr);
+
+	return priv->slave ? IRQ_WAKE_THREAD : IRQ_NONE;
+}
+
+static irqreturn_t rcar_i2c_gen2_target_thread(int irq, void *ptr)
+{
+	return rcar_i2c_slave_irq(ptr) ? IRQ_HANDLED : IRQ_NONE;
 }
 
 static irqreturn_t rcar_i2c_gen3_irq(int irq, void *ptr)
@@ -942,8 +981,8 @@ static int rcar_i2c_master_xfer(struct i2c_adapter *adap,
 
 	rcar_i2c_first_msg(priv, msgs, num);
 
-	time_left = wait_event_timeout(priv->wait, priv->flags & ID_DONE,
-				     num * adap->timeout);
+	time_left = swait_event_timeout_exclusive(priv->wait, priv->flags & ID_DONE,
+						  num * adap->timeout);
 
 	/* cleanup DMA if it couldn't complete properly due to an error */
 	if (priv->dma_direction != DMA_NONE)
@@ -1128,6 +1167,7 @@ static int rcar_i2c_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	unsigned long irqflags = 0;
 	irqreturn_t (*irqhandler)(int irq, void *ptr) = rcar_i2c_gen3_irq;
+	irqreturn_t (*irqthread)(int irq, void *ptr) = NULL;
 	int ret;
 
 	/* Otherwise logic will break because some bytes must always use PIO */
@@ -1148,7 +1188,7 @@ static int rcar_i2c_probe(struct platform_device *pdev)
 		return PTR_ERR(priv->io);
 
 	priv->devtype = (kernel_ulong_t)of_device_get_match_data(dev);
-	init_waitqueue_head(&priv->wait);
+	init_swait_queue_head(&priv->wait);
 
 	adap = &priv->adap;
 	adap->nr = pdev->id;
@@ -1190,8 +1230,14 @@ static int rcar_i2c_probe(struct platform_device *pdev)
 		priv->flags |= ID_P_HOST_NOTIFY;
 
 	if (priv->devtype < I2C_RCAR_GEN3) {
-		irqflags |= IRQF_NO_THREAD;
-		irqhandler = rcar_i2c_gen2_irq;
+		if (IS_ENABLED(CONFIG_PREEMPT_RT)) {
+			irqflags |= IRQF_ONESHOT;
+			irqhandler = rcar_i2c_gen2_hardirq;
+			irqthread = rcar_i2c_gen2_target_thread;
+		} else {
+			irqflags |= IRQF_NO_THREAD;
+			irqhandler = rcar_i2c_gen2_irq;
+		}
 	} else {
 		/* R-Car Gen3+ needs a reset before every transfer */
 		priv->rstc = devm_reset_control_get_exclusive(&pdev->dev, NULL);
@@ -1215,7 +1261,8 @@ static int rcar_i2c_probe(struct platform_device *pdev)
 	if (ret < 0)
 		goto out_pm_put;
 	priv->irq = ret;
-	ret = devm_request_irq(dev, priv->irq, irqhandler, irqflags, dev_name(dev), priv);
+	ret = devm_request_threaded_irq(dev, priv->irq, irqhandler, irqthread, irqflags,
+					dev_name(dev), priv);
 	if (ret < 0) {
 		dev_err(dev, "cannot get irq %d\n", priv->irq);
 		goto out_pm_put;

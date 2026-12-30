@@ -170,6 +170,7 @@ ethtool_ioctl_needs_rtnl(const struct net_device *dev, u32 ethcmd)
 	}
 	return false;
 }
+void ethtool_wol_mark_user(struct net_device *dev);
 
 #if IS_ENABLED(CONFIG_ETHTOOL_NETLINK)
 void ethtool_rss_notify(struct net_device *dev, u32 type, u32 rss_context);

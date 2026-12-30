@@ -405,7 +405,6 @@ bool dpaa2_xsk_tx(struct dpaa2_eth_priv *priv,
 
 	percpu_stats = this_cpu_ptr(priv->percpu_stats);
 	percpu_extras = this_cpu_ptr(priv->percpu_extras);
-	fds = (this_cpu_ptr(priv->fd))->array;
 
 	/* Use the FQ with the same idx as the affine CPU */
 	fq = &priv->fq[ch->nctx.desired_cpu];
@@ -413,6 +412,9 @@ bool dpaa2_xsk_tx(struct dpaa2_eth_priv *priv,
 	batch = xsk_tx_peek_release_desc_batch(ch->xsk_pool, budget);
 	if (!batch)
 		return false;
+
+	local_lock_nested_bh(&priv->fd->bh_lock);
+	fds = (this_cpu_ptr(priv->fd))->array;
 
 	/* Create a FD for each XSK frame to be sent */
 	for (i = 0; i < batch; i++) {
@@ -450,6 +452,7 @@ bool dpaa2_xsk_tx(struct dpaa2_eth_priv *priv,
 		dpaa2_eth_free_tx_fd(priv, ch, fq, &fds[i], false);
 		percpu_stats->tx_errors++;
 	}
+	local_unlock_nested_bh(&priv->fd->bh_lock);
 
 	return total_enqueued == budget;
 }

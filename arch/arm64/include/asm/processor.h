@@ -115,6 +115,10 @@ struct debug_info {
 	/* Hardware breakpoints pinned to this task. */
 	struct perf_event	*hbp_break[ARM_MAX_BRP];
 	struct perf_event	*hbp_watch[ARM_MAX_WRP];
+	/* One of them was hit: the SIGTRAP that ptrace_hbp_send_sig() sends. */
+	bool			hbp_hit;
+	int			hbp_errno;
+	unsigned long		hbp_trigger;
 #endif
 };
 

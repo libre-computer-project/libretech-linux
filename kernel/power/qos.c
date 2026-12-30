@@ -232,6 +232,7 @@ s32 cpu_latency_qos_limit(void)
 {
 	return pm_qos_read_value(&cpu_latency_constraints);
 }
+EXPORT_SYMBOL_GPL(cpu_latency_qos_limit);
 
 /**
  * cpu_latency_qos_request_active - Check the given PM QoS request.

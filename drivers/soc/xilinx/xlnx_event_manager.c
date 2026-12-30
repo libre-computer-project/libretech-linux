@@ -480,17 +480,13 @@ static void xlnx_call_notify_cb_handler(const u32 *payload)
 			/* re register with firmware to get future events */
 			ret = zynqmp_pm_register_notifier(payload[1], payload[2],
 							  eve_data->wake, true);
-			if (ret) {
+			/*
+			 * On failure leave the entry to xlnx_unregister_event():
+			 * it cannot be freed here, in hard interrupt context.
+			 */
+			if (ret)
 				pr_err("%s() failed for 0x%x and 0x%x: %d\r\n", __func__,
 				       payload[1], payload[2], ret);
-				list_for_each_entry_safe(cb_pos, cb_next, &eve_data->cb_list_head,
-							 list) {
-					/* Remove already registered event from hash table */
-					xlnx_remove_cb_for_notify_event(payload[1], payload[2],
-									cb_pos->eve_cb,
-									cb_pos->agent_data);
-				}
-			}
 		}
 	}
 	if (!is_callback_found)
@@ -651,6 +647,16 @@ static int xlnx_event_manager_probe(struct platform_device *pdev)
 			ret & FIRMWARE_VERSION_MASK);
 		return -EOPNOTSUPP;
 	}
+
+	/*
+	 * The first use of a firmware function looks up its version and
+	 * allocates memory for it, which the SGI handler cannot do on
+	 * PREEMPT_RT. It uses this function and PM_REGISTER_NOTIFIER, which
+	 * was looked up above.
+	 */
+	ret = zynqmp_pm_feature(GET_CALLBACK_DATA);
+	if (ret == -ENOMEM)
+		return ret;
 
 	/* Initialize the SGI */
 	ret = xlnx_event_init_sgi(pdev);

@@ -41,6 +41,13 @@
 	};
 };
 
+/* the open SCP firmware-libre-computer installs (H.264 / HEVC / VP8 / VP9 /
+ * AV1 decode, H.264 encode); the stock mediatek/mt8195/scp.img stays on disk
+ * beside it */
+&scp {
+	firmware-name = "mediatek/mt8195/scp-libre-computer.img";
+};
+
 &sound {
 	compatible = "mediatek,mt8195_mt6359_rt1019_rt5682";
 	model = "mt8195_r1019_5682";

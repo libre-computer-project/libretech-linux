@@ -196,14 +196,31 @@ static int ntfs_unlink(struct inode *dir, struct dentry *dentry)
 		err = ntfs_unlink_inode(dir, dentry);
 		ni_unlock(dir_ni);
 	} else {
+		err = -ENOENT;
 		ni_lock(ni);
+		if (ni_find_attr(ni, NULL, NULL, ATTR_DATA, ni->file.ads.name,
+				 ni->file.ads.len, NULL, NULL)) {
+			/* Free the clusters of ADS. */
+			down_write(&ni->file.run_lock);
+			ni->i_valid = 0;
+			err = attr_set_size(ni, ATTR_DATA, ni->file.ads.name,
+					    ni->file.ads.len, &ni->file.run, 0,
+					    &ni->i_valid, false);
+			up_write(&ni->file.run_lock);
+		}
 		/* Remove ADS. */
-		err = ni_remove_attr(ni, ATTR_DATA, ni->file.ads.name,
-				     ni->file.ads.len, false, NULL);
+		if (!err)
+			err = ni_remove_attr(ni, ATTR_DATA, ni->file.ads.name,
+					     ni->file.ads.len, false, NULL);
 		ni_unlock(ni);
 
-		if (!err)
+		/* The records of the file have changed. */
+		mark_inode_dirty(&ni->base->vfs_inode);
+
+		if (!err) {
+			truncate_pagecache(inode, 0);
 			drop_nlink(inode);
+		}
 	}
 
 	return err;
@@ -467,25 +484,25 @@ out:
 static int ntfs_d_compare(const struct dentry *dentry, unsigned int len1,
 			  const char *str, const struct qstr *name)
 {
-	struct ntfs_sb_info *sbi;
-	int ret;
 	const char *n1 = str;
 	const char *n2 = name->name;
 	unsigned int len2 = name->len;
 	unsigned int lm = min(len1, len2);
 	unsigned char c1, c2;
-	struct cpu_str *uni1;
-	struct le_str *uni2;
+	bool colon = false;
 
 	/* First try fast implementation. */
 	for (;;) {
 		if (!lm--)
 			return len1 != len2;
 
-		if ((c1 = *n1++) == (c2 = *n2++))
+		if ((c1 = *n1++) == (c2 = *n2++)) {
+			colon |= c1 == ':';
 			continue;
+		}
 
-		if (c1 >= 0x80 || c2 >= 0x80)
+		/* The case of a stream's name matters. */
+		if (c1 >= 0x80 || c2 >= 0x80 || colon)
 			break;
 
 		if (toupper(c1) != toupper(c2))
@@ -495,39 +512,8 @@ static int ntfs_d_compare(const struct dentry *dentry, unsigned int len1,
 	/*
 	 * Try slow way with current upcase table
 	 */
-	sbi = dentry->d_sb->s_fs_info;
-	uni1 = kmalloc(PATH_MAX, GFP_NOWAIT);
-	if (!uni1)
-		return -ENOMEM;
-
-	ret = ntfs_nls_to_utf16(sbi, str, len1, uni1, NTFS_NAME_LEN,
-				UTF16_HOST_ENDIAN);
-	if (ret < 0)
-		goto out;
-
-	if (!ret) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	uni2 = Add2Ptr(uni1, 2048);
-
-	ret = ntfs_nls_to_utf16(sbi, name->name, name->len,
-				(struct cpu_str *)uni2, NTFS_NAME_LEN,
-				UTF16_LITTLE_ENDIAN);
-	if (ret < 0)
-		goto out;
-
-	if (!ret) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	ret = !ntfs_cmp_names_cpu(uni1, uni2, sbi->upcase, false) ? 0 : 1;
-
-out:
-	kfree(uni1);
-	return ret;
+	return !ntfs_same_name(dentry->d_sb->s_fs_info, str, len1, name->name,
+			       name->len);
 }
 
 // clang-format off

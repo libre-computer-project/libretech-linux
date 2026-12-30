@@ -24,12 +24,21 @@
 #include <media/videobuf2-dma-contig.h>
 
 #define RKVDEC_QUIRK_DISABLE_QOS	BIT(0)
+/* The VDPU381 backends run on a VDPU346, whose registers differ a little */
+#define RKVDEC_QUIRK_VDPU346		BIT(1)
+/* H.264 needs a small decode before each picture, or a CABAC/CAVLC switch fails */
+#define RKVDEC_QUIRK_H264_ENTROPY	BIT(2)
+/* Hold the clocks from probe to unbind: gating them when idle is untested here */
+#define RKVDEC_QUIRK_KEEP_CLOCKS	BIT(3)
+/* The decoder keeps something of an H.264 job that breaks another codec's */
+#define RKVDEC_QUIRK_RESET_AFTER_H264	BIT(4)
 
 #define RKVDEC_1080P_PIXELS		(1920 * 1088)
 #define RKVDEC_4K_PIXELS		(4096 * 2304)
 #define RKVDEC_8K_PIXELS		(7680 * 4320)
 
 struct rkvdec_ctx;
+struct rkvdec_dev;
 struct rkvdec_rcb_config;
 
 struct rkvdec_ctrl_desc {
@@ -53,6 +62,13 @@ struct rkvdec_vp9_decoded_buffer_info {
 	unsigned short width;
 	unsigned short height;
 	unsigned int bit_depth : 4;
+	/*
+	 * The layout the frame was written with: the CAPTURE format's luma
+	 * pitch in bytes and 64-aligned height when it was decoded. After a
+	 * resize these differ from what width and height give.
+	 */
+	unsigned int pitch;
+	unsigned int aligned_height;
 };
 
 struct rkvdec_decoded_buffer {
@@ -71,9 +87,27 @@ vb2_to_rkvdec_decoded_buf(struct vb2_buffer *buf)
 			    base.vb.vb2_buf);
 }
 
+struct rkvdec_coded_buffer {
+	/* Must be the first field in this struct. */
+	struct v4l2_m2m_buffer base;
+
+	/* The driver may write to the buffer: @tail zeros follow the stream */
+	bool padded;
+	u32 tail;
+};
+
+static inline struct rkvdec_coded_buffer *
+vb2_to_rkvdec_coded_buf(struct vb2_buffer *buf)
+{
+	return container_of(buf, struct rkvdec_coded_buffer,
+			    base.vb.vb2_buf);
+}
+
 struct rkvdec_variant_ops {
-	irqreturn_t (*irq_handler)(struct rkvdec_ctx *ctx);
-	u32 (*colmv_size)(u16 width, u16 height);
+	irqreturn_t (*irq_handler)(struct rkvdec_dev *rkvdec,
+				   struct rkvdec_ctx *ctx);
+	void (*stop)(struct rkvdec_dev *rkvdec);
+	u32 (*colmv_size)(struct rkvdec_ctx *ctx, u16 width, u16 height);
 	void (*flatten_matrices)(u8 *output, const u8 *input, int matrices, int row_length);
 };
 
@@ -85,6 +119,14 @@ struct rkvdec_variant {
 	size_t num_rcb_sizes;
 	const struct rkvdec_variant_ops *ops;
 	bool has_single_reg_region;
+	/*
+	 * The HEVC backend (rkvdec-hevc.c) strips slice segment header
+	 * extensions, which the hardware cannot parse, before the decode
+	 * (rkvdec-hevc-ext.c); the source queue then keeps a kernel mapping.
+	 */
+	bool hevc_strip_header_ext;
+	/* Zero the bytes behind the stream, see rkvdec_pad_stream() */
+	bool pad_stream;
 	unsigned int quirks;
 };
 
@@ -97,9 +139,14 @@ struct rkvdec_coded_fmt_ops {
 	void (*done)(struct rkvdec_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 		     struct vb2_v4l2_buffer *dst_buf,
 		     enum vb2_buffer_state result);
+	/* Whether a frame that ended without RDY_STA is complete (may sleep) */
+	bool (*complete_without_rdy)(struct rkvdec_ctx *ctx, u32 status);
 	int (*try_ctrl)(struct rkvdec_ctx *ctx, struct v4l2_ctrl *ctrl);
-	enum rkvdec_image_fmt (*get_image_fmt)(struct rkvdec_ctx *ctx,
-					       struct v4l2_ctrl *ctrl);
+	/* Whether run() writes to the CAPTURE buffer with the CPU */
+	bool (*maps_capture)(struct rkvdec_ctx *ctx);
+	/* The image format that the value @p of the control @id describes */
+	enum rkvdec_image_fmt (*get_image_fmt)(struct rkvdec_ctx *ctx, u32 id,
+					       union v4l2_ctrl_ptr p);
 };
 
 enum rkvdec_image_fmt {
@@ -123,6 +170,12 @@ struct rkvdec_coded_fmt_desc {
 	unsigned int num_decoded_fmts;
 	const struct rkvdec_decoded_fmt_desc *decoded_fmts;
 	u32 subsystem_flags;
+	/* The CAPTURE format may grow while CAPTURE has buffers */
+	bool capture_grows;
+	/* The controls every request must carry; unused entries are 0 */
+	u32 request_ctrls[2];
+	/* The smallest picture in either dimension, 0 if any size decodes */
+	u32 min_picture;
 };
 
 struct rkvdec_dev {
@@ -134,14 +187,23 @@ struct rkvdec_dev {
 	struct clk_bulk_data *clocks;
 	unsigned int num_clocks;
 	struct clk *axi_clk;
+	struct reset_control *resets;
+	u32 last_fourcc; /* of the job before, only used in device_run */
 	void __iomem *regs;
 	void __iomem *link;
+	void __iomem *cache;
 	struct mutex vdev_lock; /* serializes ioctls */
 	struct delayed_work watchdog_work;
+	int irq;
 	struct gen_pool *sram_pool;
 	struct iommu_domain *iommu_domain;
 	struct iommu_domain *empty_domain;
+	bool iommu_off; /* it must be on, and could not be set up again */
+	int iommu_irq; /* 0 if there is none; only used by the reset of the VDPU346 */
+	bool core_lost; /* it needed a reset and did not get it */
+	bool bus_closed; /* no register can be reached, and irq is disabled */
 	const struct rkvdec_variant *variant;
+	struct twod_decoder_reg *twod_dec_reg;
 };
 
 struct rkvdec_ctx {
@@ -178,8 +240,11 @@ struct rkvdec_aux_buf {
 
 void rkvdec_run_preamble(struct rkvdec_ctx *ctx, struct rkvdec_run *run);
 void rkvdec_run_postamble(struct rkvdec_ctx *ctx, struct rkvdec_run *run);
+u32 rkvdec_stream_len(struct vb2_buffer *vb, u32 extra, u32 unpadded);
 void rkvdec_memcpy_toio(void __iomem *dst, void *src, size_t len);
 void rkvdec_schedule_watchdog(struct rkvdec_dev *rkvdec, u32 timeout_threshold);
+void rkvdec_config_cache(struct rkvdec_dev *rkvdec);
+void rkvdec_vdpu381_config_cache(struct rkvdec_dev *rkvdec);
 
 void rkvdec_quirks_disable_qos(struct rkvdec_ctx *ctx);
 
@@ -191,6 +256,7 @@ extern const struct rkvdec_coded_fmt_ops rkvdec_vp9_fmt_ops;
 /* VDPU381 ops */
 extern const struct rkvdec_coded_fmt_ops rkvdec_vdpu381_h264_fmt_ops;
 extern const struct rkvdec_coded_fmt_ops rkvdec_vdpu381_hevc_fmt_ops;
+extern const struct rkvdec_coded_fmt_ops rkvdec_vdpu381_vp9_fmt_ops;
 
 /* VDPU383 ops */
 extern const struct rkvdec_coded_fmt_ops rkvdec_vdpu383_h264_fmt_ops;

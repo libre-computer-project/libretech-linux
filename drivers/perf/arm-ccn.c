@@ -145,7 +145,7 @@ struct arm_ccn_dt {
 	int id;
 	void __iomem *base;
 
-	spinlock_t config_lock;
+	raw_spinlock_t config_lock;
 
 	DECLARE_BITMAP(pmu_counters_mask, CCN_NUM_PMU_EVENT_COUNTERS + 1);
 	struct {
@@ -893,7 +893,7 @@ static void arm_ccn_pmu_xp_dt_config(struct perf_event *event, int enable)
 	else
 		dt_cfg = CCN_XP_DT_CONFIG__DT_CFG__PASS_THROUGH;
 
-	spin_lock(&ccn->dt.config_lock);
+	raw_spin_lock(&ccn->dt.config_lock);
 
 	val = readl(xp->base + CCN_XP_DT_CONFIG);
 	val &= ~(CCN_XP_DT_CONFIG__DT_CFG__MASK <<
@@ -901,7 +901,7 @@ static void arm_ccn_pmu_xp_dt_config(struct perf_event *event, int enable)
 	val |= dt_cfg << CCN_XP_DT_CONFIG__DT_CFG__SHIFT(hw->idx);
 	writel(val, xp->base + CCN_XP_DT_CONFIG);
 
-	spin_unlock(&ccn->dt.config_lock);
+	raw_spin_unlock(&ccn->dt.config_lock);
 }
 
 static void arm_ccn_pmu_event_start(struct perf_event *event, int flags)
@@ -1051,7 +1051,7 @@ static void arm_ccn_pmu_event_config(struct perf_event *event)
 	else
 		xp = arm_ccn_node_to_xp(CCN_CONFIG_NODE(event->attr.config));
 
-	spin_lock(&ccn->dt.config_lock);
+	raw_spin_lock(&ccn->dt.config_lock);
 
 	/* Set the DT bus "distance" register */
 	offset = (hw->idx / 4) * 4;
@@ -1071,7 +1071,7 @@ static void arm_ccn_pmu_event_config(struct perf_event *event)
 		arm_ccn_pmu_node_event_config(event);
 	}
 
-	spin_unlock(&ccn->dt.config_lock);
+	raw_spin_unlock(&ccn->dt.config_lock);
 }
 
 static int arm_ccn_pmu_active_counters(struct arm_ccn *ccn)
@@ -1097,7 +1097,7 @@ static int arm_ccn_pmu_event_add(struct perf_event *event, int flags)
 	 */
 	if (!ccn->irq && arm_ccn_pmu_active_counters(ccn) == 1)
 		hrtimer_start(&ccn->dt.hrtimer, arm_ccn_pmu_timer_period(),
-			      HRTIMER_MODE_REL_PINNED);
+			      HRTIMER_MODE_REL_PINNED_HARD);
 
 	arm_ccn_pmu_event_config(event);
 
@@ -1215,7 +1215,7 @@ static int arm_ccn_pmu_init(struct arm_ccn *ccn)
 
 	/* Initialize DT subsystem */
 	ccn->dt.base = ccn->base + CCN_REGION_SIZE;
-	spin_lock_init(&ccn->dt.config_lock);
+	raw_spin_lock_init(&ccn->dt.config_lock);
 	writel(CCN_DT_PMOVSR_CLR__MASK, ccn->dt.base + CCN_DT_PMOVSR_CLR);
 	writel(CCN_DT_CTL__DT_EN, ccn->dt.base + CCN_DT_CTL);
 	writel(CCN_DT_PMCR__OVFL_INTR_EN | CCN_DT_PMCR__PMU_EN,
@@ -1273,7 +1273,7 @@ static int arm_ccn_pmu_init(struct arm_ccn *ccn)
 	if (!ccn->irq) {
 		dev_info(ccn->dev, "No access to interrupts, using timer.\n");
 		hrtimer_setup(&ccn->dt.hrtimer, arm_ccn_pmu_timer_handler, CLOCK_MONOTONIC,
-			      HRTIMER_MODE_REL);
+			      HRTIMER_MODE_REL_HARD);
 	}
 
 	/* Pick one CPU which we will use to collect data from CCN... */

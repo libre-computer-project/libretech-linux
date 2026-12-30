@@ -43,7 +43,7 @@ struct trace_noc_drvdata {
 	struct device		*dev;
 	struct coresight_device	*csdev;
 	struct clk		*pclk;
-	spinlock_t		spinlock;
+	raw_spinlock_t		spinlock;
 	int			atid;
 };
 
@@ -83,7 +83,7 @@ static int trace_noc_enable(struct coresight_device *csdev, struct coresight_con
 {
 	struct trace_noc_drvdata *drvdata = dev_get_drvdata(csdev->dev.parent);
 
-	scoped_guard(spinlock, &drvdata->spinlock) {
+	scoped_guard(raw_spinlock, &drvdata->spinlock) {
 		if (csdev->refcnt == 0)
 			trace_noc_enable_hw(drvdata);
 
@@ -99,7 +99,7 @@ static void trace_noc_disable(struct coresight_device *csdev, struct coresight_c
 {
 	struct trace_noc_drvdata *drvdata = dev_get_drvdata(csdev->dev.parent);
 
-	scoped_guard(spinlock, &drvdata->spinlock) {
+	scoped_guard(raw_spinlock, &drvdata->spinlock) {
 		if (--csdev->refcnt == 0)
 			writel(0x0, drvdata->base + TRACE_NOC_CTRL);
 	}
@@ -213,7 +213,7 @@ static int _tnoc_probe(struct device *dev, struct resource *res)
 	if (IS_ERR(drvdata->base))
 		return PTR_ERR(drvdata->base);
 
-	spin_lock_init(&drvdata->spinlock);
+	raw_spin_lock_init(&drvdata->spinlock);
 
 	ret = trace_noc_init_default_data(drvdata);
 	if (ret)

@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/panel/umidigi,f3-panel.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: UMIDIGI F3 720x1650 TDDI DSI panels
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description: |
+  The UMIDIGI F3 ships with one of two 720x1650 video-mode DSI panels, a Novatek NT36525B module
+  or a FocalTech FT8006S module; the firmware does not record which a unit carries. One
+  compatible per panel.
+
+allOf:
+  - $ref: panel-common.yaml#
+
+properties:
+  compatible:
+    enum:
+      - umidigi,f3-panel-nt36525b
+      - umidigi,f3-panel-ft8006s
+
+  reg:
+    maxItems: 1
+    description: DSI virtual channel
+
+  vddp-supply:
+    description: panel bias enable
+
+  avdd-supply:
+    description: positive bias
+
+  avee-supply:
+    description: negative bias
+
+  reset-gpios:
+    maxItems: 1
+
+  backlight: true
+  port: true
+  rotation: true
+
+required:
+  - compatible
+  - reg
+  - vddp-supply
+  - avdd-supply
+  - avee-supply
+  - reset-gpios
+  - port
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    dsi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        panel@0 {
+            compatible = "umidigi,f3-panel-nt36525b";
+            reg = <0>;
+            vddp-supply = <&panel_bias>;
+            avdd-supply = <&dsv_pos>;
+            avee-supply = <&dsv_neg>;
+            reset-gpios = <&pio 45 GPIO_ACTIVE_LOW>;
+            backlight = <&backlight>;
+
+            port {
+                panel_in: endpoint {
+                    remote-endpoint = <&dsi_out>;
+                };
+            };
+        };
+    };
+
+...

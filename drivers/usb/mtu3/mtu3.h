@@ -241,6 +241,8 @@ struct otg_switch_mtk {
  *		but when use dual-role mode, can't disable u2port0
  * @u3p_dis_msk: mask of disabling usb3 ports, for example, bit0==1 to
  *		disable u3port0, bit1==1 to disable u3port1,... etc
+ * @force_vbus: the device controller takes VBUS as present instead of
+ *		sensing it, for a board whose VBUS does not reach the SoC
  * @dbgfs_root: only used when supports manual dual-role switch via debugfs
  * @uwk_en: it's true when supports remote wakeup in host mode
  * @uwk: syscon including usb wakeup glue layer between SSUSB IP and SPM
@@ -266,6 +268,7 @@ struct ssusb_mtk {
 	int u3_ports;
 	int u2p_dis_msk;
 	int u3p_dis_msk;
+	bool force_vbus;
 	struct dentry *dbgfs_root;
 	/* usb wakeup for host mode */
 	bool uwk_en;
@@ -301,12 +304,19 @@ struct mtu3_ep {
 	int flags;
 };
 
+/**
+ * struct mtu3_request - a gadget request and the GPDs that carry it
+ * @gpd: the request's first GPD not yet completed (its only GPD unless the
+ *	request is a scatterlist that takes one GPD per segment)
+ * @gpds_left: GPDs of the request not yet completed
+ */
 struct mtu3_request {
 	struct usb_request request;
 	struct list_head list;
 	struct mtu3_ep *mep;
 	struct mtu3 *mtu;
 	struct qmu_gpd *gpd;
+	unsigned int gpds_left;
 	int epnum;
 };
 

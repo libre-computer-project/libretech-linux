@@ -12,7 +12,21 @@ config DRM_MESON
 	select VIDEOMODE_HELPERS
 	select REGMAP_MMIO
 	select MESON_CANVAS
+	select DRM_TWOD
 	select CEC_CORE if CEC_NOTIFIER
+
+config DRM_MESON_WRITEBACK_V4L2
+	tristate "Meson display writeback as a V4L2 capture device"
+	depends on DRM_MESON && VIDEO_DEV
+	depends on DRM_MESON=y || DRM_MESON=VIDEO_DEV
+	select VIDEOBUF2_DMA_CONTIG
+	default m if DRM_MESON
+	help
+	  A video capture node that delivers the display's output (every
+	  plane, after the blend) as NV12 frames through the writeback
+	  connector's VDIN backend (SM1, G12B, GXL), without DRM master.
+	  For a USB camera gadget or a stream of the desktop under any
+	  compositor.
 
 config DRM_MESON_DW_HDMI
 	tristate "HDMI Synopsys Controller support for Amlogic Meson Display"
@@ -20,6 +34,21 @@ config DRM_MESON_DW_HDMI
 	default y if DRM_MESON
 	select DRM_DW_HDMI
 	imply DRM_DW_HDMI_I2S_AUDIO
+
+config DRM_MESON_A9_HDMI_TX
+	tristate "HDMI transmitter support for Amlogic A9"
+	depends on DRM_MESON
+	depends on COMMON_CLK
+	depends on MESON_SM
+	default y if DRM_MESON
+	select DRM_DISPLAY_HDMI_HELPER
+	select DRM_DISPLAY_HDMI_STATE_HELPER
+	select GENERIC_PHY
+	imply SND_SOC_HDMI_CODEC
+	help
+	  The HDMI transmitter of the Amlogic A9 SoC. It is not the Synopsys
+	  controller of the older SoCs. The HDMI output also needs the PHY
+	  driver, PHY_MESON_A9_HDMI_TX.
 
 config DRM_MESON_DW_MIPI_DSI
 	tristate "MIPI DSI Synopsys Controller support for Amlogic Meson Display"

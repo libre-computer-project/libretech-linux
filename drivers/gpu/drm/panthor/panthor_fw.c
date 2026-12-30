@@ -29,6 +29,7 @@
 #include "panthor_trace.h"
 
 #define CSF_FW_NAME "mali_csffw.bin"
+#define CSF_FW_VENDOR_NAME "mali_csffw-libre-computer.bin"
 
 #define PING_INTERVAL_MS			12000
 #define PROGRESS_TIMEOUT_CYCLES			(5ull * 500 * 1024 * 1024)
@@ -805,6 +806,7 @@ static int panthor_fw_load(struct panthor_device *ptdev)
 	const struct firmware *fw = NULL;
 	struct panthor_fw_binary_iter iter = {};
 	struct panthor_fw_binary_hdr hdr;
+	char vendor_path[128];
 	char fw_path[128];
 	int ret;
 
@@ -812,8 +814,24 @@ static int panthor_fw_load(struct panthor_device *ptdev)
 		 (u32)GPU_ARCH_MAJOR(ptdev->gpu_info.gpu_id),
 		 (u32)GPU_ARCH_MINOR(ptdev->gpu_info.gpu_id),
 		 CSF_FW_NAME);
+	snprintf(vendor_path, sizeof(vendor_path), "arm/mali/arch%d.%d/%s",
+		 (u32)GPU_ARCH_MAJOR(ptdev->gpu_info.gpu_id),
+		 (u32)GPU_ARCH_MINOR(ptdev->gpu_info.gpu_id),
+		 CSF_FW_VENDOR_NAME);
 
-	ret = request_firmware(&fw, fw_path, ptdev->base.dev);
+	/*
+	 * Prefer the vendor package's copy beside the distribution's file:
+	 * arm/mali/arch13.8/mali_csffw.bin is looked up first as
+	 * arm/mali/arch13.8/mali_csffw-libre-computer.bin, quietly, and the
+	 * distribution's name is the fallback. A package can then ship newer
+	 * firmware without overwriting the distribution's files.
+	 */
+	ret = firmware_request_nowarn(&fw, vendor_path, ptdev->base.dev);
+	if (!ret)
+		drm_info(&ptdev->base, "firmware: %s (instead of %s)\n",
+			 vendor_path, fw_path);
+	else
+		ret = request_firmware(&fw, fw_path, ptdev->base.dev);
 	if (ret) {
 		drm_err(&ptdev->base, "Failed to load firmware image '%s'\n",
 			CSF_FW_NAME);

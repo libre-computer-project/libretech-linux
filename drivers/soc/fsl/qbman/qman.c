@@ -1491,7 +1491,8 @@ static void qm_mr_process_task(struct work_struct *work)
 	struct qman_fq *fq;
 	u8 verb, num = 0;
 
-	preempt_disable();
+	/* the callbacks free buffers and complete crypto requests */
+	local_bh_disable();
 
 	while (1) {
 		qm_mr_pvb_update(&p->p);
@@ -1541,7 +1542,7 @@ static void qm_mr_process_task(struct work_struct *work)
 
 	qm_mr_cci_consume(&p->p, num);
 	qman_p_irqsource_add(p, QM_PIRQ_MRI);
-	preempt_enable();
+	local_bh_enable();
 }
 
 static u32 __poll_portal_slow(struct qman_portal *p, u32 is)

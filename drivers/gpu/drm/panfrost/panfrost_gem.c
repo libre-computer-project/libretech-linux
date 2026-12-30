@@ -7,6 +7,8 @@
 #include <linux/slab.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
+#include <linux/libnvdimm.h>
+#include <linux/scatterlist.h>
 
 #include <drm/panfrost_drm.h>
 #include <drm/drm_debugfs.h>
@@ -101,21 +103,35 @@ static void panfrost_gem_free_object(struct drm_gem_object *obj)
 	panfrost_gem_debugfs_bo_rm(bo);
 	mutex_destroy(&bo->label.lock);
 
-	if (bo->sgts) {
-		int i;
-		int n_sgt = bo->base.base.size / SZ_2M;
-
-		for (i = 0; i < n_sgt; i++) {
-			if (bo->sgts[i].sgl) {
-				dma_unmap_sgtable(pfdev->base.dev, &bo->sgts[i],
-						  DMA_BIDIRECTIONAL, 0);
-				sg_free_table(&bo->sgts[i]);
-			}
-		}
-		kvfree(bo->sgts);
-	}
+	panfrost_gem_heap_free_sgts(bo);
 
 	drm_gem_shmem_free(&bo->base);
+}
+
+/**
+ * panfrost_gem_heap_free_sgts() - DMA-unmap and free a heap BO's chunk tables
+ * @bo: the BO; a no-op unless it has faulted in at least one chunk.
+ *
+ * The pages themselves stay in bo->base.pages; the caller puts them.
+ */
+void panfrost_gem_heap_free_sgts(struct panfrost_gem_object *bo)
+{
+	struct panfrost_device *pfdev = to_panfrost_device(bo->base.base.dev);
+	int i, n_sgt = bo->base.base.size / SZ_2M;
+
+	if (!bo->sgts)
+		return;
+
+	for (i = 0; i < n_sgt; i++) {
+		if (bo->sgts[i].sgl) {
+			dma_unmap_sgtable(pfdev->base.dev, &bo->sgts[i],
+					  DMA_BIDIRECTIONAL, 0);
+			sg_free_table(&bo->sgts[i]);
+		}
+	}
+	kvfree(bo->sgts);
+	bo->sgts = NULL;
+	bo->heap_rss_size = 0;
 }
 
 struct panfrost_gem_mapping *
@@ -391,6 +407,10 @@ panfrost_gem_prime_export(struct drm_gem_object *obj, int flags)
 		.resv = obj->resv,
 	};
 
+	/* An importer relies on the coherency that this BO does not have */
+	if (to_panfrost_bo(obj)->no_snoop)
+		return ERR_PTR(-EINVAL);
+
 	return drm_gem_dmabuf_export(dev, &exp_info);
 }
 
@@ -456,6 +476,71 @@ struct drm_gem_object *panfrost_gem_create_object(struct drm_device *dev, size_t
 	return &obj->base.base;
 }
 
+/**
+ * panfrost_gem_has_no_snoop() - Whether PANFROST_BO_NO_SNOOP can be used
+ * @pfdev: the device
+ *
+ * The GPU has to snoop by default, and its page tables need a shareability
+ * domain that ends at the GPU: in AArch64 page tables on a coherent device,
+ * Inner shareable is the domain of the CPUs. The CPU caches have to be
+ * maintained although the DMA API sees no need to, which takes the real
+ * arch_wb_cache_pmem() and arch_invalidate_pmem(). Their stubs do nothing.
+ */
+bool panfrost_gem_has_no_snoop(struct panfrost_device *pfdev)
+{
+	return IS_ENABLED(CONFIG_ARM64) &&
+	       IS_ENABLED(CONFIG_ARCH_HAS_PMEM_API) &&
+	       pfdev->coherent &&
+	       !(pfdev->comp->gpu_quirks & BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE));
+}
+
+/**
+ * panfrost_gem_cpu_cache_sync() - Maintain the CPU caches for a no_snoop BO
+ * @sgt: the pages of the BO
+ * @offset: start of the range in bytes
+ * @size: length of the range in bytes
+ * @invalidate: also drop the lines, to see what the GPU wrote
+ *
+ * This cannot go through the DMA API: dma_sync_xxx() is a NOP on a coherent
+ * device.
+ */
+void panfrost_gem_cpu_cache_sync(struct sg_table *sgt, size_t offset,
+				 size_t size, bool invalidate)
+{
+	struct scatterlist *sgl;
+	unsigned int count;
+
+	for_each_sgtable_sg(sgt, sgl, count) {
+		size_t len = sgl->length;
+		void *vaddr;
+
+		if (!size)
+			break;
+
+		if (len <= offset) {
+			offset -= len;
+			continue;
+		}
+
+		vaddr = sg_virt(sgl) + offset;
+		len = min(len - offset, size);
+		size -= len;
+		offset = 0;
+
+		while (len) {
+			size_t chunk = min_t(size_t, len, SZ_2M);
+
+			arch_wb_cache_pmem(vaddr, chunk);
+			if (invalidate)
+				arch_invalidate_pmem(vaddr, chunk);
+
+			vaddr += chunk;
+			len -= chunk;
+			cond_resched();
+		}
+	}
+}
+
 static bool
 should_map_wc(struct panfrost_gem_object *bo)
 {
@@ -504,6 +589,7 @@ panfrost_gem_create(struct drm_device *dev, size_t size, u32 flags)
 	bo->noexec = !!(flags & PANFROST_BO_NOEXEC);
 	bo->is_heap = !!(flags & PANFROST_BO_HEAP);
 	bo->wb_mmap = !!(flags & PANFROST_BO_WB_MMAP);
+	bo->no_snoop = !!(flags & PANFROST_BO_NO_SNOOP);
 	bo->base.map_wc = should_map_wc(bo);
 
 	return bo;
@@ -585,6 +671,22 @@ panfrost_gem_sync(struct drm_gem_object *obj, u32 type, u32 offset, u32 size)
 	/* Nothing to do if the size is zero. */
 	if (size == 0)
 		return 0;
+
+	if (bo->no_snoop) {
+		bool invalidate = type == PANFROST_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE;
+		int ret = dma_resv_lock_interruptible(shmem->base.resv, NULL);
+
+		if (ret)
+			return ret;
+
+		/* Without pages the BO was purged and there is nothing to sync */
+		if (shmem->sgt)
+			panfrost_gem_cpu_cache_sync(shmem->sgt, offset, size,
+						    invalidate);
+
+		dma_resv_unlock(shmem->base.resv);
+		return 0;
+	}
 
 	sgt = drm_gem_shmem_get_pages_sgt(shmem);
 	if (IS_ERR(sgt))

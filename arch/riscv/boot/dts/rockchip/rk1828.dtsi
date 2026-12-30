@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Rockchip RK1828, SRV core view.
+ *
+ * The RK1828 is an NPU coprocessor with three 64-bit T-Head RISC-V cores
+ * (SRV, VRV0, VRV1) and eight NPU nodes. Linux runs on the SRV core, a
+ * single hart that owns the console UART, the PLIC, the CLINT and the USB
+ * controller. There is no public address map; every base here was read from
+ * the vendor firmware and checked on the chip.
+ */
+
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	compatible = "rockchip,rk1828";
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		/* rdtime counts the 24 MHz oscillator */
+		timebase-frequency = <24000000>;
+
+		cpu0: cpu@0 {
+			compatible = "riscv";
+			device_type = "cpu";
+			reg = <0>;
+			riscv,isa-base = "rv64i";
+			riscv,isa-extensions = "i", "m", "a", "f", "d", "c",
+					       "zicntr", "zicsr", "zifencei";
+			mmu-type = "riscv,sv39";
+			i-cache-size = <32768>;
+			d-cache-size = <32768>;
+
+			cpu0_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+	};
+
+	/*
+	 * On-chip SRAM, the only memory the USB controller can reach. Our boot
+	 * chain uses it up to 0x104007ff80; the 512 KiB here is that span.
+	 */
+	sram: memory@1040000000 {
+		device_type = "memory";
+		reg = <0x10 0x40000000 0x0 0x80000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * the USB controller's bounce and coherent buffers: the SRAM's upper
+		 * 256 KiB, so no buffer has DMA address 0
+		 */
+		usb_dma: dma-pool@1040040000 {
+			compatible = "restricted-dma-pool";
+			reg = <0x10 0x40040000 0x0 0x40000>;
+		};
+	};
+
+	/*
+	 * The global reset: 0xfdb9 to CRU +0xc08 returns the chip to its
+	 * BootROM. OpenSBI serves it as the SBI system reset, which Linux's
+	 * reboot and panic paths call.
+	 */
+	reboot {
+		compatible = "syscon-reboot";
+		regmap = <&cru>;
+		offset = <0xc08>;
+		value = <0xfdb9>;
+	};
+
+	gmac_clk_125m: gmac-clk-125m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <125000000>;
+	};
+
+	gmac_stmmac_axi_setup: stmmac-axi-config {
+		snps,wr_osr_lmt = <8>;
+		snps,rd_osr_lmt = <8>;
+		snps,blen = <0 0 0 0 16 8 4>;
+	};
+
+	gmac_mtl_rx_setup: rx-queues-config {
+		snps,rx-queues-to-use = <1>;
+		queue0 {};
+	};
+
+	gmac_mtl_tx_setup: tx-queues-config {
+		snps,tx-queues-to-use = <1>;
+		queue0 {};
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		interrupt-parent = <&plic>;
+
+		/* T-Head C900 CLINT: msip at +0, mtimecmp at +0x4000, no mtime */
+		clint: timer@100c000000 {
+			compatible = "thead,c900-clint";
+			reg = <0x10 0x0c000000 0x0 0x00010000>;
+			interrupts-extended = <&cpu0_intc 3>, <&cpu0_intc 7>;
+		};
+
+		/* T-Head C900 PLIC, sources 1..159; context 0 = M, 1 = S */
+		plic: interrupt-controller@1008000000 {
+			compatible = "thead,c900-plic";
+			reg = <0x10 0x08000000 0x0 0x04000000>;
+			interrupts-extended = <&cpu0_intc 11>, <&cpu0_intc 9>;
+			interrupt-controller;
+			#address-cells = <0>;
+			#interrupt-cells = <2>;
+			riscv,ndev = <159>;
+		};
+
+		/* central CRU page; no clock driver yet, only the global reset */
+		cru: syscon@1030800000 {
+			compatible = "rockchip,rk1828-cru", "syscon";
+			reg = <0x10 0x30800000 0x0 0x1000>;
+		};
+
+		sys_grf: syscon@1030030000 {
+			compatible = "rockchip,rk1828-grf", "syscon";
+			reg = <0x10 0x30030000 0x0 0x1000>;
+		};
+
+		ioc_grf: syscon@1030400000 {
+			compatible = "rockchip,rk1828-ioc", "syscon";
+			reg = <0x10 0x30400000 0x0 0x1000>;
+		};
+
+		/* Synopsys DWMAC4/5 Gigabit Ethernet MAC, PLIC source 63 */
+		gmac: ethernet@1031810000 {
+			compatible = "rockchip,rk1828-gmac", "snps,dwmac-4.20a";
+			reg = <0x10 0x31810000 0x0 0x10000>;
+			interrupts = <63 IRQ_TYPE_LEVEL_HIGH>,
+				     <63 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "macirq", "eth_wake_irq";
+			rockchip,grf = <&sys_grf>;
+			rockchip,php-grf = <&ioc_grf>;
+			clocks = <&gmac_clk_125m>, <&gmac_clk_125m>,
+				 <&gmac_clk_125m>, <&gmac_clk_125m>,
+				 <&gmac_clk_125m>, <&gmac_clk_125m>,
+				 <&gmac_clk_125m>;
+			clock-names = "stmmaceth", "mac_clk_rx", "mac_clk_tx",
+				      "clk_mac_ref", "clk_mac_refout",
+				      "aclk_mac", "pclk_mac";
+			dma-noncoherent;
+			snps,mixed-burst;
+			snps,tso;
+			snps,pbl = <32>;
+			snps,axi-config = <&gmac_stmmac_axi_setup>;
+			snps,mtl-rx-config = <&gmac_mtl_rx_setup>;
+			snps,mtl-tx-config = <&gmac_mtl_tx_setup>;
+			status = "disabled";
+
+			mdio: mdio {
+				compatible = "snps,dwmac-mdio";
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
+		};
+
+		/*
+		 * The USB controller is a 32-bit DMA master (GHWPARAMS0 AWIDTH 32) and
+		 * sees the SRAM from its address 0, and no DRAM. Our firmware writes
+		 * 0x12 into the high address halves; a 32-bit master drops them.
+		 */
+		usb-bus {
+			compatible = "simple-bus";
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+			dma-ranges = <0x0 0x00000000 0x10 0x40000000 0x0 0x80000>;
+
+			/* DesignWare USB3 DRD (GSNPSID 3.00a), PLIC source 104 */
+			usb0: usb@1025000000 {
+				compatible = "snps,dwc3";
+				reg = <0x10 0x25000000 0x0 0x10000>;
+				interrupts = <104 IRQ_TYPE_LEVEL_HIGH>;
+				memory-region = <&usb_dma>;
+				dma-noncoherent;
+				dr_mode = "peripheral";
+				maximum-speed = "high-speed";
+				phy_type = "utmi_wide";
+				snps,dis_u2_susphy_quirk;
+				snps,dis_u3_susphy_quirk;
+				snps,dis_enblslpm_quirk;
+				status = "disabled";
+			};
+		};
+
+		/* DesignWare APB UART on the 24 MHz oscillator, PLIC source 21 */
+		uart0: serial@1031880000 {
+			compatible = "snps,dw-apb-uart";
+			reg = <0x10 0x31880000 0x0 0x100>;
+			interrupts = <21 IRQ_TYPE_LEVEL_HIGH>;
+			clock-frequency = <24000000>;
+			reg-shift = <2>;
+			reg-io-width = <4>;
+			status = "disabled";
+		};
+	};
+};

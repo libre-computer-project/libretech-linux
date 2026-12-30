@@ -41,7 +41,12 @@
  * Cache configuration is not covered in the range of the register struct
  */
 #define RKVDEC_REG_PREF_LUMA_CACHE_COMMAND		0x410
+#define RKVDEC_REG_PREF_LUMA_CACHE_SIZE			0x41c
 #define RKVDEC_REG_PREF_CHR_CACHE_COMMAND		0x450
+#define RKVDEC_REG_PREF_CHR_CACHE_SIZE			0x45c
+#define RKVDEC_CACHE_PERMIT_CACHEABLE_ACCESS		BIT(0)
+#define RKVDEC_CACHE_PERMIT_READ_ALLOCATE		BIT(1)
+#define RKVDEC_CACHE_LINE_SIZE_64_BYTES			BIT(4)
 
 /*
  * Define the mode values

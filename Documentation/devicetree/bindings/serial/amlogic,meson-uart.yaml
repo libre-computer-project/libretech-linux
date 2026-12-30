@@ -86,6 +86,8 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     enum: [64, 128]
 
+  wakeup-source: true
+
 required:
   - compatible
   - reg

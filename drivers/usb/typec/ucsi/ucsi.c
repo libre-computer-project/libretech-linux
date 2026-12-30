@@ -371,8 +371,11 @@ void ucsi_altmode_update_active(struct ucsi_connector *con)
 		cur = 0xff;
 	}
 
-	if (cur < UCSI_MAX_ALTMODES)
-		altmode = typec_altmode_get_partner(con->port_altmode[cur]);
+	if (cur < UCSI_MAX_ALTMODES) {
+		u8 idx = ucsi_cur_cam_index(con->ucsi, cur);
+
+		altmode = typec_altmode_get_partner(con->port_altmode[idx]);
+	}
 
 	for (i = 0; con->partner_altmode[i]; i++)
 		typec_altmode_update_active(con->partner_altmode[i],
@@ -1326,6 +1329,19 @@ static void ucsi_unregister_partner(struct ucsi_connector *con)
 	con->partner = NULL;
 }
 
+static bool ucsi_partner_supports_usb(struct ucsi_connector *con)
+{
+	if (UCSI_CONSTAT(con, PARTNER_FLAG_USB))
+		return true;
+
+	if ((con->ucsi->quirks & UCSI_USB4_IMPLIES_USB) &&
+	    (UCSI_CONSTAT(con, PARTNER_FLAG_USB4_GEN3) ||
+	     UCSI_CONSTAT(con, PARTNER_FLAG_USB4_GEN4)))
+		return true;
+
+	return false;
+}
+
 static void ucsi_partner_change(struct ucsi_connector *con)
 {
 	enum usb_role u_role = USB_ROLE_NONE;
@@ -1368,10 +1384,7 @@ static void ucsi_partner_change(struct ucsi_connector *con)
 			typec_partner_set_usb_mode(con->partner, USB_MODE_USB4);
 	}
 
-	if ((!UCSI_CONSTAT(con, PARTNER_FLAG_USB)) &&
-	    ((con->ucsi->quirks & UCSI_USB4_IMPLIES_USB) &&
-	     (!(UCSI_CONSTAT(con, PARTNER_FLAG_USB4_GEN3) ||
-		UCSI_CONSTAT(con, PARTNER_FLAG_USB4_GEN4)))))
+	if (!ucsi_partner_supports_usb(con))
 		u_role = USB_ROLE_NONE;
 
 	ret = usb_role_switch_set_role(con->usb_role_sw, u_role);
@@ -1965,7 +1978,7 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
 	}
 
 	/* Only notify USB controller if partner supports USB data */
-	if (!(UCSI_CONSTAT(con, PARTNER_FLAG_USB)))
+	if (!ucsi_partner_supports_usb(con))
 		u_role = USB_ROLE_NONE;
 
 	ret = usb_role_switch_set_role(con->usb_role_sw, u_role);
@@ -2115,6 +2128,19 @@ static int ucsi_init(struct ucsi *ucsi)
 		dev_warn(ucsi->dev, "UCSI: Invalid num_connectors %d. Likely buggy FW\n",
 			 ucsi->cap.num_connectors);
 		ucsi->cap.num_connectors &= 0x7f; // clear bit and carry on
+	}
+
+	/*
+	 * Platform quirk: PPM advertises too few connectors (GET_CAPABILITY)
+	 * while still notifying / serving higher connector numbers. Raise the
+	 * count so ports are registered and CCI connector-change events ACK.
+	 */
+	if ((ucsi->quirks & UCSI_MIN_CONNECTORS_2) &&
+	    ucsi->cap.num_connectors < 2) {
+		dev_info(ucsi->dev,
+			 "UCSI: firmware reported %u connector(s); quirk raises to 2\n",
+			 ucsi->cap.num_connectors);
+		ucsi->cap.num_connectors = 2;
 	}
 
 	/* Allocate the connectors. Released in ucsi_unregister() */

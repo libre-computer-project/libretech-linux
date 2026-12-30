@@ -18,6 +18,7 @@ properties:
     oneOf:
       - const: rockchip,rk3288-vdec
       - const: rockchip,rk3399-vdec
+      - const: rockchip,rk3568-vdec
       - const: rockchip,rk3576-vdec
       - const: rockchip,rk3588-vdec
       - items:
@@ -69,6 +70,7 @@ properties:
   assigned-clock-rates: true
 
   resets:
+    minItems: 4
     items:
       - description: The Video Decoder AXI interface reset
       - description: The Video Decoder AHB interface reset
@@ -77,6 +79,7 @@ properties:
       - description: The Video decoder HEVC CABAC reset
 
   reset-names:
+    minItems: 4
     items:
       - const: axi
       - const: ahb
@@ -110,6 +113,7 @@ allOf:
         compatible:
           contains:
             enum:
+              - rockchip,rk3568-vdec
               - rockchip,rk3576-vdec
               - rockchip,rk3588-vdec
     then:
@@ -137,8 +141,10 @@ allOf:
           maxItems: 4
         clock-names:
           maxItems: 4
-        resets: false
-        reset-names: false
+        resets:
+          maxItems: 4
+        reset-names:
+          maxItems: 4
         sram: false
 
 additionalProperties: false

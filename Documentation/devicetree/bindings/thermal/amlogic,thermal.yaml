@@ -23,6 +23,7 @@ properties:
           - const: amlogic,g12a-thermal
       - enum:
           - amlogic,a1-cpu-thermal
+          - amlogic,a9-thermal
           - amlogic,t7-thermal
 
   reg:
@@ -63,7 +64,6 @@ properties:
 required:
   - compatible
   - reg
-  - interrupts
   - clocks
 
 allOf:
@@ -84,7 +84,9 @@ allOf:
       properties:
         compatible:
           contains:
-            const: amlogic,t7-thermal
+            enum:
+              - amlogic,a9-thermal
+              - amlogic,t7-thermal
     then:
       properties:
         clocks:
@@ -96,6 +98,15 @@ allOf:
         clocks:
           maxItems: 1
         clock-names: false
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: amlogic,a9-thermal
+    then:
+      required:
+        - interrupts
 
 unevaluatedProperties: false
 

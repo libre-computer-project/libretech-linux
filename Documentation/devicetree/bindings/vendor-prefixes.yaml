@@ -561,6 +561,8 @@ patternProperties:
     description: Ecole Polytechnique Fédérale de Lausanne
   "^epson,.*":
     description: Seiko Epson Corp.
+  "^esmt,.*":
+    description: Elite Semiconductor Memory Technology Inc.
   "^esp,.*":
     description: Espressif Systems Co. Ltd.
   "^esstech,.*":
@@ -1813,6 +1815,8 @@ patternProperties:
     description: Ugoos Industrial Co., Ltd.
   "^ultrapower,.*":
     description: Beijing Ultrapower Software Co., Ltd.
+  "^umidigi,.*":
+    description: UMIDIGI
   "^uni-t,.*":
     description: Uni-Trend Technology (China) Co., Ltd.
   "^uniwest,.*":

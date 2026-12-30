@@ -291,36 +291,55 @@
 	status = "okay";
 };
 
+/*
+ * No cpu-off idle state on Cherry. Its firmware's TF-A keeps one GIC
+ * redistributor save slot for all cores, and a core leaving cpu-off can
+ * come back without an SGI that was pending for it. The cross-CPU call
+ * waiting on that SGI then never completes (an RCU stall in
+ * smp_call_function_many_cond). The retention state runs the same save
+ * but did not stall in millions of entries, nor in 12 hours with cpu-off
+ * disabled, where four stalls were expected. Listing only that
+ * state, rather than disabling the cpu-off nodes, keeps cpuidle-psci's
+ * positional PSCI-parameter mapping correct.
+ */
 &cpu0 {
 	cpu-supply = <&mt6359_vcore_buck_reg>;
+	cpu-idle-states = <&cpu_ret_l>;
 };
 
 &cpu1 {
 	cpu-supply = <&mt6359_vcore_buck_reg>;
+	cpu-idle-states = <&cpu_ret_l>;
 };
 
 &cpu2 {
 	cpu-supply = <&mt6359_vcore_buck_reg>;
+	cpu-idle-states = <&cpu_ret_l>;
 };
 
 &cpu3 {
 	cpu-supply = <&mt6359_vcore_buck_reg>;
+	cpu-idle-states = <&cpu_ret_l>;
 };
 
 &cpu4 {
 	cpu-supply = <&mt6315_6_vbuck1>;
+	cpu-idle-states = <&cpu_ret_b>;
 };
 
 &cpu5 {
 	cpu-supply = <&mt6315_6_vbuck1>;
+	cpu-idle-states = <&cpu_ret_b>;
 };
 
 &cpu6 {
 	cpu-supply = <&mt6315_6_vbuck1>;
+	cpu-idle-states = <&cpu_ret_b>;
 };
 
 &cpu7 {
 	cpu-supply = <&mt6315_6_vbuck1>;
+	cpu-idle-states = <&cpu_ret_b>;
 };
 
 &dither0_out {
@@ -617,17 +636,12 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&i2c7_pins>;
 
-	pmic@34 {
-		#interrupt-cells = <2>;
-		compatible = "mediatek,mt6360";
-		reg = <0x34>;
-		interrupt-controller;
-		interrupts-extended = <&pio 130 IRQ_TYPE_EDGE_FALLING>;
-		interrupt-names = "IRQB";
-		pinctrl-names = "default";
-		pinctrl-0 = <&subpmic_default>;
-		wakeup-source;
-	};
+	/*
+	 * The MT6360 sub-PMIC is on the reference Cherry board only; Tomato and
+	 * Dojo set those rails through the EC (coreboot cherry romstage.c /
+	 * regulator.c, CONFIG(BOARD_GOOGLE_CHERRY)). The bus carries the MT6691
+	 * DRAM VMDDR buck at 0x51, which firmware owns.
+	 */
 };
 
 &merge0 {
@@ -711,10 +725,18 @@
 &mmc1 {
 	status = "okay";
 
+	assigned-clocks = <&topckgen CLK_TOP_MSDC30_1>;
+	assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D6_D2>;
 	bus-width = <4>;
 	cap-sd-highspeed;
 	cd-gpios = <&pio 54 GPIO_ACTIVE_LOW>;
-	max-frequency = <200000000>;
+	/*
+	 * Run SDR104 at the full 208 MHz msdc30_1 source (univpll_d6_d2), up from the
+	 * 192 MHz msdcpll_d2 default. The mtk-sd CRC-storm clock ladder backstops the
+	 * tighter 208 eye: a marginal card falls back 208->192->182->156 instead of
+	 * failing.
+	 */
+	max-frequency = <208000000>;
 	no-mmc;
 	no-sdio;
 	pinctrl-names = "default", "state_uhs";
@@ -1293,14 +1315,6 @@
 		};
 	};
 
-	subpmic_default: subpmic-default-pins {
-		subpmic_pin_irq: pins-subpmic-int-n {
-			pinmux = <PINMUX_GPIO130__FUNC_GPIO130>;
-			input-enable;
-			bias-pull-up;
-		};
-	};
-
 	trackpad_pins: trackpad-default-pins {
 		pins-int-n {
 			pinmux = <PINMUX_GPIO6__FUNC_GPIO6>;
@@ -1629,6 +1643,8 @@
 &xhci0 {
 	rx-fifo-depth = <3072>;
 	vbus-supply = <&usb_vbus>;
+	/* the Type-A port's GL3523 hub needs its USB2 attach before USB3 training */
+	mediatek,usb3-power-after-usb2;
 	vusb33-supply = <&mt6359_vusb_ldo_reg>;
 	status = "okay";
 };

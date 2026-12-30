@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2018 BayLibre, SAS.
+ * Author: Neil Armstrong <narmstrong@baylibre.com>
+ * Author: Jerome Brunet <jbrunet@baylibre.com>
+ *
+ * AML-S805X-AC on the VENDOR firmware chain. The open chain boots
+ * meson-gxl-s805x-libretech-ac.dts instead.
+ */
+
+/dts-v1/;
+
+#include "meson-gxl-s805x-libretech-ac.dtsi"
+#include "meson-gx-vendor-firmware.dtsi"

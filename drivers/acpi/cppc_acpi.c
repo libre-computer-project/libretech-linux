@@ -3873,6 +3873,21 @@ u64 cppc_get_dmi_max_khz(void)
 EXPORT_SYMBOL_GPL(cppc_get_dmi_max_khz);
 
 /*
+ * cppc_khz_to_perf() may be called by the scheduler, where the DMI tables must
+ * not be mapped. cppc_perf_to_khz() has read them by then: the cpufreq driver
+ * calls it to set up a policy.
+ */
+static u64 cppc_max_khz(void)
+{
+	static u64 max_khz;
+
+	if (!max_khz)
+		max_khz = cppc_get_dmi_max_khz();
+
+	return max_khz;
+}
+
+/*
  * If CPPC lowest_freq and nominal_freq registers are exposed then we can
  * use them to convert perf to freq and vice versa. The conversion is
  * extrapolated as an affine function passing by the 2 points:
@@ -3882,7 +3897,6 @@ EXPORT_SYMBOL_GPL(cppc_get_dmi_max_khz);
 unsigned int cppc_perf_to_khz(struct cppc_perf_caps *caps, unsigned int perf)
 {
 	s64 retval, offset = 0;
-	static u64 max_khz;
 	u64 mul, div;
 
 	if (caps->lowest_freq && caps->nominal_freq) {
@@ -3898,9 +3912,7 @@ unsigned int cppc_perf_to_khz(struct cppc_perf_caps *caps, unsigned int perf)
 		offset = caps->nominal_freq * KHZ_PER_MHZ -
 			 div64_u64(caps->nominal_perf * mul, div);
 	} else {
-		if (!max_khz)
-			max_khz = cppc_get_dmi_max_khz();
-		mul = max_khz;
+		mul = cppc_max_khz();
 		div = caps->highest_perf;
 	}
 
@@ -3914,7 +3926,6 @@ EXPORT_SYMBOL_GPL(cppc_perf_to_khz);
 unsigned int cppc_khz_to_perf(struct cppc_perf_caps *caps, unsigned int freq)
 {
 	s64 retval, offset = 0;
-	static u64 max_khz;
 	u64 mul, div;
 
 	if (caps->lowest_freq && caps->nominal_freq) {
@@ -3936,10 +3947,8 @@ unsigned int cppc_khz_to_perf(struct cppc_perf_caps *caps, unsigned int freq)
 		/* But we need it for computing the perf level. */
 		div *= KHZ_PER_MHZ;
 	} else {
-		if (!max_khz)
-			max_khz = cppc_get_dmi_max_khz();
 		mul = caps->highest_perf;
-		div = max_khz;
+		div = cppc_max_khz();
 	}
 
 	retval = offset + div64_u64(freq * mul, div);

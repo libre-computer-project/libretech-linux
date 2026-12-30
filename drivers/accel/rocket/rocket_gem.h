@@ -13,6 +13,13 @@ struct rocket_gem_object {
 	struct drm_mm_node mm;
 	size_t size;
 	u32 offset;
+
+	/*
+	 * Fence of the last job queued to write this BO, protected by the
+	 * reservation lock. The reservation drops a fence once it has signaled,
+	 * and the job's error with it.
+	 */
+	struct dma_fence *write_fence;
 };
 
 struct drm_gem_object *rocket_gem_create_object(struct drm_device *dev, size_t size);

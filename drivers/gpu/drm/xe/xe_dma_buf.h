@@ -8,8 +8,13 @@
 
 #include <drm/drm_gem.h>
 
+struct xe_bo;
+
 struct dma_buf *xe_gem_prime_export(struct drm_gem_object *obj, int flags);
 struct drm_gem_object *xe_gem_prime_import(struct drm_device *dev,
 					   struct dma_buf *dma_buf);
+void xe_p2p_import_freq_get(struct xe_bo *bo);
+void xe_p2p_import_freq_put(struct xe_bo *bo);
+void xe_p2p_import_unpin(struct xe_bo *bo);
 
 #endif

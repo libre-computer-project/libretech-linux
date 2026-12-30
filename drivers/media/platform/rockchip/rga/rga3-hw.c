@@ -4,6 +4,8 @@
  * Author: Sven Püschel <s.pueschel@pengutronix.de>
  */
 
+#include <linux/delay.h>
+#include <linux/iopoll.h>
 #include <linux/pm_runtime.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
@@ -62,19 +64,18 @@ static bool rga3_can_capture(const struct rga3_fmt *fmt)
  * Map the transformations to the RGA3 command buffer.
  * Currently this is just the scaling settings and a fixed alpha value.
  */
-static void rga3_cmd_set_trans_info(struct rga_ctx *ctx)
+static void rga3_cmd_set_trans_info(u32 *cmd, const struct rga_params *p)
 {
-	u32 *cmd = ctx->cmdbuf_virt;
 	unsigned int src_h, src_w, dst_h, dst_w;
 	unsigned int reg;
 	u16 hor_scl_fac, ver_scl_fac;
-	const struct rga3_fmt *in = ctx->in.fmt;
+	const struct rga3_fmt *in = p->in.fmt;
 
 	/* Support basic input cropping to support 1088px inputs */
-	src_h = ctx->in.crop.height;
-	src_w = ctx->in.crop.width;
-	dst_h = ctx->out.pix.height;
-	dst_w = ctx->out.pix.width;
+	src_h = p->in.crop.height;
+	src_w = p->in.crop.width;
+	dst_h = p->out.pix.height;
+	dst_w = p->out.pix.width;
 
 	reg = RGA3_WIN0_RD_CTRL - RGA3_FIRST_CMD_REG;
 	cmd[reg >> 2] |= FIELD_PREP(RGA3_WIN_SCALE_HOR_UP, dst_w > src_w)
@@ -107,10 +108,8 @@ static void rga3_cmd_set_trans_info(struct rga_ctx *ctx)
 	}
 }
 
-static void rga3_cmd_set_win0_addr(struct rga_ctx *ctx,
-				   const struct rga_addrs *addrs)
+static void rga3_cmd_set_win0_addr(u32 *cmd, const struct rga_addrs *addrs)
 {
-	u32 *cmd = ctx->cmdbuf_virt;
 	unsigned int reg;
 
 	reg = RGA3_WIN0_Y_BASE - RGA3_FIRST_CMD_REG;
@@ -119,10 +118,8 @@ static void rga3_cmd_set_win0_addr(struct rga_ctx *ctx,
 	cmd[reg >> 2] = addrs->u_addr;
 }
 
-static void rga3_cmd_set_wr_addr(struct rga_ctx *ctx,
-				 const struct rga_addrs *addrs)
+static void rga3_cmd_set_wr_addr(u32 *cmd, const struct rga_addrs *addrs)
 {
-	u32 *cmd = ctx->cmdbuf_virt;
 	unsigned int reg;
 
 	reg = RGA3_WR_Y_BASE - RGA3_FIRST_CMD_REG;
@@ -132,11 +129,10 @@ static void rga3_cmd_set_wr_addr(struct rga_ctx *ctx,
 }
 
 /* Map the input pixel format to win0 of the comamnd buffer. */
-static void rga3_cmd_set_win0_format(struct rga_ctx *ctx)
+static void rga3_cmd_set_win0_format(u32 *cmd, const struct rga_params *p)
 {
-	u32 *cmd = ctx->cmdbuf_virt;
-	const struct rga3_fmt *in = ctx->in.fmt;
-	const struct rga3_fmt *out = ctx->out.fmt;
+	const struct rga3_fmt *in = p->in.fmt;
+	const struct rga3_fmt *out = p->out.fmt;
 	const struct v4l2_format_info *in_fmt, *out_fmt;
 	unsigned int act_h, act_w, src_h, src_w;
 	bool r2y, y2r;
@@ -145,11 +141,11 @@ static void rga3_cmd_set_win0_format(struct rga_ctx *ctx)
 	u8 csc_mode;
 	unsigned int reg;
 
-	act_h = ctx->in.pix.height;
-	act_w = ctx->in.pix.width;
+	act_h = p->in.pix.height;
+	act_w = p->in.pix.width;
 	/* Support basic input cropping to support 1088px inputs */
-	src_h = ctx->in.crop.height;
-	src_w = ctx->in.crop.width;
+	src_h = p->in.crop.height;
+	src_w = p->in.crop.width;
 
 	in_fmt = v4l2_format_info(in->fourcc);
 	out_fmt = v4l2_format_info(out->fourcc);
@@ -163,7 +159,7 @@ static void rga3_cmd_set_win0_format(struct rga_ctx *ctx)
 		rd_format = RGA3_RDWR_FORMAT_INTERLEAVED;
 
 	/* set pixel format and CSC */
-	csc_pix = r2y ? &ctx->out.pix : &ctx->in.pix;
+	csc_pix = r2y ? &p->out.pix : &p->in.pix;
 	switch (csc_pix->ycbcr_enc) {
 	case V4L2_YCBCR_ENC_BT2020:
 		csc_mode = RGA3_WIN_CSC_MODE_BT2020_L;
@@ -192,13 +188,13 @@ static void rga3_cmd_set_win0_format(struct rga_ctx *ctx)
 	/* set stride */
 	reg = RGA3_WIN0_VIR_STRIDE - RGA3_FIRST_CMD_REG;
 	/* stride needs to be in words */
-	cmd[reg >> 2] = ctx->in.pix.plane_fmt[0].bytesperline >> 2;
+	cmd[reg >> 2] = p->in.pix.plane_fmt[0].bytesperline >> 2;
 	reg = RGA3_WIN0_UV_VIR_STRIDE - RGA3_FIRST_CMD_REG;
 	/* The Hardware only supports formats with 1/2 planes */
-	if (ctx->in.pix.num_planes == 2)
-		cmd[reg >> 2] = ctx->in.pix.plane_fmt[1].bytesperline >> 2;
+	if (p->in.pix.num_planes == 2)
+		cmd[reg >> 2] = p->in.pix.plane_fmt[1].bytesperline >> 2;
 	else
-		cmd[reg >> 2] = ctx->in.pix.plane_fmt[0].bytesperline >> 2;
+		cmd[reg >> 2] = p->in.pix.plane_fmt[0].bytesperline >> 2;
 
 	/* set size */
 	reg = RGA3_WIN0_ACT_SIZE - RGA3_FIRST_CMD_REG;
@@ -210,17 +206,16 @@ static void rga3_cmd_set_win0_format(struct rga_ctx *ctx)
 }
 
 /* Map the output pixel format to the command buffer */
-static void rga3_cmd_set_wr_format(struct rga_ctx *ctx)
+static void rga3_cmd_set_wr_format(u32 *cmd, const struct rga_params *p)
 {
-	u32 *cmd = ctx->cmdbuf_virt;
-	const struct rga3_fmt *out = ctx->out.fmt;
+	const struct rga3_fmt *out = p->out.fmt;
 	const struct v4l2_format_info *out_fmt;
 	unsigned int dst_h, dst_w;
 	u8 wr_format;
 	unsigned int reg;
 
-	dst_h = ctx->out.pix.height;
-	dst_w = ctx->out.pix.width;
+	dst_h = p->out.pix.height;
+	dst_w = p->out.pix.width;
 
 	out_fmt = v4l2_format_info(out->fourcc);
 
@@ -242,13 +237,13 @@ static void rga3_cmd_set_wr_format(struct rga_ctx *ctx)
 	/* set stride */
 	reg = RGA3_WR_VIR_STRIDE - RGA3_FIRST_CMD_REG;
 	/* stride needs to be in words */
-	cmd[reg >> 2] = ctx->out.pix.plane_fmt[0].bytesperline >> 2;
+	cmd[reg >> 2] = p->out.pix.plane_fmt[0].bytesperline >> 2;
 	reg = RGA3_WR_PL_VIR_STRIDE - RGA3_FIRST_CMD_REG;
 	/* The Hardware only supports formats with 1/2 planes */
-	if (ctx->out.pix.num_planes == 2)
-		cmd[reg >> 2] = ctx->out.pix.plane_fmt[1].bytesperline >> 2;
+	if (p->out.pix.num_planes == 2)
+		cmd[reg >> 2] = p->out.pix.plane_fmt[1].bytesperline >> 2;
 	else
-		cmd[reg >> 2] = ctx->out.pix.plane_fmt[0].bytesperline >> 2;
+		cmd[reg >> 2] = p->out.pix.plane_fmt[0].bytesperline >> 2;
 
 	/* Set size.
 	 * As two inputs are not supported, we don't use win1.
@@ -259,46 +254,89 @@ static void rga3_cmd_set_wr_format(struct rga_ctx *ctx)
 		      | FIELD_PREP(RGA3_HEIGHT, dst_h);
 }
 
-static void rga3_hw_setup_cmdbuf(struct rga_ctx *ctx)
+/*
+ * One job's command at slot @idx. The buffers' addresses are the IOMMU's, so
+ * @src and @dst, the tables of an RGA's own MMU, are not used.
+ */
+static void rga3_hw_build(struct rockchip_rga *rga, unsigned int idx,
+			  const struct rga_params *p,
+			  dma_addr_t src, const struct rga_addrs *src_addrs,
+			  dma_addr_t dst, const struct rga_addrs *dst_addrs)
 {
-	memset(ctx->cmdbuf_virt, 0, RGA3_CMDBUF_SIZE);
+	u32 *cmd = rga->cmdbuf_virt + idx * RGA3_CMDBUF_SIZE;
 
-	rga3_cmd_set_win0_format(ctx);
-	rga3_cmd_set_trans_info(ctx);
-	rga3_cmd_set_wr_format(ctx);
+	memset(cmd, 0, RGA3_CMDBUF_SIZE);
+
+	rga3_cmd_set_win0_format(cmd, p);
+	rga3_cmd_set_trans_info(cmd, p);
+	rga3_cmd_set_wr_format(cmd, p);
+	rga3_cmd_set_win0_addr(cmd, src_addrs);
+	rga3_cmd_set_wr_addr(cmd, dst_addrs);
 }
 
-static void rga3_hw_start(struct rockchip_rga *rga,
-			  struct rga_vb_buffer *src, struct rga_vb_buffer *dst)
+/*
+ * Run the first @n commands of the command buffer as one chain, as the BSP
+ * does (rga3_reg_info.c rga3_set_reg()): the engine resets itself between two
+ * commands, and one interrupt, CMD_LINE_FINISH, ends the chain. The register
+ * writes order the write-combined command buffer before them.
+ */
+static void rga3_hw_kick_chain(struct rockchip_rga *rga, unsigned int n)
 {
-	struct rga_ctx *ctx = rga->curr;
+	rga->chain_len = n;
 
-	rga3_cmd_set_win0_addr(ctx, &src->dma_addrs);
-	rga3_cmd_set_wr_addr(ctx, &dst->dma_addrs);
-
-	rga_write(rga, RGA3_CMD_ADDR, ctx->cmdbuf_phy);
-
-	/* sync CMD buf for RGA */
-	dma_sync_single_for_device(rga->dev, ctx->cmdbuf_phy,
-				   PAGE_SIZE, DMA_BIDIRECTIONAL);
-
-	/* set to master mode and start the conversion */
+	rga_write(rga, RGA3_INT_CLR, U32_MAX);
+	rga_write(rga, RGA3_INT_EN, RGA3_INT_CMD_LINE_FINISH | RGA3_INT_ERROR);
+	rga_write(rga, RGA3_CMD_ADDR, rga->cmdbuf_phy);
 	rga_write(rga, RGA3_SYS_CTRL,
+		  RGA3_LGC_CLK_ON | RGA3_FRMEND_AUTO_RSTN_EN |
 		  FIELD_PREP(RGA3_CMD_MODE, RGA3_CMD_MODE_MASTER));
-	rga_write(rga, RGA3_INT_EN, FIELD_PREP(RGA3_INT_FRM_DONE, 1));
 	rga_write(rga, RGA3_CMD_CTRL,
+		  FIELD_PREP(RGA3_CMD_INCR_NUM, n - 1) |
 		  FIELD_PREP(RGA3_CMD_LINE_START_PULSE, 1));
 }
 
-static bool rga3_handle_irq(struct rockchip_rga *rga)
+/* How many commands of the running (or last) chain have finished */
+static unsigned int rga3_hw_chain_progress(struct rockchip_rga *rga)
 {
+	return FIELD_GET(RGA3_CMD_CNT_CUR, rga_read(rga, RGA3_CMD_STATE));
+}
+
+static bool rga3_hw_running(struct rockchip_rga *rga)
+{
+	return rga_read(rga, RGA3_CMD_STATE) & RGA3_CMD_WORKING;
+}
+
+/*
+ * The chain's interrupt. On an error the command it was on is the failing one,
+ * so it does not count as finished; the interrupts are masked until the core's
+ * reset, in process context, has stopped the engine.
+ */
+static bool rga3_hw_chain_irq(struct rockchip_rga *rga, unsigned int *finished,
+			      int *err_status)
+{
+	unsigned int cur;
 	u32 intr;
 
 	intr = rga_read(rga, RGA3_INT_RAW);
-	/* clear all interrupts */
 	rga_write(rga, RGA3_INT_CLR, intr);
 
-	return FIELD_GET(RGA3_INT_FRM_DONE, intr);
+	if (intr & RGA3_INT_ERROR) {
+		cur = rga3_hw_chain_progress(rga);
+		rga_write(rga, RGA3_INT_EN, 0);
+		dev_err_ratelimited(rga->dev, "error interrupt %#x after %u commands: scheduling reset\n",
+				    intr, cur);
+		*finished = cur ? cur - 1 : 0;
+		*err_status = (intr & RGA3_INT_MMU) ? -EFAULT : -EIO;
+		return true;
+	}
+
+	if (intr & RGA3_INT_CMD_LINE_FINISH) {
+		*finished = rga->chain_len;
+		*err_status = 0;
+		return true;
+	}
+
+	return false;
 }
 
 static void rga3_get_version(struct rockchip_rga *rga)
@@ -489,10 +527,29 @@ static void *rga3_adjust_and_map_format(struct rga_ctx *ctx,
 	return &rga3_formats[0];
 }
 
+/*
+ * The BSP's reset: both clock domains, wait for the block to say it is done,
+ * then release them. It clears the IOMMU inside the block as well, which the
+ * caller sets up again (rga_be_reset()).
+ */
+static bool rga3_soft_reset(struct rockchip_rga *rga)
+{
+	u32 val;
+	int ret;
+
+	rga_write(rga, RGA3_INT_EN, 0);
+	rga_write(rga, RGA3_SYS_CTRL, RGA3_CCLK_SRESET | RGA3_ACLK_SRESET);
+	ret = readl_poll_timeout_atomic(rga->regs + RGA3_RO_SRST, val,
+					val & RGA3_RO_SRST_DONE, 1,
+					RGA3_RESET_TIMEOUT);
+	rga_write(rga, RGA3_SYS_CTRL, 0);
+
+	return !ret;
+}
+
 const struct rga_hw rga3_hw = {
 	.card_type = "rga3",
 	.has_internal_iommu = false,
-	.cmdbuf_size = RGA3_CMDBUF_SIZE,
 	.min_width = RGA3_MIN_WIDTH,
 	.min_height = RGA3_MIN_HEIGHT,
 	/* use output size, as it's a bit smaller than the input size */
@@ -502,9 +559,13 @@ const struct rga_hw rga3_hw = {
 	.stride_alignment = 16,
 	.features = 0,
 
-	.setup_cmdbuf = rga3_hw_setup_cmdbuf,
-	.start = rga3_hw_start,
-	.handle_irq = rga3_handle_irq,
+	.chain_depth = RGA3_CHAIN_DEPTH,
+	.build = rga3_hw_build,
+	.kick_chain = rga3_hw_kick_chain,
+	.chain_progress = rga3_hw_chain_progress,
+	.chain_irq = rga3_hw_chain_irq,
+	.soft_reset = rga3_soft_reset,
+	.running = rga3_hw_running,
 	.get_version = rga3_get_version,
 	.enum_format = rga3_enum_format,
 	.adjust_and_map_format = rga3_adjust_and_map_format,

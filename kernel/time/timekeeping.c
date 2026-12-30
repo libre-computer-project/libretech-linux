@@ -2047,6 +2047,36 @@ static __init void tkd_basic_setup(struct tk_data *tkd, enum timekeeper_ids tk_i
  */
 static bool suspend_timing_needed;
 
+/*
+ * Set from the restored image of a hibernation, before timekeeping_resume(): a
+ * suspend-nonstop clocksource restarted with the boot that restored the image, so
+ * its advance since the freeze is no measure of the time the image was off. The
+ * resume then uses a persistent clock or the RTC (rtc_resume()), and with neither
+ * the clock is left unsynced.
+ */
+static bool timekeeping_restored;
+
+/**
+ * timekeeping_hibernation_restored - the next resume is a hibernation restore
+ */
+void timekeeping_hibernation_restored(void)
+{
+	timekeeping_restored = true;
+}
+
+/**
+ * timekeeping_mark_unsynced - the clock lacks time it could not measure
+ *
+ * Sets STA_UNSYNC without stepping the clock, so that NTP's periodic write of the
+ * system time to the RTC (sync_hw_clock()) does not store a clock that misses a
+ * sleep or an off time, until NTP or a set corrects it.
+ */
+void timekeeping_mark_unsynced(void)
+{
+	guard(raw_spinlock_irqsave)(&tk_core.lock);
+	timekeeping_update_from_shadow(&tk_core, TK_CLEAR_NTP);
+}
+
 /* Flag for if there is a persistent clock on this platform */
 static bool persistent_clock_exists;
 
@@ -2225,6 +2255,11 @@ void timekeeping_resume(void)
 	 */
 	cycle_now = tk_clock_read(&tks->tkr_mono);
 	nsec = clocksource_stop_suspend_timing(clock, cycle_now);
+	/* A restored image: the nonstop count restarted, so it measured no off time */
+	if (timekeeping_restored) {
+		timekeeping_restored = false;
+		nsec = 0;
+	}
 	if (nsec > 0) {
 		ts_delta = ns_to_timespec64(nsec);
 		inject_sleeptime = true;

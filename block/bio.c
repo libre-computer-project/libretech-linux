@@ -821,12 +821,17 @@ static inline void bio_put_percpu_cache(struct bio *bio)
 {
 	struct bio_alloc_cache *cache;
 
+	/*
+	 * May free the integrity payload and the crypt context, which must not
+	 * happen with preemption disabled on PREEMPT_RT.
+	 */
+	bio_uninit(bio);
+
 	cache = per_cpu_ptr(bio->bi_pool->cache, get_cpu());
 	if (READ_ONCE(cache->nr_irq) + cache->nr > ALLOC_CACHE_MAX)
 		goto out_free;
 
 	if (in_task()) {
-		bio_uninit(bio);
 		bio->bi_next = cache->free_list;
 		/* Not necessary but helps not to iopoll already freed bios */
 		bio->bi_bdev = NULL;
@@ -836,7 +841,6 @@ static inline void bio_put_percpu_cache(struct bio *bio)
 	} else if (in_hardirq()) {
 		lockdep_assert_irqs_disabled();
 
-		bio_uninit(bio);
 		bio->bi_next = cache->free_list_irq;
 		cache->free_list_irq = bio;
 		cache->nr_irq++;

@@ -10,17 +10,6 @@
 
 #include "ntfs_fs.h"
 
-static inline u16 upcase_unicode_char(const u16 *upcase, u16 chr)
-{
-	if (chr < 'a')
-		return chr;
-
-	if (chr <= 'z')
-		return chr - ('a' - 'A');
-
-	return upcase[chr];
-}
-
 /*
  * ntfs_cmp_names
  *

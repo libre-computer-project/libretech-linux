@@ -431,7 +431,18 @@ struct kvm_arch {
 	/*
 	 * Stage 2 paging state for VMs with nested S2 using a virtual
 	 * VMID.
+	 *
+	 * nested_mmus_lock protects the array and which guest context each
+	 * MMU is assigned to: its tlb_vttbr, tlb_vtcr, nested_stage2_enabled
+	 * and pending_unmap, and taking the first reference. It nests inside
+	 * mmu_lock, and is raw because kvm_vcpu_load_hw_mmu() is called with
+	 * preemption disabled. The page tables are still under mmu_lock.
+	 *
+	 * A walker that holds only mmu_lock can see an unreferenced MMU change
+	 * its assignment. That is harmless: such an MMU is either empty or
+	 * marked pending_unmap, and then unmapped before a vCPU uses it.
 	 */
+	raw_spinlock_t nested_mmus_lock;
 	struct kvm_s2_mmu **nested_mmus;
 	size_t nested_mmus_size;
 	int nested_mmus_next;

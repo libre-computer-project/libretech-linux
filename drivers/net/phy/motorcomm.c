@@ -724,6 +724,9 @@ static int yt8511_config_init(struct phy_device *phydev)
 		goto err_restore_page;
 
 	/* set rgmii delay mode */
+	if (!phydev->attached_dev)
+		goto err_restore_page;
+
 	switch (phydev->interface) {
 	case PHY_INTERFACE_MODE_RGMII:
 		ge = YT8511_DELAY_GE_TX_DIS;
@@ -924,6 +927,9 @@ static int ytphy_rgmii_clk_delay_config(struct phy_device *phydev)
 	tx_reg = ytphy_get_delay_reg_value(phydev, "tx-internal-delay-ps",
 					   ytphy_rgmii_delays, tb_size, NULL,
 					   YT8521_RC1R_RGMII_1_950_NS);
+
+	if (!phydev->attached_dev)
+		return 0;
 
 	switch (phydev->interface) {
 	case PHY_INTERFACE_MODE_RGMII:

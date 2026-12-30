@@ -5,6 +5,8 @@
 menu "MediaTek SoC drivers"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 
+source "drivers/soc/mediatek/apusys/Kconfig"
+
 config MTK_CMDQ
 	tristate "MediaTek CMDQ Support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
@@ -16,6 +18,17 @@ config MTK_CMDQ
 	  driver. The CMDQ is used to help read/write registers with critical
 	  time limitation, such as updating display configuration during the
 	  vblank.
+
+config MTK_CONSYS
+	tristate "MediaTek CONSYS connectivity subsystem power-up"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on PM && OF && MFD_SYSCON && RESET_CONTROLLER
+	select AUXILIARY_BUS
+	help
+	  Power the connectivity subsystem (CONSYS) of MT6771 / MT8183-family
+	  SoCs, the block in front of an MT6631 Wi-Fi / Bluetooth / GPS / FM
+	  radio, and check that it answers with its chip id. A first step
+	  toward Wi-Fi and Bluetooth on those SoCs: it loads no firmware.
 
 config MTK_DEVAPC
 	tristate "Mediatek Device APC Support"
@@ -36,6 +49,46 @@ config MTK_DVFSRC
 	  collecting DVFS requests from various SoC IPs, other than
 	  software, and performing bandwidth scaling to provide the
 	  best achievable performance-per-watt.
+
+config MTK_EMI_BWMON
+	tristate "MediaTek EMI DRAM-bandwidth monitor"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	help
+	  Say yes here to enable the MediaTek EMI bus-traffic monitor driver.
+	  It programs the polled EMI0 bus-monitor counters (EMI_WACT total
+	  DRAM double-word traffic, EMI_BACT selected-master bandwidth) and
+	  exposes a debugfs "sample a window then read the counters" interface
+	  (mtk_emi_bwmon/) for measuring DRAM bandwidth. MT8195/MT8395.
+
+config MTK_LPM
+	bool "MediaTek MT8196 suspend-to-idle notifications to TF-A"
+	depends on ARCH_MEDIATEK && ARM64 && SUSPEND
+	help
+	  MT8196 TF-A enters its SPM suspend scenario in suspend-to-idle
+	  only when the kernel has marked every online CPU through the
+	  MediaTek LPM SiP call; without the mark, the last CPU down tries
+	  the generic MCUSYS-off idle scenario. This marks the CPUs after
+	  the noirq device suspend and clears the mark on resume
+	  (mtk_lpm.s2idle_notify=0 turns it off), and reads TF-A's record
+	  of MCUSYS-off entries and of the last attempt's outcome in
+	  debugfs mtk_lpm/status.
+
+config MTK_MCUPM
+	bool "MediaTek MT8196 MCUPM start-up"
+	depends on ARCH_MEDIATEK && ARM64 && ARM_ARCH_TIMER
+	help
+	  The AP side of the MT8196 MCUPM (CPU EB) start-up, as the ChromeOS
+	  mcupm driver runs it: claims the MCUPM mailbox interrupts, sends
+	  the alive ping and keeps the MCUPM's time base in step with the
+	  AP's. BL31 refuses the PSCI CPU idle states until MCUPM reports it
+	  has left its init state, and the time sync is what moves it on:
+	  MCUPM stays in its init state (TASK_STA 1) until the AP's time
+	  base is written, and reaches TASK_STA 3 within a second after.
+	  Until BL31 accepts them (TASK_STA 2 or 3 and 40 s of counter),
+	  a CPU latency QoS request keeps the CPU power-down states from
+	  being offered, so idle cores do not spin on refused calls; built
+	  in so that the request is in place before cpuidle starts.
+	  Changes no clock, voltage or cpufreq setting.
 
 config MTK_INFRACFG
 	bool "MediaTek INFRACFG Support"
@@ -88,5 +141,37 @@ config MTK_SOCINFO
 	  The MediaTek SoC Information (mtk-socinfo) driver provides
 	  information about the SoC to the userspace including the
 	  manufacturer name, marketing name and soc name.
+
+config MTK_MT8183_IPU_PROBE
+	tristate "MediaTek MT8183 IPU/VP6 reachability probe"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on MFD_SYSCON && PM_GENERIC_DOMAINS
+	help
+	  Minimal experimental probe for the MT8183 (Helio P60) IPU / VP6
+	  DSP block. Powers on the VPU_TOP/CORE0 power domains and reads a
+	  few ipu_conn / ipu_core0 syscon registers to prove the VP6 block
+	  is reachable from mainline Linux. It is NOT a functional VPU
+	  driver -- there is no MT8183 VP6 firmware and no open toolchain.
+	  Say M here only for hardware bring-up investigation.
+
+config MTK_MT8183_VP6
+	tristate "MediaTek MT8183/MT8365 VP6 (IPU/APU / Cadence Vision-P6) driver"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on MFD_SYSCON && PM_GENERIC_DOMAINS
+	depends on HAS_DMA
+	help
+	  Driver for the MediaTek Cadence Vision-P6 (VP6) DSP: the MT8183 (Helio
+	  P60 / Genio 500) dual cores (ipu_core0/ipu_core1) and the MT8365 (Genio
+	  350) single core (apu_core, no ipu_conn fabric). Selected per-SoC via
+	  of_match match data. Powers each core, stages a VP6 firmware image into
+	  DDR, releases it from reset, and exposes a per-core /dev/vp6-N character
+	  device with firmware-load, reset/halt, host<->core mailbox, and
+	  shared-buffer (mmap) ioctls (uapi <linux/mtk-vp6.h>).
+
+	  On mt8183 execution is firmware-gated (no image exists). The mt8365 VP6
+	  has a vendor OpenAMP/remoteproc prebuilt (rproc-vp6-fw / xann_0, Cadence
+	  config MVPU6_0226) consumable via the rproc load path. The
+	  power/clock/register/reset/mailbox-doorbell/buffer paths are usable for
+	  bring-up without firmware. Say M for VP6 bring-up.
 
 endmenu

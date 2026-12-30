@@ -32,7 +32,8 @@
 	MESON_COMP_DIV(a9_ao_, _name, _reg, _shift, _width, 0, CLK_SET_RATE_PARENT)
 
 #define A9_COMP_GATE(_name, _reg, _bit) \
-	MESON_COMP_GATE(a9_ao_, _name, _reg, _bit, CLK_SET_RATE_PARENT)
+	MESON_COMP_GATE(a9_ao_, _name, _reg, _bit,			\
+			CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED)
 
 static struct clk_regmap a9_ao_xtal_in = {
 	.data = &(struct clk_regmap_gate_data){
@@ -46,6 +47,7 @@ static struct clk_regmap a9_ao_xtal_in = {
 			.fw_name = "xtal",
 		},
 		.num_parents = 1,
+		.flags = CLK_IGNORE_UNUSED,
 	},
 };
 
@@ -103,39 +105,43 @@ static const struct clk_parent_data a9_ao_pclk_parents = { .hw = &a9_ao_sys.hw }
  * - pwrctrl
  * - aocpu
  * - sram
+ *
+ * The other gates get CLK_IGNORE_UNUSED: the bootloader and the AOCPU use some
+ * of them (the console UART, the PWMs that set the CPU supplies), and those
+ * users are not described to Linux.
  */
-static A9_AO_PCLK(i3c,		0,	0);
-static A9_AO_PCLK(rtc_reg,	1,	0);
+static A9_AO_PCLK(i3c,		0,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(rtc_reg,	1,	CLK_IGNORE_UNUSED);
 static A9_AO_PCLK(clktree,	2,	CLK_IS_CRITICAL);
 static A9_AO_PCLK(rst_ctrl,	3,	CLK_IS_CRITICAL);
 static A9_AO_PCLK(pad,		4,	CLK_IS_CRITICAL);
-static A9_AO_PCLK(rtc_dig,	5,	0);
+static A9_AO_PCLK(rtc_dig,	5,	CLK_IGNORE_UNUSED);
 static A9_AO_PCLK(irq,		6,	CLK_IS_CRITICAL);
 static A9_AO_PCLK(pwrctrl,	7,	CLK_IS_CRITICAL);
-static A9_AO_PCLK(pwm_a,	8,	0);
-static A9_AO_PCLK(pwm_b,	9,	0);
-static A9_AO_PCLK(pwm_c,	10,	0);
-static A9_AO_PCLK(pwm_d,	11,	0);
-static A9_AO_PCLK(pwm_e,	12,	0);
-static A9_AO_PCLK(pwm_f,	13,	0);
-static A9_AO_PCLK(pwm_g,	14,	0);
-static A9_AO_PCLK(i2c_a,	15,	0);
-static A9_AO_PCLK(i2c_b,	16,	0);
-static A9_AO_PCLK(i2c_c,	17,	0);
-static A9_AO_PCLK(i2c_d,	18,	0);
-static A9_AO_PCLK(sed,		19,	0);
-static A9_AO_PCLK(ir_ctrl,	20,	0);
-static A9_AO_PCLK(uart_b,	21,	0);
-static A9_AO_PCLK(uart_c,	22,	0);
-static A9_AO_PCLK(uart_d,	23,	0);
-static A9_AO_PCLK(uart_e,	24,	0);
-static A9_AO_PCLK(spisg_0,	25,	0);
-static A9_AO_PCLK(rtc_secure,	26,	0);
-static A9_AO_PCLK(cec,		27,	0);
+static A9_AO_PCLK(pwm_a,	8,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(pwm_b,	9,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(pwm_c,	10,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(pwm_d,	11,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(pwm_e,	12,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(pwm_f,	13,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(pwm_g,	14,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(i2c_a,	15,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(i2c_b,	16,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(i2c_c,	17,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(i2c_d,	18,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(sed,		19,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(ir_ctrl,	20,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(uart_b,	21,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(uart_c,	22,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(uart_d,	23,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(uart_e,	24,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(spisg_0,	25,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(rtc_secure,	26,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(cec,		27,	CLK_IGNORE_UNUSED);
 static A9_AO_PCLK(aocpu,	28,	CLK_IS_CRITICAL);
 static A9_AO_PCLK(sram,		29,	CLK_IS_CRITICAL);
-static A9_AO_PCLK(spisg_1,	30,	0);
-static A9_AO_PCLK(spisg_2,	31,	0);
+static A9_AO_PCLK(spisg_1,	30,	CLK_IGNORE_UNUSED);
+static A9_AO_PCLK(spisg_2,	31,	CLK_IGNORE_UNUSED);
 
 static const struct clk_parent_data a9_ao_pwm_parents[] = {
 	{ .hw = &a9_ao_xtal.hw },
@@ -144,31 +150,31 @@ static const struct clk_parent_data a9_ao_pwm_parents[] = {
 	{ .fw_name = "fdiv3", }
 };
 
-static A9_COMP_SEL(pwm_a, AO_PWM_CLK_A_CTRL, 9, 0x7, a9_ao_pwm_parents);
+static A9_COMP_SEL(pwm_a, AO_PWM_CLK_A_CTRL, 9, 0x3, a9_ao_pwm_parents);
 static A9_COMP_DIV(pwm_a, AO_PWM_CLK_A_CTRL, 0, 8);
 static A9_COMP_GATE(pwm_a, AO_PWM_CLK_A_CTRL, 8);
 
-static A9_COMP_SEL(pwm_b, AO_PWM_CLK_B_CTRL, 9, 0x7, a9_ao_pwm_parents);
+static A9_COMP_SEL(pwm_b, AO_PWM_CLK_B_CTRL, 9, 0x3, a9_ao_pwm_parents);
 static A9_COMP_DIV(pwm_b, AO_PWM_CLK_B_CTRL, 0, 8);
 static A9_COMP_GATE(pwm_b, AO_PWM_CLK_B_CTRL, 8);
 
-static A9_COMP_SEL(pwm_c, AO_PWM_CLK_C_CTRL, 9, 0x7, a9_ao_pwm_parents);
+static A9_COMP_SEL(pwm_c, AO_PWM_CLK_C_CTRL, 9, 0x3, a9_ao_pwm_parents);
 static A9_COMP_DIV(pwm_c, AO_PWM_CLK_C_CTRL, 0, 8);
 static A9_COMP_GATE(pwm_c, AO_PWM_CLK_C_CTRL, 8);
 
-static A9_COMP_SEL(pwm_d, AO_PWM_CLK_D_CTRL, 9, 0x7, a9_ao_pwm_parents);
+static A9_COMP_SEL(pwm_d, AO_PWM_CLK_D_CTRL, 9, 0x3, a9_ao_pwm_parents);
 static A9_COMP_DIV(pwm_d, AO_PWM_CLK_D_CTRL, 0, 8);
 static A9_COMP_GATE(pwm_d, AO_PWM_CLK_D_CTRL, 8);
 
-static A9_COMP_SEL(pwm_e, AO_PWM_CLK_E_CTRL, 9, 0x7, a9_ao_pwm_parents);
+static A9_COMP_SEL(pwm_e, AO_PWM_CLK_E_CTRL, 9, 0x3, a9_ao_pwm_parents);
 static A9_COMP_DIV(pwm_e, AO_PWM_CLK_E_CTRL, 0, 8);
 static A9_COMP_GATE(pwm_e, AO_PWM_CLK_E_CTRL, 8);
 
-static A9_COMP_SEL(pwm_f, AO_PWM_CLK_F_CTRL, 9, 0x7, a9_ao_pwm_parents);
+static A9_COMP_SEL(pwm_f, AO_PWM_CLK_F_CTRL, 9, 0x3, a9_ao_pwm_parents);
 static A9_COMP_DIV(pwm_f, AO_PWM_CLK_F_CTRL, 0, 8);
 static A9_COMP_GATE(pwm_f, AO_PWM_CLK_F_CTRL, 8);
 
-static A9_COMP_SEL(pwm_g, AO_PWM_CLK_G_CTRL, 9, 0x7, a9_ao_pwm_parents);
+static A9_COMP_SEL(pwm_g, AO_PWM_CLK_G_CTRL, 9, 0x3, a9_ao_pwm_parents);
 static A9_COMP_DIV(pwm_g, AO_PWM_CLK_G_CTRL, 0, 8);
 static A9_COMP_GATE(pwm_g, AO_PWM_CLK_G_CTRL, 8);
 
@@ -184,6 +190,7 @@ static struct clk_regmap a9_ao_rtc_dualdiv_in = {
 			&a9_ao_xtal.hw
 		},
 		.num_parents = 1,
+		.flags = CLK_IGNORE_UNUSED,
 	},
 };
 
@@ -217,7 +224,7 @@ static struct clk_regmap a9_ao_rtc_dualdiv_div = {
 		.dual = {
 			.reg_off = AO_RTC_BY_OSCIN_CTRL0,
 			.shift   = 28,
-			.width   = 1,
+			.width   = 2,
 		},
 		.table = a9_ao_dualdiv_table,
 	},
@@ -261,7 +268,7 @@ static struct clk_regmap a9_ao_rtc_dualdiv = {
 			&a9_ao_rtc_dualdiv_sel.hw
 		},
 		.num_parents = 1,
-		.flags = CLK_SET_RATE_PARENT,
+		.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
 	},
 };
 
@@ -295,6 +302,7 @@ static struct clk_regmap a9_ao_cec_dualdiv_in = {
 			&a9_ao_xtal.hw
 		},
 		.num_parents = 1,
+		.flags = CLK_IGNORE_UNUSED,
 	},
 };
 
@@ -323,7 +331,7 @@ static struct clk_regmap a9_ao_cec_dualdiv_div = {
 		.dual = {
 			.reg_off = AO_CEC_CTRL0,
 			.shift   = 28,
-			.width   = 1,
+			.width   = 2,
 		},
 		.table = a9_ao_dualdiv_table,
 	},
@@ -367,7 +375,7 @@ static struct clk_regmap a9_ao_cec_dualdiv = {
 			&a9_ao_cec_dualdiv_sel.hw
 		},
 		.num_parents = 1,
-		.flags = CLK_SET_RATE_PARENT,
+		.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
 	},
 };
 

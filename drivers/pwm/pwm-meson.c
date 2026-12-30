@@ -32,9 +32,11 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/err.h>
+#include <linux/firmware/meson/meson_sm.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/math64.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -60,8 +62,39 @@
 #define MISC_A_CONSTANT_EN	BIT(28)
 #define MISC_B_INVERT_EN	BIT(27)
 #define MISC_A_INVERT_EN	BIT(26)
+#define MISC_B2_EN		BIT(25)
+#define MISC_A2_EN		BIT(24)
 #define MISC_B_EN		BIT(1)
 #define MISC_A_EN		BIT(0)
+
+/* Additional bank registers (0x0c..0x1c, present on G12/SM1 banks) */
+#define REG_DS_AB		0xc
+#define DS_B_EN			BIT(31)
+#define DS_B_MASK		GENMASK(30, 16)
+#define DS_A_EN			BIT(15)
+#define DS_A_MASK		GENMASK(14, 0)
+
+#define REG_TIME_AB		0x10
+#define TIME_A_MASK		GENMASK(31, 24)
+#define TIME_B_MASK		GENMASK(23, 16)
+#define TIME_A2_MASK		GENMASK(15, 8)
+#define TIME_B2_MASK		GENMASK(7, 0)
+
+#define REG_PWM_A2		0x14
+#define REG_PWM_B2		0x18
+
+#define REG_BLINK_AB		0x1c
+#define BLINK_B_EN		BIT(9)
+#define BLINK_A_EN		BIT(8)
+#define BLINK_B_TIMES_MASK	GENMASK(7, 4)
+#define BLINK_A_TIMES_MASK	GENMASK(3, 0)
+
+/* First argument of the SM_PWM_I2C_SET call, then its PWM operations */
+#define SM_TYPE_PWM		0
+#define SM_PWM_ENABLE		0
+#define SM_PWM_DISABLE		2
+#define SM_PWM_CONSTANT_ON	4
+#define SM_PWM_CONSTANT_OFF	5
 
 #define MESON_NUM_PWMS		2
 #define MESON_NUM_MUX_PARENTS	4
@@ -97,6 +130,14 @@ static struct meson_pwm_channel_data {
 
 struct meson_pwm_channel {
 	unsigned long rate;
+	/*
+	 * The last clk_round_rate() request and its answer. A pwm-regulator
+	 * changes only the duty cycle, so the period, and with it the rate to
+	 * round, repeats on every voltage step; rounding searches every divider
+	 * value across the mux inputs, which costs hundreds of microseconds.
+	 */
+	unsigned long round_req;
+	long round_rate;
 	unsigned int hi;
 	unsigned int lo;
 	bool constant;
@@ -113,6 +154,8 @@ struct meson_pwm_data {
 	int (*channels_init)(struct pwm_chip *chip);
 	bool has_constant;
 	bool has_polarity;
+	/* One output, and only the secure monitor can write the registers */
+	bool secure;
 };
 
 struct meson_pwm {
@@ -124,6 +167,10 @@ struct meson_pwm {
 	 * that is shared between the two PWMs.
 	 */
 	spinlock_t lock;
+	/* Channels the firmware drives, DT "amlogic,reserved-channels" */
+	unsigned long reserved;
+	struct meson_sm_firmware *sm_fw;
+	u32 sm_index;
 };
 
 static inline struct meson_pwm *to_meson_pwm(struct pwm_chip *chip)
@@ -137,6 +184,13 @@ static int meson_pwm_request(struct pwm_chip *chip, struct pwm_device *pwm)
 	struct meson_pwm_channel *channel = &meson->channels[pwm->hwpwm];
 	struct device *dev = pwmchip_parent(chip);
 	int err;
+
+	/*
+	 * Even a request that changes nothing ends in meson_pwm_free(), which
+	 * gates the channel's clock and so stops the firmware's output.
+	 */
+	if (test_bit(pwm->hwpwm, &meson->reserved))
+		return -EBUSY;
 
 	err = clk_prepare_enable(channel->clk);
 	if (err < 0) {
@@ -181,11 +235,21 @@ static int meson_pwm_calc(struct pwm_chip *chip, struct pwm_device *pwm,
 	if (freq > ULONG_MAX)
 		freq = ULONG_MAX;
 
-	fin_freq = clk_round_rate(channel->clk, freq);
-	if (fin_freq <= 0) {
-		dev_err(pwmchip_parent(chip),
-			"invalid source clock frequency %llu\n", freq);
-		return fin_freq ? fin_freq : -EINVAL;
+	/*
+	 * The mux inputs are fixed-rate clocks, so the same request rounds to
+	 * the same rate: reuse the last answer.
+	 */
+	if (channel->round_rate > 0 && channel->round_req == freq) {
+		fin_freq = channel->round_rate;
+	} else {
+		fin_freq = clk_round_rate(channel->clk, freq);
+		if (fin_freq <= 0) {
+			dev_err(pwmchip_parent(chip),
+				"invalid source clock frequency %llu\n", freq);
+			return fin_freq ? fin_freq : -EINVAL;
+		}
+		channel->round_req = freq;
+		channel->round_rate = fin_freq;
 	}
 
 	dev_dbg(pwmchip_parent(chip), "fin_freq: %ld Hz\n", fin_freq);
@@ -373,6 +437,129 @@ static const struct pwm_ops meson_pwm_ops = {
 	.get_state = meson_pwm_get_state,
 };
 
+static int meson_pwm_a9_call(struct meson_pwm *meson, u32 op, u32 value)
+{
+	return meson_sm_call(meson->sm_fw, SM_PWM_I2C_SET, NULL, SM_TYPE_PWM,
+			     meson->sm_index, op, value, 0);
+}
+
+static int meson_pwm_a9_apply(struct pwm_chip *chip, struct pwm_device *pwm,
+			      const struct pwm_state *state)
+{
+	struct meson_pwm *meson = to_meson_pwm(chip);
+	u32 value, misc, expected;
+	unsigned long rate;
+	u64 period, duty;
+	bool constant;
+	int err;
+
+	/* The secure monitor has no call for the invert bit. */
+	if (state->polarity != PWM_POLARITY_NORMAL)
+		return -EINVAL;
+
+	if (!state->enabled) {
+		err = meson_pwm_a9_call(meson, SM_PWM_DISABLE, 0);
+		if (err)
+			return err;
+
+		if (readl(meson->base + REG_MISC_AB) & MISC_A_EN) {
+			dev_err(pwmchip_parent(chip), "output is still on\n");
+			return -EIO;
+		}
+
+		return 0;
+	}
+
+	/*
+	 * Leave the clock rate alone. Some outputs set the voltage of a running
+	 * supply, and the clock cannot change together with the counts.
+	 */
+	rate = clk_get_rate(meson->channels[pwm->hwpwm].clk);
+	if (!rate)
+		return -EINVAL;
+
+	period = mul_u64_u64_div_u64(rate, state->period, NSEC_PER_SEC);
+	if (!period)
+		return -EINVAL;
+	period = min_t(u64, period, U16_MAX);
+	duty = mul_u64_u64_div_u64(rate, state->duty_cycle, NSEC_PER_SEC);
+	duty = min(duty, period);
+
+	/* Each half lasts one count more than its field, except when constant. */
+	constant = !duty || duty == period;
+	if (constant)
+		value = FIELD_PREP(PWM_HIGH_MASK, duty) |
+			FIELD_PREP(PWM_LOW_MASK, period - duty);
+	else
+		value = FIELD_PREP(PWM_HIGH_MASK, duty - 1) |
+			FIELD_PREP(PWM_LOW_MASK, period - duty - 1);
+	expected = MISC_A_EN | (constant ? MISC_A_CONSTANT_EN : 0);
+
+	/*
+	 * Write nothing if the output already runs like this. pwm-regulator
+	 * applies the boot state at probe, and that may be a live CPU supply.
+	 */
+	misc = readl(meson->base + REG_MISC_AB);
+	if (readl(meson->base + REG_PWM_A) == value &&
+	    (misc & (MISC_A_EN | MISC_A_CONSTANT_EN | MISC_A_INVERT_EN)) == expected)
+		return 0;
+
+	err = meson_pwm_a9_call(meson, SM_PWM_ENABLE, value);
+	if (err)
+		return err;
+
+	err = meson_pwm_a9_call(meson, constant ? SM_PWM_CONSTANT_ON :
+						  SM_PWM_CONSTANT_OFF, value);
+	if (err)
+		return err;
+
+	/* What the call returns is not documented, so check the registers. */
+	misc = readl(meson->base + REG_MISC_AB);
+	if (readl(meson->base + REG_PWM_A) != value ||
+	    (misc & (MISC_A_EN | MISC_A_CONSTANT_EN)) != expected) {
+		dev_err(pwmchip_parent(chip),
+			"secure monitor did not set the output\n");
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int meson_pwm_a9_get_state(struct pwm_chip *chip, struct pwm_device *pwm,
+				  struct pwm_state *state)
+{
+	struct meson_pwm *meson = to_meson_pwm(chip);
+	unsigned long rate = clk_get_rate(meson->channels[pwm->hwpwm].clk);
+	u32 misc = readl(meson->base + REG_MISC_AB);
+	u32 value = readl(meson->base + REG_PWM_A);
+	u32 hi = FIELD_GET(PWM_HIGH_MASK, value);
+	u32 lo = FIELD_GET(PWM_LOW_MASK, value);
+
+	if (!rate)
+		return -EINVAL;
+
+	if (!(misc & MISC_A_CONSTANT_EN)) {
+		hi++;
+		lo++;
+	}
+
+	state->enabled = misc & MISC_A_EN;
+	state->polarity = misc & MISC_A_INVERT_EN ? PWM_POLARITY_INVERSED :
+						    PWM_POLARITY_NORMAL;
+	/* Round up, so that applying this state gives the same counts. */
+	state->period = DIV64_U64_ROUND_UP((u64)NSEC_PER_SEC * (hi + lo), rate);
+	state->duty_cycle = DIV64_U64_ROUND_UP((u64)NSEC_PER_SEC * hi, rate);
+
+	return 0;
+}
+
+static const struct pwm_ops meson_pwm_a9_ops = {
+	.request = meson_pwm_request,
+	.free = meson_pwm_free,
+	.apply = meson_pwm_a9_apply,
+	.get_state = meson_pwm_a9_get_state,
+};
+
 static int meson_pwm_init_clocks_meson8b(struct pwm_chip *chip,
 					 struct clk_parent_data *mux_parent_data)
 {
@@ -480,6 +667,8 @@ static int meson_pwm_init_channels_meson8b_legacy(struct pwm_chip *chip)
 static int meson_pwm_init_channels_meson8b_v2(struct pwm_chip *chip)
 {
 	struct clk_parent_data mux_parent_data[MESON_NUM_MUX_PARENTS] = {};
+	struct device_node *np = pwmchip_parent(chip)->of_node;
+	struct of_phandle_args args;
 	int i;
 
 	/*
@@ -489,9 +678,20 @@ static int meson_pwm_init_channels_meson8b_v2(struct pwm_chip *chip)
 	 * For once, using input numbers actually makes more sense than names.
 	 * Also DT requires clock-names to be explicitly ordered, so there is
 	 * no point bothering with clock names in this case.
+	 *
+	 * An input the DT leaves out (a short "clocks" list) or marks absent
+	 * (a <0> entry) gets no index: the clock core does not cache a failed
+	 * parent lookup, so an indexed but missing input would be parsed from
+	 * the DT again on every rate determination.
 	 */
-	for (i = 0; i < MESON_NUM_MUX_PARENTS; i++)
+	for (i = 0; i < MESON_NUM_MUX_PARENTS; i++) {
+		mux_parent_data[i].index = -1;
+		if (of_parse_phandle_with_args(np, "clocks", "#clock-cells", i,
+					       &args))
+			continue;
+		of_node_put(args.np);
 		mux_parent_data[i].index = i;
+	}
 
 	return meson_pwm_init_clocks_meson8b(chip, mux_parent_data);
 }
@@ -522,6 +722,49 @@ static int meson_pwm_init_channels_s4(struct pwm_chip *chip)
 		if (ret)
 			return dev_err_probe(dev, ret,
 					     "Failed to add clk_put action\n");
+	}
+
+	return 0;
+}
+
+static int meson_pwm_init_channels_a9(struct pwm_chip *chip)
+{
+	struct device *dev = pwmchip_parent(chip);
+	struct meson_pwm *meson = to_meson_pwm(chip);
+	struct of_phandle_args args;
+	struct clk *clk;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_MESON_SM))
+		return dev_err_probe(dev, -ENODEV, "needs CONFIG_MESON_SM\n");
+
+	ret = of_parse_phandle_with_fixed_args(dev->of_node,
+					       "amlogic,secure-monitor", 1, 0,
+					       &args);
+	if (ret)
+		return dev_err_probe(dev, ret, "no secure monitor in the DT\n");
+
+	meson->sm_index = args.args[0];
+	meson->sm_fw = meson_sm_get(args.np);
+	of_node_put(args.np);
+	if (!meson->sm_fw)
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     "secure monitor is not ready\n");
+
+	clk = devm_clk_get(dev, NULL);
+	if (IS_ERR(clk))
+		return dev_err_probe(dev, PTR_ERR(clk), "Failed to get clk\n");
+	meson->channels[0].clk = clk;
+
+	/*
+	 * The bootloader starts the PWMs that set the CPU and DRAM supplies.
+	 * Hold the clock of a running output and never drop it, so that neither
+	 * a consumer that lets go nor an unbind can stop it.
+	 */
+	if (readl(meson->base + REG_MISC_AB) & MISC_A_EN) {
+		ret = clk_prepare_enable(clk);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to enable clk\n");
 	}
 
 	return 0;
@@ -592,8 +835,16 @@ static const struct meson_pwm_data pwm_s4_data = {
 	.has_polarity = true,
 };
 
+static const struct meson_pwm_data pwm_a9_data = {
+	.channels_init = meson_pwm_init_channels_a9,
+	.secure = true,
+};
+
 static const struct of_device_id meson_pwm_matches[] = {
 	{
+		.compatible = "amlogic,a9-pwm",
+		.data = &pwm_a9_data
+	}, {
 		.compatible = "amlogic,meson8-pwm-v2",
 		.data = &pwm_meson8_v2_data
 	}, {
@@ -645,13 +896,40 @@ static const struct of_device_id meson_pwm_matches[] = {
 };
 MODULE_DEVICE_TABLE(of, meson_pwm_matches);
 
+static int meson_pwm_get_reserved(struct device *dev, struct meson_pwm *meson)
+{
+	u32 channels[MESON_NUM_PWMS];
+	int i, n;
+
+	if (!of_property_present(dev->of_node, "amlogic,reserved-channels"))
+		return 0;
+
+	n = of_property_read_variable_u32_array(dev->of_node,
+						"amlogic,reserved-channels",
+						channels, 1, MESON_NUM_PWMS);
+	if (n < 0)
+		return dev_err_probe(dev, n, "invalid amlogic,reserved-channels\n");
+
+	for (i = 0; i < n; i++) {
+		if (channels[i] >= MESON_NUM_PWMS)
+			return dev_err_probe(dev, -EINVAL,
+					     "no channel %u to reserve\n",
+					     channels[i]);
+		__set_bit(channels[i], &meson->reserved);
+	}
+
+	return 0;
+}
+
 static int meson_pwm_probe(struct platform_device *pdev)
 {
+	const struct meson_pwm_data *data = of_device_get_match_data(&pdev->dev);
 	struct pwm_chip *chip;
 	struct meson_pwm *meson;
 	int err;
 
-	chip = devm_pwmchip_alloc(&pdev->dev, MESON_NUM_PWMS, sizeof(*meson));
+	chip = devm_pwmchip_alloc(&pdev->dev, data->secure ? 1 : MESON_NUM_PWMS,
+				  sizeof(*meson));
 	if (IS_ERR(chip))
 		return PTR_ERR(chip);
 	meson = to_meson_pwm(chip);
@@ -661,9 +939,13 @@ static int meson_pwm_probe(struct platform_device *pdev)
 		return PTR_ERR(meson->base);
 
 	spin_lock_init(&meson->lock);
-	chip->ops = &meson_pwm_ops;
+	chip->ops = data->secure ? &meson_pwm_a9_ops : &meson_pwm_ops;
 
-	meson->data = of_device_get_match_data(&pdev->dev);
+	meson->data = data;
+
+	err = meson_pwm_get_reserved(&pdev->dev, meson);
+	if (err)
+		return err;
 
 	err = meson->data->channels_init(chip);
 	if (err < 0)

@@ -298,7 +298,8 @@ static void ljca_gpio_event_cb(void *context, u8 cmd, const void *evt_data,
 		if (index >= ljca_gpio->gc.ngpio)
 			continue;
 
-		generic_handle_domain_irq(ljca_gpio->gc.irq.domain, index);
+		/* Interrupts are on here on PREEMPT_RT */
+		generic_handle_domain_irq_safe(ljca_gpio->gc.irq.domain, index);
 		set_bit(index, ljca_gpio->reenable_irqs);
 	}
 

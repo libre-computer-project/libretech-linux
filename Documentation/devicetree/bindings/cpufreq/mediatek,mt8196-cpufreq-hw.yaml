@@ -23,9 +23,20 @@ properties:
       - description: OPP tables and control for performance domain 0
       - description: OPP tables and control for performance domain 1
       - description: OPP tables and control for performance domain 2
+      - description: FDVFS CCI (DSU) frequency request register
+      - description: FDVFS support word, reads 0xabcd0001 when FDVFS is
+          supported
+    minItems: 4
 
   "#performance-domain-cells":
     const: 1
+
+  interconnects:
+    description:
+      DRAM bandwidth path of each performance domain, in domain order. The
+      driver votes DRAM bandwidth on a domain's path while that domain runs
+      in the upper half of its frequency range.
+    maxItems: 3
 
 required:
   - compatible

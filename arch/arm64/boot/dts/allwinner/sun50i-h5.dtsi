@@ -6,6 +6,12 @@
 #include <dt-bindings/thermal/thermal.h>
 
 / {
+	/*
+	 * idle-states is intentionally omitted here: TF-A's sunxi_prepare_dtb()
+	 * adds both cpu-sleep (0x00010003) and cluster-sleep (0x01010013) at
+	 * boot when the SCPI/crust SC answers, and fdt_add_subnode("idle-states")
+	 * fails if the node already exists in the DTB.
+	 */
 	cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -44,6 +50,35 @@
 			enable-method = "psci";
 			clocks = <&ccu CLK_CPUX>;
 			#cooling-cells = <2>;
+		};
+	};
+
+	/*
+	 * The GPU is on VDD-SYS, which boards supply at a fixed voltage, so
+	 * only the clock scales. 432 MHz is the top: on an ALL-H3-CC-H5 at
+	 * 1.2 V the GPU is clean to 504 MHz and hangs at 528 MHz.
+	 */
+	gpu_opp_table: opp-table-gpu {
+		compatible = "operating-points-v2";
+
+		opp-120000000 {
+			opp-hz = /bits/ 64 <120000000>;
+		};
+
+		opp-240000000 {
+			opp-hz = /bits/ 64 <240000000>;
+		};
+
+		opp-312000000 {
+			opp-hz = /bits/ 64 <312000000>;
+		};
+
+		opp-384000000 {
+			opp-hz = /bits/ 64 <384000000>;
+		};
+
+		opp-432000000 {
+			opp-hz = /bits/ 64 <432000000>;
 		};
 	};
 
@@ -164,9 +199,8 @@
 			clocks = <&ccu CLK_BUS_GPU>, <&ccu CLK_GPU>;
 			clock-names = "bus", "core";
 			resets = <&ccu RST_BUS_GPU>;
-
-			assigned-clocks = <&ccu CLK_GPU>;
-			assigned-clock-rates = <384000000>;
+			operating-points-v2 = <&gpu_opp_table>;
+			#cooling-cells = <2>;
 		};
 
 		ths: thermal-sensor@1c25000 {
@@ -180,6 +214,52 @@
 			nvmem-cell-names = "calibration";
 			#thermal-sensor-cells = <1>;
 		};
+
+		tve: tv-encoder@1e40000 {
+			compatible = "allwinner,sun50i-h5-tv-encoder";
+			reg = <0x01e40000 0x1000>;
+			clocks = <&ccu CLK_BUS_TVE>;
+			resets = <&ccu RST_BUS_TVE>;
+			status = "disabled";
+
+			port {
+				tve_in_tcon1: endpoint {
+					remote-endpoint = <&tcon1_out_tve>;
+				};
+			};
+		};
+
+		/*
+		 * The Cortex-A53 CoreSight ROM table at 0x01400000 lists
+		 * CPU0-3 at 1 MiB strides (0x01410000..0x01740000), but H5's
+		 * SoC APB decoder only maps the CPU0 window (0x01400000..
+		 * 0x014fffff); 0x01510000..0x01710000 return 0xefefefef even
+		 * with DBG_REG0=0x0f and 0x01700000 is CPUXCFG.
+		 */
+		debug0: debug@1410000 {
+			compatible = "arm,coresight-cpu-debug", "arm,primecell";
+			reg = <0x01410000 0x1000>;
+			clocks = <&ccu CLK_BUS_DBG>;
+			clock-names = "apb_pclk";
+			cpu = <&cpu0>;
+		};
+
+		cti0: cti@1420000 {
+			compatible = "arm,coresight-cti-v8-arch",
+				     "arm,coresight-cti", "arm,primecell";
+			reg = <0x01420000 0x1000>;
+			clocks = <&ccu CLK_BUS_DBG>;
+			clock-names = "apb_pclk";
+			cpu = <&cpu0>;
+		};
+
+		etm0: etm@1440000 {
+			compatible = "arm,coresight-etm4x", "arm,primecell";
+			reg = <0x01440000 0x1000>;
+			clocks = <&ccu CLK_BUS_DBG>;
+			clock-names = "apb_pclk";
+			cpu = <&cpu0>;
+		};
 	};
 
 	thermal-zones {
@@ -188,16 +268,21 @@
 			polling-delay = <0>;
 			thermal-sensors = <&ths 0>;
 
+			/*
+			 * Libre Computer policy:
+			 *  throttle from 85 C, the orderly power-off at 95 C; crust's
+			 * firmware shutdown is 105 C.
+			 */
 			trips {
 				cpu_hot_trip: cpu-hot {
-					temperature = <80000>;
+					temperature = <85000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
 
 				cpu_very_hot_trip: cpu-very-hot {
-					temperature = <100000>;
-					hysteresis = <0>;
+					temperature = <95000>;
+					hysteresis = <2000>;
 					type = "critical";
 				};
 			};
@@ -217,6 +302,27 @@
 			polling-delay-passive = <0>;
 			polling-delay = <0>;
 			thermal-sensors = <&ths 1>;
+
+			trips {
+				gpu_hot_trip: gpu-hot {
+					temperature = <85000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				gpu_very_hot_trip: gpu-very-hot {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&gpu_hot_trip>;
+					cooling-device = <&mali THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
 		};
 	};
 };
@@ -231,6 +337,10 @@
 
 &mbus {
 	compatible = "allwinner,sun50i-h5-mbus";
+};
+
+&mixer1 {
+	resets = <&display_clocks RST_MIXER1>;
 };
 
 &mmc0 {
@@ -267,4 +377,11 @@
 
 &sid {
 	compatible = "allwinner,sun50i-h5-sid";
+};
+
+&tcon1_out {
+	tcon1_out_tve: endpoint@1 {
+		reg = <1>;
+		remote-endpoint = <&tve_in_tcon1>;
+	};
 };

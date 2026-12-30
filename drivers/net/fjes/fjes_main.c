@@ -34,7 +34,7 @@ static const struct acpi_device_id fjes_acpi_ids[] = {
 	{ACPI_MOTHERBOARD_RESOURCE_HID, 0},
 	{"", 0},
 };
-MODULE_DEVICE_TABLE(acpi, fjes_acpi_ids);
+/* MODULE_DEVICE_TABLE(acpi, fjes_acpi_ids); */
 
 static bool is_extended_socket_device(struct acpi_device *device)
 {
@@ -1263,9 +1263,15 @@ static void fjes_irq_watch_task(struct work_struct *work)
 	struct fjes_adapter *adapter = container_of(to_delayed_work(work),
 			struct fjes_adapter, interrupt_watch_task);
 
-	local_irq_disable();
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		local_bh_disable();
+	else
+		local_irq_disable();
 	fjes_intr(adapter->hw.hw_res.irq, adapter);
-	local_irq_enable();
+	if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		local_bh_enable();
+	else
+		local_irq_enable();
 
 	if (fjes_rxframe_search_exist(adapter, 0) >= 0)
 		napi_schedule(&adapter->napi);

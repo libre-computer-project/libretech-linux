@@ -31,6 +31,7 @@
 #include <linux/syscore_ops.h>
 #include <linux/ctype.h>
 #include <linux/ktime.h>
+#include <linux/timekeeping.h>
 #include <linux/security.h>
 #include <linux/secretmem.h>
 #include <trace/events/power.h>
@@ -371,6 +372,8 @@ static int create_image(int platform_mode)
 	if (!in_suspend) {
 		events_check_enabled = false;
 		clear_or_poison_free_pages();
+		/* Before syscore_resume(): the off time is not the clocksource's */
+		timekeeping_hibernation_restored();
 	}
 
 	platform_leave(platform_mode);

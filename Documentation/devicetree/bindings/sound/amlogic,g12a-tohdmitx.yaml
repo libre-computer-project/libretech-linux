@@ -21,12 +21,19 @@ properties:
       - items:
           - const: amlogic,g12a-tohdmitx
       - items:
+          - const: amlogic,a9-tohdmitx
+      - items:
           - enum:
               - amlogic,sm1-tohdmitx
           - const: amlogic,g12a-tohdmitx
 
   reg:
     maxItems: 1
+
+  clocks:
+    maxItems: 1
+    description:
+      Clock that the register of this block needs to answer on the bus.
 
   resets:
     maxItems: 1
@@ -37,8 +44,23 @@ properties:
 required:
   - compatible
   - reg
-  - resets
   - "#sound-dai-cells"
+
+if:
+  properties:
+    compatible:
+      contains:
+        const: amlogic,a9-tohdmitx
+then:
+  properties:
+    resets: false
+  required:
+    - clocks
+else:
+  properties:
+    clocks: false
+  required:
+    - resets
 
 unevaluatedProperties: false
 

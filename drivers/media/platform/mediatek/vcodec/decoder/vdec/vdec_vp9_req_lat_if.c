@@ -14,6 +14,7 @@
 #include "../vdec_drv_base.h"
 #include "../vdec_drv_if.h"
 #include "../vdec_vpu_if.h"
+#include "../../common/mtk_vcodec_fw_vcp.h"
 
 /* reset_frame_context defined in VP9 spec */
 #define VP9_RESET_FRAME_CONTEXT_NONE0 0
@@ -23,6 +24,8 @@
 
 #define VP9_TILE_BUF_SIZE 4096
 #define VP9_PROB_BUF_SIZE 2560
+/* MT8189 core-only VP9 firmware uses the larger probability buffer */
+#define VP9_PROB_BUF_4K_SIZE 3840
 #define VP9_COUNTS_BUF_SIZE 16384
 
 #define HDR_FLAG(x) (!!((hdr)->flags & V4L2_VP9_FRAME_FLAG_##x))
@@ -461,7 +464,7 @@ struct vdec_vp9_slice_instance {
 	unsigned int show_frame;
 
 	/* maintain vp9 reference frame state */
-	struct vdec_vp9_slice_ref dpb[VB2_MAX_FRAME];
+	struct vdec_vp9_slice_ref dpb[MTK_VDEC_MAX_CAPTURE_BUFS];
 
 	/*
 	 * normal working buffers
@@ -513,8 +516,18 @@ static int vdec_vp9_slice_init_default_frame_ctx(struct vdec_vp9_slice_instance 
 	if (!ctx || !vsi)
 		return -EINVAL;
 
-	remote_frame_ctx = mtk_vcodec_fw_map_dm_addr(ctx->dev->fw_handler,
-						     (u32)vsi->default_frame_ctx);
+	/*
+	 * VCP: the default probabilities sit after the two VSIs. Copy them out
+	 * now, under the LAT0 lock right after the INIT ack, rather than keep
+	 * a pointer into memory the firmware may rewrite for another context.
+	 */
+	if (mtk_vcodec_fw_get_type(ctx->dev->fw_handler) == VCP)
+		remote_frame_ctx = mtk_vcodec_vcp_get_table(ctx->dev->fw_handler,
+							    VCODEC_VP9_FRAME_CTX_START,
+							    sizeof(*remote_frame_ctx));
+	else
+		remote_frame_ctx = mtk_vcodec_fw_map_dm_addr(ctx->dev->fw_handler,
+							     (u32)vsi->default_frame_ctx);
 	if (!remote_frame_ctx) {
 		mtk_vdec_err(ctx, "failed to map default frame ctx\n");
 		return -EINVAL;
@@ -587,7 +600,8 @@ static int vdec_vp9_slice_alloc_working_buffer(struct vdec_vp9_slice_instance *i
 	 * use released buffers
 	 */
 
-	size = (max_sb_w * max_sb_h + 2) * 576;
+	/* the MT8196 firmware wants two more super blocks of motion vectors */
+	size = (max_sb_w * max_sb_h + (ctx->dev->chip_name == MTK_VDEC_MT8196 ? 4 : 2)) * 576;
 	for (i = 0; i < 2; i++) {
 		if (instance->mv[i].va)
 			mtk_vcodec_mem_free(ctx, &instance->mv[i]);
@@ -612,7 +626,9 @@ static int vdec_vp9_slice_alloc_working_buffer(struct vdec_vp9_slice_instance *i
 	}
 
 	if (!instance->prob.va) {
-		instance->prob.size = VP9_PROB_BUF_SIZE;
+		instance->prob.size = (ctx->dev->chip_name == MTK_VDEC_MT8189 ||
+				       ctx->dev->chip_name == MTK_VDEC_MT8196) ?
+				      VP9_PROB_BUF_4K_SIZE : VP9_PROB_BUF_SIZE;
 		if (mtk_vcodec_mem_alloc(ctx, &instance->prob))
 			goto err;
 	}
@@ -692,21 +708,22 @@ static int vdec_vp9_slice_tile_offset(int idx, int mi_num, int tile_log2)
 	return min(offset, mi_num);
 }
 
-static
-int vdec_vp9_slice_setup_single_from_src_to_dst(struct vdec_vp9_slice_instance *instance)
+static int vdec_vp9_slice_setup_single_from_src_to_dst(struct vdec_vp9_slice_instance *instance,
+						       struct mtk_vcodec_mem *bs,
+						       struct vdec_fb *fb)
 {
-	struct vb2_v4l2_buffer *src;
-	struct vb2_v4l2_buffer *dst;
+	struct mtk_video_dec_buf *src_buf_info;
+	struct mtk_video_dec_buf *dst_buf_info;
 
-	src = v4l2_m2m_next_src_buf(instance->ctx->m2m_ctx);
-	if (!src)
+	src_buf_info = container_of(bs, struct mtk_video_dec_buf, bs_buffer);
+	if (!src_buf_info)
 		return -EINVAL;
 
-	dst = v4l2_m2m_next_dst_buf(instance->ctx->m2m_ctx);
-	if (!dst)
+	dst_buf_info = container_of(fb, struct mtk_video_dec_buf, frame_buffer);
+	if (!dst_buf_info)
 		return -EINVAL;
 
-	v4l2_m2m_buf_copy_metadata(src, dst);
+	v4l2_m2m_buf_copy_metadata(&src_buf_info->m2m_buf.vb, &dst_buf_info->m2m_buf.vb);
 
 	return 0;
 }
@@ -1681,7 +1698,7 @@ static int vdec_vp9_slice_setup_core_buffer(struct vdec_vp9_slice_instance *inst
 
 	/* get current output buffer */
 	vb = &v4l2_m2m_next_dst_buf(instance->ctx->m2m_ctx)->vb2_buf;
-	if (!vb)
+	if (!vb || vb->index >= ARRAY_SIZE(instance->dpb))
 		return -EINVAL;
 
 	/* update internal buffer's width/height */
@@ -1695,7 +1712,7 @@ static int vdec_vp9_slice_setup_core_buffer(struct vdec_vp9_slice_instance *inst
 	for (i = 0; i < 3; i++) {
 		ref = &vsi->frame.ref[i];
 		vb = vb2_find_buffer(vq, pfc->ref_idx[i]);
-		if (!vb) {
+		if (!vb || vb->index >= ARRAY_SIZE(instance->dpb)) {
 			ref->frame_width = w;
 			ref->frame_height = h;
 			memset(&vsi->ref[i], 0, sizeof(vsi->ref[i]));
@@ -1786,7 +1803,7 @@ static int vdec_vp9_slice_setup_single(struct vdec_vp9_slice_instance *instance,
 	struct vdec_vp9_slice_vsi *vsi = &pfc->vsi;
 	int ret;
 
-	ret = vdec_vp9_slice_setup_single_from_src_to_dst(instance);
+	ret = vdec_vp9_slice_setup_single_from_src_to_dst(instance, bs, fb);
 	if (ret)
 		goto err;
 
@@ -1842,8 +1859,9 @@ static int vdec_vp9_slice_init(struct mtk_vcodec_dec_ctx *ctx)
 		return -ENOMEM;
 
 	instance->ctx = ctx;
-	instance->vpu.id = SCP_IPI_VDEC_LAT;
-	instance->vpu.core_id = SCP_IPI_VDEC_CORE;
+	instance->vpu.id = mtk_vcodec_fw_get_vdec_ipi_id(ctx->dev->fw_handler, MTK_VDEC_LAT0);
+	instance->vpu.core_id = mtk_vcodec_fw_get_vdec_ipi_id(ctx->dev->fw_handler,
+							      MTK_VDEC_CORE);
 	instance->vpu.ctx = ctx;
 	instance->vpu.codec_type = ctx->current_codec;
 
@@ -1862,8 +1880,20 @@ static int vdec_vp9_slice_init(struct mtk_vcodec_dec_ctx *ctx)
 		goto error_vsi;
 	}
 	instance->init_vsi = vsi;
-	instance->core_vsi = mtk_vcodec_fw_map_dm_addr(ctx->dev->fw_handler,
-						       (u32)vsi->core_vsi);
+	/*
+	 * VCP: every context shares the core VSI; see
+	 * mtk_vcodec_vcp_get_vsi(). Both stages copy a whole per-frame
+	 * vdec_vp9_slice_vsi into their VSI before each message and copy
+	 * state (and, after LAT, the compressed header, dequant and trans)
+	 * back before they drop the lock: LAT under LAT0, core under CORE.
+	 * The frame contexts, probabilities, counts and reference frames
+	 * live in the instance and its buffers, not in the VSI.
+	 */
+	if (mtk_vcodec_fw_get_type(ctx->dev->fw_handler) == VCP)
+		instance->core_vsi = mtk_vcodec_vcp_get_vsi(ctx->dev->fw_handler, false);
+	else
+		instance->core_vsi = mtk_vcodec_fw_map_dm_addr(ctx->dev->fw_handler,
+							       (u32)vsi->core_vsi);
 	if (!instance->core_vsi) {
 		mtk_vdec_err(ctx, "failed to get VP9 core vsi\n");
 		ret = -EINVAL;

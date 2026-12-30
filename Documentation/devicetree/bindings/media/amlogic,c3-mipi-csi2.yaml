@@ -14,9 +14,13 @@ description:
   It receives the MIPI data from the image sensor and sends MIPI data
   to MIPI adapter.
 
+  On A9, two receivers share one analog PHY. The binding covers the first of
+  the two, which uses all four data lanes, or the first two of them.
+
 properties:
   compatible:
     enum:
+      - amlogic,a9-mipi-csi2
       - amlogic,c3-mipi-csi2
 
   reg:
@@ -32,12 +36,12 @@ properties:
     maxItems: 1
 
   clocks:
-    maxItems: 2
+    minItems: 2
+    maxItems: 3
 
   clock-names:
-    items:
-      - const: vapb
-      - const: phy0
+    minItems: 2
+    maxItems: 3
 
   ports:
     $ref: /schemas/graph.yaml#/properties/ports
@@ -77,6 +81,30 @@ required:
   - clocks
   - clock-names
   - ports
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: amlogic,a9-mipi-csi2
+    then:
+      properties:
+        clocks:
+          minItems: 3
+        clock-names:
+          items:
+            - const: vapb
+            - const: isp0
+            - const: phy0
+    else:
+      properties:
+        clocks:
+          maxItems: 2
+        clock-names:
+          items:
+            - const: vapb
+            - const: phy0
 
 additionalProperties: false
 

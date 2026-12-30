@@ -30,7 +30,7 @@
 
 struct iproc_gpio_chip {
 	struct gpio_generic_chip gen_gc;
-	spinlock_t lock;
+	raw_spinlock_t lock;
 	struct device *dev;
 	void __iomem *base;
 	void __iomem *intr;
@@ -51,14 +51,14 @@ static void iproc_gpio_irq_ack(struct irq_data *d)
 	u32 irq = d->irq;
 	u32 irq_type, event_status = 0;
 
-	spin_lock_irqsave(&chip->lock, flags);
+	raw_spin_lock_irqsave(&chip->lock, flags);
 	irq_type = irq_get_trigger_type(irq);
 	if (irq_type & IRQ_TYPE_EDGE_BOTH) {
 		event_status |= BIT(pin);
 		writel_relaxed(event_status,
 			       chip->base + IPROC_GPIO_CCA_INT_EVENT);
 	}
-	spin_unlock_irqrestore(&chip->lock, flags);
+	raw_spin_unlock_irqrestore(&chip->lock, flags);
 }
 
 static void iproc_gpio_irq_unmask(struct irq_data *d)
@@ -71,7 +71,7 @@ static void iproc_gpio_irq_unmask(struct irq_data *d)
 	u32 int_mask, irq_type, event_mask;
 
 	gpiochip_enable_irq(gc, pin);
-	spin_lock_irqsave(&chip->lock, flags);
+	raw_spin_lock_irqsave(&chip->lock, flags);
 	irq_type = irq_get_trigger_type(irq);
 	event_mask = readl_relaxed(chip->base + IPROC_GPIO_CCA_INT_EVENT_MASK);
 	int_mask = readl_relaxed(chip->base + IPROC_GPIO_CCA_INT_LEVEL_MASK);
@@ -85,7 +85,7 @@ static void iproc_gpio_irq_unmask(struct irq_data *d)
 		writel_relaxed(int_mask,
 			       chip->base + IPROC_GPIO_CCA_INT_LEVEL_MASK);
 	}
-	spin_unlock_irqrestore(&chip->lock, flags);
+	raw_spin_unlock_irqrestore(&chip->lock, flags);
 }
 
 static void iproc_gpio_irq_mask(struct irq_data *d)
@@ -97,7 +97,7 @@ static void iproc_gpio_irq_mask(struct irq_data *d)
 	u32 irq = d->irq;
 	u32 irq_type, int_mask, event_mask;
 
-	spin_lock_irqsave(&chip->lock, flags);
+	raw_spin_lock_irqsave(&chip->lock, flags);
 	irq_type = irq_get_trigger_type(irq);
 	event_mask = readl_relaxed(chip->base + IPROC_GPIO_CCA_INT_EVENT_MASK);
 	int_mask = readl_relaxed(chip->base + IPROC_GPIO_CCA_INT_LEVEL_MASK);
@@ -111,7 +111,7 @@ static void iproc_gpio_irq_mask(struct irq_data *d)
 		writel_relaxed(int_mask,
 			       chip->base + IPROC_GPIO_CCA_INT_LEVEL_MASK);
 	}
-	spin_unlock_irqrestore(&chip->lock, flags);
+	raw_spin_unlock_irqrestore(&chip->lock, flags);
 	gpiochip_disable_irq(gc, pin);
 }
 
@@ -125,7 +125,7 @@ static int iproc_gpio_irq_set_type(struct irq_data *d, u32 type)
 	u32 event_pol, int_pol;
 	int ret = 0;
 
-	spin_lock_irqsave(&chip->lock, flags);
+	raw_spin_lock_irqsave(&chip->lock, flags);
 	switch (type & IRQ_TYPE_SENSE_MASK) {
 	case IRQ_TYPE_EDGE_RISING:
 		event_pol = readl_relaxed(chip->base + IPROC_GPIO_CCA_INT_EDGE);
@@ -159,7 +159,7 @@ static int iproc_gpio_irq_set_type(struct irq_data *d, u32 type)
 		irq_set_handler_locked(irq_get_irq_data(irq), handle_edge_irq);
 
 out_unlock:
-	spin_unlock_irqrestore(&chip->lock, flags);
+	raw_spin_unlock_irqrestore(&chip->lock, flags);
 
 	return ret;
 }
@@ -188,7 +188,7 @@ static irqreturn_t iproc_gpio_irq_handler(int irq, void *data)
 		int_bits = level | event;
 
 		for_each_set_bit(bit, &int_bits, gc->ngpio)
-			generic_handle_domain_irq(gc->irq.domain, bit);
+			generic_handle_domain_irq_safe(gc->irq.domain, bit);
 	}
 
 	return int_bits ? IRQ_HANDLED : IRQ_NONE;
@@ -227,7 +227,7 @@ static int iproc_gpio_probe(struct platform_device *pdev)
 
 	chip->dev = dev;
 	platform_set_drvdata(pdev, chip);
-	spin_lock_init(&chip->lock);
+	raw_spin_lock_init(&chip->lock);
 
 	chip->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(chip->base))

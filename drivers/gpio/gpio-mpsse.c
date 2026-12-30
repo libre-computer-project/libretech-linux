@@ -20,13 +20,11 @@ struct mpsse_priv {
 	struct usb_device *udev;     /* USB device encompassing all MPSSEs */
 	struct usb_interface *intf;  /* USB interface for this MPSSE */
 	u8 intf_id;                  /* USB interface number for this MPSSE */
-	struct list_head workers;    /* polling work threads */
+	struct work_struct irq_work; /* polls the inputs for interrupts */
 	struct mutex irq_mutex;	     /* lock over irq_data */
-	struct mutex irq_race;	     /* race for polling worker teardown */
-	raw_spinlock_t irq_spin;     /* protects worker list */
 	atomic_t irq_type[16];	     /* pin -> edge detection type */
 	atomic_t irq_enabled;
-	atomic_t dying;		     /* no new workers after disconnect */
+	bool dying;		     /* the device is gone, stop polling */
 	int id;
 
 	u8 gpio_outputs[2];	     /* Output states for GPIOs [L, H] */
@@ -41,15 +39,6 @@ struct mpsse_priv {
 	struct usb_endpoint_descriptor *bulk_out;
 
 	struct mutex io_mutex;	    /* sync I/O with disconnect */
-};
-
-struct mpsse_worker {
-	struct mpsse_priv  *priv;
-	struct work_struct  work;
-	atomic_t       cancelled;
-	struct list_head    list;   /* linked list */
-	struct list_head destroy;   /* teardown linked list */
-	struct rcu_head      rcu;   /* deferred free for dying path */
 };
 
 struct bulk_desc {
@@ -381,62 +370,18 @@ static int gpio_mpsse_get_direction(struct gpio_chip *chip,
 	return ret;
 }
 
-/*
- * Stops all workers except `my_worker`.
- * Safe to call only when `irq_race` is held.
- */
-static void gpio_mpsse_stop_all_except(struct mpsse_priv *priv,
-				       struct mpsse_worker *my_worker)
-{
-	struct mpsse_worker *worker, *worker_tmp;
-	struct list_head destructors = LIST_HEAD_INIT(destructors);
-
-	scoped_guard(raw_spinlock_irqsave, &priv->irq_spin) {
-		list_for_each_entry_safe(worker, worker_tmp,
-					 &priv->workers, list) {
-			/* Don't stop ourselves */
-			if (worker == my_worker)
-				continue;
-
-			list_del(&worker->list);
-
-			/* Give worker a chance to terminate itself */
-			atomic_set(&worker->cancelled, 1);
-			/* Keep track of stuff to cancel */
-			INIT_LIST_HEAD(&worker->destroy);
-			list_add(&worker->destroy, &destructors);
-		}
-	}
-
-	list_for_each_entry_safe(worker, worker_tmp,
-				 &destructors, destroy) {
-		list_del(&worker->destroy);
-		cancel_work_sync(&worker->work);
-		kfree(worker);
-	}
-}
-
 static void gpio_mpsse_poll(struct work_struct *my_work)
 {
 	unsigned long pin_mask, pin_states, flags;
 	int irq_enabled, offset, err, value, fire_irq,
 		irq, old_value[16], irq_type[16];
-	struct mpsse_worker *my_worker = container_of(my_work, struct mpsse_worker, work);
-	struct mpsse_priv *priv = my_worker->priv;
+	struct mpsse_priv *priv = container_of(my_work, struct mpsse_priv, irq_work);
 
 	for (offset = 0; offset < priv->gpio.ngpio; ++offset)
 		old_value[offset] = -1;
 
-	/*
-	 * We only want one worker. Workers race to acquire irq_race and tear
-	 * down all other workers. This is a cond guard so that we don't deadlock
-	 * trying to cancel a worker.
-	 */
-	scoped_cond_guard(mutex_try, return, &priv->irq_race)
-		gpio_mpsse_stop_all_except(priv, my_worker);
-
 	while ((irq_enabled = atomic_read(&priv->irq_enabled)) &&
-	       !atomic_read(&my_worker->cancelled)) {
+	       !READ_ONCE(priv->dying)) {
 		usleep_range(MPSSE_POLL_INTERVAL, MPSSE_POLL_INTERVAL + 1000);
 		/* Cleanup will trigger at the end of the loop */
 		guard(mutex)(&priv->irq_mutex);
@@ -511,60 +456,24 @@ static int gpio_mpsse_set_irq_type(struct irq_data *irqd, unsigned int type)
 
 static void gpio_mpsse_irq_disable(struct irq_data *irqd)
 {
-	struct mpsse_worker *worker;
 	struct mpsse_priv *priv = irq_data_get_irq_chip_data(irqd);
 
+	/* The worker stops when no interrupt is enabled */
 	atomic_and(~BIT(irqd->hwirq), &priv->irq_enabled);
 	gpiochip_disable_irq(&priv->gpio, irqd->hwirq);
-
-	/*
-	 * Can't actually do teardown in IRQ context (it blocks).
-	 * As a result, these workers will stick around until irq is reenabled
-	 * or device gets disconnected
-	 */
-	scoped_guard(raw_spinlock_irqsave, &priv->irq_spin)
-		list_for_each_entry(worker, &priv->workers, list)
-			atomic_set(&worker->cancelled, 1);
 }
 
 static void gpio_mpsse_irq_enable(struct irq_data *irqd)
 {
-	struct mpsse_worker *worker;
 	struct mpsse_priv *priv = irq_data_get_irq_chip_data(irqd);
 
 	gpiochip_enable_irq(&priv->gpio, irqd->hwirq);
-	/* If no-one else was using the IRQ, enable it */
-	if (!atomic_fetch_or(BIT(irqd->hwirq), &priv->irq_enabled)) {
-		/*
-		 * Can't be devm because it uses a non-raw spinlock (illegal in
-		 * this context, where a raw spinlock is held by our caller)
-		 */
-		worker = kzalloc_obj(*worker, GFP_NOWAIT);
-		if (!worker)
-			return;
-
-		worker->priv = priv;
-		INIT_LIST_HEAD(&worker->list);
-		INIT_WORK(&worker->work, gpio_mpsse_poll);
-
-		scoped_guard(raw_spinlock_irqsave, &priv->irq_spin) {
-			if (atomic_read(&priv->dying)) {
-				/*
-				 * Cannot kfree() here: this callback
-				 * runs with the IRQ descriptor's raw
-				 * spinlock held and kfree() may sleep
-				 * on PREEMPT_RT. The worker is not
-				 * yet published, so the deferred free
-				 * is unobservable.
-				 */
-				kfree_rcu(worker, rcu);
-				return;
-			}
-
-			list_add(&worker->list, &priv->workers);
-			schedule_work(&worker->work);
-		}
-	}
+	/*
+	 * If this is the first interrupt, start to poll. The worker may still
+	 * be stopping after the last one was disabled: then it runs again.
+	 */
+	if (!atomic_fetch_or(BIT(irqd->hwirq), &priv->irq_enabled))
+		schedule_work(&priv->irq_work);
 }
 
 static const struct irq_chip gpio_mpsse_irq_chip = {
@@ -624,7 +533,7 @@ static int gpio_mpsse_probe(struct usb_interface *interface,
 	if (!priv)
 		return -ENOMEM;
 
-	INIT_LIST_HEAD(&priv->workers);
+	INIT_WORK(&priv->irq_work, gpio_mpsse_poll);
 
 	priv->udev = interface_to_usbdev(interface);
 	priv->intf = interface;
@@ -645,12 +554,6 @@ static int gpio_mpsse_probe(struct usb_interface *interface,
 	err = devm_mutex_init(dev, &priv->irq_mutex);
 	if (err)
 		return err;
-
-	err = devm_mutex_init(dev, &priv->irq_race);
-	if (err)
-		return err;
-
-	raw_spin_lock_init(&priv->irq_spin);
 
 	serial = priv->udev->serial;
 	if (!serial)
@@ -743,15 +646,9 @@ static void gpio_mpsse_disconnect(struct usb_interface *intf)
 {
 	struct mpsse_priv *priv = usb_get_intfdata(intf);
 
-	scoped_guard(raw_spinlock_irqsave, &priv->irq_spin)
-		atomic_set(&priv->dying, 1);
-
-	/*
-	 * Lock prevents double-free of worker from here and the teardown
-	 * step at the beginning of gpio_mpsse_poll
-	 */
-	scoped_guard(mutex, &priv->irq_race)
-		gpio_mpsse_stop_all_except(priv, NULL);
+	/* An interrupt that is enabled after this cannot queue the work */
+	WRITE_ONCE(priv->dying, true);
+	disable_work_sync(&priv->irq_work);
 
 	/*
 	 * The GPIO callbacks hold io_mutex around all bulk I/O, so taking

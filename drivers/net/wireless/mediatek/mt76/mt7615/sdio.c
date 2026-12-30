@@ -9,6 +9,7 @@
 #include <linux/kernel.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/delay.h>
 
 #include <linux/mmc/host.h>
 #include <linux/mmc/sdio_ids.h>
@@ -24,6 +25,103 @@ static const struct sdio_device_id mt7663s_table[] = {
 	{ }	/* Terminating entry */
 };
 
+/* MT7663 (mt7615 / CONNAC1) lacks the bus_hung recovery mt7921 has. When the
+ * SDIO CMD53 command engine stalls under sustained writes, the generic TX path
+ * (__mt76s_xmit_queue) sets dev->bus_hung but nothing in mt7615 acts on it, so
+ * the driver spins in a -110 storm forever. Reset the card (mmc_hw_reset) and
+ * re-probe the SDIO function, which re-runs mt7663s init on a fresh mt76_dev
+ * (bus_hung clears) and recovers the link. Pure MMC -- the WHCR WF-path reset
+ * mt7921 also uses is CONNAC2-only and unneeded here.
+ *
+ * Lifetime, in two works:
+ * - card_reset_work lives in the device and does the hardware reset while
+ *   this driver is still bound, so remove() -- reached first by an unbind, a
+ *   card removal or the host controller going away -- cancels or waits for
+ *   it, and the card, its host and the controller stay up throughout. It
+ *   never takes the device lock, which those remove() paths hold while they
+ *   wait.
+ * - It then hands the re-probe to a separate work that owns only the
+ *   sdio_func (its own reference) and that remove() does not wait for.
+ *   device_reprobe() runs remove() and frees the device; on a function
+ *   deleted meanwhile, the driver core refuses the attach.
+ * Both run on this module's workqueue, which module exit drains.
+ */
+static struct workqueue_struct *mt7663s_wq;
+
+static struct sdio_driver mt7663s_driver;
+static atomic_t mt7663s_bind_gen = ATOMIC_INIT(0);	/* one number per probe */
+
+struct mt7663s_reprobe {
+	struct work_struct work;
+	struct sdio_func *func;
+	u32 bind_gen;		/* the binding it was queued for */
+};
+
+static void mt7663s_reprobe_work(struct work_struct *work)
+{
+	struct mt7663s_reprobe *r = container_of(work, struct mt7663s_reprobe,
+						 work);
+	struct mt7615_dev *dev;
+	bool current_binding;
+	int ret;
+
+	/*
+	 * Re-probe only the binding that hung: an unbind (or unbind + bind)
+	 * since the reset is the administrator's or a fresh device's. Under
+	 * the device lock a bound mt7663s device's drvdata is live, and its
+	 * bind_gen tells that binding from a later one even at the same
+	 * address. The driver core offers no detach + attach under one hold of
+	 * the lock, so an unbind landing between this check and
+	 * device_reprobe() can still be re-bound.
+	 */
+	device_lock(&r->func->dev);
+	dev = dev_get_drvdata(&r->func->dev);
+	current_binding = r->func->dev.driver == &mt7663s_driver.drv && dev &&
+			  dev->bind_gen == r->bind_gen;
+	device_unlock(&r->func->dev);
+	if (!current_binding)
+		goto out;
+
+	ret = device_reprobe(&r->func->dev);
+	if (ret)
+		dev_err(&r->func->dev, "re-probe after card reset failed: %d\n",
+			ret);
+out:
+	put_device(&r->func->dev);
+	kfree(r);
+}
+
+static void mt7663s_card_reset(struct work_struct *work)
+{
+	struct mt7615_dev *dev = container_of(work, struct mt7615_dev,
+					      card_reset_work);
+	struct sdio_func *func = dev->mt76.sdio.func;
+	struct mt7663s_reprobe *r;
+	int ret;
+
+	sdio_claim_host(func);
+	sdio_release_irq(func);
+	ret = mmc_hw_reset(func->card);
+	sdio_release_host(func);
+	if (ret < 0) {
+		dev_err(&func->dev, "SDIO card reset failed: %d\n", ret);
+		return;
+	}
+	if (ret > 0)	/* shared card: the core's rescan re-probes every function */
+		return;
+
+	r = kmalloc(sizeof(*r), GFP_KERNEL);
+	if (!r) {
+		dev_err(&func->dev, "no memory to re-probe after card reset\n");
+		return;
+	}
+	INIT_WORK(&r->work, mt7663s_reprobe_work);
+	r->func = func;
+	r->bind_gen = dev->bind_gen;
+	get_device(&func->dev);
+	queue_work(mt7663s_wq, &r->work);
+}
+
 static void mt7663s_txrx_worker(struct mt76_worker *w)
 {
 	struct mt76_sdio *sdio = container_of(w, struct mt76_sdio,
@@ -37,6 +135,16 @@ static void mt7663s_txrx_worker(struct mt76_worker *w)
 	}
 	mt76s_txrx_worker(sdio);
 	mt76_connac_pm_unref(&dev->mphy, &dev->pm);
+
+	/* Recover from an SDIO command-engine stall (-110 storm). The generic TX
+	 * path sets bus_hung on CMD53 timeout; mt7615 otherwise has no handler and
+	 * spins here forever. One reset per device: the re-probe replaces it.
+	 */
+	if (atomic_read(&mdev->bus_hung) &&
+	    !atomic_xchg(&dev->card_reset_queued, 1)) {
+		dev_err(mdev->dev, "SDIO bus hung (-110 storm), resetting card\n");
+		queue_work(mt7663s_wq, &dev->card_reset_work);
+	}
 }
 
 static void mt7663s_init_work(struct work_struct *work)
@@ -116,6 +224,9 @@ static int mt7663s_probe(struct sdio_func *func,
 	dev = container_of(mdev, struct mt7615_dev, mt76);
 
 	INIT_WORK(&dev->mcu_work, mt7663s_init_work);
+	INIT_WORK(&dev->card_reset_work, mt7663s_card_reset);
+	atomic_set(&dev->card_reset_queued, 0);
+	dev->bind_gen = atomic_inc_return(&mt7663s_bind_gen);
 	dev->reg_map = mt7663_usb_sdio_reg_map;
 	dev->ops = ops;
 	sdio_set_drvdata(func, dev);
@@ -162,6 +273,7 @@ static int mt7663s_probe(struct sdio_func *func,
 
 error:
 	mt76s_deinit(&dev->mt76);
+	cancel_work_sync(&dev->card_reset_work);	/* after the txrx worker */
 	mt76_free_device(&dev->mt76);
 
 	return ret;
@@ -171,11 +283,23 @@ static void mt7663s_remove(struct sdio_func *func)
 {
 	struct mt7615_dev *dev = sdio_get_drvdata(func);
 
-	if (!test_and_clear_bit(MT76_STATE_INITIALIZED, &dev->mphy.state))
+	/*
+	 * card_reset_work is queued only by the txrx worker, so it is cancelled
+	 * once that worker is stopped (mt76s_deinit() tears it down first);
+	 * cancelling earlier lets a bus hang during unregister queue it again
+	 * on a device about to be freed. The reset never takes the device lock
+	 * this caller holds, so waiting for it cannot deadlock; the re-probe it
+	 * queues is not waited for.
+	 */
+	if (!test_and_clear_bit(MT76_STATE_INITIALIZED, &dev->mphy.state)) {
+		mt76_worker_teardown(&dev->mt76.sdio.txrx_worker);
+		cancel_work_sync(&dev->card_reset_work);
 		return;
+	}
 
 	ieee80211_unregister_hw(dev->mt76.hw);
 	mt76s_deinit(&dev->mt76);
+	cancel_work_sync(&dev->card_reset_work);
 	mt76_free_device(&dev->mt76);
 }
 
@@ -248,7 +372,30 @@ static struct sdio_driver mt7663s_driver = {
 	.id_table	= mt7663s_table,
 	.drv.pm		= pm_sleep_ptr(&mt7663s_pm_ops),
 };
-module_sdio_driver(mt7663s_driver);
+
+static int __init mt7663s_init(void)
+{
+	int ret;
+
+	/* freezable: no card power cycle or re-probe across system suspend */
+	mt7663s_wq = alloc_workqueue("mt7663s_reset", WQ_FREEZABLE, 0);
+	if (!mt7663s_wq)
+		return -ENOMEM;
+	ret = sdio_register_driver(&mt7663s_driver);
+	if (ret)
+		destroy_workqueue(mt7663s_wq);
+	return ret;
+}
+module_init(mt7663s_init);
+
+static void __exit mt7663s_exit(void)
+{
+	sdio_unregister_driver(&mt7663s_driver);
+	/* a queued re-probe is not cancelled by remove(); its code lives in
+	 * this module, so drain it before the module goes */
+	destroy_workqueue(mt7663s_wq);
+}
+module_exit(mt7663s_exit);
 
 MODULE_AUTHOR("Sean Wang <sean.wang@mediatek.com>");
 MODULE_AUTHOR("Lorenzo Bianconi <lorenzo@kernel.org>");

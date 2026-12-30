@@ -20,6 +20,8 @@
 #define  TDMIN_CTRL_SEL_SHIFT		20
 #define  TDMIN_CTRL_IN_BIT_SKEW_MASK	GENMASK(18, 16)
 #define  TDMIN_CTRL_IN_BIT_SKEW(x)	((x) << 16)
+#define  TDMIN_CTRL_SLOTNUM_MASK	GENMASK(12, 8)	/* A9 */
+#define  TDMIN_CTRL_SLOTNUM(x)		((x) << 8)
 #define  TDMIN_CTRL_LSB_FIRST		BIT(5)
 #define  TDMIN_CTRL_BITNUM_MASK	GENMASK(4, 0)
 #define  TDMIN_CTRL_BITNUM(x)		((x) << 0)
@@ -34,6 +36,25 @@
 #define TDMIN_MUTE1			0x24
 #define TDMIN_MUTE2			0x28
 #define TDMIN_MUTE3			0x2c
+
+/* SM1 extended TDMIN bank (0x980/0x9c0/0xa00): SWAP1, MASK4..7, MUTE4..7 */
+#define TDMIN_EXT_SWAP1			0x00
+#define TDMIN_EXT_MASK4			0x04
+#define TDMIN_EXT_MASK5			0x08
+#define TDMIN_EXT_MASK6			0x0c
+#define TDMIN_EXT_MASK7			0x10
+#define TDMIN_EXT_MUTE4			0x14
+#define TDMIN_EXT_MUTE5			0x18
+#define TDMIN_EXT_MUTE6			0x1c
+#define TDMIN_EXT_MUTE7			0x20
+
+static const struct regmap_config sm1_tdmin_ext_regmap_cfg = {
+	.name		= "ext",
+	.reg_bits	= 32,
+	.val_bits	= 32,
+	.reg_stride	= 4,
+	.max_register	= TDMIN_EXT_MUTE7,
+};
 
 static const struct regmap_config axg_tdmin_regmap_cfg = {
 	.reg_bits	= 32,
@@ -86,7 +107,7 @@ axg_tdmin_get_tdm_stream(struct snd_soc_dapm_widget *w)
 	return snd_soc_dai_dma_data_get_capture(be);
 }
 
-static void axg_tdmin_enable(struct regmap *map)
+static void axg_tdmin_reset(struct regmap *map)
 {
 	/* Apply both reset */
 	regmap_update_bits(map, TDMIN_CTRL,
@@ -97,10 +118,6 @@ static void axg_tdmin_enable(struct regmap *map)
 			   TDMIN_CTRL_RST_OUT, TDMIN_CTRL_RST_OUT);
 	regmap_update_bits(map, TDMIN_CTRL,
 			   TDMIN_CTRL_RST_IN,  TDMIN_CTRL_RST_IN);
-
-	/* Actually enable tdmin */
-	regmap_update_bits(map, TDMIN_CTRL,
-			   TDMIN_CTRL_ENABLE, TDMIN_CTRL_ENABLE);
 }
 
 static void axg_tdmin_disable(struct regmap *map)
@@ -109,6 +126,7 @@ static void axg_tdmin_disable(struct regmap *map)
 }
 
 static int axg_tdmin_prepare(struct regmap *map,
+			     struct regmap *ext_map,
 			     const struct axg_tdm_formatter_hw *quirks,
 			     struct axg_tdm_stream *ts)
 {
@@ -160,8 +178,12 @@ static int axg_tdmin_prepare(struct regmap *map,
 
 	/* Set static swap mask configuration */
 	regmap_write(map, TDMIN_SWAP, 0x76543210);
+	if (ext_map)
+		regmap_write(ext_map, TDMIN_EXT_SWAP1, 0x76543210);
 
-	return axg_tdm_formatter_set_channel_masks(map, ts, TDMIN_MASK0);
+	return axg_tdm_formatter_set_channel_masks(map, ext_map, ts,
+						   TDMIN_MASK0,
+						   TDMIN_EXT_MASK4);
 }
 
 static const struct snd_soc_dapm_widget axg_tdmin_dapm_widgets[] = {
@@ -219,7 +241,9 @@ static const struct snd_soc_component_driver axg_tdmin_component_drv = {
 static const struct axg_tdm_formatter_ops axg_tdmin_ops = {
 	.get_stream	= axg_tdmin_get_tdm_stream,
 	.prepare	= axg_tdmin_prepare,
-	.enable		= axg_tdmin_enable,
+	.reset		= axg_tdmin_reset,
+	.enable_reg	= TDMIN_CTRL,
+	.enable_mask	= TDMIN_CTRL_ENABLE,
 	.disable	= axg_tdmin_disable,
 };
 
@@ -230,6 +254,68 @@ static const struct axg_tdm_formatter_driver axg_tdmin_drv = {
 	.quirks		= &(const struct axg_tdm_formatter_hw) {
 		.skew_offset	= 3,
 	},
+	.reset_on_stop	= true,
+};
+
+static int sm1_tdmin_component_probe(struct snd_soc_component *component)
+{
+	snd_soc_component_init_regmap(component,
+				      axg_tdm_formatter_regmap(component));
+	return 0;
+}
+
+static const struct snd_soc_component_driver sm1_tdmin_component_drv = {
+	.probe			= sm1_tdmin_component_probe,
+	.dapm_widgets		= axg_tdmin_dapm_widgets,
+	.num_dapm_widgets	= ARRAY_SIZE(axg_tdmin_dapm_widgets),
+	.dapm_routes		= axg_tdmin_dapm_routes,
+	.num_dapm_routes	= ARRAY_SIZE(axg_tdmin_dapm_routes),
+};
+
+static const struct axg_tdm_formatter_driver sm1_tdmin_drv = {
+	.component_drv	= &sm1_tdmin_component_drv,
+	.regmap_cfg	= &axg_tdmin_regmap_cfg,
+	.ext_regmap_cfg	= &sm1_tdmin_ext_regmap_cfg,
+	.ops		= &axg_tdmin_ops,
+	.quirks		= &(const struct axg_tdm_formatter_hw) {
+		.skew_offset	= 3,
+	},
+	.reset_on_stop	= true,
+};
+
+/* A9 also wants to know the number of slots */
+static int a9_tdmin_prepare(struct regmap *map,
+			    struct regmap *ext_map,
+			    const struct axg_tdm_formatter_hw *quirks,
+			    struct axg_tdm_stream *ts)
+{
+	int ret;
+
+	ret = regmap_update_bits(map, TDMIN_CTRL, TDMIN_CTRL_SLOTNUM_MASK,
+				 TDMIN_CTRL_SLOTNUM(ts->iface->slots - 1));
+	if (ret)
+		return ret;
+
+	return axg_tdmin_prepare(map, ext_map, quirks, ts);
+}
+
+static const struct axg_tdm_formatter_ops a9_tdmin_ops = {
+	.get_stream	= axg_tdmin_get_tdm_stream,
+	.prepare	= a9_tdmin_prepare,
+	.reset		= axg_tdmin_reset,
+	.enable_reg	= TDMIN_CTRL,
+	.enable_mask	= TDMIN_CTRL_ENABLE,
+	.disable	= axg_tdmin_disable,
+};
+
+static const struct axg_tdm_formatter_driver a9_tdmin_drv = {
+	.component_drv	= &axg_tdmin_component_drv,
+	.regmap_cfg	= &axg_tdmin_regmap_cfg,
+	.ops		= &a9_tdmin_ops,
+	.quirks		= &(const struct axg_tdm_formatter_hw) {
+		.skew_offset	= 2,
+	},
+	.reset_on_stop	= true,
 };
 
 static const struct of_device_id axg_tdmin_of_match[] = {
@@ -241,7 +327,10 @@ static const struct of_device_id axg_tdmin_of_match[] = {
 		.data = &axg_tdmin_drv,
 	}, {
 		.compatible = "amlogic,sm1-tdmin",
-		.data = &axg_tdmin_drv,
+		.data = &sm1_tdmin_drv,
+	}, {
+		.compatible = "amlogic,a9-tdmin",
+		.data = &a9_tdmin_drv,
 	}, {}
 };
 MODULE_DEVICE_TABLE(of, axg_tdmin_of_match);

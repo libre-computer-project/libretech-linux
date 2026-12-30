@@ -127,7 +127,44 @@ static bool scpsys_hwv_domain_is_enable_done(struct scpsys_domain *pd)
 	regmap_multi_reg_read(pd->scpsys->base, regs, val, 3);
 
 	/* Enable is done when the bit is set in DONE and EN, cleared in SET_STA */
-	return (val[0] & mask) && (val[1] & mask) && !(val[2] & mask);
+	if (!(val[0] & mask) || !(val[1] & mask) || (val[2] & mask))
+		return false;
+
+	/*
+	 * That only says the voter has taken the vote. Where the MTCMOS ACK is
+	 * known, wait for the domain itself (MT8196 HFRP: DONE reads all ones
+	 * in every state, so the terms above prove less than they seem).
+	 */
+	if (hwv->ack) {
+		regmap_read(pd->scpsys->base, hwv->ack, &val[0]);
+		return val[0] & mask;
+	}
+
+	return true;
+}
+
+/* A failed vote names the domain and the words that show where it stopped */
+static void scpsys_hwv_report(struct scpsys_domain *pd, bool on, const char *what)
+{
+	const struct scpsys_hwv_domain_data *hwv = pd->hwv_data;
+	const char *dir = on ? "on" : "off";
+	u32 en, sta, ack = 0;
+
+	regmap_read(pd->scpsys->base, hwv->en, &en);
+	regmap_read(pd->scpsys->base, on ? hwv->set_sta : hwv->clr_sta, &sta);
+	if (hwv->ack)
+		regmap_read(pd->scpsys->base, hwv->ack, &ack);
+
+	if (hwv->ack)
+		dev_err(pd->scpsys->dev,
+			"%s: power %s: %s, bit %u: EN 0x%08x %s_STA 0x%08x ACK 0x%08x\n",
+			pd->genpd.name, dir, what, hwv->setclr_bit, en,
+			on ? "SET" : "CLR", sta, ack);
+	else
+		dev_err(pd->scpsys->dev,
+			"%s: power %s: %s, bit %u: EN 0x%08x %s_STA 0x%08x (no ACK register)\n",
+			pd->genpd.name, dir, what, hwv->setclr_bit, en,
+			on ? "SET" : "CLR", sta);
 }
 
 static int scpsys_sec_infra_power_on(bool on)
@@ -223,6 +260,8 @@ static int scpsys_bus_protect_clear(struct scpsys_domain *pd,
 	u32 expected_ack;
 	u32 val;
 
+	int ret;
+
 	expected_ack = (bpd->bus_prot_sta_block == BUS_PROT_BLOCK_INFRA_NAO ? sta_mask : 0);
 
 	if (bpd->flags & BUS_PROT_REG_UPDATE)
@@ -233,9 +272,16 @@ static int scpsys_bus_protect_clear(struct scpsys_domain *pd,
 	if (bpd->flags & BUS_PROT_IGNORE_CLR_ACK)
 		return 0;
 
-	return regmap_read_poll_timeout(sta_regmap, bpd->bus_prot_sta,
-					val, (val & sta_mask) == expected_ack,
-					MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+	ret = regmap_read_poll_timeout(sta_regmap, bpd->bus_prot_sta,
+				       val, (val & sta_mask) == expected_ack,
+				       MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+	if (ret)
+		dev_err(pd->scpsys->dev,
+			"%s: bus protect release: sta +0x%x reads 0x%08x, mask 0x%08x never reached 0x%08x (%d)\n",
+			pd->genpd.name, bpd->bus_prot_sta, val, sta_mask,
+			expected_ack, ret);
+
+	return ret;
 }
 
 static int scpsys_bus_protect_set(struct scpsys_domain *pd,
@@ -245,15 +291,23 @@ static int scpsys_bus_protect_set(struct scpsys_domain *pd,
 	struct regmap *regmap = scpsys_bus_protect_get_regmap(pd, bpd);
 	u32 sta_mask = bpd->bus_prot_sta_mask;
 	u32 val;
+	int ret;
 
 	if (bpd->flags & BUS_PROT_REG_UPDATE)
 		regmap_set_bits(regmap, bpd->bus_prot_set, bpd->bus_prot_set_clr_mask);
 	else
 		regmap_write(regmap, bpd->bus_prot_set, bpd->bus_prot_set_clr_mask);
 
-	return regmap_read_poll_timeout(sta_regmap, bpd->bus_prot_sta,
-					val, (val & sta_mask) == sta_mask,
-					MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+	ret = regmap_read_poll_timeout(sta_regmap, bpd->bus_prot_sta,
+				       val, (val & sta_mask) == sta_mask,
+				       MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
+	if (ret)
+		dev_err(pd->scpsys->dev,
+			"%s: bus protect set: sta +0x%x reads 0x%08x, mask 0x%08x never reached 0x%08x (%d)\n",
+			pd->genpd.name, bpd->bus_prot_sta, val, sta_mask,
+			sta_mask, ret);
+
+	return ret;
 }
 
 static int scpsys_bus_protect_enable(struct scpsys_domain *pd, u8 flags)
@@ -347,7 +401,7 @@ static int scpsys_hwv_power_on(struct generic_pm_domain *genpd)
 					      MTK_HWV_POLL_DELAY_US,
 					      MTK_HWV_POLL_TIMEOUT);
 	if (ret) {
-		dev_err(scpsys->dev, "Failed to power on: HW Voter busy.\n");
+		scpsys_hwv_report(pd, true, "voter busy");
 		goto err_disable_subsys_clks;
 	}
 
@@ -366,7 +420,7 @@ static int scpsys_hwv_power_on(struct generic_pm_domain *genpd)
 					      MTK_HWV_PREPARE_DELAY_US,
 					      MTK_HWV_PREPARE_TIMEOUT);
 	if (ret) {
-		dev_err(scpsys->dev, "Failed to power on: HW Voter not starting.\n");
+		scpsys_hwv_report(pd, true, "voter not starting");
 		goto err_disable_subsys_clks;
 	}
 
@@ -374,7 +428,7 @@ static int scpsys_hwv_power_on(struct generic_pm_domain *genpd)
 	ret = readx_poll_timeout_atomic(scpsys_hwv_domain_is_enable_done, pd, val, val,
 					MTK_HWV_POLL_DELAY_US, MTK_HWV_POLL_TIMEOUT);
 	if (ret) {
-		dev_err(scpsys->dev, "Failed to power on: HW Voter ACK timeout.\n");
+		scpsys_hwv_report(pd, true, "timeout");
 		goto err_disable_subsys_clks;
 	}
 
@@ -420,9 +474,10 @@ static int scpsys_hwv_power_off_internal(struct scpsys_domain *pd)
 					      val & BIT(hwv->setclr_bit),
 					      MTK_HWV_POLL_DELAY_US,
 					      MTK_HWV_POLL_TIMEOUT);
-	if (ret)
+	if (ret) {
+		scpsys_hwv_report(pd, false, "voter busy");
 		goto err_disable_subsys_clks;
-
+	}
 
 	/*
 	 * Instruct the HWV to power off the MTCMOS (power domain): differently
@@ -438,8 +493,10 @@ static int scpsys_hwv_power_off_internal(struct scpsys_domain *pd)
 					      !(val & BIT(hwv->setclr_bit)),
 					      MTK_HWV_PREPARE_DELAY_US,
 					      MTK_HWV_PREPARE_TIMEOUT);
-	if (ret)
+	if (ret) {
+		scpsys_hwv_report(pd, false, "voter not starting");
 		goto err_disable_subsys_clks;
+	}
 
 	/* Poweroff needs 100us for the HW to stabilize */
 	udelay(100);
@@ -447,8 +504,10 @@ static int scpsys_hwv_power_off_internal(struct scpsys_domain *pd)
 	/* Wait for ACK, signalling that the MTCMOS was disabled */
 	ret = readx_poll_timeout_atomic(scpsys_hwv_domain_is_disable_done, pd, val, val,
 					MTK_HWV_POLL_DELAY_US, MTK_HWV_POLL_TIMEOUT);
-	if (ret)
+	if (ret) {
+		scpsys_hwv_report(pd, false, "timeout");
 		goto err_disable_subsys_clks;
+	}
 
 	clk_bulk_disable_unprepare(pd->num_subsys_clks, pd->subsys_clks);
 	clk_bulk_disable_unprepare(pd->num_clks, pd->clks);
@@ -862,26 +921,33 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 		return ERR_PTR(-EINVAL);
 	}
 
+	/*
+	 * An id this SoC's table does not describe returns NULL: the caller skips that node and
+	 * its subdomains with this warning and registers the rest, so a device tree that names a
+	 * domain the driver does not know yet costs that one domain, not every domain of the
+	 * controller. Its consumers then fail to find it (genpd_xlate_onecell()). NULL, not an
+	 * errno, because the clock lookups below can return -ENOENT, which must still fail.
+	 */
 	switch (scpsys->soc_data->type) {
 	case SCPSYS_MTCMOS_TYPE_DIRECT_CTL:
 		if (id >= scpsys->soc_data->num_domains) {
-			dev_err(scpsys->dev, "%pOF: invalid domain id %d\n", node, id);
-			return ERR_PTR(-EINVAL);
+			dev_warn(scpsys->dev, "%pOF: invalid domain id %d, skipped\n", node, id);
+			return NULL;
 		}
 
 		domain_data = &scpsys->soc_data->domains_data[id];
 		hwv_domain_data = NULL;
 
 		if (domain_data->sta_mask == 0) {
-			dev_err(scpsys->dev, "%pOF: undefined domain id %d\n", node, id);
-			return ERR_PTR(-EINVAL);
+			dev_warn(scpsys->dev, "%pOF: undefined domain id %d, skipped\n", node, id);
+			return NULL;
 		}
 
 		break;
 	case SCPSYS_MTCMOS_TYPE_HW_VOTER:
 		if (id >= scpsys->soc_data->num_hwv_domains) {
-			dev_err(scpsys->dev, "%pOF: invalid HWV domain id %d\n", node, id);
-			return ERR_PTR(-EINVAL);
+			dev_warn(scpsys->dev, "%pOF: invalid HWV domain id %d, skipped\n", node, id);
+			return NULL;
 		}
 
 		domain_data = NULL;
@@ -980,8 +1046,16 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 		pd->genpd.power_off = scpsys_hwv_power_off;
 		pd->genpd.power_on = scpsys_hwv_power_on;
 
-		/* HW-Voter code can be invoked in atomic context */
-		pd->genpd.flags |= GENPD_FLAG_IRQ_SAFE;
+		/*
+		 * HW-Voter code can be invoked in atomic context, but only
+		 * when nothing on its power on/off path sleeps: an IRQ-safe
+		 * genpd runs those callbacks under a spinlock with IRQs off.
+		 * clk_prepare() takes the clk prepare mutex and
+		 * regulator_enable() the regulator mutex, so a domain with
+		 * clocks or a supply stays a sleeping domain.
+		 */
+		if (!pd->num_clks && !pd->num_subsys_clks && !pd->supply)
+			pd->genpd.flags |= GENPD_FLAG_IRQ_SAFE;
 	}
 
 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF)) {
@@ -1023,55 +1097,48 @@ static int scpsys_add_subdomain(struct scpsys *scpsys, struct device_node *paren
 				u8 *domains_idx, u8 *num_domains)
 {
 	struct generic_pm_domain *child_pd, *parent_pd;
-	struct device_node *child;
 	int ret;
 
-	for_each_child_of_node(parent, child) {
+	for_each_available_child_of_node_scoped(parent, child) {
 		u32 id;
 
 		ret = of_property_read_u32(parent, "reg", &id);
 		if (ret) {
 			dev_err(scpsys->dev, "%pOF: failed to get parent domain id\n", child);
-			goto err_put_node;
+			return ret;
 		}
 
 		if (!scpsys->pd_data.domains[id]) {
-			ret = -EINVAL;
 			dev_err(scpsys->dev, "power domain with id %d does not exist\n", id);
-			goto err_put_node;
+			return -EINVAL;
 		}
 
 		parent_pd = scpsys->pd_data.domains[id];
 
 		child_pd = scpsys_add_one_domain(scpsys, child, domains_idx, num_domains);
-		if (IS_ERR(child_pd)) {
-			ret = PTR_ERR(child_pd);
-			dev_err_probe(scpsys->dev, ret, "%pOF: failed to get child domain id\n",
-				      child);
-			goto err_put_node;
-		}
+		if (!child_pd)
+			continue;	/* an unknown id, warned: it and its subdomains are skipped */
+		if (IS_ERR(child_pd))
+			return dev_err_probe(scpsys->dev, PTR_ERR(child_pd),
+					     "%pOF: failed to get child domain id\n", child);
 
 		/* recursive call to add all subdomains */
 		ret = scpsys_add_subdomain(scpsys, child, domains_idx, num_domains);
 		if (ret)
-			goto err_put_node;
+			return ret;
 
 		ret = pm_genpd_add_subdomain(parent_pd, child_pd);
 		if (ret) {
 			dev_err(scpsys->dev, "failed to add %s subdomain to parent %s\n",
 				child_pd->name, parent_pd->name);
-			goto err_put_node;
-		} else {
-			dev_dbg(scpsys->dev, "%s add subdomain: %s\n", parent_pd->name,
-				child_pd->name);
+			return ret;
 		}
+
+		dev_dbg(scpsys->dev, "%s add subdomain: %s\n", parent_pd->name,
+			child_pd->name);
 	}
 
 	return 0;
-
-err_put_node:
-	of_node_put(child);
-	return ret;
 }
 
 static void scpsys_remove_one_domain(struct scpsys_domain *pd, bool powered_on)
@@ -1362,6 +1429,7 @@ static int scpsys_probe(struct platform_device *pdev)
 	int num_domains, ret;
 	u8 num_added_pds = 0;
 	u8 num_powered_pds = 0;
+	bool linked_parents = false;
 	u8 *added_pds_idx;
 
 	soc = of_device_get_match_data(&pdev->dev);
@@ -1421,6 +1489,8 @@ static int scpsys_probe(struct platform_device *pdev)
 
 		domain = scpsys_add_one_domain(scpsys, node,
 					       added_pds_idx, &num_added_pds);
+		if (!domain)
+			continue;	/* an unknown id, warned: it and its subdomains are skipped */
 		if (IS_ERR(domain)) {
 			ret = PTR_ERR(domain);
 			goto err_cleanup_domains;
@@ -1436,6 +1506,22 @@ static int scpsys_probe(struct platform_device *pdev)
 		dev_dbg(dev, "no power domains present\n");
 		return ret;
 	}
+
+	/*
+	 * A parent in another power controller cannot be given by nesting:
+	 * this node names it with power-domains, and power-domains-child-ids
+	 * the domain of ours that goes under it. Link before any domain is
+	 * powered, so that waiting for that controller leaves the hardware
+	 * as it was found. genpd returns -ENOENT while the parent's provider
+	 * is not registered yet.
+	 */
+	ret = of_genpd_add_child_ids(np, &scpsys->pd_data);
+	if (ret < 0) {
+		ret = dev_err_probe(dev, ret == -ENOENT ? -EPROBE_DEFER : ret,
+				    "failed to link to parent domains\n");
+		goto err_cleanup_domains;
+	}
+	linked_parents = ret > 0;
 
 	/*
 	 * Initially turn on all domains to make the domains usable
@@ -1472,6 +1558,13 @@ static int scpsys_probe(struct platform_device *pdev)
 	return 0;
 
 err_cleanup_domains:
+	/*
+	 * genpd refuses to unlink a child that has children of its own;
+	 * removing that domain then drops the link but leaves the parent
+	 * counting it on, so the parent stays powered: the safe side.
+	 */
+	if (linked_parents)
+		of_genpd_remove_child_ids(np, &scpsys->pd_data);
 	scpsys_domain_cleanup(scpsys, added_pds_idx, num_added_pds, num_powered_pds);
 	return ret;
 }

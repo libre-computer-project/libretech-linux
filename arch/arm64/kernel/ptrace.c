@@ -166,17 +166,23 @@ void ptrace_disable(struct task_struct *child)
 
 #ifdef CONFIG_HAVE_HW_BREAKPOINT
 /*
- * Handle hitting a HW-breakpoint.
+ * Handle hitting a HW-breakpoint. Interrupts and preemption are off, and
+ * sending a signal takes a lock that sleeps on PREEMPT_RT, so only note what
+ * to send. Of several hits in one exception the first one counts, as it does
+ * for a SIGTRAP that is already pending.
  */
 static void ptrace_hbptriggered(struct perf_event *bp,
 				struct perf_sample_data *data,
 				struct pt_regs *regs)
 {
 	struct arch_hw_breakpoint *bkpt = counter_arch_bp(bp);
-	const char *desc = "Hardware breakpoint trap (ptrace)";
+	struct debug_info *debug = &current->thread.debug;
+	int si_errno = 0;
+
+	if (debug->hbp_hit)
+		return;
 
 	if (is_compat_task()) {
-		int si_errno = 0;
 		int i;
 
 		for (i = 0; i < ARM_MAX_BRP; ++i) {
@@ -192,12 +198,33 @@ static void ptrace_hbptriggered(struct perf_event *bp,
 				break;
 			}
 		}
-		arm64_force_sig_ptrace_errno_trap(si_errno, bkpt->trigger,
-						  desc);
-		return;
 	}
 
-	arm64_force_sig_fault(SIGTRAP, TRAP_HWBKPT, bkpt->trigger, desc);
+	debug->hbp_errno = si_errno;
+	debug->hbp_trigger = bkpt->trigger;
+	debug->hbp_hit = true;
+}
+
+/*
+ * Send the signal for a HW-breakpoint that current has hit. Called before the
+ * exception looks at pending signals, so the debugger still sees the task at
+ * the instruction that hit it, also if another signal is pending.
+ */
+void ptrace_hbp_send_sig(void)
+{
+	struct debug_info *debug = &current->thread.debug;
+	const char *desc = "Hardware breakpoint trap (ptrace)";
+
+	if (!debug->hbp_hit)
+		return;
+
+	debug->hbp_hit = false;
+	if (is_compat_task())
+		arm64_force_sig_ptrace_errno_trap(debug->hbp_errno,
+						  debug->hbp_trigger, desc);
+	else
+		arm64_force_sig_fault(SIGTRAP, TRAP_HWBKPT, debug->hbp_trigger,
+				      desc);
 }
 
 /*

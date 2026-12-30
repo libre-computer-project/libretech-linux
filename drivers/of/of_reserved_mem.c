@@ -621,6 +621,47 @@ static int __init __reserved_mem_init_node(struct reserved_mem *rmem,
 	return ret;
 }
 
+/*
+ * Bad DRAM the firmware mapped out: one warning per described piece, from
+ * the EFI map (EFI_UNUSABLE_MEMORY) or the DT ("libretech,bad-dram" no-map
+ * node). An EFI boot carries both and walks the EFI map first, so the
+ * pieces warned for there are recorded and the DT walk skips them.
+ */
+#define BAD_DRAM_SEEN_MAX	64
+
+static struct {
+	phys_addr_t base, size;
+} bad_dram_seen[BAD_DRAM_SEEN_MAX] __initdata;
+static int bad_dram_seen_n __initdata;
+
+void __init of_reserved_mem_warn_bad_dram(phys_addr_t base, phys_addr_t size,
+					  bool from_efi)
+{
+	phys_addr_t end = base + size - 1;
+	int i;
+
+	if (!size)
+		return;
+	if (from_efi) {
+		if (bad_dram_seen_n < BAD_DRAM_SEEN_MAX) {
+			bad_dram_seen[bad_dram_seen_n].base = base;
+			bad_dram_seen[bad_dram_seen_n].size = size;
+			bad_dram_seen_n++;
+		}
+	} else {
+		for (i = 0; i < bad_dram_seen_n; i++)
+			if (base >= bad_dram_seen[i].base &&
+			    end <= bad_dram_seen[i].base + bad_dram_seen[i].size - 1)
+				return;
+	}
+	if (size >= SZ_1M && !(size % SZ_1M))
+		printk(KERN_WARNING "bad DRAM: %pa-%pa (%llu MiB) mapped out by firmware\n",
+		       &base, &end, (u64)size / SZ_1M);
+	else
+		printk(KERN_WARNING "bad DRAM: %pa-%pa (%llu KiB) mapped out by firmware\n",
+		       &base, &end, (u64)size / SZ_1K);
+}
+
 /**
  * fdt_init_reserved_mem_node() - Initialize a reserved memory region
  * @node: fdt node of the initialized region
@@ -672,6 +713,9 @@ static void __init fdt_init_reserved_mem_node(unsigned long node, const char *un
 			nomap ? "nomap" : "map",
 			reusable ? "reusable" : "non-reusable",
 			rmem->name ? rmem->name : "unknown");
+		if (nomap && of_flat_dt_is_compatible(node, "libretech,bad-dram"))
+			of_reserved_mem_warn_bad_dram(rmem->base, rmem->size,
+						      false);
 	}
 
 	reserved_mem_count++;

@@ -6,6 +6,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/clk.h>
 #include <linux/module.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
@@ -141,6 +142,7 @@ struct mtk_pcie_sphy {
 	struct phy *phy;
 	void __iomem *sif_base;
 	void __iomem *ckm_base;
+	struct clk_bulk_data *clks;
 	u8 num_lanes;
 	struct mtk_pcie_sphy_efuse calibration;
 };
@@ -189,14 +191,19 @@ static void mtk_pcie_sphy_apply_calibration(struct mtk_pcie_sphy *pcie_sphy)
  * mtk_pcie_sphy_init() - Initialize the PCI-Express S-PHY
  * @phy: the phy to be initialized
  *
- * The hardware settings will be reset during suspend, it should be
- * reinitialized when the consumer calls phy_init() again on resume.
+ * The hardware settings are lost when the PHY power domain goes off, so
+ * the domain is held from here until mtk_pcie_sphy_exit(), and the
+ * settings are written again each time the consumer calls phy_init().
  */
 static int mtk_pcie_sphy_init(struct phy *phy)
 {
 	struct mtk_pcie_sphy *pcie_sphy = phy_get_drvdata(phy);
 	struct mtk_pcie_sphy_imp_sel tx_impsel;
-	int i;
+	int i, ret;
+
+	ret = pm_runtime_resume_and_get(pcie_sphy->dev);
+	if (ret)
+		return ret;
 
 	/* Set CKM Bias wait time to 4 microseconds */
 	mtk_phy_update_field(pcie_sphy->ckm_base + XTP_CKM_FORCE_6,
@@ -322,8 +329,18 @@ static int mtk_pcie_sphy_init(struct phy *phy)
 	return 0;
 }
 
+static int mtk_pcie_sphy_exit(struct phy *phy)
+{
+	struct mtk_pcie_sphy *pcie_sphy = phy_get_drvdata(phy);
+
+	pm_runtime_put(pcie_sphy->dev);
+
+	return 0;
+}
+
 static const struct phy_ops mtk_pcie_sphy_ops = {
 	.init	= mtk_pcie_sphy_init,
+	.exit	= mtk_pcie_sphy_exit,
 	.owner	= THIS_MODULE,
 };
 
@@ -508,6 +525,15 @@ static int mtk_pcie_sphy_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(pcie_sphy->ckm_base),
 				     "Failed to map phy-ckm base\n");
 
+	/*
+	 * The PHY's own gates (MCU bus, reference) have no other consumer:
+	 * left unclaimed, clk_disable_unused gates them and the link never
+	 * leaves detect.
+	 */
+	ret = devm_clk_bulk_get_all_enabled(dev, &pcie_sphy->clks);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "Failed to enable clocks\n");
+
 	pcie_sphy->phy = devm_phy_create(dev, dev->of_node, &mtk_pcie_sphy_ops);
 	if (IS_ERR(pcie_sphy->phy))
 		return dev_err_probe(dev, PTR_ERR(pcie_sphy->phy),
@@ -528,7 +554,11 @@ static int mtk_pcie_sphy_probe(struct platform_device *pdev)
 
 	phy_set_drvdata(pcie_sphy->phy, pcie_sphy);
 
-	pm_runtime_no_callbacks(dev);
+	/*
+	 * The power domain follows this device's runtime PM state, taken in
+	 * mtk_pcie_sphy_init() and dropped in mtk_pcie_sphy_exit(). The phy
+	 * core does not manage it: the phy was created before this enable.
+	 */
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;

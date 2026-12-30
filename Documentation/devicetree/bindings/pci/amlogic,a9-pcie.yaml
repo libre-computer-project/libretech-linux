@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/pci/amlogic,a9-pcie.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic A9 PCI Express host controller
+
+maintainers:
+  - Neil Armstrong <neil.armstrong@linaro.org>
+
+description:
+  The A9 has two PCI Express controllers based on the Synopsys DesignWare core.
+  Controller A has up to two lanes, controller B has one.
+
+allOf:
+  - $ref: /schemas/pci/pci-host-bridge.yaml#
+  - $ref: /schemas/pci/snps,dw-pcie-common.yaml#
+
+properties:
+  compatible:
+    const: amlogic,a9-pcie
+
+  reg:
+    items:
+      - description: Data Bus Interface registers
+      - description: Amlogic control and status registers
+      - description: PCIe configuration space
+
+  reg-names:
+    items:
+      - const: dbi
+      - const: cfg
+      - const: config
+
+  interrupts:
+    items:
+      - description: MSI from the devices behind the port
+      - description: Error reported in the Root Error Status register
+      - description: Link bandwidth management status
+
+  interrupt-names:
+    items:
+      - const: msi
+      - const: aer
+      - const: bw_mg
+
+  clocks:
+    items:
+      - description: Controller clock gate
+      - description: Transaction layer clock
+      - description: Bus bridge clock
+
+  phys:
+    maxItems: 1
+
+  phy-names:
+    const: pcie
+
+  resets:
+    items:
+      - description: Register bus reset
+      - description: Power-on reset
+      - description: Controller reset 0
+      - description: Controller reset 1
+      - description: Controller reset 2
+      - description: Controller reset 3
+      - description: Controller reset 4
+      - description: Controller reset 5
+      - description: Controller reset 6
+      - description: Controller reset 7
+
+  memory-region:
+    maxItems: 1
+    description:
+      Restricted DMA pool for all devices behind this controller. Needed if
+      the firmware lets PCI Express reach only a part of the memory. The
+      firmware has to open the pool to PCI Express before the kernel starts.
+
+  num-lanes:
+    enum: [ 1, 2 ]
+
+  max-link-speed:
+    maximum: 3
+
+  power-domains:
+    maxItems: 1
+
+  vpcie3v3-supply:
+    description: 3.3 V supply of the slot
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - clocks
+  - "#address-cells"
+  - "#size-cells"
+  - "#interrupt-cells"
+  - interrupt-map
+  - interrupt-map-mask
+  - ranges
+  - bus-range
+  - device_type
+  - num-lanes
+  - phys
+  - phy-names
+  - resets
+  - reset-gpios
+  - power-domains
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    pcie@f4000000 {
+        compatible = "amlogic,a9-pcie";
+        reg = <0xf4000000 0x400000>, <0xfe4d0000 0x1000>, <0xf4400000 0x200000>;
+        reg-names = "dbi", "cfg", "config";
+        interrupts = <GIC_SPI 293 IRQ_TYPE_LEVEL_HIGH>,
+                     <GIC_SPI 295 IRQ_TYPE_LEVEL_HIGH>,
+                     <GIC_SPI 288 IRQ_TYPE_LEVEL_HIGH>;
+        interrupt-names = "msi", "aer", "bw_mg";
+        clocks = <&clkc 44>, <&clkc 130>, <&clkc 161>;
+        resets = <&reset 46>, <&reset 44>, <&reset 56>, <&reset 57>,
+                 <&reset 58>, <&reset 59>, <&reset 60>, <&reset 61>,
+                 <&reset 62>, <&reset 63>;
+        reset-gpios = <&gpioa 8 GPIO_ACTIVE_LOW>;
+        phys = <&pcie3_phy 0>;
+        phy-names = "pcie";
+        power-domains = <&pwrc 20>;
+        #interrupt-cells = <1>;
+        interrupt-map-mask = <0 0 0 0>;
+        interrupt-map = <0 0 0 0 &gic GIC_SPI 303 IRQ_TYPE_EDGE_RISING>;
+        bus-range = <0x0 0xff>;
+        #address-cells = <3>;
+        #size-cells = <2>;
+        device_type = "pci";
+        num-lanes = <2>;
+        max-link-speed = <3>;
+        ranges = <0x81000000 0 0 0xf4600000 0 0x200000>,
+                 <0x82000000 0 0xf4800000 0xf4800000 0 0x3800000>;
+    };
+...

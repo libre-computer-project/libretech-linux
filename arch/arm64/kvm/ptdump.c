@@ -176,8 +176,8 @@ static int kvm_ptdump_guest_show(struct seq_file *m, void *unused)
 	if (kvm_is_nested_s2_mmu(kvm, mmu)) {
 		if (kvm_s2_mmu_valid(mmu))
 			seq_printf(m, "VTCR: 0x%016llx VTTBR: 0x%016llx s2: %s\n",
-				   mmu->tlb_vtcr, mmu->tlb_vttbr,
-				   mmu->nested_stage2_enabled ? "enabled" : "disabled");
+				   READ_ONCE(mmu->tlb_vtcr), READ_ONCE(mmu->tlb_vttbr),
+				   READ_ONCE(mmu->nested_stage2_enabled) ? "enabled" : "disabled");
 		else
 			return 0;
 	}

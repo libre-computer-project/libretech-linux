@@ -18,6 +18,7 @@
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
 
+#include <drm/twod.h>
 #include "cedrus.h"
 #include "cedrus_dec.h"
 #include "cedrus_hw.h"
@@ -32,6 +33,9 @@ void cedrus_device_run(void *priv)
 
 	run.src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	run.dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+
+	if (ctx->src_fmt.pixelformat != V4L2_PIX_FMT_JPEG)
+		twod_decoder_report_job(dev->twod_dec_reg);
 
 	/* Apply request(s) controls if needed. */
 	src_req = run.src->vb2_buf.req_obj.req;
@@ -84,6 +88,15 @@ void cedrus_device_run(void *priv)
 	case V4L2_PIX_FMT_VP8_FRAME:
 		run.vp8.frame_params = cedrus_find_control_data(ctx,
 			V4L2_CID_STATELESS_VP8_FRAME);
+		/*
+		 * VP8 runs on the H.264 engine, and state an H.264 job leaves
+		 * inside it breaks the next VP8 picture. No register clears it.
+		 */
+		cedrus_decoder_reset(dev);
+		break;
+
+	case V4L2_PIX_FMT_JPEG:
+		/* JPEG parses its own header -- no stateless controls. */
 		break;
 
 	default:
@@ -112,6 +125,7 @@ void cedrus_device_run(void *priv)
 
 		ctx->current_codec->trigger(ctx);
 	} else {
+		cedrus_mark_last_if_drained(ctx);
 		v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev,
 						 ctx->fh.m2m_ctx,
 						 VB2_BUF_STATE_ERROR);

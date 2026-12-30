@@ -3,6 +3,7 @@
 // Copyright (c) 2018 BayLibre, SAS.
 // Author: Jerome Brunet <jbrunet@baylibre.com>
 
+#include <linux/bitops.h>
 #include <linux/clk.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
@@ -33,8 +34,8 @@
 #define  SPDIFOUT_CTRL0_MSB_FIRST	BIT(19)
 #define  SPDIFOUT_CTRL0_VSEL		BIT(18)
 #define  SPDIFOUT_CTRL0_VSET		BIT(17)
-#define  SPDIFOUT_CTRL0_MASK_MASK	GENMASK(11, 4)
-#define  SPDIFOUT_CTRL0_MASK(x)		((x) << 4)
+#define  AXG_SPDIFOUT_CTRL0_MASK	GENMASK(11, 4)
+#define  A9_SPDIFOUT_CTRL0_MASK		GENMASK(15, 0)
 #define SPDIFOUT_CTRL1			0x10
 #define  SPDIFOUT_CTRL1_MSB_POS_MASK	GENMASK(12, 8)
 #define  SPDIFOUT_CTRL1_MSB_POS(x)	((x) << 8)
@@ -56,7 +57,14 @@
 #define SPDIFOUT_CHSTSB			0x48
 #define SPDIFOUT_MUTE_VAL		0x4c
 
+struct axg_spdifout_match_data {
+	const struct snd_soc_component_driver *component_drv;
+	/* CTRL0 field with the channels to pull from the FIFO */
+	unsigned int chan_mask;
+};
+
 struct axg_spdifout {
+	const struct axg_spdifout_match_data *data;
 	struct regmap *map;
 	struct clk *mclk;
 	struct clk *pclk;
@@ -123,15 +131,16 @@ static int axg_spdifout_sample_fmt(struct snd_pcm_hw_params *params,
 				   struct snd_soc_dai *dai)
 {
 	struct axg_spdifout *priv = snd_soc_dai_get_drvdata(dai);
+	unsigned int chan_mask = priv->data->chan_mask;
 	unsigned int val;
 
 	/* Set the samples spdifout will pull from the FIFO */
 	switch (params_channels(params)) {
 	case 1:
-		val = SPDIFOUT_CTRL0_MASK(0x1);
+		val = 0x1;
 		break;
 	case 2:
-		val = SPDIFOUT_CTRL0_MASK(0x3);
+		val = 0x3;
 		break;
 	default:
 		dev_err(dai->dev, "too many channels for spdif dai: %u\n",
@@ -139,8 +148,8 @@ static int axg_spdifout_sample_fmt(struct snd_pcm_hw_params *params,
 		return -EINVAL;
 	}
 
-	regmap_update_bits(priv->map, SPDIFOUT_CTRL0,
-			   SPDIFOUT_CTRL0_MASK_MASK, val);
+	regmap_update_bits(priv->map, SPDIFOUT_CTRL0, chan_mask,
+			   val << __ffs(chan_mask));
 
 	/* FIFO data are arranged in chunks of 64bits */
 	switch (params_physical_width(params)) {
@@ -386,6 +395,64 @@ static const struct snd_soc_component_driver axg_spdifout_component_drv = {
 	.legacy_dai_naming	= 1,
 };
 
+static const struct axg_spdifout_match_data axg_spdifout_match_data = {
+	.component_drv	= &axg_spdifout_component_drv,
+	.chan_mask	= AXG_SPDIFOUT_CTRL0_MASK,
+};
+
+/*
+ * On A9 the source select takes the bit that enables the gain on older SoCs.
+ * The gain has a new enable and one more per channel. It is left at its reset
+ * state, which passes the samples through.
+ */
+static const char * const a9_spdifout_sel_texts[] = {
+	"IN 0", "IN 1", "IN 2", "IN 3",
+};
+
+static SOC_ENUM_SINGLE_DECL(a9_spdifout_sel_enum, SPDIFOUT_CTRL1, 24,
+			    a9_spdifout_sel_texts);
+
+static const struct snd_kcontrol_new a9_spdifout_in_mux =
+	SOC_DAPM_ENUM("Input Source", a9_spdifout_sel_enum);
+
+static const struct snd_soc_dapm_widget a9_spdifout_dapm_widgets[] = {
+	SND_SOC_DAPM_AIF_IN("IN 0", NULL, 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_IN("IN 1", NULL, 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_IN("IN 2", NULL, 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_IN("IN 3", NULL, 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_MUX("SRC SEL", SND_SOC_NOPM, 0, 0, &a9_spdifout_in_mux),
+};
+
+static const struct snd_soc_dapm_route a9_spdifout_dapm_routes[] = {
+	{ "SRC SEL", "IN 0", "IN 0" },
+	{ "SRC SEL", "IN 1", "IN 1" },
+	{ "SRC SEL", "IN 2", "IN 2" },
+	{ "SRC SEL", "IN 3", "IN 3" },
+	{ "Playback", NULL, "SRC SEL" },
+};
+
+static const struct snd_kcontrol_new a9_spdifout_controls[] = {
+	SOC_DOUBLE("Playback Switch", SPDIFOUT_CTRL0, 22, 21, 1, 1),
+	SOC_SINGLE("Playback Channels Mix Switch",
+		   SPDIFOUT_CTRL0, 23, 1, 0),
+};
+
+static const struct snd_soc_component_driver a9_spdifout_component_drv = {
+	.controls		= a9_spdifout_controls,
+	.num_controls		= ARRAY_SIZE(a9_spdifout_controls),
+	.dapm_widgets		= a9_spdifout_dapm_widgets,
+	.num_dapm_widgets	= ARRAY_SIZE(a9_spdifout_dapm_widgets),
+	.dapm_routes		= a9_spdifout_dapm_routes,
+	.num_dapm_routes	= ARRAY_SIZE(a9_spdifout_dapm_routes),
+	.set_bias_level		= axg_spdifout_set_bias_level,
+	.legacy_dai_naming	= 1,
+};
+
+static const struct axg_spdifout_match_data a9_spdifout_match_data = {
+	.component_drv	= &a9_spdifout_component_drv,
+	.chan_mask	= A9_SPDIFOUT_CTRL0_MASK,
+};
+
 static const struct regmap_config axg_spdifout_regmap_cfg = {
 	.reg_bits	= 32,
 	.val_bits	= 32,
@@ -394,8 +461,13 @@ static const struct regmap_config axg_spdifout_regmap_cfg = {
 };
 
 static const struct of_device_id axg_spdifout_of_match[] = {
-	{ .compatible = "amlogic,axg-spdifout", },
-	{}
+	{
+		.compatible = "amlogic,axg-spdifout",
+		.data = &axg_spdifout_match_data,
+	}, {
+		.compatible = "amlogic,a9-spdifout",
+		.data = &a9_spdifout_match_data,
+	}, {}
 };
 MODULE_DEVICE_TABLE(of, axg_spdifout_of_match);
 
@@ -409,6 +481,10 @@ static int axg_spdifout_probe(struct platform_device *pdev)
 	if (!priv)
 		return -ENOMEM;
 	platform_set_drvdata(pdev, priv);
+
+	priv->data = of_device_get_match_data(dev);
+	if (!priv->data)
+		return -ENODEV;
 
 	regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(regs))
@@ -429,7 +505,7 @@ static int axg_spdifout_probe(struct platform_device *pdev)
 	if (IS_ERR(priv->mclk))
 		return dev_err_probe(dev, PTR_ERR(priv->mclk), "failed to get mclk\n");
 
-	return devm_snd_soc_register_component(dev, &axg_spdifout_component_drv,
+	return devm_snd_soc_register_component(dev, priv->data->component_drv,
 			axg_spdifout_dai_drv, ARRAY_SIZE(axg_spdifout_dai_drv));
 }
 

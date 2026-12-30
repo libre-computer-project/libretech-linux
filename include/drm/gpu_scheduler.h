@@ -155,11 +155,6 @@ struct drm_sched_entity {
 	enum drm_sched_priority         priority;
 
 	/**
-	 * @rq_priority: Run-queue priority
-	 */
-	enum drm_sched_priority         rq_priority;
-
-	/**
 	 * @rr_ts:
 	 *
 	 * Fake timestamp of the last popped job from the entity.
@@ -260,8 +255,10 @@ struct drm_sched_entity {
  * struct drm_sched_rq - queue of entities to be scheduled.
  *
  * @sched: the scheduler to which this rq belongs to.
- * @lock: protects @entities, @rb_tree_root, @rr_ts and @head_prio.
+ * @lock: protects @entities, @rb_tree_root, @rr_ts, @min_vruntime and
+ *        @head_prio.
  * @rr_ts: monotonically incrementing fake timestamp for RR mode.
+ * @min_vruntime: monotonically increasing virtual clock for the fair mode.
  * @entities: list of the entities to be scheduled.
  * @rb_tree_root: root of time based priority queue of entities for FIFO scheduling
  * @head_prio: priority of the top tree element.
@@ -276,6 +273,7 @@ struct drm_sched_rq {
 	spinlock_t			lock;
 	/* Following members are protected by the @lock: */
 	ktime_t				rr_ts;
+	ktime_t				min_vruntime;
 	struct list_head		entities;
 	struct rb_root_cached		rb_tree_root;
 	enum drm_sched_priority		head_prio;
@@ -384,6 +382,12 @@ struct drm_sched_job {
 	 * @entity_stats: Stats object reference held by the job and entity.
 	 */
 	struct drm_sched_entity_stats	*entity_stats;
+
+	/**
+	 * @expected_runtime: GPU time the entity is charged for while the job
+	 * is in the hardware. Protected by the lock of @entity_stats.
+	 */
+	ktime_t				expected_runtime;
 
 	enum drm_sched_priority		s_priority;
 	u32				credits;
@@ -574,6 +578,7 @@ struct drm_sched_backend_ops {
  * @num_user_rqs: Number of run-queues. This is at most
  *                DRM_SCHED_PRIORITY_COUNT, as there's usually one run-queue per
  *                priority, but could be less.
+ * @policy: how entities are picked. Set once by drm_sched_init().
  * @num_rqs: Equal to @num_user_rqs for FIFO and RR and 1 for the FAIR policy.
  * @sched_rq: An allocated array of run-queues of size @num_rqs;
  * @job_scheduled: once drm_sched_entity_flush() is called the scheduler
@@ -607,6 +612,7 @@ struct drm_gpu_scheduler {
 	atomic_t			credit_count;
 	long				timeout;
 	const char			*name;
+	int				policy;
 	u32                             num_rqs;
 	u32                             num_user_rqs;
 	struct drm_sched_rq             **sched_rq;
@@ -646,6 +652,8 @@ struct drm_gpu_scheduler {
  * @score: score atomic shared with other schedulers. May be NULL.
  * @name: name (typically the driver's name). Used for debugging
  * @dev: associated device. Used for debugging
+ * @fair: use the fair policy unless the sched_policy module parameter is set.
+ *	  For drivers which were tested with it, the others get FIFO.
  */
 struct drm_sched_init_args {
 	const struct drm_sched_backend_ops *ops;
@@ -658,6 +666,7 @@ struct drm_sched_init_args {
 	atomic_t *score;
 	const char *name;
 	struct device *dev;
+	bool fair;
 };
 
 /* Scheduler operations */

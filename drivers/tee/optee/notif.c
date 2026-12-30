@@ -44,7 +44,7 @@ int optee_notif_wait(struct optee *optee, u_int key, u32 timeout)
 	init_completion(&entry->c);
 	entry->key = key;
 
-	spin_lock_irqsave(&optee->notif.lock, flags);
+	raw_spin_lock_irqsave(&optee->notif.lock, flags);
 
 	/*
 	 * If the bit is already set it means that the key has already
@@ -69,18 +69,18 @@ int optee_notif_wait(struct optee *optee, u_int key, u32 timeout)
 	/*
 	 * Unlock temporarily and wait for completion.
 	 */
-	spin_unlock_irqrestore(&optee->notif.lock, flags);
+	raw_spin_unlock_irqrestore(&optee->notif.lock, flags);
 	if (timeout != 0) {
 		if (!wait_for_completion_timeout(&entry->c, timeout))
 			rc = -ETIMEDOUT;
 	} else {
 		wait_for_completion(&entry->c);
 	}
-	spin_lock_irqsave(&optee->notif.lock, flags);
+	raw_spin_lock_irqsave(&optee->notif.lock, flags);
 
 	list_del(&entry->link);
 out:
-	spin_unlock_irqrestore(&optee->notif.lock, flags);
+	raw_spin_unlock_irqrestore(&optee->notif.lock, flags);
 
 	kfree(entry);
 
@@ -95,7 +95,7 @@ int optee_notif_send(struct optee *optee, u_int key)
 	if (key > optee->notif.max_key)
 		return -EINVAL;
 
-	spin_lock_irqsave(&optee->notif.lock, flags);
+	raw_spin_lock_irqsave(&optee->notif.lock, flags);
 
 	list_for_each_entry(entry, &optee->notif.db, link)
 		if (entry->key == key) {
@@ -106,14 +106,14 @@ int optee_notif_send(struct optee *optee, u_int key)
 	/* Only set the bit in case there where nobody waiting */
 	set_bit(key, optee->notif.bitmap);
 out:
-	spin_unlock_irqrestore(&optee->notif.lock, flags);
+	raw_spin_unlock_irqrestore(&optee->notif.lock, flags);
 
 	return 0;
 }
 
 int optee_notif_init(struct optee *optee, u_int max_key)
 {
-	spin_lock_init(&optee->notif.lock);
+	raw_spin_lock_init(&optee->notif.lock);
 	INIT_LIST_HEAD(&optee->notif.db);
 	optee->notif.bitmap = bitmap_zalloc(max_key + 1, GFP_KERNEL);
 	if (!optee->notif.bitmap)

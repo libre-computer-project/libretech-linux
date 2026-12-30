@@ -201,6 +201,13 @@
 	};
 };
 
+/* the open SCP firmware-libre-computer installs (H.264 / HEVC / VP8 / VP9
+ * decode, H.264 encode, MDP3); the stock mediatek/mt8186/scp.img stays on
+ * disk beside it */
+&scp {
+	firmware-name = "mediatek/mt8186/scp-libre-computer.img";
+};
+
 &trackpad {
 	status = "fail-needs-probe";
 };

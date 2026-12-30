@@ -3,11 +3,24 @@
 // Copyright (c) 2020 BayLibre, SAS.
 // Author: Jerome Brunet <jbrunet@baylibre.com>
 
+#include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
+#include <linux/workqueue.h>
+#include <sound/jack.h>
 #include <sound/soc.h>
 
 #include "meson-card.h"
+
+#define MESON_CARD_JACK_DEBOUNCE_MS	150
+
+struct meson_card_jack {
+	struct snd_soc_jack jack;
+	struct delayed_work work;
+	struct gpio_desc *gpiod;
+	int irq;
+};
 
 int meson_card_i2s_set_sysclk(struct snd_pcm_substream *substream,
 			      struct snd_pcm_hw_params *params,
@@ -137,7 +150,7 @@ int meson_card_set_be_link(struct snd_soc_card *card,
 	struct device *dev = card->dev;
 	int ret, num_codecs;
 
-	num_codecs = of_get_child_count(node);
+	num_codecs = of_get_available_child_count(node);
 	if (!num_codecs) {
 		dev_err(dev, "be link %s has no codec\n",
 			node->full_name);
@@ -151,7 +164,7 @@ int meson_card_set_be_link(struct snd_soc_card *card,
 	link->codecs = codec;
 	link->num_codecs = num_codecs;
 
-	for_each_child_of_node_scoped(node, np) {
+	for_each_available_child_of_node_scoped(node, np) {
 		ret = meson_card_parse_dai(card, np, codec);
 		if (ret)
 			return ret;
@@ -196,7 +209,7 @@ static int meson_card_add_links(struct snd_soc_card *card)
 	struct device_node *node = dev->of_node;
 	int num, i, ret;
 
-	num = of_get_child_count(node);
+	num = of_get_available_child_count(node);
 	if (!num) {
 		dev_err(dev, "card has no links\n");
 		return -EINVAL;
@@ -207,15 +220,203 @@ static int meson_card_add_links(struct snd_soc_card *card)
 		return ret;
 
 	i = 0;
-	for_each_child_of_node_scoped(node, np) {
+	for_each_available_child_of_node_scoped(node, np) {
+		int first = i;
+
 		ret = priv->match_data->add_link(card, np, &i);
 		if (ret)
 			return ret;
+
+		/*
+		 * A link the board keeps running through system suspend, such
+		 * as the path feeding a wake-on-voice detector. add_link() may
+		 * have added more than one link for this node (a TDM loopback).
+		 */
+		if (of_property_read_bool(np, "amlogic,ignore-suspend"))
+			for (; first <= i; first++)
+				card->dai_link[first].ignore_suspend = 1;
 
 		i++;
 	}
 
 	return 0;
+}
+
+/*
+ * DAPM drops an active DAI widget from its path at suspend unless the
+ * widget itself ignores suspend, so a link that ignores suspend needs its
+ * DAI widgets marked as well. So does a signal generator that feeds such a
+ * widget from inside its component: the source end of a TDM loopback is
+ * the interface's "Playback Signal".
+ */
+static void meson_card_keep_dai_widget(struct snd_soc_dapm_widget *w)
+{
+	struct snd_soc_dapm_path *p;
+
+	w->ignore_suspend = 1;
+	snd_soc_dapm_widget_for_each_source_path(w, p)
+		if (p->source->id == snd_soc_dapm_siggen)
+			p->source->ignore_suspend = 1;
+}
+
+/*
+ * snd_soc_jack_add_gpios() needs an interrupt from the GPIO controller. The
+ * pin controller of the newer SoCs has none to give: there the device tree
+ * names the line of the separate GPIO interrupt controller.
+ */
+static int meson_card_parse_jack(struct meson_card *priv,
+				 struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct meson_card_jack *jack;
+	struct gpio_desc *gpiod;
+
+	gpiod = devm_gpiod_get_optional(dev, "hp-det", GPIOD_IN);
+	if (IS_ERR(gpiod))
+		return dev_err_probe(dev, PTR_ERR(gpiod),
+				     "failed to get the hp-det gpio\n");
+	if (!gpiod)
+		return 0;
+
+	jack = devm_kzalloc_obj(dev, *jack);
+	if (!jack)
+		return -ENOMEM;
+
+	jack->gpiod = gpiod;
+	jack->irq = platform_get_irq_optional(pdev, 0);
+	if (jack->irq == -ENXIO)
+		jack->irq = gpiod_to_irq(gpiod);
+	if (jack->irq < 0)
+		return dev_err_probe(dev, jack->irq,
+				     "no interrupt for the hp-det gpio\n");
+
+	priv->jack = jack;
+
+	return 0;
+}
+
+static void meson_card_jack_work(struct work_struct *work)
+{
+	struct meson_card_jack *jack =
+		container_of(work, struct meson_card_jack, work.work);
+	int ret = gpiod_get_value_cansleep(jack->gpiod);
+
+	if (ret < 0)
+		return;
+
+	snd_soc_jack_report(&jack->jack, ret ? SND_JACK_HEADPHONE : 0,
+			    SND_JACK_HEADPHONE);
+}
+
+static irqreturn_t meson_card_jack_irq(int irq, void *data)
+{
+	struct meson_card_jack *jack = data;
+
+	mod_delayed_work(system_power_efficient_wq, &jack->work,
+			 msecs_to_jiffies(MESON_CARD_JACK_DEBOUNCE_MS));
+
+	return IRQ_HANDLED;
+}
+
+/*
+ * The jack has no DAPM pins: it only tells user space about the plug. If the
+ * switch is misread, sound still plays.
+ */
+static int meson_card_jack_init(struct snd_soc_card *card)
+{
+	struct meson_card *priv = snd_soc_card_get_drvdata(card);
+	struct meson_card_jack *jack = priv->jack;
+	int ret;
+
+	if (!jack)
+		return 0;
+
+	ret = snd_soc_card_jack_new(card, "Headphone", SND_JACK_HEADPHONE,
+				    &jack->jack);
+	if (ret)
+		return ret;
+
+	INIT_DELAYED_WORK(&jack->work, meson_card_jack_work);
+
+	ret = request_any_context_irq(jack->irq, meson_card_jack_irq,
+				      IRQF_TRIGGER_RISING |
+				      IRQF_TRIGGER_FALLING,
+				      "headphone-detect", jack);
+	if (ret < 0)
+		return dev_err_probe(card->dev, ret,
+				     "failed to request the hp-det interrupt\n");
+
+	/* Report the state at boot */
+	schedule_delayed_work(&jack->work, 0);
+
+	return 0;
+}
+
+static int meson_card_unbind(struct snd_soc_card *card)
+{
+	struct meson_card *priv = snd_soc_card_get_drvdata(card);
+
+	if (priv->jack) {
+		free_irq(priv->jack->irq, priv->jack);
+		cancel_delayed_work_sync(&priv->jack->work);
+	}
+
+	return 0;
+}
+
+/* The plug may have changed while the interrupt was off */
+static int meson_card_resume_post(struct snd_soc_card *card)
+{
+	struct meson_card *priv = snd_soc_card_get_drvdata(card);
+
+	if (priv->jack)
+		mod_delayed_work(system_power_efficient_wq, &priv->jack->work,
+				 msecs_to_jiffies(MESON_CARD_JACK_DEBOUNCE_MS));
+
+	return 0;
+}
+
+static int meson_card_late_probe(struct snd_soc_card *card)
+{
+	struct device_node *node = card->dev->of_node;
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_soc_dapm_widget *w;
+	struct snd_soc_dai *dai;
+	const char *name;
+	int i, stream, n, ret;
+
+	/*
+	 * Card-level widgets (from "audio-widgets") that stay powered
+	 * through suspend: an endpoint without ignore_suspend drops its path
+	 * at suspend even when every link on the path ignores suspend.
+	 */
+	n = of_property_count_strings(node, "amlogic,ignore-suspend-widgets");
+	for (i = 0; i < n; i++) {
+		ret = of_property_read_string_index(node,
+				"amlogic,ignore-suspend-widgets", i, &name);
+		if (ret)
+			return ret;
+		ret = snd_soc_dapm_ignore_suspend(snd_soc_card_to_dapm(card),
+						  name);
+		if (ret)
+			return dev_err_probe(card->dev, ret,
+					     "no widget %s to keep in suspend\n",
+					     name);
+	}
+
+	for_each_card_rtds(card, rtd) {
+		if (!rtd->dai_link->ignore_suspend)
+			continue;
+
+		for_each_rtd_dais(rtd, i, dai)
+			for_each_pcm_streams(stream) {
+				w = snd_soc_dai_get_widget(dai, stream);
+				if (w)
+					meson_card_keep_dai_widget(w);
+			}
+	}
+
+	return meson_card_jack_init(card);
 }
 
 static int meson_card_parse_of_optional(struct snd_soc_card *card,
@@ -276,12 +477,14 @@ int meson_card_probe(struct platform_device *pdev)
 	if (!priv)
 		return -ENOMEM;
 
-	platform_set_drvdata(pdev, priv);
 	snd_soc_card_set_drvdata(&priv->card, priv);
 
 	priv->card.owner = THIS_MODULE;
 	priv->card.dev = dev;
 	priv->card.driver_name = dev->driver->name;
+	priv->card.late_probe = meson_card_late_probe;
+	priv->card.remove = meson_card_unbind;
+	priv->card.resume_post = meson_card_resume_post;
 	priv->match_data = data;
 
 	ret = snd_soc_of_parse_card_name(&priv->card, "model");
@@ -302,6 +505,10 @@ int meson_card_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	ret = meson_card_parse_jack(priv, pdev);
+	if (ret)
+		return ret;
+
 	ret = meson_card_add_links(&priv->card);
 	if (ret)
 		goto out_err;
@@ -310,7 +517,12 @@ int meson_card_probe(struct platform_device *pdev)
 	if (ret)
 		goto out_err;
 
-	ret = devm_snd_soc_register_card(dev, &priv->card);
+	/*
+	 * Not devm: the card must be unregistered before
+	 * meson_card_clean_references() frees the links it was bound with,
+	 * and devres would unregister it only after .remove returns.
+	 */
+	ret = snd_soc_register_card(&priv->card);
 	if (ret)
 		goto out_err;
 
@@ -324,8 +536,11 @@ EXPORT_SYMBOL_GPL(meson_card_probe);
 
 void meson_card_remove(struct platform_device *pdev)
 {
-	struct meson_card *priv = platform_get_drvdata(pdev);
+	/* snd_soc_register_card() replaced the drvdata with the card */
+	struct snd_soc_card *card = platform_get_drvdata(pdev);
+	struct meson_card *priv = snd_soc_card_get_drvdata(card);
 
+	snd_soc_unregister_card(card);
 	meson_card_clean_references(priv);
 }
 EXPORT_SYMBOL_GPL(meson_card_remove);

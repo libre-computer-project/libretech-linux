@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/nvmem/xlnx,zynq-efuse.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Xilinx Zynq-7000 PS eFuse controller
+
+maintainers:
+  - Michal Simek <michal.simek@amd.com>
+
+description:
+  Fuses of the Zynq-7000 processing system. They hold the RSA key hash and the
+  boot ROM security options.
+
+allOf:
+  - $ref: nvmem.yaml#
+
+properties:
+  compatible:
+    const: xlnx,zynq-efuse
+
+  reg:
+    items:
+      - description:
+          Control registers, followed at offset 0x1000 by the fuse array with
+          one fuse in each 32-bit word.
+
+required:
+  - compatible
+  - reg
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    efuse@f800d000 {
+        compatible = "xlnx,zynq-efuse";
+        reg = <0xf800d000 0x2000>;
+    };

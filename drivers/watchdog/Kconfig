@@ -399,6 +399,18 @@ config XILINX_WINDOW_WATCHDOG
 	  To compile this driver as a module, choose M here: the
 	  module will be called xilinx_wwdt.
 
+config PC9202_WATCHDOG
+	tristate "PC9202 watchdog"
+	depends on I2C
+	depends on GPIOLIB || COMPILE_TEST
+	select WATCHDOG_CORE
+	help
+	  The watchdog in the PC9202 I2C authentication chip, as on Firefly's
+	  RK3588 carriers. It resets the whole board.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called pc9202_wdt.
+
 config ZIIRAVE_WATCHDOG
 	tristate "Zodiac RAVE Watchdog Timer"
 	depends on I2C

@@ -7,6 +7,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -52,9 +53,12 @@ struct meson_secure_pwrc_domain_desc {
 struct meson_secure_pwrc_domain_data {
 	unsigned int count;
 	const struct meson_secure_pwrc_domain_desc *domains;
+	/* The firmware may refuse a domain: the state then reads as negative */
+	bool may_refuse;
 };
 
-static bool pwrc_secure_is_off(struct meson_secure_pwrc_domain *pwrc_domain)
+/* 0 is on, 1 is off */
+static int pwrc_secure_get_state(struct meson_secure_pwrc_domain *pwrc_domain)
 {
 	int is_off = 1;
 
@@ -63,6 +67,11 @@ static bool pwrc_secure_is_off(struct meson_secure_pwrc_domain *pwrc_domain)
 		pr_err("failed to get power domain status\n");
 
 	return is_off;
+}
+
+static bool pwrc_secure_is_off(struct meson_secure_pwrc_domain *pwrc_domain)
+{
+	return pwrc_secure_get_state(pwrc_domain);
 }
 
 static int meson_secure_pwrc_off(struct generic_pm_domain *domain)
@@ -91,6 +100,30 @@ static int meson_secure_pwrc_on(struct generic_pm_domain *domain)
 		pr_err("failed to set power domain on\n");
 		ret = -EINVAL;
 	}
+
+	return ret;
+}
+
+/*
+ * What the firmware returns from the set call is not documented, so read the
+ * state back. Without this a consumer would access a block without power.
+ */
+static int meson_secure_pwrc_on_checked(struct generic_pm_domain *domain)
+{
+	struct meson_secure_pwrc_domain *pwrc_domain =
+		container_of(domain, struct meson_secure_pwrc_domain, base);
+	int state, ret;
+
+	ret = meson_secure_pwrc_on(domain);
+	if (ret)
+		return ret;
+
+	ret = read_poll_timeout(pwrc_secure_get_state, state, state <= 0,
+				10, 10 * USEC_PER_MSEC, false, pwrc_domain);
+	if (state < 0)
+		ret = -EIO;
+	if (ret)
+		pr_err("power domain %s did not turn on: %d\n", domain->name, ret);
 
 	return ret;
 }
@@ -178,57 +211,79 @@ static const struct meson_secure_pwrc_domain_desc a5_pwrc_domains[] = {
 
 static const struct meson_secure_pwrc_domain_desc a9_pwrc_domains[] = {
 	SEC_PD(A9_DSPA,		0),
-	SEC_PD(A9_U3HSG_U3,	0),
+	/*
+	 * The USB3 and HSGMII parts of one shared PHY. The vendor kernel keeps both
+	 * on and gives no reason; turning them off is untested.
+	 */
+	SEC_PD(A9_U3HSG_U3,	GENPD_FLAG_ALWAYS_ON),
 	SEC_PD(A9_DP,		0),
 	SEC_PD(A9_DOS_HCODEC,	0),
 	SEC_PD(A9_TAHOE,	0),
 	SEC_PD(A9_DOS_HEVC,	0),
 	SEC_PD(A9_U2H,		0),
 	SEC_PD(A9_U3DRD_B,	0),
-	SEC_PD(A9_VPU_HDMI,	0),
+	/*
+	 * Powers the whole VPU, but in the vendor device tree only HDMI TX names it:
+	 * the VPU core and the other outputs rely on it being on.
+	 */
+	SEC_PD(A9_VPU_HDMI,	GENPD_FLAG_ALWAYS_ON),
 	SEC_PD(A9_U2DRD,	0),
 	SEC_PD(A9_U3DRD_A,	0),
-	SEC_PD(A9_SD_EMMC_C,	0),
+	/* On at reset. The vendor eMMC node names no domain and relies on that */
+	SEC_PD(A9_SD_EMMC_C,	GENPD_FLAG_ALWAYS_ON),
 	SEC_PD(A9_GE2D,		0),
 	SEC_PD(A9_AMFC,		0),
 	SEC_PD(A9_EDPTX,	0),
 	SEC_PD(A9_OPP,		0),
 	SEC_PD(A9_VICP,		0),
-	SEC_PD(A9_SD_EMMC_A,	0),
-	SEC_PD(A9_SD_EMMC_B,	0),
-	SEC_PD(A9_ETH,		0),
+	/* On at reset and kept on by the vendor kernel; turning them off is untested */
+	SEC_PD(A9_SD_EMMC_A,	GENPD_FLAG_ALWAYS_ON),
+	SEC_PD(A9_SD_EMMC_B,	GENPD_FLAG_ALWAYS_ON),
+	/* Kept on by the vendor kernel, no reason given; turning it off is untested */
+	SEC_PD(A9_ETH,		GENPD_FLAG_ALWAYS_ON),
 	SEC_PD(A9_PCIE_A,	0),
 	SEC_PD(A9_PCIE_B,	0),
 	SEC_PD(A9_NNA_4T,	0),
-	SEC_PD(A9_HDMIRX,	0),
+	/* The vendor receiver node names no domain, so nothing else turns it on */
+	SEC_PD(A9_HDMIRX,	GENPD_FLAG_ALWAYS_ON),
 	SEC_PD(A9_CVE,		0),
 	SEC_PD(A9_ISP,		0),
-	SEC_PD(A9_ETH_1G,	0),
-	SEC_PD(A9_U3HSG_HSG,	0),
-	SEC_PD(A9_U3DPPHY_U3,	0),
-	SEC_PD(A9_U3DPPHY_DP,	0),
+	/* See ETH */
+	SEC_PD(A9_ETH_1G,	GENPD_FLAG_ALWAYS_ON),
+	/* See U3HSG_U3 */
+	SEC_PD(A9_U3HSG_HSG,	GENPD_FLAG_ALWAYS_ON),
+	/* The PHY shared by USB3 and DP. The vendor DP PHY node names neither domain */
+	SEC_PD(A9_U3DPPHY_U3,	GENPD_FLAG_ALWAYS_ON),
+	SEC_PD(A9_U3DPPHY_DP,	GENPD_FLAG_ALWAYS_ON),
 	SEC_PD(A9_PCIE3PHY,	0),
 	SEC_PD(A9_U3HSG_PCIE2,	0),
 	SEC_PD(A9_MALI_TOP,	0),
-	SEC_PD(A9_AO_SED,	0),
-	SEC_PD(A9_AO_IR,	0),
+	/*
+	 * No vendor device tree node names a domain of the AO block, so nothing else
+	 * turns these on. This holds for all the AO_* domains below.
+	 */
+	SEC_PD(A9_AO_SED,	GENPD_FLAG_ALWAYS_ON),
+	SEC_PD(A9_AO_IR,	GENPD_FLAG_ALWAYS_ON),
 	/* UART_B is for console log, and should be always on */
 	SEC_PD(A9_AO_UART_B,	GENPD_FLAG_ALWAYS_ON),
-	SEC_PD(A9_AO_UART_C,	0),
-	SEC_PD(A9_AO_UART_D,	0),
-	SEC_PD(A9_AO_SPISG,	0),
-	SEC_PD(A9_AO_UART_E,	0),
-	SEC_PD(A9_AO_CEC,	0),
+	/* See AO_SED */
+	SEC_PD(A9_AO_UART_C,	GENPD_FLAG_ALWAYS_ON),
+	SEC_PD(A9_AO_UART_D,	GENPD_FLAG_ALWAYS_ON),
+	SEC_PD(A9_AO_SPISG,	GENPD_FLAG_ALWAYS_ON),
+	SEC_PD(A9_AO_UART_E,	GENPD_FLAG_ALWAYS_ON),
+	SEC_PD(A9_AO_CEC,	GENPD_FLAG_ALWAYS_ON),
 	/* SRAMA is used as ATF runtime memory, and should be always on */
 	SEC_PD(A9_EE_SRAMA,	GENPD_FLAG_ALWAYS_ON),
-	SEC_PD(A9_AUDIO,	0),
+	/* The vendor audio nodes name no domain, so nothing else turns it on */
+	SEC_PD(A9_AUDIO,	GENPD_FLAG_ALWAYS_ON),
 	/* DMC0 is for DDR PHY ana/dig and DMC, and should be always on */
 	SEC_PD(A9_DMC0,		GENPD_FLAG_ALWAYS_ON),
 	/*GIC needs to be used consistently, and should be always on */
 	SEC_PD(A9_GIC,		GENPD_FLAG_ALWAYS_ON),
 	/* DDRPHY is for DDR Work, and should be always on */
 	SEC_PD(A9_DDRPHY,	GENPD_FLAG_ALWAYS_ON),
-	SEC_PD(A9_AUCPU,	0),
+	/* The vendor AUCPU node names no domain, so nothing else turns it on */
+	SEC_PD(A9_AUCPU,	GENPD_FLAG_ALWAYS_ON),
 	SEC_PD(A9_DSI0,		0),
 	SEC_PD(A9_DSI1,		0),
 	SEC_PD(A9_CAN0,		0),
@@ -394,7 +449,7 @@ static const struct meson_secure_pwrc_domain_desc t7_pwrc_domains[] = {
 
 static int meson_secure_pwrc_probe(struct platform_device *pdev)
 {
-	int i;
+	int i, ret;
 	struct device_node *sm_np;
 	struct meson_secure_pwrc *pwrc;
 	const struct meson_secure_pwrc_domain_data *match;
@@ -450,21 +505,52 @@ static int meson_secure_pwrc_probe(struct platform_device *pdev)
 		dom->base.power_on = meson_secure_pwrc_on;
 		dom->base.power_off = meson_secure_pwrc_off;
 
-		if (match->domains[i].is_off(dom) && (dom->base.flags & GENPD_FLAG_ALWAYS_ON))
-			meson_secure_pwrc_on(&dom->base);
+		if (match->may_refuse) {
+			dom->base.power_on = meson_secure_pwrc_on_checked;
 
-		pm_genpd_init(&dom->base, NULL, match->domains[i].is_off(dom));
+			if (pwrc_secure_get_state(dom) < 0) {
+				dev_warn(&pdev->dev,
+					 "power domain %s left out: refused by the firmware\n",
+					 dom->base.name);
+				continue;
+			}
+		}
+
+		if (match->domains[i].is_off(dom) && (dom->base.flags & GENPD_FLAG_ALWAYS_ON))
+			dom->base.power_on(&dom->base);
+
+		/*
+		 * Leave out a domain that cannot be registered, such as an
+		 * always-on one that the firmware refuses to turn on. In the
+		 * table it would make the provider drop all the others.
+		 */
+		ret = pm_genpd_init(&dom->base, NULL, match->domains[i].is_off(dom));
+		if (ret) {
+			dev_err(&pdev->dev, "power domain %s left out: %d\n",
+				dom->base.name, ret);
+			continue;
+		}
 
 		pwrc->xlate.domains[i] = &dom->base;
 	}
 
 	for (i = 0; i < match->count; i++) {
-		struct meson_secure_pwrc_domain *dom = pwrc->domains;
+		struct generic_pm_domain *base = pwrc->xlate.domains[i];
+		struct generic_pm_domain *parent;
 
-		if (!match->domains[i].name || match->domains[i].parent == PWRC_NO_PARENT)
+		if (!base || match->domains[i].parent == PWRC_NO_PARENT)
 			continue;
 
-		pm_genpd_add_subdomain(&dom[dom[i].parent].base, &dom[i].base);
+		parent = pwrc->xlate.domains[match->domains[i].parent];
+		if (!parent) {
+			dev_err(&pdev->dev, "power domain %s left out: no parent\n",
+				base->name);
+			pm_genpd_remove(base);
+			pwrc->xlate.domains[i] = NULL;
+			continue;
+		}
+
+		pm_genpd_add_subdomain(parent, base);
 	}
 
 	return of_genpd_add_provider_onecell(pdev->dev.of_node, &pwrc->xlate);
@@ -488,6 +574,7 @@ static const struct meson_secure_pwrc_domain_data amlogic_secure_a5_pwrc_data = 
 static const struct meson_secure_pwrc_domain_data amlogic_secure_a9_pwrc_data = {
 	.domains = a9_pwrc_domains,
 	.count = ARRAY_SIZE(a9_pwrc_domains),
+	.may_refuse = true,
 };
 
 static const struct meson_secure_pwrc_domain_data amlogic_secure_c3_pwrc_data = {

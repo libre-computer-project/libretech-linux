@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/phy/amlogic,a9-usb3-phy.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic A9 USB 3.0 PHY
+
+maintainers:
+  - Neil Armstrong <neil.armstrong@linaro.org>
+
+description:
+  SuperSpeed PHY of a USB 3.0 port. The port's USB 2.0 PHY is a separate
+  device, see amlogic,a9-usb2-phy.yaml. The lanes of port B are shared with
+  a PCIe 2.0 PHY and a 2.5G Ethernet PHY, those of the Type-C port A with
+  DisplayPort.
+
+properties:
+  compatible:
+    const: amlogic,a9-usb3-phy
+
+  reg:
+    items:
+      - description:
+          PIPE clock selection. These registers lie inside the "ctrl" region
+          of the port's USB 2.0 PHY.
+      - description: PLL, receiver and transmitter registers
+      - description: Fused trims, one word shared with the PCIe PHYs
+
+  reg-names:
+    items:
+      - const: cfg
+      - const: ctrl
+      - const: trim
+
+  clocks:
+    minItems: 4
+    items:
+      - description: USB controller bus clock
+      - description: Register bus clock
+      - description: PLL reference
+      - description:
+          250 MHz clock, the PIPE clock while the PHY is off. On port B the
+          ping-pong bridge clock comes first.
+      - description: 250 MHz clock on port B
+
+  clock-names:
+    oneOf:
+      - items:
+          - const: usb
+          - const: apb
+          - const: xtal
+          - const: pp
+          - const: usb_250m
+      - items:
+          - const: usb
+          - const: apb
+          - const: xtal
+          - const: usb_250m
+
+  resets:
+    maxItems: 2
+
+  reset-names:
+    items:
+      - const: phy
+      - const: apb
+
+  mux-controls:
+    maxItems: 1
+    description:
+      Switch of the lanes. On port B it connects them to this PHY (state 2),
+      to the PCIe PHY (state 1) or to the Ethernet PHY (state 0). With
+      orientation-switch it is the whole field that selects USB 3.0 or
+      DisplayPort and the plug's direction, 0xa0 or 0xd0 for USB 3.0.
+
+  orientation-switch:
+    description:
+      The port is a Type-C socket. The PHY runs while a plug is in, and follows
+      its direction.
+    type: boolean
+
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+    description: The SuperSpeed port of the Type-C connector.
+
+  power-domains:
+    maxItems: 1
+
+  amlogic,secure-monitor:
+    description:
+      Secure monitor that returns the chip revision. The receiver setup
+      depends on it.
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  "#phy-cells":
+    const: 0
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - clocks
+  - clock-names
+  - resets
+  - reset-names
+  - mux-controls
+  - amlogic,secure-monitor
+  - "#phy-cells"
+
+dependentRequired:
+  orientation-switch: [port]
+  port: [orientation-switch]
+
+additionalProperties: false
+
+examples:
+  - |
+    phy@fe4cc090 {
+        compatible = "amlogic,a9-usb3-phy";
+        reg = <0xfe4cc090 0x20>, <0xfe4c0000 0x1d4>, <0xfe01034c 0x4>;
+        reg-names = "cfg", "ctrl", "trim";
+        clocks = <&clkc 36>, <&clkc 49>, <&xtal>, <&clkc 161>, <&clkc 124>;
+        clock-names = "usb", "apb", "xtal", "pp", "usb_250m";
+        resets = <&reset 120>, <&reset 119>;
+        reset-names = "phy", "apb";
+        mux-controls = <&u3_lane_mux>;
+        amlogic,secure-monitor = <&sm>;
+        #phy-cells = <0>;
+    };
+  - |
+    phy@fe488090 {
+        compatible = "amlogic,a9-usb3-phy";
+        reg = <0xfe488090 0x20>, <0xfe48a000 0x1d4>, <0xfe01034c 0x4>;
+        reg-names = "cfg", "ctrl", "trim";
+        clocks = <&clkc 35>, <&clkc 49>, <&xtal>, <&clkc 124>;
+        clock-names = "usb", "apb", "xtal", "usb_250m";
+        resets = <&reset 3>, <&reset 2>;
+        reset-names = "phy", "apb";
+        mux-controls = <&u3dp_lane_mux>;
+        amlogic,secure-monitor = <&sm>;
+        #phy-cells = <0>;
+        orientation-switch;
+
+        port {
+            endpoint {
+                remote-endpoint = <&usb_con_ss>;
+            };
+        };
+    };

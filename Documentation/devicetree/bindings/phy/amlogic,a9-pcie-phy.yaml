@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/phy/amlogic,a9-pcie-phy.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Amlogic A9 PCI Express PHYs
+
+maintainers:
+  - Neil Armstrong <neil.armstrong@linaro.org>
+
+description: |
+  The A9 has two PCI Express PHYs. Both send the reference clock to the slot.
+
+  The Gen3 PHY has two lanes. They serve controller A as one x2 link, or
+  controllers A and B as one x1 link each.
+
+  The Gen2 PHY has one lane, for controller B. Its pins are shared with USB 3.0
+  port B and HSGMII. The switch that selects the user is outside this block and
+  must select PCI Express before the PHY is used.
+
+properties:
+  compatible:
+    enum:
+      - amlogic,a9-pcie2-phy
+      - amlogic,a9-pcie3-phy
+
+  reg:
+    items:
+      - description: PHY registers, 4 KiB for each lane
+      - description: Fused trim, one word shared by several PHYs
+
+  reg-names:
+    items:
+      - const: phy
+      - const: trim
+
+  clocks:
+    items:
+      - description: PHY clock gate
+      - description: Register bus clock
+
+  clock-names:
+    items:
+      - const: phy
+      - const: apb
+
+  resets:
+    minItems: 3
+    items:
+      - description: Registers, all lanes
+      - description: Lane 0 PHY
+      - description: Lane 0 PIPE interface
+      - description: Lane 1 PHY
+      - description: Lane 1 PIPE interface
+
+  reset-names:
+    minItems: 3
+    items:
+      - const: apb
+      - const: phy0
+      - const: pipe0
+      - const: phy1
+      - const: pipe1
+
+  "#phy-cells":
+    const: 1
+    description:
+      The first lane of the link. An x2 link uses lane 0. The number of lanes
+      comes from the controller.
+
+  power-domains:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - clocks
+  - clock-names
+  - resets
+  - reset-names
+  - "#phy-cells"
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: amlogic,a9-pcie3-phy
+    then:
+      properties:
+        resets:
+          minItems: 5
+        reset-names:
+          minItems: 5
+    else:
+      properties:
+        resets:
+          maxItems: 3
+        reset-names:
+          maxItems: 3
+
+additionalProperties: false
+
+examples:
+  - |
+    phy@fe4d4000 {
+        compatible = "amlogic,a9-pcie3-phy";
+        reg = <0xfe4d4000 0x2000>, <0xfe01034c 0x4>;
+        reg-names = "phy", "trim";
+        clocks = <&clkc 47>, <&clkc 49>;
+        clock-names = "phy", "apb";
+        resets = <&reset 42>, <&reset 45>, <&reset 43>,
+                 <&reset 35>, <&reset 107>;
+        reset-names = "apb", "phy0", "pipe0", "phy1", "pipe1";
+        power-domains = <&pwrc 30>;
+        #phy-cells = <1>;
+    };

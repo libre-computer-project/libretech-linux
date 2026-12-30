@@ -946,12 +946,11 @@ TRACE_EVENT(btrfs_log_inode_parent_enter,
 		__entry->mode			= inode->vfs_inode.i_mode;
 		__entry->transid		= trans->transid;
 		__entry->generation		= inode->generation;
-		spin_lock(&inode->lock);
-		__entry->logged_trans		= inode->logged_trans;
-		__entry->last_unlink_trans	= inode->last_unlink_trans;
-		__entry->last_sub_trans		= inode->last_sub_trans;
-		__entry->inode_last_log_commit	= inode->last_log_commit;
-		spin_unlock(&inode->lock);
+		/* Unlocked: preemption is off here, and the lock sleeps on PREEMPT_RT. */
+		__entry->logged_trans		= data_race(inode->logged_trans);
+		__entry->last_unlink_trans	= data_race(inode->last_unlink_trans);
+		__entry->last_sub_trans		= data_race(inode->last_sub_trans);
+		__entry->inode_last_log_commit	= data_race(inode->last_log_commit);
 		__entry->root_last_log_commit	= btrfs_get_root_last_log_commit(root);
 	),
 
@@ -1027,13 +1026,12 @@ TRACE_EVENT(btrfs_log_inode_enter,
 		__entry->mode				= inode->vfs_inode.i_mode;
 		__entry->transid			= trans->transid;
 		__entry->generation			= inode->generation;
-		spin_lock(&inode->lock);
-		__entry->logged_trans			= inode->logged_trans;
-		__entry->last_unlink_trans		= inode->last_unlink_trans;
-		__entry->last_reflink_trans		= inode->last_reflink_trans;
-		__entry->last_sub_trans			= inode->last_sub_trans;
-		__entry->last_log_commit		= inode->last_log_commit;
-		spin_unlock(&inode->lock);
+		/* Unlocked: preemption is off here, and the lock sleeps on PREEMPT_RT. */
+		__entry->logged_trans			= data_race(inode->logged_trans);
+		__entry->last_unlink_trans		= data_race(inode->last_unlink_trans);
+		__entry->last_reflink_trans		= data_race(inode->last_reflink_trans);
+		__entry->last_sub_trans			= data_race(inode->last_sub_trans);
+		__entry->last_log_commit		= data_race(inode->last_log_commit);
 		__entry->logging_new_name		= ctx->logging_new_name;
 		__entry->logging_new_delayed_dentries	= ctx->logging_new_delayed_dentries;
 		__entry->is_conflict_inode		= ctx->logging_conflict_inodes;
@@ -1086,12 +1084,11 @@ TRACE_EVENT(btrfs_log_inode_exit,
 		__entry->root_objectid			= btrfs_root_id(inode->root);
 		__entry->ino				= btrfs_ino(inode);
 		__entry->transid			= trans->transid;
-		spin_lock(&inode->lock);
-		__entry->logged_trans			= inode->logged_trans;
-		__entry->last_reflink_trans		= inode->last_reflink_trans;
-		__entry->last_sub_trans			= inode->last_sub_trans;
-		__entry->last_log_commit		= inode->last_log_commit;
-		spin_unlock(&inode->lock);
+		/* Unlocked: preemption is off here, and the lock sleeps on PREEMPT_RT. */
+		__entry->logged_trans			= data_race(inode->logged_trans);
+		__entry->last_reflink_trans		= data_race(inode->last_reflink_trans);
+		__entry->last_sub_trans			= data_race(inode->last_sub_trans);
+		__entry->last_log_commit		= data_race(inode->last_log_commit);
 		__entry->ret				= ret;
 	),
 
@@ -2814,9 +2811,8 @@ TRACE_EVENT(btrfs_qgroup_meta_free_all_pertrans,
 
 	TP_fast_assign_btrfs(root->fs_info,
 		__entry->refroot	= btrfs_root_id(root);
-		spin_lock(&root->qgroup_meta_rsv_lock);
-		__entry->diff		= -(s64)root->qgroup_meta_rsv_pertrans;
-		spin_unlock(&root->qgroup_meta_rsv_lock);
+		/* Unlocked: preemption is off here, and the lock sleeps on PREEMPT_RT. */
+		__entry->diff		= -(s64)data_race(root->qgroup_meta_rsv_pertrans);
 		__entry->type		= BTRFS_QGROUP_RSV_META_PERTRANS;
 	),
 

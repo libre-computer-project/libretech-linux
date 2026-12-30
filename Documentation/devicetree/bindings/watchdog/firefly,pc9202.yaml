@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/watchdog/firefly,pc9202.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: PC9202 watchdog
+
+maintainers:
+  - Da Xue <da@libre.computer>
+
+description:
+  An I2C authentication chip with a watchdog, as on Firefly's RK3588 carriers.
+  Only the watchdog is described here.
+
+allOf:
+  - $ref: watchdog.yaml#
+
+properties:
+  compatible:
+    const: firefly,pc9202
+
+  reg:
+    maxItems: 1
+
+  enable-gpios:
+    maxItems: 1
+    description: Lets the watchdog reset the board while it is active.
+
+required:
+  - compatible
+  - reg
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        watchdog@3c {
+            compatible = "firefly,pc9202";
+            reg = <0x3c>;
+            enable-gpios = <&gpio2 21 GPIO_ACTIVE_LOW>;
+        };
+    };

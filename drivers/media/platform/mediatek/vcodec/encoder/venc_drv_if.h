@@ -18,12 +18,15 @@
  * @VENC_YUV_FORMAT_YV12: YV12 YUV format
  * @VENC_YUV_FORMAT_NV12: NV12 YUV format
  * @VENC_YUV_FORMAT_NV21: NV21 YUV format
+ * @VENC_YUV_FORMAT_P010: P010, 10-bit in 16-bit little-endian words (HEVC
+ *			  Main 10 on the MT8195 open SCP)
  */
 enum venc_yuv_fmt {
 	VENC_YUV_FORMAT_I420 = 3,
 	VENC_YUV_FORMAT_YV12 = 5,
 	VENC_YUV_FORMAT_NV12 = 6,
 	VENC_YUV_FORMAT_NV21 = 7,
+	VENC_YUV_FORMAT_P010 = 26,
 };
 
 /*
@@ -66,8 +69,8 @@ enum venc_set_param_type {
  * struct venc_enc_prm - encoder settings for VENC_SET_PARAM_ENC used in
  *					  venc_if_set_param()
  * @input_fourcc: input yuv format
- * @h264_profile: V4L2 defined H.264 profile
- * @h264_level: V4L2 defined H.264 level
+ * @profile: V4L2 defined profile
+ * @level: V4L2 defined level
  * @width: image width
  * @height: image height
  * @buf_width: buffer width
@@ -79,8 +82,8 @@ enum venc_set_param_type {
  */
 struct venc_enc_param {
 	enum venc_yuv_fmt input_yuv_fmt;
-	unsigned int h264_profile;
-	unsigned int h264_level;
+	unsigned int profile;
+	unsigned int level;
 	unsigned int width;
 	unsigned int height;
 	unsigned int buf_width;
@@ -97,19 +100,25 @@ struct venc_enc_param {
  * @frm_count:		sequential number for this frame
  * @skip_frm_count:	number of frames skipped so far while decoding
  * @frm_type:		type of the frame, from enum venc_h264_frame_type
+ * @prev_bs_size:	bytes the instance's previous frame took (HEVC only: the
+ *			MT8195 open SCP's rate control reads it, as the VENC is
+ *			powered down between frames and +0x098 does not survive)
  */
 struct venc_frame_info {
 	unsigned int frm_count;		/* per frame update */
 	unsigned int skip_frm_count;	/* per frame update */
 	unsigned int frm_type;		/* per frame update */
+	unsigned int prev_bs_size;	/* per frame update */
 };
 
 /*
  * struct venc_frm_buf - frame buffer information used in venc_if_encode()
  * @fb_addr: plane frame buffer addresses
+ * @num_planes: number of planes
  */
 struct venc_frm_buf {
 	struct mtk_vcodec_fb fb_addr[MTK_VCODEC_MAX_PLANES];
+	unsigned int num_planes;
 };
 
 /*
@@ -124,6 +133,14 @@ struct venc_done_result {
 
 extern const struct venc_common_if venc_h264_if;
 extern const struct venc_common_if venc_vp8_if;
+extern const struct venc_common_if venc_hevc_if;
+extern const struct venc_common_if venc_if;
+
+/* HEVC firmware capability: Main 10 from P010 input (VENC_YUV_FORMAT_P010) */
+#define VENC_HEVC_CAP_MAIN10	BIT(0)
+
+/* the capability bits (VENC_HEVC_CAP_*) an HEVC instance's firmware acked */
+unsigned int venc_hevc_caps(struct mtk_vcodec_enc_ctx *ctx);
 
 /*
  * venc_if_init - Create the driver handle

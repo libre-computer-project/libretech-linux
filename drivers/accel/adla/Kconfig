@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config DRM_ACCEL_AMLOGIC_ADLA
+	tristate "Amlogic Deep Learning Accelerator (ADLA)"
+	depends on DRM_ACCEL
+	depends on (ARCH_MESON && ARM64) || COMPILE_TEST
+	depends on COMMON_CLK && HAS_IOMEM && MMU
+	select DRM_GEM_SHMEM_HELPER
+	select DRM_SCHED
+	help
+	  Choose this option if you have an Amlogic SoC with the third
+	  generation ADLA neural engine, such as the A311Y3 (A9 family).
+
+	  The driver manages the engine, its MMU and its job queue. It accepts
+	  only commands that do no computation, so it cannot run a neural
+	  network yet.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called adla.

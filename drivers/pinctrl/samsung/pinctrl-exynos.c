@@ -69,7 +69,7 @@ static void exynos_irq_mask(struct irq_data *irqd)
 	else
 		reg_mask = our_chip->eint_mask + bank->eint_offset;
 
-	if (clk_enable(bank->drvdata->pclk)) {
+	if (samsung_pclk_enable(bank->drvdata)) {
 		dev_err(bank->gpio_chip.parent,
 			"unable to enable clock for masking IRQ\n");
 		return;
@@ -83,7 +83,7 @@ static void exynos_irq_mask(struct irq_data *irqd)
 
 	raw_spin_unlock_irqrestore(&bank->slock, flags);
 
-	clk_disable(bank->drvdata->pclk);
+	samsung_pclk_disable(bank->drvdata);
 }
 
 static void exynos_irq_ack(struct irq_data *irqd)
@@ -98,7 +98,7 @@ static void exynos_irq_ack(struct irq_data *irqd)
 	else
 		reg_pend = our_chip->eint_pend + bank->eint_offset;
 
-	if (clk_enable(bank->drvdata->pclk)) {
+	if (samsung_pclk_enable(bank->drvdata)) {
 		dev_err(bank->gpio_chip.parent,
 			"unable to enable clock to ack IRQ\n");
 		return;
@@ -106,7 +106,7 @@ static void exynos_irq_ack(struct irq_data *irqd)
 
 	writel(1 << irqd->hwirq, bank->eint_base + reg_pend);
 
-	clk_disable(bank->drvdata->pclk);
+	samsung_pclk_disable(bank->drvdata);
 }
 
 static void exynos_irq_unmask(struct irq_data *irqd)
@@ -134,7 +134,7 @@ static void exynos_irq_unmask(struct irq_data *irqd)
 	else
 		reg_mask = our_chip->eint_mask + bank->eint_offset;
 
-	if (clk_enable(bank->drvdata->pclk)) {
+	if (samsung_pclk_enable(bank->drvdata)) {
 		dev_err(bank->gpio_chip.parent,
 			"unable to enable clock for unmasking IRQ\n");
 		return;
@@ -148,7 +148,7 @@ static void exynos_irq_unmask(struct irq_data *irqd)
 
 	raw_spin_unlock_irqrestore(&bank->slock, flags);
 
-	clk_disable(bank->drvdata->pclk);
+	samsung_pclk_disable(bank->drvdata);
 }
 
 static int exynos_irq_set_type(struct irq_data *irqd, unsigned int type)
@@ -192,7 +192,7 @@ static int exynos_irq_set_type(struct irq_data *irqd, unsigned int type)
 	else
 		reg_con = our_chip->eint_con + bank->eint_offset;
 
-	ret = clk_enable(bank->drvdata->pclk);
+	ret = samsung_pclk_enable(bank->drvdata);
 	if (ret) {
 		dev_err(bank->gpio_chip.parent,
 			"unable to enable clock for configuring IRQ type\n");
@@ -204,7 +204,7 @@ static int exynos_irq_set_type(struct irq_data *irqd, unsigned int type)
 	con |= trig_type << shift;
 	writel(con, bank->eint_base + reg_con);
 
-	clk_disable(bank->drvdata->pclk);
+	samsung_pclk_disable(bank->drvdata);
 
 	return 0;
 }
@@ -242,7 +242,7 @@ static int exynos_irq_request_resources(struct irq_data *irqd)
 	shift = irqd->hwirq * bank_type->fld_width[PINCFG_TYPE_FUNC];
 	mask = (1 << bank_type->fld_width[PINCFG_TYPE_FUNC]) - 1;
 
-	ret = clk_enable(bank->drvdata->pclk);
+	ret = samsung_pclk_enable(bank->drvdata);
 	if (ret) {
 		dev_err(bank->gpio_chip.parent,
 			"unable to enable clock for configuring pin %s-%lu\n",
@@ -259,7 +259,7 @@ static int exynos_irq_request_resources(struct irq_data *irqd)
 
 	raw_spin_unlock_irqrestore(&bank->slock, flags);
 
-	clk_disable(bank->drvdata->pclk);
+	samsung_pclk_disable(bank->drvdata);
 
 	return 0;
 }
@@ -275,7 +275,7 @@ static void exynos_irq_release_resources(struct irq_data *irqd)
 	shift = irqd->hwirq * bank_type->fld_width[PINCFG_TYPE_FUNC];
 	mask = (1 << bank_type->fld_width[PINCFG_TYPE_FUNC]) - 1;
 
-	if (clk_enable(bank->drvdata->pclk)) {
+	if (samsung_pclk_enable(bank->drvdata)) {
 		dev_err(bank->gpio_chip.parent,
 			"unable to enable clock for deconfiguring pin %s-%lu\n",
 			bank->name, irqd->hwirq);
@@ -291,7 +291,7 @@ static void exynos_irq_release_resources(struct irq_data *irqd)
 
 	raw_spin_unlock_irqrestore(&bank->slock, flags);
 
-	clk_disable(bank->drvdata->pclk);
+	samsung_pclk_disable(bank->drvdata);
 
 	gpiochip_unlock_as_irq(&bank->gpio_chip, irqd->hwirq);
 }
@@ -342,7 +342,7 @@ static irqreturn_t exynos_eint_gpio_irq(int irq, void *data)
 	unsigned int svc, group, pin;
 	int ret;
 
-	if (clk_enable(bank->drvdata->pclk)) {
+	if (samsung_pclk_enable(bank->drvdata)) {
 		dev_err(bank->gpio_chip.parent,
 			"unable to enable clock for handling IRQ\n");
 		return IRQ_NONE;
@@ -353,7 +353,7 @@ static irqreturn_t exynos_eint_gpio_irq(int irq, void *data)
 	else
 		svc = readl(bank->eint_base + EXYNOS_SVC_OFFSET);
 
-	clk_disable(bank->drvdata->pclk);
+	samsung_pclk_disable(bank->drvdata);
 
 	group = EXYNOS_SVC_GROUP(svc);
 	pin = svc & EXYNOS_SVC_NUM_MASK;
@@ -362,7 +362,7 @@ static irqreturn_t exynos_eint_gpio_irq(int irq, void *data)
 		return IRQ_HANDLED;
 	bank += (group - 1);
 
-	ret = generic_handle_domain_irq(bank->irq_domain, pin);
+	ret = generic_handle_domain_irq_safe(bank->irq_domain, pin);
 	if (ret)
 		return IRQ_NONE;
 
@@ -736,7 +736,7 @@ static void exynos_irq_demux_eint16_31(struct irq_desc *desc)
 	if (eintd->nr_banks) {
 		struct samsung_pin_bank *b = eintd->banks[0];
 
-		if (clk_enable(b->drvdata->pclk)) {
+		if (samsung_pclk_enable(b->drvdata)) {
 			dev_err(b->gpio_chip.parent,
 				"unable to enable clock for pending IRQs\n");
 			goto out;
@@ -753,7 +753,7 @@ static void exynos_irq_demux_eint16_31(struct irq_desc *desc)
 	}
 
 	if (eintd->nr_banks)
-		clk_disable(eintd->banks[0]->drvdata->pclk);
+		samsung_pclk_disable(eintd->banks[0]->drvdata);
 
 out:
 	chained_irq_exit(chip, desc);

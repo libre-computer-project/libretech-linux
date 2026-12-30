@@ -472,6 +472,33 @@ static inline void memalloc_pin_restore(unsigned int flags)
 
 #ifdef CONFIG_MEMCG
 DECLARE_PER_CPU(struct mem_cgroup *, int_active_memcg);
+
+/*
+ * The active memcg of an interrupt, that is, if !in_task(). On PREEMPT_RT a
+ * softirq can be preempted by a task that runs softirqs on the same CPU as well.
+ * If their scopes shared a per-CPU variable, one could restore the memcg of the
+ * other after that has dropped its reference. So the scope belongs to the task.
+ */
+static inline struct mem_cgroup *int_active_memcg_read(void)
+{
+#ifdef CONFIG_PREEMPT_RT
+	if (!in_nmi() && !in_hardirq())
+		return current->softirq_active_memcg;
+#endif
+	return this_cpu_read(int_active_memcg);
+}
+
+static inline void int_active_memcg_write(struct mem_cgroup *memcg)
+{
+#ifdef CONFIG_PREEMPT_RT
+	if (!in_nmi() && !in_hardirq()) {
+		current->softirq_active_memcg = memcg;
+		return;
+	}
+#endif
+	this_cpu_write(int_active_memcg, memcg);
+}
+
 /**
  * set_active_memcg - Starts the remote memcg charging scope.
  * @memcg: memcg to charge.
@@ -493,8 +520,8 @@ set_active_memcg(struct mem_cgroup *memcg)
 	struct mem_cgroup *old;
 
 	if (!in_task()) {
-		old = this_cpu_read(int_active_memcg);
-		this_cpu_write(int_active_memcg, memcg);
+		old = int_active_memcg_read();
+		int_active_memcg_write(memcg);
 	} else {
 		old = current->active_memcg;
 		current->active_memcg = memcg;

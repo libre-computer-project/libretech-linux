@@ -720,9 +720,11 @@ fail:
 	j = 0;
 	while (j < i) {
 		struct folio *f = page_folio(pages[j]);
+
+		/* A full batch is released: f may be gone after the add */
+		j += folio_nr_pages(f);
 		if (!folio_batch_add(&fbatch, f))
 			drm_gem_check_release_batch(&fbatch);
-		j += folio_nr_pages(f);
 	}
 	if (fbatch.nr)
 		drm_gem_check_release_batch(&fbatch);
@@ -771,10 +773,12 @@ void drm_gem_put_pages(struct drm_gem_object *obj, struct page **pages,
 		if (accessed)
 			folio_mark_accessed(folio);
 
+		/* A full batch is released: folio may be gone after the add */
+		i += folio_nr_pages(folio) - 1;
+
 		/* Undo the reference we took when populating the table */
 		if (!folio_batch_add(&fbatch, folio))
 			drm_gem_check_release_batch(&fbatch);
-		i += folio_nr_pages(folio) - 1;
 	}
 	if (folio_batch_count(&fbatch))
 		drm_gem_check_release_batch(&fbatch);

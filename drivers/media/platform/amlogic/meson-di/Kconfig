@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config VIDEO_MESON_DI
+	tristate "Amlogic Meson VPU Hardware Deinterlacer (DI)"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on VIDEO_DEV
+	depends on ARCH_MESON || COMPILE_TEST
+	depends on DRM
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	select DRM_TWOD
+	select MESON_CANVAS
+	default n
+	help
+	  This driver registers the Amlogic G12A/G12B/SM1 VPU Hardware
+	  Deinterlacer (DI) POST writeback engine as a drm/twod backend
+	  ("amlogic,di") and V4L2 mem2mem auxiliary client (meson-di-v4l2)
+	  running in free-running M2M mode.
+
+	  To compile this driver as a module, choose M here: the modules
+	  will be called meson-di and meson-di-v4l2.

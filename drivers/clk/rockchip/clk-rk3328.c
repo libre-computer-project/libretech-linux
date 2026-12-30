@@ -878,6 +878,31 @@ static const char *const rk3328_critical_clocks[] __initconst = {
 	"pclk_phy_niu",
 };
 
+static void __init rk3328_log_reset_cause(void __iomem *reg_base)
+{
+	static const char * const names[] = {
+		"soft-fst",
+		"soft-snd",
+		"wdt-fst",
+		"wdt-snd",
+		"tsadc-fst",
+		"tsadc-snd",
+	};
+	u32 st = readl(reg_base + RK3328_GLB_RST_ST);
+	char buf[64];
+	int pos = 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		if (st & BIT(i))
+			pos += scnprintf(buf + pos, sizeof(buf) - pos,
+					 "%s%s", pos ? "," : "", names[i]);
+	}
+
+	pr_info("rk3328-cru: reset cause: %s (GLB_RST_ST=%#x)\n",
+		pos ? buf : "por", st);
+}
+
 static void __init rk3328_clk_init(struct device_node *np)
 {
 	struct rockchip_clk_provider *ctx;
@@ -889,6 +914,8 @@ static void __init rk3328_clk_init(struct device_node *np)
 		pr_err("%s: could not map cru region\n", __func__);
 		return;
 	}
+
+	rk3328_log_reset_cause(reg_base);
 
 	clk_nr_clks = rockchip_clk_find_max_clk_id(rk3328_clk_branches,
 						   ARRAY_SIZE(rk3328_clk_branches)) + 1;

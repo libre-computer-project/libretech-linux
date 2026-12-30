@@ -5,10 +5,14 @@
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
 
 / {
 	aliases {
 		ethernet0 = &emac;
+		mmc0 = &mmc2;
+		mmc1 = &mmc0;
+		rtc0 = &rtc;
 		serial0 = &uart0;
 	};
 
@@ -30,15 +34,22 @@
 	leds {
 		compatible = "gpio-leds";
 
+		/* disk: storage activity; no warm LED, so its blink is the panic */
 		pwr_led {
-			label = "librecomputer:green:pwr";
+			label = "libre-computer:green";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_DISK_ACTIVITY;
 			gpios = <&r_pio 0 10 GPIO_ACTIVE_HIGH>; /* PL10 */
-			default-state = "on";
+			linux,default-trigger = "disk-activity";
+			panic-indicator;
 		};
 
+		/* load: activity */
 		status_led {
-			label = "librecomputer:blue:status";
+			label = "libre-computer:blue";
+			color = <LED_COLOR_ID_BLUE>;
 			gpios = <&pio 0 7 GPIO_ACTIVE_HIGH>; /* PA7 */
+			linux,default-trigger = "activity";
 		};
 	};
 
@@ -89,8 +100,7 @@
 		regulator-always-on;
 		regulator-boot-on;
 		vin-supply = <&reg_vcc5v0>;
-		gpio = <&r_pio 0 9 GPIO_ACTIVE_HIGH>; /* PL9 */
-		enable-active-high;
+		/* switched by PL9, which crust drives (see &r_pio) */
 	};
 
 	reg_vcc_io: vcc-io {
@@ -169,6 +179,7 @@
 };
 
 &hdmi {
+	hvcc-supply = <&reg_vcc_io>;	/* VCC3V3-HDMI */
 	status = "okay";
 };
 
@@ -176,6 +187,14 @@
 	hdmi_out_con: endpoint {
 		remote-endpoint = <&hdmi_con_in>;
 	};
+};
+
+&hdmi_sound {
+	status = "okay";
+};
+
+&i2s2 {
+	status = "okay";
 };
 
 &ir {
@@ -196,7 +215,6 @@
 	pinctrl-0 = <&mmc2_8bit_pins>;
 	vmmc-supply = <&reg_vcc_io>;
 	bus-width = <8>;
-	non-removable;
 	status = "okay";
 };
 
@@ -214,6 +232,34 @@
 
 &ohci3 {
 	status = "okay";
+};
+
+/* The SoC's VCC_IO, VCC-PD and VCC_PG balls are all on the VCC-IO net */
+&pio {
+	vcc-pa-supply = <&reg_vcc_io>;
+	vcc-pc-supply = <&reg_vcc_io>;
+	vcc-pd-supply = <&reg_vcc_io>;
+	vcc-pe-supply = <&reg_vcc_io>;
+	vcc-pf-supply = <&reg_vcc_io>;
+	vcc-pg-supply = <&reg_vcc_io>;
+};
+
+/*
+ * Port L is the always-on domain beside VCC-RTC, on the unswitched 3.3 V
+ * rail. Not VCC-IO: PL5 switches that rail, so it cannot supply its own pin.
+ */
+&r_pio {
+	/* PL9 switches VCC-DRAM; crust drives it and turns it off at shutdown */
+	gpio-reserved-ranges = <9 1>;
+	vcc-pl-supply = <&reg_vcc3v3>;
+};
+
+/*
+ * crust, the always-on firmware in the AR100, runs on every board of this
+ * family and owns R_WDOG: it pets it while awake and resets through it.
+ */
+&r_wdt {
+	status = "reserved";
 };
 
 &uart0 {

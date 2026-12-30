@@ -48,6 +48,7 @@ struct snd_soc_dapm_context {
 	enum snd_soc_bias_level bias_level;
 
 	bool idle_bias;				/* Use BIAS_OFF instead of STANDBY when false */
+	bool pm_ref;				/* holds a runtime PM reference on the device */
 
 	struct snd_soc_component *component;	/* parent component */
 	struct snd_soc_card *card;		/* parent card */
@@ -1383,7 +1384,7 @@ static int dapm_new_pga(struct snd_soc_dapm_widget *w)
 static int dapm_new_dai_link(struct snd_soc_dapm_widget *w)
 {
 	int i;
-	struct snd_soc_pcm_runtime *rtd = w->priv;
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(w->priv);
 
 	/* create control for links with > 1 config */
 	if (rtd->dai_link->num_c2c_params <= 1)
@@ -2099,6 +2100,23 @@ static void dapm_widget_update(struct snd_soc_card *card, struct snd_soc_dapm_up
 	}
 }
 
+/*
+ * A context taken out of bias OFF by the async sequence holds one runtime PM
+ * reference on its device until it is back at OFF, whichever path gets it
+ * there: the async post sequence or the card's shutdown.
+ */
+static void dapm_pm_put(struct snd_soc_dapm_context *dapm)
+{
+	struct device *dev = snd_soc_dapm_to_dev(dapm);
+
+	if (!dapm->pm_ref)
+		return;
+
+	dapm->pm_ref = false;
+	if (dev)
+		pm_runtime_put(dev);
+}
+
 /* Async callback run prior to DAPM sequences - brings to _PREPARE if
  * they're changing state.
  */
@@ -2111,8 +2129,10 @@ static void dapm_pre_sequence_async(void *data, async_cookie_t cookie)
 	/* If we're off and we're not supposed to go into STANDBY */
 	if (dapm->bias_level == SND_SOC_BIAS_OFF &&
 	    dapm->target_bias_level != SND_SOC_BIAS_OFF) {
-		if (dev && cookie)
+		if (dev && cookie && !dapm->pm_ref) {
 			pm_runtime_get_sync(dev);
+			dapm->pm_ref = true;
+		}
 
 		ret = snd_soc_dapm_set_bias_level(dapm, SND_SOC_BIAS_STANDBY);
 		if (ret != 0)
@@ -2157,8 +2177,7 @@ static void dapm_post_sequence_async(void *data, async_cookie_t cookie)
 		if (ret != 0)
 			dev_err(dev, "ASoC: Failed to turn off bias: %d\n", ret);
 
-		if (dev && cookie)
-			pm_runtime_put(dev);
+		dapm_pm_put(dapm);
 	}
 
 	/* If we just powered up then move to active bias */
@@ -4197,7 +4216,7 @@ static int dapm_dai_link_get(struct snd_kcontrol *kcontrol,
 			     struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_dapm_widget *w = snd_kcontrol_chip(kcontrol);
-	struct snd_soc_pcm_runtime *rtd = w->priv;
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(w->priv);
 
 	ucontrol->value.enumerated.item[0] = rtd->c2c_params_select;
 
@@ -4208,7 +4227,7 @@ static int dapm_dai_link_put(struct snd_kcontrol *kcontrol,
 			     struct snd_ctl_elem_value *ucontrol)
 {
 	struct snd_soc_dapm_widget *w = snd_kcontrol_chip(kcontrol);
-	struct snd_soc_pcm_runtime *rtd = w->priv;
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(w->priv);
 
 	/* Can't change the config when widget is already powered */
 	if (w->power)
@@ -5031,6 +5050,8 @@ void snd_soc_dapm_shutdown(struct snd_soc_card *card)
 			dapm_shutdown(dapm);
 			if (dapm->bias_level == SND_SOC_BIAS_STANDBY)
 				snd_soc_dapm_set_bias_level(dapm, SND_SOC_BIAS_OFF);
+			if (dapm->bias_level == SND_SOC_BIAS_OFF)
+				dapm_pm_put(dapm);
 		}
 	}
 

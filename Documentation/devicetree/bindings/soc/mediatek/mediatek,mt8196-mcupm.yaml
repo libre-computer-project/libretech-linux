@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/mediatek/mediatek,mt8196-mcupm.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MediaTek MT8196 MCUPM mailboxes
+
+maintainers:
+  - Matthias Brugger <matthias.bgg@gmail.com>
+
+description:
+  The MCUPM (CPU EB) is the MT8196 coprocessor that serves CPU power
+  management. The AP talks to it through 16 mailboxes in the MCUPM's
+  TCM, each 40 32-bit slots (20 written by the AP, 20 by the MCUPM),
+  and one block of control registers holding one bit per mailbox. Each
+  mailbox interrupts the AP on its own line.
+
+properties:
+  compatible:
+    const: mediatek,mt8196-mcupm
+
+  reg:
+    items:
+      - description: control registers (send status, set, receive status, clear)
+      - description: the 16 mailboxes, 0xa0 bytes each
+
+  reg-names:
+    items:
+      - const: ctl
+      - const: mbox
+
+  interrupts:
+    minItems: 16
+    maxItems: 16
+
+  interrupt-names:
+    items:
+      - const: mbox0
+      - const: mbox1
+      - const: mbox2
+      - const: mbox3
+      - const: mbox4
+      - const: mbox5
+      - const: mbox6
+      - const: mbox7
+      - const: mbox8
+      - const: mbox9
+      - const: mbox10
+      - const: mbox11
+      - const: mbox12
+      - const: mbox13
+      - const: mbox14
+      - const: mbox15
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        mcupm@c242000 {
+            compatible = "mediatek,mt8196-mcupm";
+            reg = <0 0x0c242000 0 0x20>, <0 0x0c2cf600 0 0xa00>;
+            reg-names = "ctl", "mbox";
+            interrupts = <GIC_SPI 48 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 49 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 50 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 51 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 52 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 53 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 54 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 55 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 56 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 57 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 58 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>,
+                         <GIC_SPI 63 IRQ_TYPE_LEVEL_HIGH>;
+            interrupt-names = "mbox0", "mbox1", "mbox2", "mbox3",
+                              "mbox4", "mbox5", "mbox6", "mbox7",
+                              "mbox8", "mbox9", "mbox10", "mbox11",
+                              "mbox12", "mbox13", "mbox14", "mbox15";
+        };
+    };

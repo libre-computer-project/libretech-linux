@@ -369,6 +369,25 @@ static const struct scpsys_hwv_domain_data scpsys_hwv_domain_data_mt8196[] = {
 	},
 };
 
+/*
+ * .ack: ChromeOS waits for the MTCMOS ACK of every HFRP domain (PM_ACK0 0x5514
+ * for the SET0 group, PM_ACK1 0x5518 for SET1). It is set here only where its
+ * bit has been read on rauru: VDE0/VDE1/VDE_VCORE0 under a manual vote,
+ * DISP_VCORE, DIS0, DIS1, OVL0 and DISP_EDPTX on at boot (0x5514 read
+ * 0x2f000000 with the panel on), and MM_INFRA0, MM_INFRA1 and MM_INFRA_AO
+ * (0x5518 read 0x8000000e, equal to EN1, with those three on and MML1 off;
+ * bit 31 is a firmware vote no domain here names). This controller powers
+ * every other domain at probe too, and a wrong bit there fails it and the
+ * display with it, so the others keep the vote-only check until their bit
+ * is read.
+ *
+ * MML1 is bit 0 of the SET1 group. ChromeOS's mt8196-scpsys.h says so too
+ * (MT8196_MM_VOTE_MML1_SHIFT 0): the groups run DISP_VCORE..MML0 at SET0
+ * bits 24..31, then MML1, MM_INFRA0, MM_INFRA1, MM_INFRA_AO at SET1 bits
+ * 0..3. Its mml1-shutdown entry was copied from mml0-shutdown and kept
+ * MT8196_MM_VOTE_MML0_SHIFT, so ChromeOS votes SET1 bit 31, which no domain
+ * there names.
+ */
 static const struct scpsys_hwv_domain_data hfrpsys_hwv_domain_data_mt8196[] = {
 	[MT8196_POWER_DOMAIN_VDE0] = {
 		.name = "vde0",
@@ -378,7 +397,10 @@ static const struct scpsys_hwv_domain_data hfrpsys_hwv_domain_data_mt8196[] = {
 		.en = 0x1410,
 		.set_sta = 0x146C,
 		.clr_sta = 0x1470,
+		.ack = 0x5514,
 		.setclr_bit = 7,
+		/* Off at probe: a failed vote fails its consumer only */
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
 	},
 	[MT8196_POWER_DOMAIN_VDE1] = {
 		.name = "vde1",
@@ -388,7 +410,10 @@ static const struct scpsys_hwv_domain_data hfrpsys_hwv_domain_data_mt8196[] = {
 		.en = 0x1410,
 		.set_sta = 0x146C,
 		.clr_sta = 0x1470,
+		.ack = 0x5514,
 		.setclr_bit = 8,
+		/* Off at probe: a failed vote fails its consumer only */
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
 	},
 	[MT8196_POWER_DOMAIN_VDE_VCORE0] = {
 		.name = "vde-vcore0",
@@ -398,7 +423,10 @@ static const struct scpsys_hwv_domain_data hfrpsys_hwv_domain_data_mt8196[] = {
 		.en = 0x1410,
 		.set_sta = 0x146C,
 		.clr_sta = 0x1470,
+		.ack = 0x5514,
 		.setclr_bit = 9,
+		/* Off at probe: a failed vote fails its consumer only */
+		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
 	},
 	[MT8196_POWER_DOMAIN_VEN0] = {
 		.name = "ven0",
@@ -438,6 +466,7 @@ static const struct scpsys_hwv_domain_data hfrpsys_hwv_domain_data_mt8196[] = {
 		.en = 0x1410,
 		.set_sta = 0x146C,
 		.clr_sta = 0x1470,
+		.ack = 0x5514,
 		.setclr_bit = 24,
 	},
 	[MT8196_POWER_DOMAIN_DIS0_DORMANT] = {
@@ -448,6 +477,7 @@ static const struct scpsys_hwv_domain_data hfrpsys_hwv_domain_data_mt8196[] = {
 		.en = 0x1410,
 		.set_sta = 0x146C,
 		.clr_sta = 0x1470,
+		.ack = 0x5514,
 		.setclr_bit = 25,
 	},
 	[MT8196_POWER_DOMAIN_DIS1_DORMANT] = {
@@ -458,6 +488,7 @@ static const struct scpsys_hwv_domain_data hfrpsys_hwv_domain_data_mt8196[] = {
 		.en = 0x1410,
 		.set_sta = 0x146C,
 		.clr_sta = 0x1470,
+		.ack = 0x5514,
 		.setclr_bit = 26,
 	},
 	[MT8196_POWER_DOMAIN_OVL0_DORMANT] = {
@@ -468,6 +499,7 @@ static const struct scpsys_hwv_domain_data hfrpsys_hwv_domain_data_mt8196[] = {
 		.en = 0x1410,
 		.set_sta = 0x146C,
 		.clr_sta = 0x1470,
+		.ack = 0x5514,
 		.setclr_bit = 27,
 	},
 	[MT8196_POWER_DOMAIN_OVL1_DORMANT] = {
@@ -488,6 +520,7 @@ static const struct scpsys_hwv_domain_data hfrpsys_hwv_domain_data_mt8196[] = {
 		.en = 0x1410,
 		.set_sta = 0x146C,
 		.clr_sta = 0x1470,
+		.ack = 0x5514,
 		.setclr_bit = 29,
 	},
 	[MT8196_POWER_DOMAIN_DISP_DPTX_DORMANT] = {
@@ -528,6 +561,7 @@ static const struct scpsys_hwv_domain_data hfrpsys_hwv_domain_data_mt8196[] = {
 		.en = 0x1420,
 		.set_sta = 0x1474,
 		.clr_sta = 0x1478,
+		.ack = 0x5518,
 		.setclr_bit = 1,
 	},
 	[MT8196_POWER_DOMAIN_MM_INFRA1] = {
@@ -538,6 +572,7 @@ static const struct scpsys_hwv_domain_data hfrpsys_hwv_domain_data_mt8196[] = {
 		.en = 0x1420,
 		.set_sta = 0x1474,
 		.clr_sta = 0x1478,
+		.ack = 0x5518,
 		.setclr_bit = 2,
 	},
 	[MT8196_POWER_DOMAIN_MM_INFRA_AO] = {
@@ -548,6 +583,7 @@ static const struct scpsys_hwv_domain_data hfrpsys_hwv_domain_data_mt8196[] = {
 		.en = 0x1420,
 		.set_sta = 0x1474,
 		.clr_sta = 0x1478,
+		.ack = 0x5518,
 		.setclr_bit = 3,
 	},
 	[MT8196_POWER_DOMAIN_CSI_BS_RX] = {

@@ -49,18 +49,26 @@ properties:
 
   reg:
     minItems: 2
+    maxItems: 4
 
   reg-names:
+    minItems: 2
     items:
       - const: dos
       - const: esparser
+      - const: dmc-req # DMC_REQ_CTRL (word 0x00), the request enables of the DDR ports
+      - const: dmc-sts # DMC_CHAN_STS (word 0x36), which of them are idle
 
   resets:
-    maxItems: 1
+    minItems: 1
+    maxItems: 3
 
   reset-names:
+    minItems: 1
     items:
       - const: esparser
+      - const: hevcf_dmc_pipl # HEVC front end to the DDR controller, G12A and later
+      - const: hevcb_dmc_pipl # HEVC back end to the DDR controller, G12B
 
   clocks:
     minItems: 4

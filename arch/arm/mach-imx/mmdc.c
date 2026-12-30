@@ -337,7 +337,7 @@ static void mmdc_pmu_event_start(struct perf_event *event, int flags)
 	 * polling is necessary
 	 */
 	hrtimer_start(&pmu_mmdc->hrtimer, mmdc_pmu_timer_period(),
-			HRTIMER_MODE_REL_PINNED);
+			HRTIMER_MODE_REL_PINNED_HARD);
 
 	local64_set(&hwc->prev_count, 0);
 
@@ -510,7 +510,7 @@ static int imx_mmdc_perf_init(struct platform_device *pdev, void __iomem *mmdc_b
 	pmu_mmdc->devtype_data = device_get_match_data(&pdev->dev);
 
 	hrtimer_setup(&pmu_mmdc->hrtimer, mmdc_pmu_timer_handler, CLOCK_MONOTONIC,
-		      HRTIMER_MODE_REL);
+		      HRTIMER_MODE_REL_HARD);
 
 	cpumask_set_cpu(raw_smp_processor_id(), &pmu_mmdc->cpu);
 

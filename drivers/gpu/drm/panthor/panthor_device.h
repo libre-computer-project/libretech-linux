@@ -43,6 +43,15 @@ struct panthor_soc_data {
 
 	/** @asn_hash: ASN_HASH values when asn_hash_enable is true. */
 	u32 asn_hash[3];
+
+	/** @pwr_override1: GPU_PWR_OVERRIDE1 value, or 0 to leave the register alone. */
+	u32 pwr_override1;
+
+	/**
+	 * @dram_kbps: DRAM bandwidth to vote, peak and average, on the DT's
+	 * interconnect path while the GPU is runtime active. 0: no vote.
+	 */
+	u32 dram_kbps;
 };
 
 /**
@@ -158,6 +167,9 @@ struct panthor_device {
 
 	/** @coherent: True if the CPU/GPU are memory coherent. */
 	bool coherent;
+
+	/** @mem_path: Interconnect path to DRAM, or NULL when nothing is voted. */
+	struct icc_path *mem_path;
 
 	/** @gpu_info: GPU information. */
 	struct drm_panthor_gpu_info gpu_info;

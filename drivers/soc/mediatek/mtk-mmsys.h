@@ -109,6 +109,38 @@ struct mtk_mmsys_routes {
 	u32 val;
 };
 
+/*
+ * An async relay owned by the mmsys: @clk_idx is its clock in the "async"
+ * child node's clocks, @offset/@mask its frame size register (height << 16 |
+ * width).
+ */
+struct mtk_mmsys_async_info {
+	u32 comp_id;
+	u32 clk_idx;
+	u32 offset;
+	u32 mask;
+};
+
+/* A register setting the mmsys needs before its path is connected */
+struct mtk_mmsys_default {
+	u32 offset;
+	u32 val;
+	u32 mask;
+};
+
+/*
+ * A register setting only the path ending in @output needs, written each
+ * time that path starts: in the mmsys, or in the VDISP_AO syscon when
+ * @vdisp_ao is set.
+ */
+struct mtk_mmsys_path_default {
+	u32 output;
+	bool vdisp_ao;
+	u32 offset;
+	u32 val;
+	u32 mask;
+};
+
 /**
  * struct mtk_mmsys_driver_data - Settings of the mmsys
  * @clk_driver: Clock driver name that the mmsys is using
@@ -132,11 +164,32 @@ struct mtk_mmsys_routes {
  *             Please notice that this value has to be set to 1 (minimum) if
  *             ETHDR is bypassed, otherwise MIXER could wait too long and causing
  *             underflow.
+ * @async_info: Async relays of the mmsys (MT8196).
+ * @num_async_info: Array size of @async_info.
+ * @def_config: Default register settings of the mmsys (MT8196).
+ * @num_def_config: Array size of @def_config.
+ * @vdisp_ao_config: Settings written to the VDISP_AO syscon with the defaults
+ *                   (MT8196 display interrupt routing).
+ * @num_vdisp_ao_config: Array size of @vdisp_ao_config.
+ * @path_config: Settings of one path only, see mtk_mmsys_path_config().
+ * @num_path_config: Array size of @path_config.
+ * @num_top_clk: Number of clocks in the "top" child node that the mmsys
+ *               registers need while the path runs.
  *
  * Each MMSYS (multi-media system) may have different settings, they may use
  * different clock sources, mux settings, reset control ...etc., and these
  * differences are all stored here.
  */
+/* async gates one mmsys holds for a path to or from another */
+#define MTK_MMSYS_XSYS_CLK_MAX	2
+
+/* One reset bit of a module on a path between two mmsys */
+struct mtk_mmsys_link_rst {
+	u16 reg;
+	u8 bit;
+	bool active_high;	/* 1 resets (else 0 resets) */
+};
+
 struct mtk_mmsys_driver_data {
 	const char *clk_driver;
 	const struct mtk_mmsys_routes *routes;
@@ -146,6 +199,37 @@ struct mtk_mmsys_driver_data {
 	const u32 num_resets;
 	const bool is_vppsys;
 	const u8 vsync_len;
+	/*
+	 * Relay frame-size registers of a path between two mmsys: those on
+	 * the side the path leaves (main) and on the side it enters (cross).
+	 */
+	const u16 *main_sys_cfg_wd;
+	const u8 num_main_sys_cfg_wd;
+	const u16 *cross_sys_cfg_wd;
+	const u8 num_cross_sys_cfg_wd;
+	/* the same path's async gates, ids in the mmsys' own clock provider */
+	const u8 *main_sys_clk;
+	const u8 num_main_sys_clk;
+	const u8 *cross_sys_clk;
+	const u8 num_cross_sys_clk;
+	/*
+	 * Resets of the path's modules on either side, pulsed with the path
+	 * closed so that every open starts from the same link state.
+	 */
+	const struct mtk_mmsys_link_rst *main_sys_link_rst;
+	const u8 num_main_sys_link_rst;
+	const struct mtk_mmsys_link_rst *cross_sys_link_rst;
+	const u8 num_cross_sys_link_rst;
+	const unsigned int *mdp_isp_ctrl[ISP_CTRL_MAX];
+	const struct mtk_mmsys_async_info *async_info;
+	const unsigned int num_async_info;
+	const struct mtk_mmsys_default *def_config;
+	const unsigned int num_def_config;
+	const struct mtk_mmsys_default *vdisp_ao_config;
+	const unsigned int num_vdisp_ao_config;
+	const struct mtk_mmsys_path_default *path_config;
+	const unsigned int num_path_config;
+	const unsigned int num_top_clk;
 };
 
 /*

@@ -68,6 +68,7 @@ description: |
     MT8192: LAT + Core
     MT8188: LAT + Core
     MT8186: Core
+    MT8196: LAT + Core, driven by the VCP instead of the SCP
 
 properties:
   compatible:
@@ -76,6 +77,7 @@ properties:
       - mediatek,mt8186-vcodec-dec
       - mediatek,mt8188-vcodec-dec
       - mediatek,mt8195-vcodec-dec
+      - mediatek,mt8196-vcodec-dec
 
   reg:
     minItems: 1
@@ -95,6 +97,12 @@ properties:
     description: |
       The node of system control processor (SCP), using
       the remoteproc & rpmsg framework.
+
+  mediatek,vcp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The node of the video companion processor (VCP), which runs the
+      decoder firmware on MT8196.
 
   "#address-cells":
     const: 2
@@ -150,7 +158,6 @@ patternProperties:
     required:
       - compatible
       - reg
-      - iommus
       - clocks
       - clock-names
       - assigned-clocks
@@ -162,8 +169,6 @@ patternProperties:
 required:
   - compatible
   - reg
-  - iommus
-  - mediatek,scp
   - ranges
 
 if:
@@ -179,6 +184,25 @@ then:
     - interrupts
 
 allOf:
+  # MT8196: iommus optional, because the decoder also runs with the MM SMMU
+  # in bypass, where the hardware sees physical addresses.
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt8196-vcodec-dec
+    then:
+      required:
+        - mediatek,vcp
+    else:
+      required:
+        - iommus
+        - mediatek,scp
+      patternProperties:
+        '^video-codec@[0-9a-f]+$':
+          required:
+            - iommus
+
   - if:
       properties:
         compatible:
@@ -201,6 +225,7 @@ allOf:
           contains:
             enum:
               - mediatek,mt8195-vcodec-dec
+              - mediatek,mt8196-vcodec-dec
     then:
       properties:
         clock-names:

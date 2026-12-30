@@ -19,6 +19,7 @@
 #include <linux/irqdomain.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/pinctrl/consumer.h>
@@ -28,6 +29,7 @@
 #include <linux/pinctrl/pinmux.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/spinlock.h>
 #include <linux/types.h>
 
 #include "../core.h"
@@ -124,6 +126,10 @@ struct airoha_pinctrl {
 
 	struct regmap *chip_scu;
 	struct regmap *regmap;
+
+	/* The interrupt registers are not accessed through the regmap */
+	void __iomem *base;
+	raw_spinlock_t irq_lock;
 
 	struct gpio_chip gpiochip;
 	struct airoha_gpiochip_regs *gpio_regs;

@@ -22,6 +22,25 @@ config ROCKCHIP_IODOMAIN
 	  necessary for the io domain setting of the SoC to match the
 	  voltage supplied by the regulators.
 
+config ROCKCHIP_OPP
+	tristate
+	default DRM_PANFROST if ARCH_ROCKCHIP
+	help
+	  Fits the voltages of operating points to the chip, from the OTP of
+	  the RK3568. Rocket selects it; Panfrost works without it, and then
+	  uses the voltages for the slowest chips.
+
+config ROCKCHIP_OPP_CPU
+	tristate "Rockchip RK3568 CPU voltages by chip"
+	depends on OF && CPU_FREQ && PM_OPP && NVMEM
+	default CPUFREQ_DT if ARCH_ROCKCHIP
+	select ROCKCHIP_OPP
+	help
+	  Fits the voltages of the RK3568's CPU to the chip, from its OTP, once
+	  cpufreq-dt has the operating points. A fast chip then runs with less
+	  voltage, and an RK3568J not above 1416 MHz. Without this the CPU has
+	  the voltages for the slowest chips. The module cannot be unloaded.
+
 config ROCKCHIP_DTPM
 	tristate "Rockchip DTPM hierarchy"
 	depends on DTPM && m
@@ -29,5 +48,35 @@ config ROCKCHIP_DTPM
 	  Describe the hierarchy for the Dynamic Thermal Power Management tree
 	  on this platform. That will create all the power capping capable
 	  devices.
+
+config ROCKCHIP_M0_I2C_OFFLOAD
+	tristate "Rockchip RK3399 M0 I2C offload service"
+	depends on OF && MAILBOX && I2C
+	help
+	  Say M here to let the kernel serve I2C transfers that the BL31
+	  Cortex-M0 SCMI server offloads to it over mailbox1, instead of
+	  the firmware owning a PMIC I2C bus itself. The M0 needs a few
+	  PMIC register accesses to answer CPU OPP voltage requests and
+	  posts them one at a time to a shared page; this driver runs the
+	  transfer on the bus that Linux owns and answers back. It is
+	  inert on boards whose firmware does not host such a server.
+
+config ROCKCHIP_RK3399_WAKE_DEPTH
+	bool "RK3399 wake depth provider"
+	depends on PM_WAKE_DEPTH && OF && ARM64
+	default y if ARCH_ROCKCHIP
+	help
+	  Tell the suspend depth decision which RK3399 wake sources wake
+	  which sleep. The console UART (UART2) cannot wake deep: with the
+	  BL31 deep-keeper it wakes that variant, without it a user-armed
+	  console moves the suspend to s2idle.
+
+config ROCKCHIP_DECOM
+	tristate "Rockchip RK3588 hardware decompressor (DECOM)"
+	depends on OF
+	help
+	  Say M here to enable the Rockchip RK3588 hardware decompressor
+	  (DECOM) block at 0xfea80000, supporting LZ4, GZIP and ZLIB
+	  decompression via /dev/rk-decom.
 
 endif

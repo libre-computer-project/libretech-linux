@@ -15,6 +15,16 @@
 #include "cedrus_hw.h"
 #include "cedrus_regs.h"
 
+/*
+ * frame_info bits that mark a long-term reference. Temporal direct must not
+ * scale the co-located motion vector against a long-term reference (H.264
+ * 8.4.1.2.3), and the VE does not know a reference is long-term unless told.
+ * Found by experiment, as no reference describes them: the VE wants one bit
+ * of each of the pairs 0-1 and 4-5 (either bit of a pair alone fixes part of
+ * JVT-AVC_V1 MR8_BT_B / MR9_BT_B, one from each pair fixes both).
+ */
+#define CEDRUS_H264_FRAME_INFO_LONG_TERM	(BIT(5) | BIT(4) | BIT(1) | BIT(0))
+
 enum cedrus_h264_sram_off {
 	CEDRUS_SRAM_H264_PRED_WEIGHT_TABLE	= 0x000,
 	CEDRUS_SRAM_H264_FRAMEBUFFER_LIST	= 0x100,
@@ -129,6 +139,9 @@ static int cedrus_write_frame_list(struct cedrus_ctx *ctx,
 				    dpb->top_field_order_cnt,
 				    dpb->bottom_field_order_cnt,
 				    &pic_list[position]);
+		if (dpb->flags & V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM)
+			pic_list[position].frame_info |=
+				cpu_to_le32(CEDRUS_H264_FRAME_INFO_LONG_TERM);
 	}
 
 	if (output >= 0)
@@ -381,10 +394,13 @@ static void cedrus_set_params(struct cedrus_ctx *ctx,
 	}
 
 	/*
-	 * FIXME: Since the bitstream parsing is done in software, and
-	 * in userspace, this shouldn't be needed anymore. But it
-	 * turns out that removing it breaks the decoding process,
-	 * without any clear indication why.
+	 * INIT_SWDEC parses nothing: it loads the VLD bit reader from
+	 * VLD_ADDR/OFFSET/LEN, and slice decode reads on from there.
+	 * Without it no slice decodes, even with VLD_OFFSET already at the
+	 * slice data. The reader then flushes the header bits. Starting at
+	 * VLD_OFFSET = header_bit_size (with VLD_LEN reduced to match)
+	 * instead of flushing decodes all of JVT-AVC_V1 but BASQP1_Sony_C,
+	 * so the flush stays.
 	 */
 	cedrus_write(dev, VE_H264_TRIGGER_TYPE,
 		     VE_H264_TRIGGER_TYPE_INIT_SWDEC);
@@ -518,8 +534,16 @@ static void cedrus_h264_irq_disable(struct cedrus_ctx *ctx)
 
 static int cedrus_h264_setup(struct cedrus_ctx *ctx, struct cedrus_run *run)
 {
+	const struct v4l2_ctrl_h264_sps *sps = run->h264.sps;
+	unsigned int map_unit_rows =
+		sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY ? 1 : 2;
 	struct cedrus_dev *dev = ctx->dev;
 	int ret;
+
+	if (!cedrus_dst_fits(ctx, (sps->pic_width_in_mbs_minus1 + 1) * 16,
+			     (sps->pic_height_in_map_units_minus1 + 1) *
+				     map_unit_rows * 16))
+		return -EINVAL;
 
 	cedrus_engine_enable(ctx);
 

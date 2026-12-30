@@ -7,6 +7,7 @@
 
 #include <linux/container_of.h>
 #include <linux/dev_printk.h>
+#include <linux/io.h>
 #include <linux/list.h>
 #include <linux/media/arm/mali-c55-config.h>
 #include <linux/mutex.h>
@@ -28,6 +29,25 @@
 static const unsigned int metering_space_addrs[] = {
 	[MALI_C55_CONFIG_PING] = 0x095ac,
 	[MALI_C55_CONFIG_PONG] = 0x2156c,
+};
+
+/*
+ * The Amlogic G12B ISP's statistics memories (BSP acamera.c metering DMA
+ * setup, acamera_aexp_hist_stats_mem_config.h, acamera_metering_stats_mem_config.h,
+ * acamera_isp_core_nomem_settings.h): the 1024-bin histogram at 0x24a8, one bin
+ * in the low half of each 32-bit word where the C55 packs two, and per config
+ * space a metering memory sized for 33x33 zones, its AE 5-bin, AWB and AF blocks
+ * at word offsets 0, 2192 and 4384 (the C55's are packed for 15x15 zones). Each
+ * zone has the C55's two-word layout. The Iridix histogram, at 0x34a8, is not
+ * read: its bins stay 0.
+ */
+#define MALI_C55_G12B_1024BIN_HIST		0x024a8
+#define MALI_C55_G12B_METERING_AWB_OFFSET	(2192 * 4)
+#define MALI_C55_G12B_METERING_AF_OFFSET	(4384 * 4)
+
+static const unsigned int g12b_metering_space_addrs[] = {
+	[MALI_C55_CONFIG_PING] = 0x044b0,
+	[MALI_C55_CONFIG_PONG] = 0x044b0 + 0x17fc0,
 };
 
 static int mali_c55_stats_enum_fmt_meta_cap(struct file *file, void *fh,
@@ -144,7 +164,10 @@ static int mali_c55_stats_start_streaming(struct vb2_queue *q,
 {
 	struct mali_c55_stats *stats = vb2_get_drv_priv(q);
 	struct mali_c55 *mali_c55 = stats->mali_c55;
+	struct mali_c55_isp *isp = &mali_c55->isp;
 	int ret;
+
+	guard(mutex)(&isp->capture_lock);
 
 	ret = pm_runtime_resume_and_get(mali_c55->dev);
 	if (ret)
@@ -154,6 +177,7 @@ static int mali_c55_stats_start_streaming(struct vb2_queue *q,
 	if (ret)
 		goto err_pm_put;
 
+	isp->nodes_streaming |= MALI_C55_NODE_STATS;
 	if (mali_c55_pipeline_ready(mali_c55)) {
 		ret = v4l2_subdev_enable_streams(&mali_c55->isp.sd,
 						 MALI_C55_ISP_PAD_SOURCE_VIDEO,
@@ -165,6 +189,7 @@ static int mali_c55_stats_start_streaming(struct vb2_queue *q,
 	return 0;
 
 err_stop_pipeline:
+	isp->nodes_streaming &= ~MALI_C55_NODE_STATS;
 	video_device_pipeline_stop(&stats->vdev);
 err_pm_put:
 	pm_runtime_put_autosuspend(mali_c55->dev);
@@ -180,12 +205,15 @@ static void mali_c55_stats_stop_streaming(struct vb2_queue *q)
 	struct mali_c55 *mali_c55 = stats->mali_c55;
 	struct mali_c55_isp *isp = &mali_c55->isp;
 
+	guard(mutex)(&isp->capture_lock);
+
 	if (mali_c55_pipeline_ready(mali_c55)) {
 		if (v4l2_subdev_is_streaming(&isp->sd))
 			v4l2_subdev_disable_streams(&isp->sd,
 						MALI_C55_ISP_PAD_SOURCE_VIDEO,
 						BIT(0));
 	}
+	isp->nodes_streaming &= ~MALI_C55_NODE_STATS;
 
 	video_device_pipeline_stop(&stats->vdev);
 	mali_c55_stats_return_buffers(stats, VB2_BUF_STATE_ERROR);
@@ -200,6 +228,16 @@ static const struct vb2_ops mali_c55_stats_vb2_ops = {
 	.stop_streaming = mali_c55_stats_stop_streaming,
 };
 
+static void mali_c55_g12b_read_hist(struct mali_c55 *mali_c55,
+				    struct mali_c55_ae_1024bin_hist *hist)
+{
+	const void __iomem *src = mali_c55->base + MALI_C55_G12B_1024BIN_HIST;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(hist->bins); i++)
+		hist->bins[i] = readl_relaxed(src + i * sizeof(u32));
+}
+
 static int mali_c55_stats_cpu_read(struct mali_c55_stats *stats,
 				   struct mali_c55_stats_buf *buf,
 				   enum mali_c55_config_spaces cfg_space)
@@ -209,12 +247,27 @@ static int mali_c55_stats_cpu_read(struct mali_c55_stats *stats,
 	size_t length;
 	void *dst;
 
-	src = mali_c55->base + MALI_C55_REG_1024BIN_HIST;
 	dst = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
-
 	if (!dst)
 		return -EFAULT;
 
+	if (mali_c55->hw->stats_g12b) {
+		struct mali_c55_stats_buffer *sb = dst;
+		const void __iomem *met =
+			mali_c55->base + g12b_metering_space_addrs[cfg_space];
+
+		/* The histogram, then each metering block where the C55 has it */
+		memset(sb, 0, sizeof(*sb));
+		mali_c55_g12b_read_hist(mali_c55, &sb->ae_1024bin_hist);
+		memcpy_fromio(sb->ae_5bin_hists, met, sizeof(sb->ae_5bin_hists));
+		memcpy_fromio(sb->awb_ratios, met + MALI_C55_G12B_METERING_AWB_OFFSET,
+			      sizeof(sb->awb_ratios));
+		memcpy_fromio(sb->af_statistics, met + MALI_C55_G12B_METERING_AF_OFFSET,
+			      sizeof(sb->af_statistics));
+		return 0;
+	}
+
+	src = mali_c55->base + MALI_C55_REG_1024BIN_HIST;
 	memcpy_fromio(dst, src, MALI_C55_1024BIN_HIST_SIZE);
 
 	src = mali_c55->base + metering_space_addrs[cfg_space];

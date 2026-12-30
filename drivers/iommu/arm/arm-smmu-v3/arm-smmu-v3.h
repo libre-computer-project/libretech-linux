@@ -985,6 +985,12 @@ struct arm_smmu_device {
  * invalidated CONT
  */
 #define ARM_SMMU_OPT_FULL_CONT_RANGE_INV (1 << 6)
+/*
+ * Streams start in bypass, not abort, and the SMMU is programmed again on
+ * resume when its registers were lost (the MediaTek MT8196 multimedia SMMU,
+ * while its masters move behind it one by one)
+ */
+#define ARM_SMMU_OPT_MTK_MM_STAGED	(1 << 7)
 	u32				options;
 
 	struct arm_smmu_cmdq		cmdq;
@@ -1014,6 +1020,9 @@ struct arm_smmu_device {
 
 	struct rb_root			streams;
 	struct mutex			streams_mutex;
+
+	/* ARM_SMMU_OPT_MTK_MM_STAGED: wrapper and bypass trap */
+	struct arm_smmu_mtk_mm		*mtk_mm;
 };
 
 struct arm_smmu_stream {
@@ -1283,6 +1292,15 @@ int arm_smmu_cmdq_issue_cmdlist(struct arm_smmu_device *smmu,
 				struct arm_smmu_cmd *cmds, int n,
 				bool sync);
 bool arm_smmu_erratum_repeat_tlbi_cfgi(void);
+
+int arm_smmu_mtk_mm_init(struct arm_smmu_device *smmu, resource_size_t ioaddr);
+void arm_smmu_mtk_mm_ack_irq(struct arm_smmu_device *smmu);
+void arm_smmu_mtk_mm_report_faults(struct arm_smmu_device *smmu);
+void arm_smmu_mtk_mm_note_event(struct arm_smmu_device *smmu, u8 id, u32 sid);
+void arm_smmu_mtk_mm_resume(struct arm_smmu_device *smmu, bool lost);
+int arm_smmu_mtk_mm_check_cmdq(struct arm_smmu_device *smmu);
+int arm_smmu_mtk_mm_set_unattached_ste(struct arm_smmu_device *smmu, u32 sid,
+				       bool invalid);
 
 #ifdef CONFIG_ARM_SMMU_V3_SVA
 bool arm_smmu_sva_supported(struct arm_smmu_device *smmu);

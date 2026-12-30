@@ -1874,12 +1874,20 @@ static struct attribute *panthor_attrs[] = {
 
 ATTRIBUTE_GROUPS(panthor);
 
+/* Same value as panfrost_gpu_amlogic_quirk(). The bits are undocumented. */
+static const struct panthor_soc_data soc_data_amlogic_a9 = {
+	.pwr_override1 = 0xfff | (0x20 << 16),
+};
+
 static const struct panthor_soc_data soc_data_mediatek_mt8196 = {
 	.asn_hash_enable = true,
 	.asn_hash = { 0xb, 0xe, 0x0, },
+	/* 772 x 64 MB/s, as the CPU frequency driver votes: DVFSRC top DRAM level */
+	.dram_kbps = 772 * 64 * 1000,
 };
 
 static const struct of_device_id dt_match[] = {
+	{ .compatible = "amlogic,a9-mali", .data = &soc_data_amlogic_a9, },
 	{ .compatible = "mediatek,mt8196-mali", .data = &soc_data_mediatek_mt8196, },
 	{ .compatible = "rockchip,rk3588-mali" },
 	{ .compatible = "arm,mali-valhall-csf" },

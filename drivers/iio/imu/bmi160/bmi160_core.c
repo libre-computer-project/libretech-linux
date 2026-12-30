@@ -740,8 +740,10 @@ static int bmi160_chip_init(struct bmi160_data *data, bool use_spi)
 	}
 
 	ret = bmi160_check_chip_id(val);
-	if (ret)
-		dev_warn(dev, "Chip id not found: %x\n", val);
+	if (ret) {
+		dev_err(dev, "Chip id 0x%x is not BMI160 or BMI120\n", val);
+		goto disable_regulator;
+	}
 
 	ret = bmi160_set_mode(data, BMI160_ACCEL, true);
 	if (ret)

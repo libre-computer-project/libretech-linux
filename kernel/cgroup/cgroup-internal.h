@@ -101,8 +101,10 @@ struct cgrp_cset_link {
 	/* list of cgrp_cset_links anchored at cgrp->cset_links */
 	struct list_head	cset_link;
 
-	/* list of cgrp_cset_links anchored at css_set->cgrp_links */
+	/* list of cgrp_cset_links anchored at css_set->cgrp_links, RCU protected */
 	struct list_head	cgrp_link;
+
+	struct rcu_head		rcu_head;
 };
 
 /* used to track tasks and csets during migration */
@@ -221,6 +223,8 @@ bool cgroup_ssid_enabled(int ssid);
 struct cgroup_root *cgroup_root_from_kf(struct kernfs_root *kf_root);
 struct cgroup *task_cgroup_from_root(struct task_struct *task,
 				     struct cgroup_root *root);
+struct cgroup *task_cgroup_from_root_rcu(struct task_struct *task,
+					 struct cgroup_root *root);
 struct cgroup *cgroup_kn_lock_live(struct kernfs_node *kn, bool drain_offline);
 void cgroup_kn_unlock(struct kernfs_node *kn);
 int cgroup_path_ns_locked(struct cgroup *cgrp, char *buf, size_t buflen,

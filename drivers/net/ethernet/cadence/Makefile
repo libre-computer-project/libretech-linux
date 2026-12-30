@@ -5,7 +5,7 @@
 macb-y	:= macb_main.o
 
 ifeq ($(CONFIG_MACB_USE_HWSTAMP),y)
-macb-y	+= macb_ptp.o
+macb-y	+= macb_ptp.o macb_ptp_event.o
 endif
 
 obj-$(CONFIG_MACB) += macb.o

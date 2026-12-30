@@ -496,8 +496,13 @@ static __always_inline bool is_guest_mediated_pmu_loaded(void)
  *   0 - disallow raw tracepoint access for unpriv
  *   1 - disallow cpu events for unpriv
  *   2 - disallow kernel profiling for unpriv
+ *   3 - disallow all unpriv perf event use
  */
+#ifdef CONFIG_SECURITY_PERF_EVENTS_RESTRICT
+int sysctl_perf_event_paranoid __read_mostly = 3;
+#else
 int sysctl_perf_event_paranoid __read_mostly = 2;
+#endif
 
 /* Minimum for 512 kiB + 1 user control page. 'free' kiB per user. */
 static int sysctl_perf_event_mlock __read_mostly = 512 + (PAGE_SIZE / 1024);
@@ -8657,45 +8662,16 @@ void perf_output_sample(struct perf_output_handle *handle,
 	}
 }
 
-static u64 perf_virt_to_phys(u64 virt)
-{
-	u64 phys_addr = 0;
-
-	if (!virt)
-		return 0;
-
-	if (virt >= TASK_SIZE) {
-		/* If it's vmalloc()d memory, leave phys_addr as 0 */
-		if (virt_addr_valid((void *)(uintptr_t)virt) &&
-		    !(virt >= VMALLOC_START && virt < VMALLOC_END))
-			phys_addr = (u64)virt_to_phys((void *)(uintptr_t)virt);
-	} else {
-		/*
-		 * Walking the pages tables for user address.
-		 * Interrupts are disabled, so it prevents any tear down
-		 * of the page tables.
-		 * Try IRQ-safe get_user_page_fast_only first.
-		 * If failed, leave phys_addr as 0.
-		 */
-		if (is_user_task(current)) {
-			struct page *p;
-
-			pagefault_disable();
-			if (get_user_page_fast_only(virt, 0, &p)) {
-				phys_addr = page_to_phys(p) + virt % PAGE_SIZE;
-				put_page(p);
-			}
-			pagefault_enable();
-		}
-	}
-
-	return phys_addr;
-}
-
 /*
- * Return the pagetable size of a given virtual address.
+ * Return the pagetable size of a given virtual address, and in *phys, if not
+ * NULL, its physical address. *phys is left alone if user space may not read
+ * the address or if it is not normal memory, as in gup_fast().
+ *
+ * This takes no reference on the page: a sample is taken in atomic context,
+ * where dropping the last one could free the page, and on PREEMPT_RT that takes
+ * sleeping locks.
  */
-static u64 perf_get_pgtable_size(struct mm_struct *mm, unsigned long addr)
+static u64 perf_get_pgtable_size(struct mm_struct *mm, unsigned long addr, u64 *phys)
 {
 	u64 size = 0;
 
@@ -8727,8 +8703,11 @@ static u64 perf_get_pgtable_size(struct mm_struct *mm, unsigned long addr)
 	if (!pud_present(pud))
 		return 0;
 
-	if (pud_leaf(pud))
+	if (pud_leaf(pud)) {
+		if (phys && pud_access_permitted(pud, false) && !pud_special(pud))
+			*phys = page_to_phys(pud_page(pud)) + (addr & ~PUD_MASK);
 		return pud_leaf_size(pud);
+	}
 
 	pmdp = pmd_offset_lockless(pudp, pud, addr);
 again:
@@ -8736,16 +8715,26 @@ again:
 	if (!pmd_present(pmd))
 		return 0;
 
-	if (pmd_leaf(pmd))
+	if (pmd_leaf(pmd)) {
+		if (phys && !pmd_protnone(pmd) && pmd_access_permitted(pmd, false) &&
+		    !pmd_special(pmd))
+			*phys = page_to_phys(pmd_page(pmd)) + (addr & ~PMD_MASK);
 		return pmd_leaf_size(pmd);
+	}
 
 	ptep = pte_offset_map(&pmd, addr);
 	if (!ptep)
 		goto again;
 
 	pte = ptep_get_lockless(ptep);
-	if (pte_present(pte))
+	if (pte_present(pte)) {
 		size = __pte_leaf_size(pmd, pte);
+		/* without pte_special() nothing tells normal memory apart */
+		if (phys && IS_ENABLED(CONFIG_ARCH_HAS_PTE_SPECIAL) &&
+		    !pte_protnone(pte) && pte_access_permitted(pte, false) &&
+		    !pte_special(pte))
+			*phys = PFN_PHYS(pte_pfn(pte)) + offset_in_page(addr);
+	}
 	pte_unmap(ptep);
 #endif /* CONFIG_HAVE_GUP_FAST */
 
@@ -8776,11 +8765,34 @@ static u64 perf_get_page_size(unsigned long addr)
 		mm = &init_mm;
 	}
 
-	size = perf_get_pgtable_size(mm, addr);
+	size = perf_get_pgtable_size(mm, addr, NULL);
 
 	local_irq_restore(flags);
 
 	return size;
+}
+
+static u64 perf_virt_to_phys(u64 virt)
+{
+	unsigned long flags;
+	u64 phys_addr = 0;
+
+	if (!virt)
+		return 0;
+
+	if (virt >= TASK_SIZE) {
+		/* If it's vmalloc()d memory, leave phys_addr as 0 */
+		if (virt_addr_valid((void *)(uintptr_t)virt) &&
+		    !(virt >= VMALLOC_START && virt < VMALLOC_END))
+			phys_addr = (u64)virt_to_phys((void *)(uintptr_t)virt);
+	} else if (is_user_task(current)) {
+		/* Disabled interrupts prevent any tear down of the page tables. */
+		local_irq_save(flags);
+		perf_get_pgtable_size(current->mm, virt, &phys_addr);
+		local_irq_restore(flags);
+	}
+
+	return phys_addr;
 }
 
 static struct perf_callchain_entry __empty_callchain = { .nr = 0, };
@@ -14154,6 +14166,9 @@ SYSCALL_DEFINE5(perf_event_open,
 	err = perf_copy_attr(attr_uptr, &attr);
 	if (err)
 		return err;
+
+	if (perf_paranoid_any() && !capable(CAP_SYS_ADMIN))
+		return -EACCES;
 
 	/* Do we allow access to perf_event_open(2) ? */
 	err = security_perf_event_open(PERF_SECURITY_OPEN);

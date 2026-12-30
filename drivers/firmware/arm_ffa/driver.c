@@ -1569,11 +1569,10 @@ static void handle_fwk_notif_callbacks(u32 bitmap)
 	kfree(buf);
 }
 
-static void notif_get_and_handle(void *cb_data)
+static void notif_get_and_handle(struct ffa_drv_info *info)
 {
 	int rc;
 	u32 flags;
-	struct ffa_drv_info *info = cb_data;
 	struct ffa_notify_bitmaps bitmaps = { 0 };
 
 	if (info->vm_id == 0) /* Non secure physical instance */
@@ -1598,10 +1597,19 @@ ffa_self_notif_handle(u16 vcpu, bool is_per_vcpu, void *cb_data)
 {
 	struct ffa_drv_info *info = cb_data;
 
-	if (!is_per_vcpu)
+	if (!is_per_vcpu) {
 		notif_get_and_handle(info);
-	else
-		smp_call_function_single(vcpu, notif_get_and_handle, info, 0);
+		return;
+	}
+
+	/*
+	 * Per-vCPU notifications must be fetched on that CPU. The callbacks
+	 * take sleeping locks and may allocate, so use the per-CPU work and
+	 * not an IPI.
+	 */
+	if (vcpu < nr_cpu_ids && cpu_online(vcpu))
+		queue_work_on(vcpu, info->notif_pcpu_wq,
+			      &per_cpu_ptr(info->irq_pcpu, vcpu)->notif_pcpu_work);
 }
 
 static void notif_pcpu_irq_work_fn(struct work_struct *work)

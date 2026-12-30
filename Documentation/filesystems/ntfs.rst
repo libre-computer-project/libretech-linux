@@ -10,6 +10,7 @@ The Linux NTFS filesystem driver
    - Overview
    - Utilities support
    - Linux file attributes
+   - Temporary files
    - Supported mount options
 
 
@@ -61,6 +62,20 @@ be changed through chattr(1).
 
 These Linux flags are enforced by Linux. Storing them in an NTFS EA does
 not make Windows enforce immutable, append-only, nodump or noatime semantics.
+
+
+Temporary files
+===============
+
+The driver supports ``O_TMPFILE`` for regular files. The file has no
+directory entry until it is linked with linkat(2); ``O_EXCL`` prevents
+this publication. Ownership and mode follow normal file creation rules.
+With ACLs enabled, the file's access ACL is derived from the creation
+directory's default ACL. Unpublished files are reclaimed when their last
+reference is released.
+
+Named stream ioctls cannot create or open streams on an unpublished
+temporary file. They can be used after the file has been linked.
 
 
 Supported mount options
@@ -130,6 +145,14 @@ disable_sparse=<BOOL>   If disable_sparse is specified, creation of sparse
 errors=opt              Specify NTFS behavior on critical errors: panic,
                         remount the partition in read-only mode or
                         continue without doing anything (default behavior).
+
+                        This also decides how a volume is mounted that was not
+                        shut down cleanly.  The journal of Windows is not
+                        replayed.  With remount-ro such a volume is mounted
+                        read-only and the journal is kept for Windows.
+                        Otherwise it is mounted read-write, the journal is
+                        emptied and the volume stays marked dirty until chkdsk
+                        has checked it.
 
 mft_zone_multiplier=    Set the MFT zone multiplier for the volume (this
                         setting is not persistent across mounts and can be

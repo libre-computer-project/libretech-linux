@@ -1021,7 +1021,8 @@
 							 <&topckgen CLK_TOP_CAMTM>,
 							 <&topckgen CLK_TOP_CAM>;
 						clock-names = "cam0", "cam1", "cam2",
-							      "cam3", "gals",
+							      "cam3",
+							      "subsys-cam-gals",
 							      "subsys-cam-tm",
 							      "subsys-cam-top";
 						mediatek,infracfg = <&infracfg_ao>;
@@ -1156,6 +1157,13 @@
 			clocks = <&infracfg_ao CLK_INFRA_AO_AP_DMA>;
 			#dma-cells = <1>;
 			dma-requests = <6>;
+		};
+
+		emi: emi@10219000 {
+			compatible = "mediatek,mt8186-emi-bwmon",
+				     "mediatek,mt8195-emi-bwmon";
+			reg = <0 0x10219000 0 0x1000>;
+			/* polled bus-traffic monitor -- no interrupts */
 		};
 
 		gce: mailbox@1022c000 {
@@ -2169,6 +2177,106 @@
 			power-domains = <&spm MT8186_POWER_DOMAIN_CAM>;
 		};
 
+		seninf_top: seninf@1a004000 {
+			compatible = "mediatek,mt8186-seninf-core",
+				     "mediatek,mt8189-seninf-core";
+			reg = <0 0x1a004000 0 0x8000>;
+			reg-names = "base";
+			clocks = <&camsys CLK_CAM_SENINF>,
+				 <&topckgen CLK_TOP_SENINF>,
+				 <&topckgen CLK_TOP_SENINF1>,
+				 <&topckgen CLK_TOP_CAMTG>,
+				 <&topckgen CLK_TOP_CAMTG1>,
+				 <&topckgen CLK_TOP_CAMTG2>,
+				 <&topckgen CLK_TOP_UNIVPLL_192M_D8>,
+				 <&topckgen CLK_TOP_UNIVPLL_192M_D4>,
+				 <&clk26m>,
+				 <&topckgen CLK_TOP_UNIVPLL_192M_D16>,
+				 <&topckgen CLK_TOP_UNIVPLL_192M_D32>,
+				 <&topckgen CLK_TOP_CAMTM>;
+			clock-names = "CAMSYS_SENINF_CGPDN",
+				      "TOP_MUX_SENINF",
+				      "TOP_MUX_SENINF1",
+				      "TOP_MUX_CAMTG",
+				      "TOP_MUX_CAMTG1",
+				      "TOP_MUX_CAMTG2",
+				      "TOP_UNIVP_192M_D8",
+				      "TOP_UNIVP_192M_D4",
+				      "TOP_CLK26M",
+				      "TOP_UNIVP_192M_D16",
+				      "TOP_UNIVP_192M_D32",
+				      "TOP_CAMTM";
+			power-domains = <&spm MT8186_POWER_DOMAIN_CAM>,
+					<&spm MT8186_POWER_DOMAIN_CSIRX_TOP>;
+			status = "disabled";
+
+			/* No CSI PHY yet: only the test pattern of the port works */
+			seninf_csi_port_0: seninf-csi-port-0 {
+				compatible = "mediatek,mt8186-seninf",
+					     "mediatek,mt8189-seninf";
+				mediatek,csi-port = "0";
+				status = "disabled";
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					/* The sensor, described by the board */
+					port@0 {
+						reg = <0>;
+					};
+
+					port@1 {
+						reg = <1>;
+
+						seninf0_camsv2_endpoint: endpoint {
+							remote-endpoint = <&camsv2_seninf0_endpoint>;
+						};
+					};
+
+					port@2 {
+						reg = <2>;
+
+						seninf0_camsv3_endpoint: endpoint {
+							remote-endpoint = <&camsv3_seninf0_endpoint>;
+						};
+					};
+
+					port@3 {
+						reg = <3>;
+
+						seninf0_camsv4_endpoint: endpoint {
+							remote-endpoint = <&camsv4_seninf0_endpoint>;
+						};
+					};
+
+					port@4 {
+						reg = <4>;
+
+						seninf0_camsv5_endpoint: endpoint {
+							remote-endpoint = <&camsv5_seninf0_endpoint>;
+						};
+					};
+
+					port@5 {
+						reg = <5>;
+
+						seninf0_camsv6_endpoint: endpoint {
+							remote-endpoint = <&camsv6_seninf0_endpoint>;
+						};
+					};
+
+					port@6 {
+						reg = <6>;
+
+						seninf0_camsv7_endpoint: endpoint {
+							remote-endpoint = <&camsv7_seninf0_endpoint>;
+						};
+					};
+				};
+			};
+		};
+
 		larb16: smi@1a00f000 {
 			compatible = "mediatek,mt8186-smi-larb";
 			reg = <0 0x1a00f000 0 0x1000>;
@@ -2203,6 +2311,235 @@
 			#clock-cells = <1>;
 		};
 
+		/*
+		 * Which larb 13 port each CAMSV writes through is not documented. A port
+		 * that is not in an iommus list is not translated, and CAMSV would then
+		 * write to the IOVA as if it was a physical address. So every CAMSV lists
+		 * all the CAMSV ports the header has. All CAMSV are in one domain, so it
+		 * does not matter whose port it is.
+		 */
+		camsv2: camsv2@1a092000 {
+			compatible = "mediatek,mt8186-camsv", "mediatek,mt8189-camsv";
+			reg = <0 0x1a092000 0 0x1000>;
+			interrupts = <GIC_SPI 256 IRQ_TYPE_LEVEL_HIGH 0>;
+			mediatek,cammux-id = <5>;
+			clocks = <&camsys CLK_CAM>,
+				 <&camsys CLK_CAMTG>,
+				 <&camsys CLK_CAMSV1>,
+				 <&camsys CLK_CAM_LARB13>,
+				 <&camsys CLK_CAM2MM_GALS>,
+				 <&topckgen CLK_TOP_CAMTM>;
+			clock-names = "CAMSYS_CAM_CGPDN",
+				      "CAMSYS_CAMTG_CGPDN",
+				      "CAMSYS_CAMSV_CGPDN",
+				      "CAMSYS_LARB_CGPDN",
+				      "CAMSYS_MAIN_CAM2MM_GALS_CGPDN",
+				      "TOPCKGEN_TOP_MUX_CAMTM";
+			iommus = <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_4>,
+				 <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_5>,
+				 <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_6>;
+			power-domains = <&spm MT8186_POWER_DOMAIN_CAM>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					camsv2_seninf0_endpoint: endpoint {
+						remote-endpoint = <&seninf0_camsv2_endpoint>;
+					};
+				};
+			};
+		};
+
+		camsv3: camsv3@1a093000 {
+			compatible = "mediatek,mt8186-camsv", "mediatek,mt8189-camsv";
+			reg = <0 0x1a093000 0 0x1000>;
+			interrupts = <GIC_SPI 257 IRQ_TYPE_LEVEL_HIGH 0>;
+			mediatek,cammux-id = <6>;
+			clocks = <&camsys CLK_CAM>,
+				 <&camsys CLK_CAMTG>,
+				 <&camsys CLK_CAMSV1>,
+				 <&camsys CLK_CAM_LARB13>,
+				 <&camsys CLK_CAM2MM_GALS>,
+				 <&topckgen CLK_TOP_CAMTM>;
+			clock-names = "CAMSYS_CAM_CGPDN",
+				      "CAMSYS_CAMTG_CGPDN",
+				      "CAMSYS_CAMSV_CGPDN",
+				      "CAMSYS_LARB_CGPDN",
+				      "CAMSYS_MAIN_CAM2MM_GALS_CGPDN",
+				      "TOPCKGEN_TOP_MUX_CAMTM";
+			iommus = <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_4>,
+				 <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_5>,
+				 <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_6>;
+			power-domains = <&spm MT8186_POWER_DOMAIN_CAM>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					camsv3_seninf0_endpoint: endpoint {
+						remote-endpoint = <&seninf0_camsv3_endpoint>;
+					};
+				};
+			};
+		};
+
+		camsv4: camsv4@1a094000 {
+			compatible = "mediatek,mt8186-camsv", "mediatek,mt8189-camsv";
+			reg = <0 0x1a094000 0 0x1000>;
+			interrupts = <GIC_SPI 258 IRQ_TYPE_LEVEL_HIGH 0>;
+			mediatek,cammux-id = <7>;
+			clocks = <&camsys CLK_CAM>,
+				 <&camsys CLK_CAMTG>,
+				 <&camsys CLK_CAMSV2>,
+				 <&camsys CLK_CAM_LARB13>,
+				 <&camsys CLK_CAM2MM_GALS>,
+				 <&topckgen CLK_TOP_CAMTM>;
+			clock-names = "CAMSYS_CAM_CGPDN",
+				      "CAMSYS_CAMTG_CGPDN",
+				      "CAMSYS_CAMSV_CGPDN",
+				      "CAMSYS_LARB_CGPDN",
+				      "CAMSYS_MAIN_CAM2MM_GALS_CGPDN",
+				      "TOPCKGEN_TOP_MUX_CAMTM";
+			iommus = <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_4>,
+				 <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_5>,
+				 <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_6>;
+			power-domains = <&spm MT8186_POWER_DOMAIN_CAM>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					camsv4_seninf0_endpoint: endpoint {
+						remote-endpoint = <&seninf0_camsv4_endpoint>;
+					};
+				};
+			};
+		};
+
+		camsv5: camsv5@1a095000 {
+			compatible = "mediatek,mt8186-camsv", "mediatek,mt8189-camsv";
+			reg = <0 0x1a095000 0 0x1000>;
+			interrupts = <GIC_SPI 259 IRQ_TYPE_LEVEL_HIGH 0>;
+			mediatek,cammux-id = <8>;
+			clocks = <&camsys CLK_CAM>,
+				 <&camsys CLK_CAMTG>,
+				 <&camsys CLK_CAMSV2>,
+				 <&camsys CLK_CAM_LARB13>,
+				 <&camsys CLK_CAM2MM_GALS>,
+				 <&topckgen CLK_TOP_CAMTM>;
+			clock-names = "CAMSYS_CAM_CGPDN",
+				      "CAMSYS_CAMTG_CGPDN",
+				      "CAMSYS_CAMSV_CGPDN",
+				      "CAMSYS_LARB_CGPDN",
+				      "CAMSYS_MAIN_CAM2MM_GALS_CGPDN",
+				      "TOPCKGEN_TOP_MUX_CAMTM";
+			iommus = <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_4>,
+				 <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_5>,
+				 <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_6>;
+			power-domains = <&spm MT8186_POWER_DOMAIN_CAM>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					camsv5_seninf0_endpoint: endpoint {
+						remote-endpoint = <&seninf0_camsv5_endpoint>;
+					};
+				};
+			};
+		};
+
+		camsv6: camsv6@1a096000 {
+			compatible = "mediatek,mt8186-camsv", "mediatek,mt8189-camsv";
+			reg = <0 0x1a096000 0 0x1000>;
+			interrupts = <GIC_SPI 263 IRQ_TYPE_LEVEL_HIGH 0>;
+			mediatek,cammux-id = <9>;
+			clocks = <&camsys CLK_CAM>,
+				 <&camsys CLK_CAMTG>,
+				 <&camsys CLK_CAMSV3>,
+				 <&camsys CLK_CAM_LARB13>,
+				 <&camsys CLK_CAM2MM_GALS>,
+				 <&topckgen CLK_TOP_CAMTM>;
+			clock-names = "CAMSYS_CAM_CGPDN",
+				      "CAMSYS_CAMTG_CGPDN",
+				      "CAMSYS_CAMSV_CGPDN",
+				      "CAMSYS_LARB_CGPDN",
+				      "CAMSYS_MAIN_CAM2MM_GALS_CGPDN",
+				      "TOPCKGEN_TOP_MUX_CAMTM";
+			iommus = <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_4>,
+				 <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_5>,
+				 <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_6>;
+			power-domains = <&spm MT8186_POWER_DOMAIN_CAM>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					camsv6_seninf0_endpoint: endpoint {
+						remote-endpoint = <&seninf0_camsv6_endpoint>;
+					};
+				};
+			};
+		};
+
+		camsv7: camsv7@1a097000 {
+			compatible = "mediatek,mt8186-camsv", "mediatek,mt8189-camsv";
+			reg = <0 0x1a097000 0 0x1000>;
+			interrupts = <GIC_SPI 264 IRQ_TYPE_LEVEL_HIGH 0>;
+			mediatek,cammux-id = <10>;
+			clocks = <&camsys CLK_CAM>,
+				 <&camsys CLK_CAMTG>,
+				 <&camsys CLK_CAMSV3>,
+				 <&camsys CLK_CAM_LARB13>,
+				 <&camsys CLK_CAM2MM_GALS>,
+				 <&topckgen CLK_TOP_CAMTM>;
+			clock-names = "CAMSYS_CAM_CGPDN",
+				      "CAMSYS_CAMTG_CGPDN",
+				      "CAMSYS_CAMSV_CGPDN",
+				      "CAMSYS_LARB_CGPDN",
+				      "CAMSYS_MAIN_CAM2MM_GALS_CGPDN",
+				      "TOPCKGEN_TOP_MUX_CAMTM";
+			iommus = <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_4>,
+				 <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_5>,
+				 <&iommu_mm IOMMU_PORT_L13_CAM_CAMSV_6>;
+			power-domains = <&spm MT8186_POWER_DOMAIN_CAM>;
+			status = "disabled";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					camsv7_seninf0_endpoint: endpoint {
+						remote-endpoint = <&seninf0_camsv7_endpoint>;
+					};
+				};
+			};
+		};
+
 		mdpsys: clock-controller@1b000000 {
 			compatible = "mediatek,mt8186-mdpsys";
 			reg = <0 0x1b000000 0 0x1000>;
@@ -2217,6 +2554,98 @@
 			mediatek,larb-id = <2>;
 			mediatek,smi = <&smi_common>;
 			power-domains = <&spm MT8186_POWER_DOMAIN_DIS>;
+		};
+
+		/*
+		 * MDP3. The engine addresses continue the mdpsys/mutex/larb2
+		 * 4 KiB stride through the device-APC slave order (mdpsys_config,
+		 * mdp_mutex0, smi_larb0, mdp_rdma0, -, mdp_aal0, -, mdp_hdr0,
+		 * mdp_rsz0, mdp_rsz1, mdp_wrot0, mdp_wrot1, mdp_tdshp0).
+		 */
+		mdp3_mutex0: mutex@1b001000 {
+			compatible = "mediatek,mt8186-mdp3-mutex";
+			reg = <0 0x1b001000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0x1000 0x1000>;
+			clocks = <&mdpsys CLK_MDP_MUTEX0>;
+			power-domains = <&spm MT8186_POWER_DOMAIN_DIS>;
+		};
+
+		dma-controller@1b003000 {
+			compatible = "mediatek,mt8186-mdp3-rdma",
+				     "mediatek,mt8183-mdp3-rdma";
+			reg = <0 0x1b003000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0x3000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_RDMA0_SOF>,
+					      <CMDQ_EVENT_MDP_RDMA0_FRAME_DONE>;
+			power-domains = <&spm MT8186_POWER_DOMAIN_DIS>;
+			clocks = <&mdpsys CLK_MDP_RDMA0>;
+			iommus = <&iommu_mm IOMMU_PORT_L2_MDP_RDMA0>;
+			mboxes = <&gce 20 CMDQ_THR_PRIO_LOWEST>,
+				 <&gce 21 CMDQ_THR_PRIO_LOWEST>;
+			#dma-cells = <1>;
+		};
+
+		mdp3-aal0@1b005000 {
+			compatible = "mediatek,mt8186-mdp3-aal",
+				     "mediatek,mt8195-mdp3-aal";
+			reg = <0 0x1b005000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0x5000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_AAL0_SOF>,
+					      <CMDQ_EVENT_MDP_AAL0_FRAME_DONE>;
+			clocks = <&mdpsys CLK_MDP_AAL0>;
+		};
+
+		mdp3-hdr0@1b007000 {
+			compatible = "mediatek,mt8186-mdp3-hdr",
+				     "mediatek,mt8195-mdp3-hdr";
+			reg = <0 0x1b007000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0x7000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_HDR0_SOF>,
+					      <CMDQ_EVENT_MDP_HDR0_FRAME_DONE>;
+			clocks = <&mdpsys CLK_MDP_HDR0>;
+		};
+
+		mdp3-rsz0@1b008000 {
+			compatible = "mediatek,mt8186-mdp3-rsz",
+				     "mediatek,mt8183-mdp3-rsz";
+			reg = <0 0x1b008000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0x8000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_RSZ0_SOF>,
+					      <CMDQ_EVENT_MDP_RSZ0_FRAME_DONE>;
+			clocks = <&mdpsys CLK_MDP_RSZ0>;
+		};
+
+		mdp3-rsz1@1b009000 {
+			compatible = "mediatek,mt8186-mdp3-rsz",
+				     "mediatek,mt8183-mdp3-rsz";
+			reg = <0 0x1b009000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0x9000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_RSZ1_SOF>,
+					      <CMDQ_EVENT_MDP_RSZ1_FRAME_DONE>;
+			clocks = <&mdpsys CLK_MDP_RSZ1>;
+		};
+
+		dma-controller@1b00a000 {
+			compatible = "mediatek,mt8186-mdp3-wrot",
+				     "mediatek,mt8183-mdp3-wrot";
+			reg = <0 0x1b00a000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0xa000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_WROT0_SOF>,
+					      <CMDQ_EVENT_MDP_WROT0_FRAME_DONE>;
+			power-domains = <&spm MT8186_POWER_DOMAIN_DIS>;
+			clocks = <&mdpsys CLK_MDP_WROT0>;
+			iommus = <&iommu_mm IOMMU_PORT_L2_MDP_WROT0>;
+			#dma-cells = <1>;
+		};
+
+		mdp3-tdshp0@1b00c000 {
+			compatible = "mediatek,mt8186-mdp3-tdshp",
+				     "mediatek,mt8195-mdp3-tdshp";
+			reg = <0 0x1b00c000 0 0x1000>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1B00XXXX 0xc000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_TDSHP0_SOF>,
+					      <CMDQ_EVENT_MDP_TDSHP0_FRAME_DONE>;
+			clocks = <&mdpsys CLK_MDP_TDSHP0>;
 		};
 
 		ipesys: clock-controller@1c000000 {

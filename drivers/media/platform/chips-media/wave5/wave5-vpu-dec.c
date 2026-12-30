@@ -177,10 +177,43 @@ static bool wave5_last_src_buffer_consumed(struct v4l2_m2m_ctx *m2m_ctx)
 	return vpu_buf->consumed;
 }
 
+/*
+ * Give the next OUTPUT buffer back, if it has no more than *bytes, and take
+ * those off. feed_lock keeps it the next one, and off avail_src_bufs once user
+ * space may queue it again.
+ */
+static struct vb2_v4l2_buffer *wave5_src_buf_done(struct vpu_instance *inst, size_t *bytes,
+						  enum vb2_buffer_state state)
+{
+	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
+	struct vb2_v4l2_buffer *src_buf;
+	size_t size;
+
+	guard(mutex)(&inst->feed_lock);
+
+	src_buf = v4l2_m2m_next_src_buf(m2m_ctx);
+	if (!src_buf)
+		return NULL;
+
+	size = vb2_get_plane_payload(&src_buf->vb2_buf, 0);
+	if (size > *bytes)
+		return NULL;
+
+	dev_dbg(inst->dev->dev, "%s: src buffer %u\n", __func__, src_buf->vb2_buf.index);
+	*bytes -= size;
+	v4l2_m2m_src_buf_remove(m2m_ctx);
+	list_del_init(&wave5_to_vpu_src_buf(src_buf)->list);
+	if (state == VB2_BUF_STATE_DONE)
+		inst->timestamp = src_buf->vb2_buf.timestamp;
+	v4l2_m2m_buf_done(src_buf, state);
+
+	return src_buf;
+}
+
 static void wave5_handle_src_buffer(struct vpu_instance *inst, dma_addr_t rd_ptr)
 {
 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
-	struct v4l2_m2m_buffer *buf, *n;
+	struct vb2_v4l2_buffer *src_buf;
 	size_t consumed_bytes = 0;
 
 	if (rd_ptr >= inst->last_rd_ptr) {
@@ -198,20 +231,7 @@ static void wave5_handle_src_buffer(struct vpu_instance *inst, dma_addr_t rd_ptr
 	dev_dbg(inst->dev->dev, "%s: %zu bytes of bitstream was consumed", __func__,
 		consumed_bytes);
 
-	v4l2_m2m_for_each_src_buf_safe(m2m_ctx, buf, n) {
-		struct vb2_v4l2_buffer *src_buf = &buf->vb;
-		size_t src_size = vb2_get_plane_payload(&src_buf->vb2_buf, 0);
-
-		if (src_size > consumed_bytes)
-			break;
-
-		dev_dbg(inst->dev->dev, "%s: removing src buffer %i",
-			__func__, src_buf->vb2_buf.index);
-		src_buf = v4l2_m2m_src_buf_remove(m2m_ctx);
-		inst->timestamp = src_buf->vb2_buf.timestamp;
-		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_DONE);
-		consumed_bytes -= src_size;
-
+	while ((src_buf = wave5_src_buf_done(inst, &consumed_bytes, VB2_BUF_STATE_DONE))) {
 		/* Handle the case the last bitstream buffer has been picked */
 		if (src_buf == m2m_ctx->last_src_buf) {
 			int ret;
@@ -230,20 +250,16 @@ static void wave5_handle_src_buffer(struct vpu_instance *inst, dma_addr_t rd_ptr
 
 static int start_decode(struct vpu_instance *inst, u32 *fail_res)
 {
-	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
 	int ret = 0;
 
 	ret = wave5_vpu_dec_start_one_frame(inst, fail_res);
 	if (ret) {
-		struct vb2_v4l2_buffer *src_buf;
+		size_t any = SIZE_MAX;
 
-		src_buf = v4l2_m2m_src_buf_remove(m2m_ctx);
-		if (src_buf)
-			v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
+		wave5_src_buf_done(inst, &any, VB2_BUF_STATE_ERROR);
 		set_instance_state(inst, VPU_INST_STATE_STOP);
 
-		dev_dbg(inst->dev->dev, "%s: pic run failed / finish job", __func__);
-		v4l2_m2m_job_finish(inst->v4l2_m2m_dev, m2m_ctx);
+		dev_dbg(inst->dev->dev, "%s: pic run failed", __func__);
 	}
 
 	return ret;
@@ -1178,12 +1194,8 @@ static int write_to_ringbuffer(struct vpu_instance *inst, void *buffer, size_t b
 static struct vpu_src_buffer *inst_src_buf_remove(struct vpu_instance *inst)
 {
 	struct vpu_src_buffer *b;
-	int ret;
 
-	ret = mutex_lock_interruptible(&inst->feed_lock);
-	if (ret)
-		return NULL;
-
+	mutex_lock(&inst->feed_lock);
 	if (list_empty(&inst->avail_src_bufs)) {
 		mutex_unlock(&inst->feed_lock);
 		return NULL;
@@ -1284,13 +1296,10 @@ static void wave5_vpu_dec_buf_queue_src(struct vb2_buffer *vb)
 	struct v4l2_m2m_ctx *m2m_ctx = inst->v4l2_fh.m2m_ctx;
 	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb);
 	struct vpu_src_buffer *vpu_buf = wave5_to_vpu_src_buf(vbuf);
-	int ret;
 
 	vpu_buf->consumed = false;
 	vbuf->sequence = inst->queued_src_buf_num++;
-	ret = mutex_lock_interruptible(&inst->feed_lock);
-	if (ret)
-		return;
+	mutex_lock(&inst->feed_lock);
 	INIT_LIST_HEAD(&vpu_buf->list);
 	list_add_tail(&vpu_buf->list, &inst->avail_src_bufs);
 	mutex_unlock(&inst->feed_lock);
@@ -1445,6 +1454,10 @@ static int wave5_vpu_dec_start_streaming(struct vb2_queue *q, unsigned int count
 free_bitstream_vbuf:
 	wave5_vdi_free_dma_memory(inst->dev, &inst->bitstream_vbuf);
 return_buffers:
+	/* The next STREAMON queues the buffers again, and REQBUFS may free them */
+	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+		while (inst_src_buf_remove(inst))
+			;
 	wave5_return_bufs(q, VB2_BUF_STATE_QUEUED);
 	pm_runtime_put_autosuspend(inst->dev->dev);
 	return ret;
@@ -1460,6 +1473,7 @@ static int streamoff_output(struct vb2_queue *q)
 	struct dec_output_info dec_info;
 	unsigned int i;
 	struct vpu_src_buffer *vpu_buf;
+	size_t any;
 
 	inst->retry = false;
 	inst->queuing_num = 0;
@@ -1474,11 +1488,10 @@ static int streamoff_output(struct vb2_queue *q)
 				__func__, i, ret);
 	}
 
-	while ((buf = v4l2_m2m_src_buf_remove(m2m_ctx))) {
-		dev_dbg(inst->dev->dev, "%s: (Multiplanar) buf type %4u | index %4u\n",
-			__func__, buf->vb2_buf.type, buf->vb2_buf.index);
-		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
-	}
+	do {
+		any = SIZE_MAX;
+		buf = wave5_src_buf_done(inst, &any, VB2_BUF_STATE_ERROR);
+	} while (buf);
 
 	while (wave5_vpu_dec_get_output_info(inst, &dec_info) == 0) {
 		if (dec_info.index_frame_display >= 0)
@@ -1492,6 +1505,7 @@ static int streamoff_output(struct vb2_queue *q)
 	/* Reset the ring buffer information */
 	new_rd_ptr = wave5_vpu_dec_get_rd_ptr(inst);
 	inst->last_rd_ptr = new_rd_ptr;
+	inst->remaining_consumed_bytes = 0;
 	inst->codec_info->dec_info.stream_rd_ptr = new_rd_ptr;
 	inst->codec_info->dec_info.stream_wr_ptr = new_rd_ptr;
 
@@ -1987,13 +2001,15 @@ static int wave5_vpu_open_dec(struct file *filp)
 	if (inst->dev->product_code != WAVE515_CODE)
 		wave5_vdi_allocate_sram(inst->dev);
 
-	ret = mutex_lock_interruptible(&dev->dev_lock);
+	/* The interrupt handler and its thread walk the list */
+	ret = mutex_lock_interruptible(&dev->irq_lock);
 	if (ret)
 		goto cleanup_inst;
 
-	list_add_tail(&inst->list, &dev->instances);
+	scoped_guard(raw_spinlock_irqsave, &dev->irq_spinlock)
+		list_add_tail(&inst->list, &dev->instances);
 
-	mutex_unlock(&dev->dev_lock);
+	mutex_unlock(&dev->irq_lock);
 
 	return 0;
 
